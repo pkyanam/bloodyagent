@@ -17,3 +17,7 @@ are the logged provider durations. The approval interaction sends nothing.
 `metrics.json` is the output of `make metrics` on the M4 with the local size-optimized CLI.
 Refresh the displayed numbers in `app.js` and `index.html` when replacing it.
 The Mac replay is a silent Bloodshot render of the site simulation.
+
+The Voice tab uses `voice-metrics.json` from five real-time replays through
+the 0.2.0 distribution build. This is a measurement of one synthesized phrase
+on one machine. It excludes desktop input, network time and cold startup.

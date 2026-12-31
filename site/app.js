@@ -101,9 +101,12 @@ const readings=[
   ['2.13 ms','Warm history read · median of 20 runs'],
   ['2.36 MiB','Peak resident memory · median of 3 history reads'],
   ['947 KiB','Local arm64 CLI · 970,195 bytes before distribution signing'],
-  ['197 ms','Incremental blood check after one edit']
+  ['197 ms','Incremental blood check after one edit'],
+  ['603 ms','Speech onset to local scroll suggestion · median of 5 replays']
 ]
 choices('#measures',i=>{
+  $('#samples').href=i===4?'voice-metrics.json':'metrics.json'
+  $('#scope').textContent=i===4?'Synthetic speech · no desktop input':'CLI only · model off'
   $('#reading').textContent=readings[i][0]
   $('#method').textContent=readings[i][1]
 })
