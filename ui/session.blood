@@ -65,6 +65,11 @@ fn idle(p:Panel, control:bool, ready:bool, paused:bool) needs { Mac } {
     Mac.set_icon(p.mode,symbol(if control { "shield" } else { "cursorarrow" },"Change mode"))
     Mac.value(p.shortcut,ns(if ready { "⌃ ⌥ Space" } else { "Click to start" }))
     primary(p,if control { if paused { "Resume control" } else { "Start control" } } else { "Start practice" },"mic.fill")
+    if paused && !Mac.is_hidden(p.card) {
+        Mac.value(p.heading,ns("Paused"))
+        wave(p.bars,0.0,false)
+        return
+    }
     status(p,if paused { "Paused" } else if control { "Voice control" } else { "Practice only" },if control { "Try “Open Safari”. Other requests can share your words and main display with your AI provider." } else { "See what I’d do without opening apps, controlling your Mac or sharing your screen." })
     wave(p.bars,0.0,false)
 }
@@ -105,10 +110,10 @@ fn report(p:Panel, line:str, control:bool, mut review:bool) needs { Mac } {
         status(p,"Listening…",after(line,"Caption · "))
     } else if line.starts_with("Heard · ") && !review {
         let words = std.json.decode<str>(after(line,"Heard · ")) ?? ""
-        if !words.is_empty() { Mac.value(p.detail,ns(words)) }
+        if !words.is_empty() { Mac.value(p.detail,ns(words)); Mac.tip(p.detail,ns(words)) }
     } else if line.starts_with("executed · ") || line.starts_with("preview · ") {
         review=false
-        let label = if control { "Done · listening" } else { "Preview only" }
+        let label = if control { "Action sent · listening" } else { "Preview only" }
         status(p,label,after(line,if control { "executed · " } else { "preview · " }))
     } else if line.starts_with("Answer · ") {
         show_reply(p,"AI reply",std.json.decode<str>(after(line,"Answer · ")) ?? after(line,"Answer · ").clone())
