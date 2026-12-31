@@ -1,0 +1,103 @@
+namespace bloodyagent
+
+struct Controller {
+    phrase: Phrase = Phrase {}
+    pending: Option<Action> = .None
+    deadline: u64 = 0
+    goal: str = ""
+    history: str = ""
+    count: u64 = 0
+    epoch: u64 = 0
+    paused: bool = false
+    quit: bool = false
+    earliest: u64 = 0
+}
+
+fn Controller.cancel(mut c: Controller) {
+    c.pending = .None
+    c.goal = ""
+    c.history = ""
+    c.count = 0
+    c.epoch += 1
+}
+
+fn Controller.input(mut c: Controller, signal: str, now: u64) -> Option<Action> {
+    if signal == "confirm" && !c.paused {
+        if now <= c.deadline && c.pending is .Some(a) {
+            let accepted = a.clone()
+            c.pending = .None
+            return .Some(move accepted)
+        }
+        c.cancel()
+    } else if signal == "pause" || signal == "toggle" || signal == "stop" || signal == "stop listening" || signal == "cancel" {
+        c.cancel()
+        if signal != "cancel" { c.paused = true }
+        if signal == "stop" { c.quit = true }
+    }
+    .None
+}
+
+fn Controller.propose(mut c: Controller, a: Action, remote: bool, now: u64) -> Option<Action> {
+    if c.paused || !permitted(a, remote) { c.cancel(); return .None }
+    if review(a, remote) {
+        c.pending = .Some(a.clone())
+        c.deadline = now + 15_000_000_000
+        return .None
+    }
+    .Some(a.clone())
+}
+
+fn Controller.voice(mut c: Controller, event: VoiceEvent, now: u64) -> Option<Action> {
+    if c.paused || event.mode != "captions" { return .None }
+    if event.action == "start" {
+        // Interrupt outstanding work at speech onset. Preserve only an explicit review.
+        if c.pending is .None { c.cancel() }
+        return .None
+    }
+    if event.action != "suggest" && event.action != "final" { return .None }
+    let .Some(a) = c.phrase.accept(event.seq, event.action == "final", event.text) else { return .None }
+    if a.kind == "control" { return c.input(a.value, now) }
+    c.cancel()
+    if a.kind == "goal" {
+        c.goal = a.value.clone()
+        c.history = a.reason.clone()
+        return .None
+    }
+    c.propose(a, false, now)
+}
+
+fn Controller.response(mut c: Controller, epoch: u64, a: Action, now: u64) -> Option<Action> {
+    if c.paused || epoch != c.epoch || c.goal.is_empty() { return .None }
+    if a.kind == "done" || a.kind == "ask" { c.cancel(); return .None }
+    c.propose(a, true, now)
+}
+
+fn Controller.executed(mut c: Controller, a: Action, now: u64) {
+    if c.goal.is_empty() { return }
+    c.count += 1
+    if c.count >= 8 { c.cancel(); return }
+    c.history.push("\nExecuted ")
+    c.history.push(std.json.encode(a))
+    c.earliest = now + 240_000_000
+}
+
+test "manual takeover cancels approval and late remote actions" {
+    let c = Controller { goal: "send" }
+    let send = action("key", "return")
+    assert c.response(0, send, 100) is .None
+    assert c.pending is .Some
+    let _ = c.input("pause", 110)
+    assert c.paused
+    assert c.input("confirm", 120) is .None
+    assert c.response(0, action("scroll","down"), 130) is .None
+    assert c.goal.is_empty()
+}
+test "confirmation is single use and expires" {
+    let c = Controller {}
+    let enter = action("key","return")
+    assert c.propose(enter,false,100) is .None
+    assert c.input("confirm",120) is .Some
+    assert c.input("confirm",121) is .None
+    assert c.propose(enter,false,130) is .None
+    assert c.input("confirm",16_000_000_000) is .None
+}

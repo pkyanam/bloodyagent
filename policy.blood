@@ -1,0 +1,142 @@
+namespace bloodyagent
+
+@derive(std.Json)
+struct VoiceEvent {
+    seq: u64
+    sample: u64
+    mode: str
+    action: str
+    text: str
+    steps: Vec<str>
+    asr_us: u64
+}
+
+@derive(std.Json, std.Eq)
+struct Action {
+    kind: str
+    x: i64 = 0
+    y: i64 = 0
+    value: str = ""
+    reason: str = ""
+}
+
+fn action(kind: str, value: str) -> Action {
+    Action { kind: kind.clone(), value: value.clone() }
+}
+
+fn normalize(text: str) -> str {
+    let s = std.text.lower(text.trim())
+    while s.ends_with(".") || s.ends_with("!") || s.ends_with("?") || s.ends_with(",") {
+        s = s[0..s.len()-1].trim()
+    }
+    s
+}
+
+// Only complete, locally defined phrases may execute before the transcript is final.
+fn direct(s: str) -> Option<Action> {
+    if s == "scroll down" || s == "scroll up" {
+        return .Some(action("scroll", if s == "scroll down" { "down" } else { "up" }))
+    }
+    if s == "switch apps" || s == "switch app" { return .Some(action("key", "cmd-tab")) }
+    for app in ["Safari", "Mail", "Finder", "Notes", "Calendar", "Messages", "Music",
+                "Maps", "Settings", "System Settings", "Calculator", "TextEdit", "Preview",
+                "Terminal", "Google Chrome", "Firefox", "Slack", "Visual Studio Code"] {
+        let name = std.text.lower(app)
+        if s == "open ${name}" || s == "switch to ${name}" || s == "launch ${name}" {
+            return .Some(action("open", if app == "Settings" { "System Settings" } else { app }))
+        }
+    }
+    .None
+}
+
+fn local_final(text: str) -> Option<Action> {
+    let s = normalize(text)
+    if s.starts_with("type ") && text.trim().len() > 5 {
+        return .Some(action("type", text.trim()[5..].trim()))
+    }
+    if s == "press enter" || s == "press return" { return .Some(action("key", "return")) }
+    if s == "address bar" { return .Some(action("key", "cmd-l")) }
+    if s == "undo" { return .Some(action("key", "cmd-z")) }
+    for key in ["tab","escape","up","down","left","right"] {
+        if s == "press ${key}" { return .Some(action("key", key)) }
+    }
+    direct(s)
+}
+
+fn permitted(a: Action, remote: bool) -> bool {
+    if a.kind == "open" { return !remote && direct("open ${std.text.lower(a.value)}") is .Some }
+    if a.kind == "click" { return a.x >= 0 && a.x <= 1000 && a.y >= 0 && a.y <= 1000 }
+    if a.kind == "type" {
+        if a.value.is_empty() || a.value.len() > 2048 { return false }
+        for c in a.value.chars() { if c < 32 || c == 127 { return false } }
+        return true
+    }
+    if a.kind == "scroll" { return a.value == "up" || a.value == "down" }
+    if a.kind == "key" {
+        for k in ["tab","escape","down","up","left","right","return","cmd-l","cmd-tab","cmd-z"] {
+            if a.value == k { return true }
+        }
+    }
+    false
+}
+
+// A coordinate or keystroke alone cannot prove which effect the focused app will give it.
+fn review(a: Action, remote: bool) -> bool {
+    if a.kind == "scroll" || a.kind == "open" { return false }
+    remote || a.kind != "key" || a.value == "return" || a.value == "cmd-z"
+}
+
+struct Phrase {
+    seq: u64 = 0
+    early: str = ""
+    ended: bool = false
+}
+
+fn Phrase.accept(mut p: Phrase, seq: u64, final_text: bool, text: str) -> Option<Action> {
+    if seq < p.seq || (p.ended && seq == p.seq) { return .None }
+    if seq > p.seq { p.seq = seq; p.early = ""; p.ended = false }
+    let s = normalize(text)
+    if final_text { p.ended = true }
+    if s == "stop" || s == "stop listening" || s == "pause" || s == "cancel" {
+        return .Some(action("control", s))
+    }
+    if !final_text {
+        if !p.early.is_empty() { return .None }
+        let .Some(a) = direct(s) else { return .None }
+        p.early = s.clone()
+        return .Some(move a)
+    }
+    if s.is_empty() || s == p.early { return .None }
+    if s == "confirm" { return .Some(action("control", s)) }
+    if !p.early.is_empty() {
+        // Revised captions never authorize a second speculative action.
+        if direct(s) is .Some(a) && direct(p.early) is .Some(old) && a == old { return .None }
+        return .Some(Action { kind: "goal", value: text.clone(), reason: "Already performed: ${p.early}" })
+    }
+    if local_final(text) is .Some(a) { return .Some(move a) }
+    .Some(action("goal", text))
+}
+
+test "preview, correction, duplicate final, stale sequence" {
+    let p = Phrase {}
+    assert p.accept(1, false, "Open") is .None
+    assert p.accept(1, false, "Open Mail.") is .Some(a) && a.value == "Mail"
+    assert p.accept(1, false, "Open Notes") is .None
+    assert p.accept(1, true, "Open Mail and find Alex") is .Some(b) && b.kind == "goal"
+    assert p.accept(1, true, "Open Mail and find Alex") is .None
+    assert p.accept(2, false, "scroll down") is .Some
+    assert p.accept(2, true, "Scroll down!") is .None
+    assert p.accept(1, true, "Confirm") is .None
+}
+test "sensitive actions cannot run from partial speech" {
+    let p = Phrase {}
+    for words in ["Send this","delete it","buy now","allow access","press return","confirm","type hello"] {
+        assert p.accept(1,false,words) is .None
+    }
+    assert review(action("key","return"),false)
+    assert review(action("click",""),true)
+    assert !permitted(action("type","ok\n"),true)
+    assert !permitted(action("open","Mail"),true)
+    assert !permitted(action("key","cmd-q"),true)
+    assert !permitted(Action { kind: "click", x: 1001 },true)
+}

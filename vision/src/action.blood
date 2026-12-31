@@ -1,0 +1,159 @@
+namespace bagvision
+
+pub struct Action {
+    pub kind: str,
+    pub x: u64,
+    pub y: u64,
+    pub value: str,
+    pub reason: str,
+}
+
+pub fn encode_action(a: Action) -> str {
+    let s = "{\"kind\":"
+    s.push(std.json.encode(a.kind))
+    s.push(",\"x\":")
+    std.text.push_u64(mut s, a.x)
+    s.push(",\"y\":")
+    std.text.push_u64(mut s, a.y)
+    s.push(",\"value\":")
+    s.push(std.json.encode(a.value))
+    s.push(",\"reason\":")
+    s.push(std.json.encode(a.reason))
+    s.push("}")
+    s
+}
+
+fn optional_string(root: std.json.DocNode, key: str) -> Option<str> fails { Failure } {
+    if root.get(key) is .Some(node) {
+        if node.is_null() {
+            return .None
+        }
+        if node.as_str() is .Some(v) {
+            return .Some(v)
+        }
+        fail failure("$key must be a string")
+    } else {
+        .None
+    }
+}
+
+fn read_coord(root: std.json.DocNode, key: str) -> Option<u64> fails { Failure } {
+    if root.get(key) is .Some(node) {
+        if node.is_null() {
+            return .None
+        }
+        if node.as_u64() is .Some(v) {
+            if v <= 1000 {
+                return .Some(v)
+            }
+        }
+        fail failure("$key must be an integer in 0..1000")
+    } else {
+        .None
+    }
+}
+
+fn extract_reason(root: std.json.DocNode) -> str fails { Failure } {
+    let raw_opt = optional_string(root, "reason")?
+    let raw = raw_opt ?? ""
+    let trimmed = raw.trim()
+    if trimmed.len() > MAX_REASON_BYTES {
+        trimmed[0..std.text.floor_char_boundary(trimmed, MAX_REASON_BYTES)].clone()
+    } else {
+        trimmed.clone()
+    }
+}
+
+fn allowed_key(value: str) -> bool {
+    value == "tab"
+        || value == "escape"
+        || value == "down"
+        || value == "up"
+        || value == "left"
+        || value == "right"
+        || value == "return"
+        || value == "cmd-l"
+        || value == "cmd-tab"
+}
+
+fn contains_nul(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == 0 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+pub fn parse_action_object(text: str) -> Action fails { Failure } {
+    let doc = try { std.json.Doc.parse(text)? } catch { std.json.Bad { .. } => { fail failure("action is not valid JSON") } }
+    let root = doc.root()
+    if !root.is_object() {
+        fail failure("action must be a JSON object")
+    }
+    let kind_opt = optional_string(root, "kind")?
+    let kind_raw = kind_opt ?? fail failure("action is missing kind")
+    let kind = std.text.ascii_lower_str(kind_raw.trim())
+    let value_opt = optional_string(root, "value")?
+    let raw_value = value_opt ?? ""
+    let reason = extract_reason(root)?
+    match kind {
+        "click" => {
+            let x_opt = read_coord(root, "x")?
+            let y_opt = read_coord(root, "y")?
+            let x = x_opt ?? fail failure("click requires integer x in 0..1000")
+            let y = y_opt ?? fail failure("click requires integer y in 0..1000")
+            Action { kind: "click", x, y, value: "", reason }
+        }
+        "scroll" => {
+            let dir = std.text.ascii_lower_str(raw_value.trim())
+            if dir != "up" && dir != "down" {
+                fail failure("scroll value must be \"up\" or \"down\"")
+            }
+            let x_opt = read_coord(root, "x")?
+            let y_opt = read_coord(root, "y")?
+            let x = x_opt ?? 500u64
+            let y = y_opt ?? 500u64
+            Action { kind: "scroll", x, y, value: dir, reason }
+        }
+        "type" => {
+            if raw_value.is_empty() {
+                fail failure("type requires a non-empty value")
+            }
+            if raw_value.len() > MAX_TYPE_BYTES {
+                fail failure("type value is too long")
+            }
+            if contains_nul(raw_value) {
+                fail failure("type value contains a NUL character")
+            }
+            Action { kind: "type", x: 0, y: 0, value: raw_value, reason }
+        }
+        "key" => {
+            let key = std.text.ascii_lower_str(raw_value.trim())
+            if !allowed_key(key) {
+                fail failure("unsupported key (expected tab, escape, down, up, left, right, return, cmd-l, or cmd-tab)")
+            }
+            Action { kind: "key", x: 0, y: 0, value: key, reason }
+        }
+        "done" => Action { kind: "done", x: 0, y: 0, value: "", reason },
+        "ask" => {
+            let question = raw_value.trim()
+            if question.is_empty() {
+                fail failure("ask requires a non-empty question in value")
+            }
+            if question.len() > MAX_ASK_BYTES {
+                fail failure("ask question is too long")
+            }
+            if contains_nul(question) {
+                fail failure("ask value contains a NUL character")
+            }
+            Action { kind: "ask", x: 0, y: 0, value: question.clone(), reason }
+        }
+        _ => {
+            let shown = sanitize_inline(kind, 32)
+            fail failure("unsupported action kind: $shown")
+        }
+    }
+}

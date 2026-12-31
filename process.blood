@@ -1,0 +1,108 @@
+namespace bloodyagent
+
+fn env(name: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var(name).unwrap_or("")
+}
+
+fn cmd(program: str, args: Vec<str>) -> std.sys.Command {
+    let command = std.sys.command(program)
+    for a in args { std.sys.arg(mut command, a) }
+    command
+}
+
+fn run(program: str, args: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = cmd(program, args)
+    command.timeout_ns = 4_000_000_000
+    let out = std.sys.Process.run_status(command)?
+    if out.status != (std.sys.Exit.Code { code: 0 }) { fail std.sys.IoError { kind: .Other { code: 1 }, path: program.clone() } }
+    out.stdout.trim()
+}
+
+fn child(program: str, args: Vec<str>) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    std.sys.spawn_io(cmd(program,args), std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true
+    })?
+}
+
+fn pull(mut proc: std.sys.IoChild, mut bytes: std.bytes.Bytes, timeout: u64) -> u64 fails { std.sys.IoError } {
+    bytes.clear()
+    let n = try { proc.read_stdout_within(mut bytes, timeout)? } catch {
+        std.sys.IoError { kind, path } => {
+            if kind == .TimedOut { return 0 }
+            fail std.sys.IoError { kind, path }
+        }
+    }
+    if n == 0 { fail std.sys.IoError { kind: .UnexpectedEof, path: "worker pipe" } }
+    n
+}
+
+struct Lines { partial: std.bytes.Bytes = std.bytes.Bytes.new() }
+
+fn Lines.split(mut l: Lines, chunk: [u8]) -> Vec<str> fails { std.sys.IoError } {
+    let lines: Vec<str> = []
+    for b in chunk {
+        if b == 10 {
+            let line = l.partial.to_str() ?? fail std.sys.IoError { kind: .Invalid, path: "worker UTF-8" }
+            if !line.is_empty() { lines.push(move line) }
+            l.partial.clear()
+        } else {
+            if l.partial.len() >= 65536 { fail std.sys.IoError { kind: .Invalid, path: "oversized worker output" } }
+            l.partial.push_byte(b)
+        }
+    }
+    lines
+}
+
+fn Lines.poll(mut l: Lines, mut proc: std.sys.IoChild, timeout: u64) -> Vec<str> fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    let _ = pull(mut proc,mut bytes,timeout)?
+    l.split(bytes.view_of())?
+}
+
+fn desktop_args(a: Action) -> Vec<str> {
+    if a.kind == "click" { return ["click","${a.x}","${a.y}"] }
+    if a.kind == "scroll" { return ["scroll",if a.value == "up" { "6" } else { "-6" }] }
+    [a.kind.clone(),a.value.clone()]
+}
+
+fn dispatch(dir: str, a: Action) needs { std.sys.Process } fails { std.sys.IoError } {
+    let _ = run("${dir}/bagdesktop", desktop_args(a))?
+}
+
+test "single desktop boundary for applications, keys, mouse and text" {
+    assert desktop_args(action("open","Safari")) == ["open","Safari"]
+    assert desktop_args(action("scroll","down")) == ["scroll","-6"]
+    assert desktop_args(Action { kind:"click", x:100, y:900 }) == ["click","100","900"]
+    assert desktop_args(action("type","one two")) == ["type","one two"]
+}
+
+fn locate(paths: Vec<str>) -> str needs { std.sys.Fs } {
+    for path in paths {
+        if !path.is_empty() && (std.sys.Fs.exists(path) ?? false) { return path.clone() }
+    }
+    ""
+}
+
+struct Setup { dir: str, worker: str, model: str, vision: bool }
+
+fn setup() -> Setup needs { std.sys.Env, std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.parent(std.sys.Process.self_path()?) ?? "."
+    let home = env("HOME")
+    let exe = "Hex.app/Contents/MacOS/blood-hex"
+    let support = "${home}/Library/Application Support"
+    let worker = locate([env("BLOODYAGENT_HEX"), "/Applications/${exe}", "${home}/Applications/${exe}",
+                         "${dir}/../Helpers/${exe}", "${support}/bloodyagent/${exe}"])
+    let name = "parakeet-unified-en-0.6b-Q8_0.gguf"
+    let model = locate([env("BLOODYAGENT_SPEECH_MODEL"),"${support}/hex/models/${name}",
+                        "${home}/.blood-hex/models/${name}", "${support}/bloodyagent/models/${name}"])
+    let vision = !env("BLOODYAGENT_API_KEY").is_empty() && !env("BLOODYAGENT_MODEL").is_empty() && !env("BLOODYAGENT_BASE_URL").is_empty()
+    Setup { dir, worker, model, vision }
+}
+
+test "line reader handles fragmented UTF8 and multiple events" {
+    let l = Lines {}
+    let a: Vec<u8> = [195]
+    let b: Vec<u8> = [169,10,97,10]
+    assert l.split(a.view_of())?.is_empty()
+    assert l.split(b.view_of())? == ["é","a"]
+}

@@ -1,0 +1,331 @@
+namespace bagvision
+
+pub struct Header {
+    pub name: str,
+    pub value: str,
+}
+
+pub struct Request {
+    pub url: str,
+    pub headers: Vec<Header>,
+    pub body: str,
+    pub api: Api,
+}
+
+fn validate_jpeg(jpeg: [u8]) fails { Failure } {
+    if jpeg.len() == 0 {
+        fail failure("image file is empty")
+    }
+    if jpeg.len() < 3 || jpeg[0] != 255 || jpeg[1] != 216 || jpeg[2] != 255 {
+        fail failure("image file is not a JPEG")
+    }
+    if jpeg.len() > MAX_JPEG_BYTES {
+        fail failure("image file is too large (limit 10485760 bytes)")
+    }
+}
+
+fn validate_prompt_inputs(task: str, history: str) fails { Failure } {
+    if task.trim().is_empty() {
+        fail failure("task is empty")
+    }
+    if task.len() > MAX_TASK_BYTES {
+        fail failure("task is too long (limit 4096 bytes)")
+    }
+    if history.len() > MAX_HISTORY_BYTES {
+        fail failure("history is too long (limit 32768 bytes)")
+    }
+    if contains_nul(task) || contains_nul(history) {
+        fail failure("task or history contains a NUL character")
+    }
+}
+
+fn push_header(mut headers: Vec<Header>, name: str, value: str) {
+    headers.push(Header { name: name.clone(), value: value.clone() })
+}
+
+fn common_headers() -> Vec<Header> {
+    let headers = Vec.new<Header>()
+    headers.push(Header { name: "Content-Type", value: "application/json" })
+    headers.push(Header { name: "Accept", value: "application/json" })
+    headers
+}
+
+fn build_chat_body(cfg: Config, system: str, user_text: str, data_url: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"model\":")
+    b.push_str(std.json.encode(cfg.model))
+    b.push_str(",\"messages\":[{\"role\":\"system\",\"content\":")
+    b.push_str(std.json.encode(system))
+    b.push_str("},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":")
+    b.push_str(std.json.encode(user_text))
+    b.push_str("},{\"type\":\"image_url\",\"image_url\":{\"url\":")
+    b.push_str(std.json.encode(data_url))
+    b.push_str("}}]}]")
+    if !cfg.service_tier.is_empty() {
+        b.push_str(",\"service_tier\":")
+        b.push_str(std.json.encode(cfg.service_tier))
+    }
+    if !cfg.provider_sort.is_empty() {
+        b.push_str(",\"provider\":{\"sort\":")
+        b.push_str(std.json.encode(cfg.provider_sort))
+        b.push_str("}")
+    }
+    b.push_str("}")
+    b.to_str() ?? ""
+}
+
+fn build_responses_body(cfg: Config, system: str, user_text: str, data_url: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"model\":")
+    b.push_str(std.json.encode(cfg.model))
+    b.push_str(",\"instructions\":")
+    b.push_str(std.json.encode(system))
+    b.push_str(",\"input\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":")
+    b.push_str(std.json.encode(user_text))
+    b.push_str("},{\"type\":\"input_image\",\"image_url\":")
+    b.push_str(std.json.encode(data_url))
+    b.push_str("}]}],\"store\":false")
+    if !cfg.service_tier.is_empty() {
+        b.push_str(",\"service_tier\":")
+        b.push_str(std.json.encode(cfg.service_tier))
+    }
+    b.push_str("}")
+    b.to_str() ?? ""
+}
+
+fn build_anthropic_body(cfg: Config, system: str, user_text: str, image_b64: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"model\":")
+    b.push_str(std.json.encode(cfg.model))
+    b.push_str(",\"max_tokens\":1024,\"system\":")
+    b.push_str(std.json.encode(system))
+    b.push_str(",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/jpeg\",\"data\":")
+    b.push_str(std.json.encode(image_b64))
+    b.push_str("}},{\"type\":\"text\",\"text\":")
+    b.push_str(std.json.encode(user_text))
+    b.push_str("}]}]}")
+    b.to_str() ?? ""
+}
+
+pub fn build_request(cfg: Config, jpeg: [u8], task: str, history: str) -> Request fails { Failure } {
+    validate_jpeg(jpeg)?
+    validate_prompt_inputs(task, history)?
+    let image_b64 = std.enc.base64_str(jpeg, std.enc.Base64.Standard)
+    let data_url = "data:image/jpeg;base64,"
+    data_url.push(image_b64)
+    let user_text = build_user_text(task, history)
+    match cfg.api {
+        Api.Chat => {
+            let headers = common_headers()
+            let auth = "Bearer "
+            auth.push(cfg.api_key)
+            headers.push(Header { name: "Authorization", value: auth })
+            let body = build_chat_body(cfg, SYSTEM_PROMPT, user_text, data_url)
+            Request { url: "${cfg.base_url}/chat/completions", headers, body, api: Api.Chat }
+        }
+        Api.Responses => {
+            let headers = common_headers()
+            let auth = "Bearer "
+            auth.push(cfg.api_key)
+            headers.push(Header { name: "Authorization", value: auth })
+            let body = build_responses_body(cfg, SYSTEM_PROMPT, user_text, data_url)
+            Request { url: "${cfg.base_url}/responses", headers, body, api: Api.Responses }
+        }
+        Api.Anthropic => {
+            let headers = common_headers()
+            headers.push(Header { name: "x-api-key", value: cfg.api_key.clone() })
+            headers.push(Header { name: "anthropic-version", value: "2023-06-01" })
+            let body = build_anthropic_body(cfg, SYSTEM_PROMPT, user_text, image_b64)
+            Request { url: "${cfg.base_url}/messages", headers, body, api: Api.Anthropic }
+        }
+    }
+}
+
+fn node_string(node: std.json.DocNode, key: str) -> Option<str> {
+    if node.get(key) is .Some(v) {
+        v.as_str()
+    } else {
+        .None
+    }
+}
+
+fn extract_chat_text(root: std.json.DocNode) -> str fails { Failure } {
+    let choices = root.get("choices") ?? fail failure("chat response is missing choices")
+    let first = choices.at(0) ?? fail failure("chat response has no choices")
+    let msg = first.get("message") ?? fail failure("chat response is missing message")
+    let content = msg.get("content") ?? fail failure("chat response is missing message content")
+    let out = std.bytes.Bytes.new()
+    if content.is_str() {
+        if content.as_str() is .Some(s) {
+            out.push_str(s)
+        }
+    } else if content.is_array() {
+        let elems = content.elems()
+        loop {
+            let maybe = elems.next(content)
+            if maybe is .Some(item) {
+                if item.get("text") is .Some(t) {
+                    if t.as_str() is .Some(s) {
+                        out.push_str(s)
+                    }
+                }
+            } else {
+                break
+            }
+        }
+    } else {
+        fail failure("chat response content is not text")
+    }
+    out.to_str() ?? ""
+}
+
+fn extract_responses_text(root: std.json.DocNode) -> str {
+    let out = std.bytes.Bytes.new()
+    if root.get("output_text") is .Some(t) {
+        if t.is_str() {
+            if t.as_str() is .Some(s) {
+                out.push_str(s)
+            }
+        }
+    }
+    if out.is_empty() {
+        if root.get("output") is .Some(output) {
+            if output.is_array() {
+                let items = output.elems()
+                loop {
+                    let maybe = items.next(output)
+                    if maybe is .Some(item) {
+                        if item.is_object() {
+                            let item_type = node_string(item, "type") ?? ""
+                            if item_type == "message" {
+                                if item.get("content") is .Some(parts) {
+                                    if parts.is_array() {
+                                        let part_items = parts.elems()
+                                        loop {
+                                            let part_maybe = part_items.next(parts)
+                                            if part_maybe is .Some(part) {
+                                                let part_type = node_string(part, "type") ?? ""
+                                                if part_type == "output_text" || part_type == "text" {
+                                                    if part.get("text") is .Some(t) {
+                                                        if t.as_str() is .Some(s) {
+                                                            out.push_str(s)
+                                                        }
+                                                    }
+                                                }
+                                            } else {
+                                                break
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        break
+                    }
+                }
+            }
+        }
+    }
+    out.to_str() ?? ""
+}
+
+fn extract_anthropic_text(root: std.json.DocNode) -> str fails { Failure } {
+    let content = root.get("content") ?? fail failure("Anthropic response is missing content")
+    if !content.is_array() {
+        fail failure("Anthropic response content is not an array")
+    }
+    let out = std.bytes.Bytes.new()
+    let blocks = content.elems()
+    loop {
+        let maybe = blocks.next(content)
+        if maybe is .Some(block) {
+            if block.is_object() {
+                let block_type = node_string(block, "type") ?? ""
+                if block_type == "text" {
+                    if block.get("text") is .Some(t) {
+                        if t.as_str() is .Some(s) {
+                            out.push_str(s)
+                        }
+                    }
+                }
+            }
+        } else {
+            break
+        }
+    }
+    out.to_str() ?? ""
+}
+
+fn extract_error_message(body: str) -> Option<str> {
+    let parsed = try { std.json.Doc.parse(body)? }
+    match parsed {
+        .Err(_) => .None,
+        .Ok(doc) => {
+            let root = doc.root()
+            if root.get("error") is .Some(e) {
+                if e.is_str() {
+                    if e.as_str() is .Some(s) {
+                        return .Some(s)
+                    }
+                }
+                if e.is_object() {
+                    if e.get("message") is .Some(m) {
+                        if m.as_str() is .Some(s) {
+                            return .Some(s)
+                        }
+                    }
+                }
+            }
+            if root.get("message") is .Some(m) {
+                if m.as_str() is .Some(s) {
+                    return .Some(s)
+                }
+            }
+            .None
+        }
+    }
+}
+
+fn has_error_object(root: std.json.DocNode) -> bool {
+    if root.get("error") is .Some(e) {
+        !e.is_null()
+    } else {
+        false
+    }
+}
+
+pub fn parse_api_response(api: Api, status: u16, body: str) -> str fails { Failure } {
+    if status < 200 || status >= 300 {
+        let msg_opt = extract_error_message(body)
+        let msg = msg_opt ?? ""
+        if msg.is_empty() {
+            fail failure("API error (HTTP $status)")
+        }
+        let clean = sanitize_inline(msg, MAX_ERROR_DETAIL_BYTES)
+        if clean.is_empty() {
+            fail failure("API error (HTTP $status)")
+        }
+        fail failure("API error (HTTP $status): $clean")
+    }
+    let doc = try { std.json.Doc.parse(body)? } catch { std.json.Bad { .. } => { fail failure("API returned invalid JSON") } }
+    let root = doc.root()
+    if has_error_object(root) {
+        let msg_opt = extract_error_message(body)
+        let msg = msg_opt ?? ""
+        let clean = sanitize_inline(msg, MAX_ERROR_DETAIL_BYTES)
+        if clean.is_empty() {
+            fail failure("API returned an error object")
+        }
+        fail failure("API returned an error: $clean")
+    }
+    let text = match api {
+        Api.Chat => extract_chat_text(root)?,
+        Api.Responses => extract_responses_text(root),
+        Api.Anthropic => extract_anthropic_text(root)?,
+    }
+    if text.trim().is_empty() {
+        fail failure("model returned empty text")
+    }
+    text
+}

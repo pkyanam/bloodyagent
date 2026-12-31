@@ -1,0 +1,124 @@
+namespace bloodyagent
+
+struct Session {
+    state: Controller = Controller {}
+    speech: Lines = Lines {}
+    audio: std.bytes.Bytes = std.bytes.Bytes.new()
+    ready: bool = false
+    simulate: bool = false
+}
+
+// Drain physical input first. A pause tears down the entire session including the
+// microphone, any unconfirmed operation and any in-flight vision request.
+fn controls(mut c: Controller, mut keys: Lines, mut watch: std.sys.IoChild) -> Option<Action> needs { std.sys.Clock } fails { std.sys.IoError } {
+    let result: Option<Action> = .None
+    for line in keys.poll(mut watch,0)? {
+        if c.input(line,std.sys.Clock.now()) is .Some(a) { result = .Some(move a) }
+        if line == "cancel" || c.paused { result = .None }
+    }
+    result
+}
+
+fn enact(mut s: Session, cfg: Setup, a: Action) needs { std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    if s.state.paused { return }
+    let start = std.sys.Clock.now()
+    if !s.simulate { dispatch(cfg.dir,a)? }
+    let end = std.sys.Clock.now()
+    log("${if s.simulate { "preview" } else { "executed" }} · ${a.kind} · ${(end-start)/1000} µs dispatch")
+    s.state.executed(a,end)
+}
+
+fn review_prompt(c: Controller) needs { std.sys.Stdio } {
+    if c.pending is .Some(p) {
+        log("Review · ${std.json.encode(p)}")
+        log("Say “confirm” or press ⌃⌥Return within 15 seconds. Escape cancels.")
+    }
+}
+
+fn pump(mut s: Session, cfg: Setup, mut keys: Lines, mut watch: std.sys.IoChild, mut mic: std.sys.IoChild, mut hex: std.sys.IoChild)
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    if controls(mut s.state,mut keys,mut watch)? is .Some(a) { enact(mut s,cfg,a)? }
+    if s.state.paused { return }
+    if s.state.pending is .Some && std.sys.Clock.now() > s.state.deadline { s.state.cancel(); log("Review expired") }
+    if s.ready && pull(mut mic,mut s.audio,3_000_000)? > 0 { hex.write_all(s.audio.view_of())? }
+    for line in s.speech.poll(mut hex,if s.ready { 0 } else { 5_000_000 })? {
+        let e = std.json.decode<VoiceEvent>(line) ?? continue
+        if e.action == "ready" { s.ready = true; log("Listening · ⌃⌥Space to pause"); continue }
+        if e.action == "final" { log("Heard · ${std.json.encode(e.text)}") }
+        let before = s.state.pending is .Some
+        if s.state.voice(e,std.sys.Clock.now()) is .Some(a) {
+            if controls(mut s.state,mut keys,mut watch)? is .None && !s.state.paused { enact(mut s,cfg,a)? }
+        }
+        if !before { review_prompt(s.state) }
+        if s.state.paused { return }
+    }
+}
+
+// A single fresh observation per decision. Keep listening while waiting for the
+// model. A new phrase invalidates the epoch before its transcript is available.
+fn visual_step(mut s: Session, cfg: Setup, mut keys: Lines, mut watch: std.sys.IoChild, mut mic: std.sys.IoChild, mut hex: std.sys.IoChild)
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    if !cfg.vision || s.simulate { log("Visual request skipped · enable a provider in live mode"); s.state.cancel(); return }
+    let epoch = s.state.epoch
+    let t = std.sys.Clock.now()
+    let file = std.fs_ops.TempFile.create("bloodyagent-frame")?
+    defer file.remove()
+    let _ = run("/usr/sbin/screencapture",["-x","-m","-t","jpg",file.path()])?
+    pump(mut s,cfg,mut keys,mut watch,mut mic,mut hex)?
+    if s.state.epoch != epoch { return }
+    let job = child("${cfg.dir}/bagvision",["act",file.path(),s.state.goal.clone(),s.state.history.clone()])?
+    defer std.sys.IoChild.abort(move job)
+    let output = Lines {}
+    loop {
+        pump(mut s,cfg,mut keys,mut watch,mut mic,mut hex)?
+        if s.state.epoch != epoch || s.state.paused { return }
+        if std.sys.Clock.now()-t >= 25_000_000_000 { log("Vision timeout"); s.state.cancel(); return }
+        let replies = output.poll(mut job,0)?
+        if replies.is_empty() { continue }
+        let a = std.json.decode<Action>(replies[0]) ?? { log("Rejected invalid action"); s.state.cancel(); return }
+        let now = std.sys.Clock.now()
+        log("Vision · ${(now-t)/1_000_000} ms with capture · ${a.kind} · ${std.json.encode(a.reason)}")
+        if a.kind == "ask" { log(std.json.encode(a.value)) }
+        if s.state.response(epoch,a,now) is .Some(accepted) { enact(mut s,cfg,accepted)? }
+        review_prompt(s.state)
+        return
+    }
+}
+
+fn listen(cfg: Setup, mut keys: Lines, mut watch: std.sys.IoChild, simulate: bool) -> bool
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    log("Starting local speech…")
+    let hex = worker(cfg)?
+    defer std.sys.IoChild.abort(move hex)
+    let mic = child("${cfg.dir}/bagvoice",[])?
+    defer std.sys.IoChild.abort(move mic)
+    let s = Session { simulate }
+    while !s.state.paused {
+        pump(mut s,cfg,mut keys,mut watch,mut mic,mut hex)?
+        if !s.state.paused && !s.state.goal.is_empty() && s.state.pending is .None && std.sys.Clock.now() >= s.state.earliest {
+            try { visual_step(mut s,cfg,mut keys,mut watch,mut mic,mut hex)? } catch {
+                std.sys.IoError { path, .. } => { log("Visual step failed · ${path}"); s.state.cancel() }
+            }
+        }
+    }
+    s.state.quit
+}
+
+fn live(cfg: Setup, simulate: bool)
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    if cfg.worker.is_empty() { log("Hex 4 missing. See make setup."); return }
+    let watch = child("${cfg.dir}/bagdesktop",["watch"])?
+    defer std.sys.IoChild.abort(move watch)
+    let keys = Lines {}
+    log("bloodyagent · ⌃⌥Space to listen · manual input pauses · double Escape quits")
+    if simulate { log("Practice mode · no screen capture or desktop actions") }
+    loop {
+        for line in keys.poll(mut watch,100_000_000)? {
+            if line == "stop" { return }
+            if line == "toggle" {
+                if listen(cfg,mut keys,mut watch,simulate)? { return }
+                log("Paused · ⌃⌥Space to resume")
+            }
+        }
+    }
+}

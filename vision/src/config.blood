@@ -1,0 +1,275 @@
+namespace bagvision
+
+@derive(Copy, Eq, Show)
+pub enum Api {
+    Chat,
+    Responses,
+    Anthropic,
+}
+
+pub fn Api.name(api: Api) -> str {
+    match api {
+        Api.Chat => "chat",
+        Api.Responses => "responses",
+        Api.Anthropic => "anthropic",
+    }
+}
+
+pub struct Config {
+    base_url: str,
+    model: str,
+    api_key: str,
+    api: Api,
+    service_tier: str,
+    provider_sort: str,
+}
+
+fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+fn is_ascii_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+fn is_hex_digit(b: u8) -> bool {
+    is_ascii_digit(b) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+}
+
+fn is_url_byte(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b)
+        || b == 45 || b == 46 || b == 95 || b == 126
+        || b == 58 || b == 47 || b == 91 || b == 93 || b == 37
+}
+
+fn is_host_byte(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b) || b == 45 || b == 46
+}
+
+fn is_visible_ascii(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b < 33 || b > 126 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn trim_trailing_slashes(s: str) -> str {
+    let n = s.len()
+    while n > 0 && s.byte(n - 1) == 47 {
+        n -= 1
+    }
+    if n == s.len() {
+        s.clone()
+    } else {
+        s[0..n].clone()
+    }
+}
+
+fn is_loopback_host(host: str) -> bool {
+    host == "127.0.0.1"
+        || std.text.eq_ignore_ascii_case(host, "localhost")
+        || host == "[::1]"
+}
+
+fn validate_port(port: str) fails { Failure } {
+    if port.is_empty() || port.len() > 5 {
+        fail failure("BLOODYAGENT_BASE_URL has an invalid port")
+    }
+    let i: u64 = 0
+    while i < port.len() {
+        if !is_ascii_digit(port.byte(i)) {
+            fail failure("BLOODYAGENT_BASE_URL has an invalid port")
+        }
+        i += 1
+    }
+    let value = std.num.parse_u64(port) ?? 0
+    if value < 1 || value > 65535 {
+        fail failure("BLOODYAGENT_BASE_URL has an invalid port")
+    }
+}
+
+fn validate_authority(authority: str, https: bool) fails { Failure } {
+    if authority.is_empty() {
+        fail failure("BLOODYAGENT_BASE_URL has no host")
+    }
+    if authority.starts_with("[") {
+        let close = authority.find("]") ?? fail failure("BLOODYAGENT_BASE_URL has an invalid IPv6 host")
+        if close < 2 {
+            fail failure("BLOODYAGENT_BASE_URL has an invalid IPv6 host")
+        }
+        let inside = authority[1..close]
+        let i: u64 = 0
+        while i < inside.len() {
+            let b = inside.byte(i)
+            if !(is_hex_digit(b) || b == 58 || b == 46) {
+                fail failure("BLOODYAGENT_BASE_URL has an invalid IPv6 host")
+            }
+            i += 1
+        }
+        let rest_start = close + 1
+        if rest_start < authority.len() {
+            if authority.byte(rest_start) != 58 {
+                fail failure("BLOODYAGENT_BASE_URL has an invalid authority")
+            }
+            validate_port(authority[rest_start + 1..])?
+        }
+        let host = authority[0..rest_start]
+        if !https && !is_loopback_host(host) {
+            fail failure("BLOODYAGENT_BASE_URL must use https (http is allowed only for loopback)")
+        }
+        return
+    }
+    let colon = std.text.find_byte_in(authority, 0, authority.len(), 58)
+    let host = if colon < authority.len() { authority[0..colon] } else { authority }
+    if host.is_empty() {
+        fail failure("BLOODYAGENT_BASE_URL has no host")
+    }
+    let i: u64 = 0
+    while i < host.len() {
+        if !is_host_byte(host.byte(i)) {
+            fail failure("BLOODYAGENT_BASE_URL has an invalid host")
+        }
+        i += 1
+    }
+    if colon < authority.len() {
+        validate_port(authority[colon + 1..])?
+    }
+    if !https && !is_loopback_host(host) {
+        fail failure("BLOODYAGENT_BASE_URL must use https (http is allowed only for loopback)")
+    }
+}
+
+pub fn validate_base_url(raw: str) -> str fails { Failure } {
+    if raw.is_empty() {
+        fail failure("BLOODYAGENT_BASE_URL is required")
+    }
+    if raw.len() > 2048 {
+        fail failure("BLOODYAGENT_BASE_URL is too long")
+    }
+    let i: u64 = 0
+    while i < raw.len() {
+        if !is_url_byte(raw.byte(i)) {
+            fail failure("BLOODYAGENT_BASE_URL contains unsupported characters")
+        }
+        i += 1
+    }
+    let normalized = trim_trailing_slashes(raw)
+    let https = normalized.starts_with("https://")
+    let http = normalized.starts_with("http://")
+    if !https && !http {
+        fail failure("BLOODYAGENT_BASE_URL must start with https://")
+    }
+    let scheme_len: u64 = if https { 8 } else { 7 }
+    if normalized.len() <= scheme_len {
+        fail failure("BLOODYAGENT_BASE_URL has no host")
+    }
+    let rest = normalized[scheme_len..]
+    let slash = std.text.find_byte_in(rest, 0, rest.len(), 47)
+    let authority = if slash < rest.len() { rest[0..slash] } else { rest }
+    let path = if slash < rest.len() { rest[slash..] } else { "" }
+    validate_authority(authority, https)?
+    if !path.ends_with("/v1") {
+        fail failure("BLOODYAGENT_BASE_URL must end with /v1")
+    }
+    normalized
+}
+
+pub fn validate_model(raw: str) -> str fails { Failure } {
+    if raw.is_empty() {
+        fail failure("BLOODYAGENT_MODEL is required")
+    }
+    if raw.len() > 200 {
+        fail failure("BLOODYAGENT_MODEL is too long")
+    }
+    if !is_visible_ascii(raw) {
+        fail failure("BLOODYAGENT_MODEL contains unsupported characters")
+    }
+    raw.clone()
+}
+
+pub fn validate_api_key(raw: str) -> str fails { Failure } {
+    if raw.is_empty() {
+        fail failure("BLOODYAGENT_API_KEY is required")
+    }
+    if raw.len() > 4096 {
+        fail failure("BLOODYAGENT_API_KEY is too long")
+    }
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b < 33 || b > 126 || b == 34 || b == 92 {
+            fail failure("BLOODYAGENT_API_KEY contains unsupported characters")
+        }
+        i += 1
+    }
+    raw.clone()
+}
+
+pub fn parse_api(raw: str) -> Api fails { Failure } {
+    let v = std.text.ascii_lower_str(raw.trim())
+    if v.is_empty() || v == "chat" {
+        Api.Chat
+    } else if v == "responses" {
+        Api.Responses
+    } else if v == "anthropic" {
+        Api.Anthropic
+    } else {
+        fail failure("BLOODYAGENT_API must be one of chat, responses, or anthropic")
+    }
+}
+
+pub fn parse_service_tier(raw: str) -> str fails { Failure } {
+    let v = std.text.ascii_lower_str(raw.trim())
+    if v.is_empty() {
+        return ""
+    }
+    if v == "auto" || v == "default" || v == "flex" || v == "priority" {
+        v
+    } else {
+        fail failure("BLOODYAGENT_SERVICE_TIER must be auto, default, flex, or priority")
+    }
+}
+
+pub fn parse_provider_sort(raw: str) -> str fails { Failure } {
+    let v = std.text.ascii_lower_str(raw.trim())
+    if v.is_empty() {
+        return ""
+    }
+    if v == "latency" || v == "throughput" || v == "price" {
+        v
+    } else {
+        fail failure("BLOODYAGENT_PROVIDER_SORT must be latency, throughput, or price")
+    }
+}
+
+pub fn parse_config(
+    base_url_raw: str,
+    model_raw: str,
+    key_raw: str,
+    api_raw: str,
+    tier_raw: str,
+    sort_raw: str,
+) -> Config fails { Failure } {
+    let base_url = validate_base_url(base_url_raw)?
+    let model = validate_model(model_raw)?
+    let api_key = validate_api_key(key_raw)?
+    let api = parse_api(api_raw)?
+    let service_tier = parse_service_tier(tier_raw)?
+    let provider_sort = parse_provider_sort(sort_raw)?
+    Config { base_url, model, api_key, api, service_tier, provider_sort }
+}
+
+pub fn read_config() -> Config needs { std.sys.Env } fails { Failure } {
+    let base_url = std.sys.Env.var("BLOODYAGENT_BASE_URL") ?? ""
+    let model = std.sys.Env.var("BLOODYAGENT_MODEL") ?? ""
+    let key = std.sys.Env.var("BLOODYAGENT_API_KEY") ?? ""
+    let api = std.sys.Env.var("BLOODYAGENT_API") ?? "chat"
+    let tier = std.sys.Env.var("BLOODYAGENT_SERVICE_TIER") ?? ""
+    let sort = std.sys.Env.var("BLOODYAGENT_PROVIDER_SORT") ?? ""
+    parse_config(base_url, model, key, api, tier, sort)?
+}
