@@ -126,11 +126,11 @@ Rules and timing:
 
 ### `scroll <signed-int>`
 
-Posts one line-unit scroll wheel event at the current pointer location.
-Positive is **up**, negative is **down**; `0` posts nothing and still succeeds.
-The value must match `[+-]?[0-9]+` and fit in `i64`; it is clamped to `i32` for
-CoreGraphics. Examples: `scroll 3` (up 3 lines), `scroll -5` (down 5 lines).
-`scroll 0` (or a value clamped to zero) posts nothing and succeeds.
+Targets the visible center of the frontmost normal document window, ignoring
+floating panels. Reads window geometry and layer only. Sets the location on
+the event itself so the pointer stays where the user left it. One unit is
+40 pixels. Positive scrolls up and negative scrolls down. A zero value is a
+no-op. Missing permission or a missing window returns an error.
 
 ### `key <named-key>`
 

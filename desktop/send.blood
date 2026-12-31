@@ -14,20 +14,132 @@ fn release_events(events: Vec<u64>) needs { Cg } {
     }
 }
 
-pub fn post_scroll(value: i32) -> bool needs { Cg } {
+fn active_display_rects() -> Vec<RectGeometry> needs { Cg } {
+    let result: Vec<RectGeometry> = Vec.with_capacity(8u64)
+    let ids: Vec<u32> = Vec.filled<u32>(32u64, 0u32)
+    let count: u32 = 0u32
+    let err = Cg.get_active_display_list(32u32, ids.view_of(), mut count)
+    if err == 0i32 && count > 0u32 {
+        let n: u64 = if count > 32u32 { 32u64 } else { count.to_u64() }
+        let i: u64 = 0u64
+        while i < n {
+            let bounds = Cg.display_bounds(ids[i])
+            result.push(RectGeometry {
+                x: bounds.origin.x,
+                y: bounds.origin.y,
+                width: bounds.size.width,
+                height: bounds.size.height,
+            })
+            i += 1u64
+        }
+    }
+    if result.is_empty() {
+        let bounds = Cg.display_bounds(Cg.main_display_id())
+        result.push(RectGeometry {
+            x: bounds.origin.x,
+            y: bounds.origin.y,
+            width: bounds.size.width,
+            height: bounds.size.height,
+        })
+    }
+    result
+}
+
+fn read_window_geometry(dict: u64, layer_key: u64, bounds_key: u64) -> Option<WindowGeometry> needs { Cg } {
+    let layer_ptr = Cg.dictionary_get_value(dict, layer_key)
+    let bounds_ptr = Cg.dictionary_get_value(dict, bounds_key)
+    if layer_ptr == 0u64 || bounds_ptr == 0u64 {
+        return .None
+    }
+    let layer: i64 = 0i64
+    let rect = CGRect {
+        origin: CGPoint { x: 0.0, y: 0.0 },
+        size: CGSize { width: 0.0, height: 0.0 },
+    }
+    let got_layer = Cg.number_get_value(layer_ptr, CF_NUMBER_SINT64_TYPE, mut layer)
+    let got_rect = Cg.rect_make_with_dictionary_representation(bounds_ptr, mut rect)
+    if !got_layer || !got_rect {
+        return .None
+    }
+    .Some(WindowGeometry {
+        layer: layer,
+        bounds: RectGeometry {
+            x: rect.origin.x,
+            y: rect.origin.y,
+            width: rect.size.width,
+            height: rect.size.height,
+        },
+    })
+}
+
+/// Resolve the frontmost normal-layer document window from geometry only.
+/// Never reads window titles, screenshots, or window contents.
+fn find_scroll_target() -> Option<CGPoint> needs { Cg } {
+    let displays = active_display_rects()
+    let layer_key = Cg.string_create_with_c_string(0u64, c"kCGWindowLayer", CF_STRING_ENCODING_UTF8)
+    if layer_key == 0u64 {
+        return .None
+    }
+    let bounds_key = Cg.string_create_with_c_string(0u64, c"kCGWindowBounds", CF_STRING_ENCODING_UTF8)
+    if bounds_key == 0u64 {
+        Cg.cf_release(layer_key)
+        return .None
+    }
+    defer Cg.cf_release(bounds_key)
+    defer Cg.cf_release(layer_key)
+
+    let options = WINDOW_LIST_ON_SCREEN_ONLY | WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS
+    let list = Cg.window_list_copy_window_info(options, 0u32)
+    if list == 0u64 {
+        return .None
+    }
+    defer Cg.cf_release(list)
+
+    let count = Cg.array_get_count(list)
+    let capacity: u64 = if count > 0i64 { count.to_u64() } else { 0u64 }
+    let windows: Vec<WindowGeometry> = Vec.with_capacity(capacity)
+    let i: i64 = 0i64
+    while i < count {
+        let dict = Cg.array_get_value_at_index(list, i)
+        if dict != 0u64 {
+            let geometry = read_window_geometry(dict, layer_key, bounds_key)
+            if geometry is .Some(window) {
+                windows.push(window)
+            }
+        }
+        i += 1i64
+    }
+    scroll_target(windows.view_of(), displays.view_of())
+}
+
+pub fn post_scroll(value: i32) -> ScrollOutcome needs { Cg } {
     if value == 0i32 {
-        return true
+        return ScrollOutcome.Posted
     }
-    let event = Cg.event_create_scroll_wheel_event2(
-        0u64, SCROLL_UNIT_LINE, 1u32, value, 0i32, 0i32,
-    )
-    if event == 0u64 {
-        return false
+    let ax = Cg.ax_is_process_trusted() != 0u8
+    let post_events = Cg.preflight_post_event_access()
+    if !posting_ready(ax, post_events) {
+        return ScrollOutcome.Denied
     }
-    tag_event(event)
-    Cg.event_post(TAP_LOCATION_HID, event)
-    Cg.cf_release(event)
-    true
+    let delta = scroll_pixel_delta(value)
+    if delta == 0i32 {
+        return ScrollOutcome.Posted
+    }
+    let target_opt = find_scroll_target()
+    if target_opt is .Some(point) {
+        let event = Cg.event_create_scroll_wheel_event2(
+            0u64, SCROLL_UNIT_PIXEL, 1u32, delta, 0i32, 0i32,
+        )
+        if event == 0u64 {
+            return ScrollOutcome.Failed
+        }
+        tag_event(event)
+        Cg.event_set_location(event, point)
+        Cg.event_post(TAP_LOCATION_HID, event)
+        Cg.cf_release(event)
+        return ScrollOutcome.Posted
+    }
+    ScrollOutcome.NoTarget
 }
 
 pub fn post_key(chord: KeyChord) -> bool needs { Cg } {

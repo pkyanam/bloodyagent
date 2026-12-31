@@ -318,3 +318,137 @@ test "watch treats a missing or reparented parent as gone" {
     assert !parent_alive(0i32, 0i32)
     assert !parent_alive(-1i32, -1i32)
 }
+
+fn test_rect(x: f64, y: f64, width: f64, height: f64) -> RectGeometry {
+    RectGeometry { x: x, y: y, width: width, height: height }
+}
+
+fn test_window(layer: i64, x: f64, y: f64, width: f64, height: f64) -> WindowGeometry {
+    WindowGeometry { layer: layer, bounds: test_rect(x, y, width, height) }
+}
+
+test "scroll units scale to meaningful signed pixel deltas" {
+    assert scroll_pixel_delta(0i32) == 0i32
+    assert scroll_pixel_delta(1i32) == 40i32
+    assert scroll_pixel_delta(-1i32) == -40i32
+    assert scroll_pixel_delta(6i32) == 240i32
+    assert scroll_pixel_delta(-6i32) == -240i32
+    assert scroll_pixel_delta(2147483647i32) == 2147483647i32
+    assert scroll_pixel_delta(-2147483647i32 - 1i32) == -2147483647i32 - 1i32
+    assert SCROLL_UNIT_PIXEL == 0u32
+    assert SCROLL_UNIT_LINE == 1u32
+}
+
+test "document window filter excludes floating panels and tiny overlays" {
+    let doc = test_window(0i64, 100.0, 100.0, 800.0, 600.0)
+    assert is_document_window(doc)
+    assert is_document_window(test_window(0i64, 0.0, 0.0, MIN_DOC_WIDTH, MIN_DOC_HEIGHT))
+    assert !is_document_window(test_window(0i64, 0.0, 0.0, MIN_DOC_WIDTH - 0.5, 600.0))
+    assert !is_document_window(test_window(0i64, 0.0, 0.0, 800.0, MIN_DOC_HEIGHT - 0.5))
+
+    // Floating panels, HUDs and the notch/status layers are never documents.
+    assert !is_document_window(test_window(3i64, 100.0, 100.0, 1200.0, 800.0))
+    assert !is_document_window(test_window(25i64, 100.0, 0.0, 1200.0, 800.0))
+    // A tiny layer-0 overlay (notch-sized) is also rejected by size.
+    assert !is_document_window(test_window(0i64, 600.0, 0.0, 200.0, 40.0))
+}
+
+test "clip rect intersects windows with display bounds" {
+    let display = test_rect(0.0, 0.0, 1440.0, 900.0)
+    let full = test_rect(100.0, 100.0, 800.0, 600.0)
+    let .Some(a) = clip_rect(full, display) else { assert false; return }
+    assert a.x == 100.0 && a.y == 100.0 && a.width == 800.0 && a.height == 600.0
+
+    let left = test_rect(-100.0, 50.0, 500.0, 400.0)
+    let .Some(b) = clip_rect(left, display) else { assert false; return }
+    assert b.x == 0.0 && b.y == 50.0 && b.width == 400.0 && b.height == 400.0
+
+    let right = test_rect(1200.0, 700.0, 500.0, 400.0)
+    let .Some(c) = clip_rect(right, display) else { assert false; return }
+    assert c.x == 1200.0 && c.y == 700.0 && c.width == 240.0 && c.height == 200.0
+
+    // A window covering the whole display clips to the display.
+    let huge = test_rect(-100.0, -100.0, 3000.0, 2000.0)
+    let .Some(d) = clip_rect(huge, display) else { assert false; return }
+    assert d.x == 0.0 && d.y == 0.0 && d.width == 1440.0 && d.height == 900.0
+
+    assert clip_rect(test_rect(-500.0, -500.0, 100.0, 100.0), display) is .None
+    assert clip_rect(test_rect(1440.0, 0.0, 100.0, 100.0), display) is .None
+    assert clip_rect(test_rect(0.0, 900.0, 100.0, 100.0), display) is .None
+}
+
+test "largest visible rect chooses the display with the most window area" {
+    let displays: Vec<RectGeometry> = [
+        test_rect(0.0, 0.0, 1440.0, 900.0),
+        test_rect(1440.0, 0.0, 1920.0, 1080.0),
+    ]
+    let spanning = test_window(0i64, 1200.0, 100.0, 800.0, 600.0)
+    let .Some(a) = largest_visible_rect(spanning, displays.view_of()) else { assert false; return }
+    assert a.x == 1440.0 && a.y == 100.0 && a.width == 560.0 && a.height == 600.0
+
+    let secondary = test_window(0i64, 1600.0, 100.0, 800.0, 600.0)
+    let .Some(b) = largest_visible_rect(secondary, displays.view_of()) else { assert false; return }
+    assert b.x == 1600.0 && b.y == 100.0 && b.width == 800.0 && b.height == 600.0
+
+    let off = test_window(0i64, -1000.0, 100.0, 800.0, 600.0)
+    assert largest_visible_rect(off, displays.view_of()) is .None
+}
+
+test "scroll target skips floating panels and aims at visible document center" {
+    let displays: Vec<RectGeometry> = [test_rect(0.0, 0.0, 1440.0, 900.0)]
+    let windows: Vec<WindowGeometry> = [
+        // Frontmost notch panel / HUD, even if large, is not a document.
+        test_window(25i64, 500.0, 0.0, 500.0, 600.0),
+        test_window(3i64, 0.0, 0.0, 1200.0, 800.0),
+        // Tiny layer-0 notch overlay is skipped by size.
+        test_window(0i64, 620.0, 0.0, 200.0, 40.0),
+        test_window(0i64, 100.0, 100.0, 800.0, 600.0),
+        test_window(0i64, 0.0, 0.0, 400.0, 300.0),
+    ]
+    let .Some(p) = scroll_target(windows.view_of(), displays.view_of()) else { assert false; return }
+    assert p.x == 500.0 && p.y == 400.0
+}
+
+test "scroll target clips partially offscreen windows to the visible center" {
+    let displays: Vec<RectGeometry> = [test_rect(0.0, 0.0, 1440.0, 900.0)]
+    let left: Vec<WindowGeometry> = [test_window(0i64, -200.0, 100.0, 800.0, 600.0)]
+    let .Some(a) = scroll_target(left.view_of(), displays.view_of()) else { assert false; return }
+    assert a.x == 300.0 && a.y == 400.0
+
+    let tall: Vec<WindowGeometry> = [test_window(0i64, 100.0, -100.0, 800.0, 1200.0)]
+    let .Some(b) = scroll_target(tall.view_of(), displays.view_of()) else { assert false; return }
+    assert b.x == 500.0 && b.y == 450.0
+
+    let bottom_right: Vec<WindowGeometry> = [test_window(0i64, 1200.0, 700.0, 500.0, 400.0)]
+    let .Some(c) = scroll_target(bottom_right.view_of(), displays.view_of()) else { assert false; return }
+    assert c.x == 1320.0 && c.y == 800.0
+}
+
+test "scroll target supports secondary displays and reports unavailability safely" {
+    let displays: Vec<RectGeometry> = [
+        test_rect(0.0, 0.0, 1440.0, 900.0),
+        test_rect(1440.0, 0.0, 1920.0, 1080.0),
+    ]
+    let secondary: Vec<WindowGeometry> = [test_window(0i64, 1600.0, 100.0, 800.0, 600.0)]
+    let .Some(a) = scroll_target(secondary.view_of(), displays.view_of()) else { assert false; return }
+    assert a.x == 2000.0 && a.y == 400.0
+
+    // Only floating panels: no target, never fall back to a panel.
+    let panels: Vec<WindowGeometry> = [
+        test_window(3i64, 0.0, 0.0, 1200.0, 800.0),
+        test_window(25i64, 0.0, 0.0, 1200.0, 800.0),
+    ]
+    assert scroll_target(panels.view_of(), displays.view_of()) is .None
+
+    // Frontmost document window barely visible (100 px wide): unavailable,
+    // even though another document window is fully visible behind it.
+    let mostly_off: Vec<WindowGeometry> = [
+        test_window(0i64, -700.0, 100.0, 800.0, 600.0),
+        test_window(0i64, 100.0, 100.0, 800.0, 600.0),
+    ]
+    assert scroll_target(mostly_off.view_of(), displays.view_of()) is .None
+
+    // Window entirely off any active display: unavailable.
+    let off_display: Vec<WindowGeometry> = [test_window(0i64, -1000.0, 100.0, 800.0, 600.0)]
+    assert scroll_target(off_display.view_of(), displays.view_of()) is .None
+}

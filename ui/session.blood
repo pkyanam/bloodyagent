@@ -84,6 +84,7 @@ fn hint(p:Panel,access:str) needs { Mac } {
 fn after(line:str, prefix:str) -> str { line[prefix.len()..] }
 
 fn report(p:Panel, line:str, control:bool, mut review:bool) needs { Mac } {
+    if line=="Cancelled" || line=="Review expired" || line.starts_with("Thinking") || line.starts_with("Review · ") || line.starts_with("executed · ") { clear_reply(p) }
     if line.starts_with("Review · ") {
         review=true
         let raw = after(line,"Review · ")
@@ -110,25 +111,30 @@ fn report(p:Panel, line:str, control:bool, mut review:bool) needs { Mac } {
         let label = if control { "Done · listening" } else { "Preview only" }
         status(p,label,after(line,if control { "executed · " } else { "preview · " }))
     } else if line.starts_with("Answer · ") {
-        status(p,"Answer",after(line,"Answer · "))
+        show_reply(p,"AI reply",std.json.decode<str>(after(line,"Answer · ")) ?? after(line,"Answer · ").clone())
+        Mac.value(p.heading,ns("Listening…"))
     } else if line.starts_with("Question · ") {
-        status(p,"Tell me more",after(line,"Question · "))
+        show_reply(p,"Quick question",after(line,"Question · "))
+        status(p,"Tell me more","Say your answer or say “cancel”.")
     } else if line.starts_with("Done · ") {
-        status(p,"Done",after(line,"Done · "))
+        show_reply(p,"Task completed",after(line,"Done · "))
+        Mac.value(p.heading,ns("Done · listening"))
     } else if line.starts_with("Blocked · ") {
-        status(p,"Action paused",after(line,"Blocked · "))
+        show_reply(p,"Action blocked",after(line,"Blocked · "))
+        Mac.value(p.heading,ns("Action blocked"))
     } else if line.starts_with("Thinking without") {
-        status(p,"Thinking…","Using your words only. Move the mouse to pause.")
+        Mac.value(p.heading,ns("Thinking…"))
     } else if line.starts_with("Thinking") {
-        status(p,"Looking at your screen…","Say “stop” or move the mouse to interrupt.")
+        Mac.value(p.heading,ns("Looking at your screen…"))
     } else if line.starts_with("Rejected invalid") {
         status(p,"Couldn’t read the reply","Try asking again or change the model.")
     } else if line.starts_with("Vision · ") {
-        status(p,"Screen checked",after(line,"Vision · "))
+        Mac.value(p.heading,ns("Checking the reply…"))
     } else if line.starts_with("Visual request skipped") {
         status(p,"Local commands only",if control { "Configure a vision provider to use the screen." } else { "Switch to Control for visual tasks." })
     } else if line.starts_with("Visual step failed") || line.starts_with("Vision timeout") {
-        status(p,"Couldn’t complete that step","Check Screen Recording access and the provider.")
+        show_reply(p,"No response","Check your model connection or try again. Screen access is optional for questions.")
+        Mac.value(p.heading,ns("No response"))
     }
 }
 
@@ -144,6 +150,7 @@ fn active(p:Panel, app:Id, dir:str, control:bool, mut watch:std.sys.IoChild, mut
     let done = false
     let quit = false
     let failed = false
+    clear_reply(p)
     primary(p,if control { "Pause control" } else { "Pause practice" },"pause.fill")
     status(p,"Starting Hex…","Waiting for local speech recognition")
     core.write_all(b"toggle\n")?
@@ -158,6 +165,7 @@ fn active(p:Panel, app:Id, dir:str, control:bool, mut watch:std.sys.IoChild, mut
             if key=="cancel" { core.write_all(b"cancel\n")? }
         }
         if control && keys.eof { done=true }
+        if pressed(p.dismiss) { clear_reply(p) }
         if pressed(p.close) { quit=true; done=true }
         if pressed(p.start) || Mac.state(p.mode)!=0 || Mac.state(p.help)!=0 { done=true }
         if done { break }

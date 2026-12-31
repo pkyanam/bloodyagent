@@ -1,0 +1,40 @@
+# third-party notices & attribution
+
+`bloodyagent` is released under the MIT License. The full license text and copyright notice are in [LICENSE](LICENSE).
+
+This site is static HTML, CSS and JavaScript with self-hosted fonts and an original silent motion loop. It loads no third-party scripts, analytics, IFrames or remote fonts at runtime.
+
+## Fonts (SIL Open Font License 1.1)
+
+The following font files are self-hosted under `assets/fonts/` and `demo/fonts/`. Their license texts are kept in `assets/licenses/`.
+
+| Family | Used for | Copyright | License |
+| --- | --- | --- | --- |
+| Bricolage Grotesque | site display and body | © 2022 The Bricolage Grotesque Project Authors | [OFL-Bricolage](assets/licenses/OFL-bricolagegrotesque.txt) |
+| Instrument Serif | site and loop display italic | © 2022 The Instrument Serif Project Authors | [OFL-Instrument Serif](assets/licenses/OFL-instrumentserif.txt) |
+| DM Mono | site and loop labels, code | © 2020 The DM Mono Project Authors | [OFL-DM Mono](assets/licenses/OFL-dmmono.txt) |
+| Anton | silent loop source only (`demo/film.html`) | © 2020 The Anton Project Authors | [OFL-Anton](assets/licenses/OFL-anton.txt) |
+
+## The silent loop
+
+`assets/bloodyagent-loop.mp4`, `assets/bloodyagent-loop.webm`, `assets/bloodyagent-loop-poster.webp` and `assets/bloodyagent-loop-poster-sm.webp` are frames from an original 9-second silent loop authored for this site. Its deterministic Canvas 2D source is [demo/film.html](demo/film.html).
+
+- No third-party footage, photography, screenshots of a person's desktop, music, sound effects or other media are used in the loop. It has no audio track.
+- The loop is original motion design: kinetic type, vector shapes and procedural grain drawn in code.
+- Photosensitivity and frame-health checks were run with Bloodshot 0.1.1 (`bloodshot qa --flicker --seam`); see the site README for the recorded result.
+- `assets/practice.png` and `assets/control.png` are original captures of the project's native macOS panel. `assets/bloodyagent.svg` is the project's original icon artwork.
+
+## bloodyagent source and dependencies
+
+- **Blood** — the language and compiler used to write the runtime. Separate project by Anomaly at [blood-lang.org](https://blood-lang.org); MIT licensed. Only the site's own fonts and Bloodshot use are covered by this file.
+- **Hex 4 beta** — downloaded separately by `make setup`, not part of bloodyagent's MIT-licensed source. See the [Hex third-party notices](https://github.com/anomalyco/hex/blob/fbcfd2e5fcd4a24a55d00f583ae6073b3be2dc33/THIRD_PARTY_NOTICES.md) for its terms.
+- **Parakeet Unified English 0.6B** — speech recognition model fetched separately by `make setup` from its Hugging Face repository; its own model terms apply.
+- **OpenCode Go** — optional visual provider route. Credentials stay in the user's OpenCode CLI and are governed by the user's agreement with that service.
+
+## Ideas and papers
+
+- The fast/slow decision pattern is inspired by **SkyCUA** (arXiv:2612.48821), [arxiv.org/abs/2612.48821](https://arxiv.org/abs/2612.48821). No SkyCUA code, model weights, media or other assets are included. The direct command layer is deterministic code in this repository; generic vision providers do not reproduce the paper's trained action heads.
+
+## Tools
+
+- **Bloodshot 0.1.1** — used for editorial QA and contact sheets on the original loop frames (`bloodshot qa`, `bloodshot sheet`, `bloodshot image probe`). Bloodshot is not a runtime dependency of the site.

@@ -46,7 +46,23 @@ pub const FLAG_COMMAND: u64 = 0x00100000u64
 pub const TAP_LOCATION_HID: u32 = 0u32
 pub const TAP_PLACE_HEAD_INSERT: u32 = 0u32
 pub const TAP_OPTION_LISTEN_ONLY: u32 = 1u32
+pub const SCROLL_UNIT_PIXEL: u32 = 0u32
 pub const SCROLL_UNIT_LINE: u32 = 1u32
+pub const SCROLL_PIXELS_PER_UNIT: i64 = 40i64
+
+/// CGWindowListCopyWindowInfo options and CF dictionary lookup constants.
+pub const WINDOW_LIST_ON_SCREEN_ONLY: u32 = 1u32
+pub const WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS: u32 = 16u32
+pub const CF_NUMBER_SINT64_TYPE: i64 = 4i64
+pub const CF_STRING_ENCODING_UTF8: u32 = 0x08000100u32
+
+/// Geometry thresholds. Only normal-layer, reasonably sized windows are
+/// document candidates; small floating panels (menus, HUDs, notch panels) are
+/// excluded by layer and size before any scrolling is attempted.
+pub const MIN_DOC_WIDTH: f64 = 240.0
+pub const MIN_DOC_HEIGHT: f64 = 160.0
+pub const MIN_VISIBLE_WIDTH: f64 = 120.0
+pub const MIN_VISIBLE_HEIGHT: f64 = 80.0
 
 /// Virtual key codes.
 pub const KEY_A: u16 = 0u16
@@ -643,4 +659,127 @@ pub fn check_report(accessibility: bool, post_events: bool, listen_events: bool,
 /// 1 means the original parent is already gone (reparented to launchd).
 pub fn parent_alive(initial_pid: i32, observed_pid: i32) -> bool {
     initial_pid > 1i32 && observed_pid == initial_pid
+}
+
+/// Result of attempting to post one scroll. Every failure is explicit so the
+/// CLI never reports success when nothing was posted.
+@derive(Copy, Eq, Show)
+pub enum ScrollOutcome {
+    Posted,
+    Denied,
+    NoTarget,
+    Failed,
+}
+
+/// Pointer-free geometry in global display coordinates.
+@derive(Copy, Show)
+pub struct RectGeometry {
+    pub x: f64
+    pub y: f64
+    pub width: f64
+    pub height: f64
+}
+
+/// Front-to-back window metadata: layer and bounds only. Titles, pixels and
+/// window contents are deliberately absent.
+@derive(Copy, Show)
+pub struct WindowGeometry {
+    pub layer: i64
+    pub bounds: RectGeometry
+}
+
+/// Scale signed helper units to pixel scroll deltas. Sign is preserved
+/// (negative = down), so caller values -6/+6 become meaningful pixel scrolls.
+pub fn scroll_pixel_delta(value: i32) -> i32 {
+    clamp_i32(value.to_i64() * SCROLL_PIXELS_PER_UNIT)
+}
+
+/// A document window sits on the normal window layer (layer 0) and is large
+/// enough not to be a floating panel, menu, HUD or notch overlay.
+pub fn is_document_window(window: WindowGeometry) -> bool {
+    if window.layer != 0i64 {
+        return false
+    }
+    let b = window.bounds
+    if b.x != b.x || b.y != b.y || b.width != b.width || b.height != b.height {
+        return false
+    }
+    b.width >= MIN_DOC_WIDTH && b.height >= MIN_DOC_HEIGHT
+}
+
+/// Intersection of two axis-aligned rectangles, or None when they do not
+/// overlap with positive area.
+pub fn clip_rect(a: RectGeometry, b: RectGeometry) -> Option<RectGeometry> {
+    let ax1 = a.x + a.width
+    let ay1 = a.y + a.height
+    let bx1 = b.x + b.width
+    let by1 = b.y + b.height
+    let x0 = if a.x > b.x { a.x } else { b.x }
+    let y0 = if a.y > b.y { a.y } else { b.y }
+    let x1 = if ax1 < bx1 { ax1 } else { bx1 }
+    let y1 = if ay1 < by1 { ay1 } else { by1 }
+    let width = x1 - x0
+    let height = y1 - y0
+    if width > 0.0 && height > 0.0 {
+        .Some(RectGeometry { x: x0, y: y0, width: width, height: height })
+    } else {
+        .None
+    }
+}
+
+/// Largest on-display portion of a window across the active displays.
+pub fn largest_visible_rect(window: WindowGeometry, displays: [RectGeometry]) -> Option<RectGeometry> {
+    let best: Option<RectGeometry> = .None
+    let best_area: f64 = 0.0
+    let i: u64 = 0u64
+    while i < displays.len() {
+        let clipped_opt = clip_rect(window.bounds, displays[i])
+        if clipped_opt is .Some(clipped) {
+            let area = clipped.width * clipped.height
+            if area > best_area {
+                best = .Some(clipped)
+                best_area = area
+            }
+        }
+        i += 1u64
+    }
+    best
+}
+
+/// Visible target rectangle for one window, or None when it is not a usable
+/// document window or too little of it is on an active display.
+pub fn visible_target_rect(window: WindowGeometry, displays: [RectGeometry]) -> Option<RectGeometry> {
+    if !is_document_window(window) {
+        return .None
+    }
+    let visible_opt = largest_visible_rect(window, displays)
+    if visible_opt is .Some(visible) {
+        if visible.width >= MIN_VISIBLE_WIDTH && visible.height >= MIN_VISIBLE_HEIGHT {
+            return .Some(visible)
+        }
+    }
+    .None
+}
+
+/// Pick the frontmost document window (windows are front-to-back, as returned
+/// by CGWindowListCopyWindowInfo) and return the center of its visible area.
+/// Floating panels are skipped; if the first document window has no usable
+/// visible area the result is None rather than a background window.
+pub fn scroll_target(windows: [WindowGeometry], displays: [RectGeometry]) -> Option<CGPoint> {
+    let i: u64 = 0u64
+    while i < windows.len() {
+        let window = windows[i]
+        if is_document_window(window) {
+            let target_opt = visible_target_rect(window, displays)
+            if target_opt is .Some(rect) {
+                return .Some(CGPoint {
+                    x: rect.x + rect.width * 0.5,
+                    y: rect.y + rect.height * 0.5,
+                })
+            }
+            return .None
+        }
+        i += 1u64
+    }
+    .None
 }

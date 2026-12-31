@@ -26,7 +26,7 @@ For stable permission grants, move the built app into Applications before your f
 
 1. Hover at the top center of your display. Choose **Start control** or press **Control–Option–Space**. The microphone stays off until you start. **Try practice** switches to local previews with no actions or screen capture.
 2. Allow Microphone and Input Monitoring in System Settings → Privacy & Security. Reopen the app after granting Input Monitoring. Say “Open Safari”. Enable Accessibility for scrolling, clicks and keyboard actions. Enable Screen Recording only if you want a configured provider to see the main display.
-3. Say “scroll down” or “open Notes and scroll down”. Clear local commands can begin before you finish speaking. A short sequence of reversible commands can run locally. A new utterance or manual takeover clears queued steps.
+3. Put a scrollable document in front. Say “scroll down” or “open Notes and scroll down”. Clear local commands can begin before you finish speaking. A short sequence of reversible commands can run locally. A new utterance or manual takeover clears queued steps.
 4. Review clicks, typing, Return, undo and model-proposed app launches or keys. Say **confirm** or use **Control–Option–Return** within 15 seconds. Escape cancels. Check the target before approving a send, purchase, deletion or change to access.
 5. Mouse or keyboard input pauses control. Use the shortcut to resume, or double Escape to quit.
 
@@ -53,6 +53,8 @@ For another provider, set these environment variables and launch `.build/release
 | BLOODYAGENT_API | chat (default), responses, or anthropic |
 | BLOODYAGENT_SERVICE_TIER | Optional service tier on supported models |
 | BLOODYAGENT_PROVIDER_SORT | Optional OpenRouter preference such as latency or throughput |
+
+Model replies appear below the notch. You can pause to scroll or select text. The next free-form request can include one previous exchange from the same session for up to 45 seconds. Cancel or pause to clear that context.
 
 Visual tasks use a fresh observation per step, with an eight-step limit. Premium inference is optional. Network time, image processing and time to first output can dominate a short action. Measure end-to-end response on your own provider.
 

@@ -1,0 +1,30 @@
+namespace bloodyagent
+
+// Retain a single previous exchange during a listening session. A second
+// sentence may arrive while the first model request is still in flight.
+struct Conversation {
+    prior: str = ""
+    until: u64 = 0
+}
+
+fn Conversation.remember(mut c:Conversation, question:str, answer:str, now:u64) {
+    c.prior=""
+    c.until=0
+    if question.is_empty() || question.len()>2048 || answer.len()>2048 { return }
+    c.prior="Previous utterance (context only, never a pending command): ${std.json.encode(question)}"
+    if !answer.is_empty() { c.prior.push("\nPrevious answer: ${std.json.encode(answer)}") }
+    c.until=now+45_000_000_000
+}
+
+fn Conversation.context(c:Conversation, now:u64) -> str {
+    if now<c.until { c.prior.clone() } else { "" }
+}
+
+test "conversational context stays bounded and expires" {
+    let c=Conversation {}
+    c.remember("Why does the Moon have phases?","",100)
+    assert c.context(120).contains("Moon")
+    c.remember("What is the capital of France?","Paris.",200)
+    assert c.context(220).contains("Paris") && !c.context(220).contains("Moon")
+    assert c.context(46_000_000_000).is_empty()
+}

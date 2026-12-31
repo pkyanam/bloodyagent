@@ -6,6 +6,7 @@ struct Session {
     speech: Lines = Lines {}
     audio: std.bytes.Bytes = std.bytes.Bytes.new()
     words: str = ""
+    conversation: Conversation = Conversation {}
     ready: bool = false
     input_allowed: bool = false
     screen_allowed: bool = false
@@ -111,6 +112,7 @@ fn pump(mut s: Session, cfg: Setup, mut keys: Lines, mut watch: std.sys.IoChild,
     let cancelled = s.state.cancel_count != cancels
     if s.state.paused { return }
     if cancelled {
+        s.conversation=Conversation {}
         for line in s.speech.poll(mut hex,0)? {
             let e = std.json.decode<VoiceEvent>(line) ?? continue
             if e.action == "ready" { s.ready = true; log("Listening · ⌃⌥Space to pause"); continue }
@@ -129,7 +131,17 @@ fn pump(mut s: Session, cfg: Setup, mut keys: Lines, mut watch: std.sys.IoChild,
         if e.action == "final" && (e.seq!=s.state.phrase.seq || s.state.phrase.early.is_empty()) { log("Heard · ${std.json.encode(e.text)}") }
         if e.action=="final" && !s.state.phrase.stale(e.seq) { s.words=e.text.clone() }
         let prior = if s.state.pending is .Some(p) { std.json.encode(p) } else { "" }
-        let outcome = s.state.voice(e,std.sys.Clock.now())
+        let when=std.sys.Clock.now()
+        if e.action=="start" && !s.state.phrase.stale(e.seq) && !s.state.goal.is_empty() && s.state.count==0 && s.state.pending is .None {
+            s.conversation.remember(s.state.goal,"",when)
+        }
+        let prior_epoch=s.state.epoch
+        let before=s.state.cancel_count
+        let outcome = s.state.voice(e,when)
+        if before!=s.state.cancel_count { s.conversation=Conversation {} }
+        if e.action=="final" && prior_epoch!=s.state.epoch && !s.state.goal.is_empty() && s.state.history.is_empty() && s.state.count==0 {
+            s.state.history=s.conversation.context(when)
+        }
         let current = if s.state.pending is .Some(p) { std.json.encode(p) } else { "" }
         if !prior.is_empty() && current != prior {
             let accepted_confirm = e.action == "final" && normalize(e.text) == "confirm"
@@ -193,7 +205,10 @@ fn visual_step(mut s: Session, cfg: Setup, mut keys: Lines, mut watch: std.sys.I
         let now = std.sys.Clock.now()
         log("Vision · ${(now-t)/1_000_000} ms ${if share { "with capture" } else { "text only" }} · ${a.kind} · ${std.json.encode(a.reason)}")
         if a.kind=="ask" { log("Question · ${plain_line(a.value)}") }
-        if a.kind=="answer" { log("Answer · ${plain_line(a.value)}") }
+        if a.kind=="answer" {
+            s.conversation.remember(s.state.goal,a.value,now)
+            log("Answer · ${std.json.encode(a.value)}")
+        }
         if a.kind=="done" { log("Done · ${plain_line(if a.value.is_empty() {a.reason} else {a.value})}") }
         if !share && a.kind!="open" && a.kind!="answer" && a.kind!="ask" && a.kind!="done" {
             s.state.cancel()
