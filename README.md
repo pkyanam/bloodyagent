@@ -8,7 +8,9 @@ Give your Mac a goal by voice. Try “Find the total in this document and tell m
 
 ## Get the app or CLI
 
-[Download a prebuilt release](https://github.com/pkyanam/bloodyagent/releases). The Apple silicon app includes the official Hex worker and English Parakeet speech model. Move the extracted app to Applications. Open the speech bubble for chat without a microphone. Connect a [model](#free-form-requests) for free-form tasks.
+[Download the signed and notarized Mac app](https://github.com/pkyanam/bloodyagent/releases/download/v0.2.0/bloodyagent-macOS-arm64.zip) · [CLI binaries and checksums](https://github.com/pkyanam/bloodyagent/releases/tag/v0.2.0)
+
+The Apple silicon app includes the official Hex worker and English Parakeet speech model. Move the extracted app to Applications. Open the speech bubble for chat without a microphone. Connect a [model](#free-form-requests) for free-form tasks.
 
 The standalone `bloody` CLI runs teammates and the daemon on macOS and Linux. Download the matching binary, verify its SHA-256 against the release, and install it as `bloody` on your PATH. From a source checkout, `make install-cli` installs to `~/.local/bin` and backs up an existing command. Model calls need curl. The Linux build has no desktop or microphone driver.
 
