@@ -1,0 +1,83 @@
+namespace desktop
+
+@derive(Copy)
+@repr(C)
+pub struct CGPoint {
+    pub x: f64,
+    pub y: f64,
+}
+
+@derive(Copy)
+@repr(C)
+pub struct CGSize {
+    pub width: f64,
+    pub height: f64,
+}
+
+@derive(Copy)
+@repr(C)
+pub struct CGRect {
+    pub origin: CGPoint,
+    pub size: CGSize,
+}
+
+/// CoreGraphics and CoreFoundation entry points. Every function is a direct
+/// C symbol; there are no helper languages or shims in this package.
+pub extern service Cg {
+    fn ax_is_process_trusted() -> u8 = "AXIsProcessTrusted";
+    fn preflight_post_event_access() -> bool = "CGPreflightPostEventAccess";
+    fn preflight_listen_event_access() -> bool = "CGPreflightListenEventAccess";
+    fn preflight_screen_capture_access() -> bool = "CGPreflightScreenCaptureAccess";
+
+    fn main_display_id() -> u32 = "CGMainDisplayID";
+    fn display_bounds(display: u32) -> CGRect = "CGDisplayBounds";
+
+    fn event_tap_create(
+        tap: u32,
+        place: u32,
+        options: u32,
+        events: u64,
+        callback: std.ffi.CFn<fn(u64, u32, u64, u64) -> u64>,
+        user_info: u64,
+    ) -> u64 = "CGEventTapCreate";
+    fn event_tap_enable(tap: u64, enable: bool) = "CGEventTapEnable";
+
+    fn mach_port_create_run_loop_source(alloc: u64, port: u64, order: i64) -> u64 = "CFMachPortCreateRunLoopSource";
+    fn mach_port_invalidate(port: u64) = "CFMachPortInvalidate";
+    fn run_loop_get_current() -> u64 = "CFRunLoopGetCurrent";
+    fn run_loop_add_source(rl: u64, source: u64, mode: u64) = "CFRunLoopAddSource";
+    fn run_loop_run_in_mode(mode: u64, seconds: f64, return_after_source_handled: bool) -> i32 = "CFRunLoopRunInMode";
+    fn string_create_with_c_string(alloc: u64, s: std.ffi.CStr, encoding: u32) -> u64 = "CFStringCreateWithCString";
+    fn cf_release(cf: u64) = "CFRelease";
+
+    fn event_get_integer_value_field(event: u64, field: u32) -> i64 = "CGEventGetIntegerValueField";
+    fn event_get_flags(event: u64) -> u64 = "CGEventGetFlags";
+
+    fn event_create_keyboard_event(source: u64, key: u16, key_down: bool) -> u64 = "CGEventCreateKeyboardEvent";
+    fn event_create_mouse_event(source: u64, mouse_type: u32, pos: CGPoint, button: u32) -> u64 = "CGEventCreateMouseEvent";
+    fn event_create_scroll_wheel_event2(
+        source: u64,
+        units: u32,
+        wheel_count: u32,
+        wheel1: i32,
+        wheel2: i32,
+        wheel3: i32,
+    ) -> u64 = "CGEventCreateScrollWheelEvent2";
+    fn event_set_integer_value_field(event: u64, field: u32, value: i64) = "CGEventSetIntegerValueField";
+    fn event_set_flags(event: u64, flags: u64) = "CGEventSetFlags";
+    fn event_keyboard_set_unicode_string(event: u64, length: u64, @ptr chars: [u16]) = "CGEventKeyboardSetUnicodeString";
+    fn event_post(tap: u32, event: u64) = "CGEventPost";
+
+    /// The address of the event tap callback defined in `watch.blood`.
+    @c_symbol("bagdesktop_event_callback")
+    fn event_callback() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> u64>;
+}
+
+/// Raw libc entry points for unbuffered output, process identity and time.
+pub extern service Libc {
+    fn write(fd: i32, @ptr buf: [u8], count: u64) -> i64 = "write";
+    fn getppid() -> i32 = "getppid";
+    fn getpid() -> i32 = "getpid";
+    fn clock_gettime_nsec_np(clock_id: i32) -> u64 = "clock_gettime_nsec_np";
+    fn exit_now(code: i32) = "_exit";
+}

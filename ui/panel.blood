@@ -1,0 +1,237 @@
+namespace panel
+
+fn rect(x:f64,y:f64,w:f64,h:f64) -> Rect { Rect { x,y,w,h } }
+fn ns(s:str) -> Id needs { Mac } {
+    provide { std.mem.Arena } {
+        Mac.nsstr(Mac.string(), std.ffi.CStr.from_str(s) ?? c"")
+    }
+}
+fn color(r:f64,g:f64,b:f64,a:f64) -> Id needs { Mac } { Mac.rgb(Mac.color(),r,g,b,a) }
+fn symbol(name:str,desc:str) -> Id needs { Mac } { Mac.icon(Mac.images(),ns(name),ns(desc)) }
+fn view(c:Id, r:Rect) -> Id needs { Mac } { Mac.init(Mac.alloc(c),r) }
+fn label(parent:Id, r:Rect, text:str, size:f64, weight:f64, alpha:f64, align:i64) -> Id needs { Mac } {
+    let v = Mac.label(Mac.text(),ns(text))
+    Mac.frame(v,r)
+    Mac.set_font(v,Mac.font(Mac.fonts(),size,weight))
+    Mac.ink(v,color(1.0,0.99,0.99,alpha))
+    Mac.align(v,align)
+    Mac.add(parent,v)
+    v
+}
+fn gradient(parent:Id, r:Rect, a:Id, b:Id, radial:bool) needs { Mac } {
+    let g = Mac.layer(Mac.gradient_class())
+    Mac.frame(g,r)
+    Mac.colors(g,Mac.append(Mac.single(Mac.array_class(),Mac.cg(a)),Mac.cg(b)))
+    if radial {
+        Mac.gradient_type(g,ns("radial"))
+        Mac.from_point(g,Point {x:0.5,y:0.5})
+        Mac.to_point(g,Point {x:1.0,y:1.0})
+    }
+    Mac.sublayer(Mac.layer(parent),g)
+}
+
+fn button(parent:Id, r:Rect, title:str, icon:str, style:i64) -> Id needs { Mac } {
+    let primary = r.w>130.0
+    let surface = view(Mac.view(),r)
+    Mac.wants_layer(surface,true)
+    let layer = Mac.layer(surface)
+    Mac.radius(layer,r.h*0.5)
+    Mac.masks(layer,true)
+    Mac.border_width(layer,0.8)
+    Mac.border_color(layer,Mac.cg(color(1.0,0.9,0.94,if primary {0.28} else {0.16})))
+    if primary {
+        gradient(surface,rect(0.0,0.0,r.w,r.h),color(0.69,0.0,0.11,1.0),color(1.0,0.105,0.235,1.0),false)
+    } else {
+        Mac.background(layer,Mac.cg(color(1.0,0.97,0.97,0.08)))
+    }
+    if Mac.class_named(c"NSGlassEffectView") is .Some(cls) {
+        if primary { Mac.add(parent,surface) }
+        let glass = view(cls,r)
+        Mac.radius(glass,r.h*0.5)
+        if primary { Mac.tint(glass,color(0.9,0.01,0.12,0.94)) }
+        Mac.add(parent,glass)
+    } else { Mac.add(parent,surface) }
+    let v = view(Mac.button(),r)
+    Mac.button_type(v,1)
+    Mac.bezel(v,style)
+    Mac.bordered(v,false)
+    Mac.hugs(v,true)
+    Mac.enable(v,true)
+    Mac.icon_color(v,color(1.0,1.0,1.0,1.0))
+    Mac.title(v,ns(title))
+    if !icon.is_empty() {
+        Mac.set_icon(v,symbol(icon,title))
+        Mac.position(v,if title.is_empty() { 1 } else { 2 })
+    }
+    Mac.add(parent,v)
+    v
+}
+fn pressed(v:Id) -> bool needs { Mac } {
+    if Mac.state(v)==0 { return false }
+    Mac.set_state(v,0)
+    true
+}
+
+struct Panel {
+    window:Id
+    root:Id
+    body:Id
+    mark:Id
+    heading:Id
+    detail:Id
+    start:Id
+    mode:Id
+    close:Id
+    help:Id
+    provider:Id
+    shortcut:Id
+    bars:Vec<Id>
+}
+
+@derive(Copy)
+struct Dock {
+    center:f64
+    top:f64
+    cap:f64
+    width:f64
+    notch:bool
+}
+
+fn anchor(screen:Rect, inset:f64, cutout:f64) -> Dock {
+    let notch = inset > 0.0
+    Dock {
+        center:screen.x+screen.w*0.5
+        top:screen.y+screen.h
+        cap:if notch { inset } else { 25.0 }
+        width:if notch { cutout+90.0 } else { 84.0 }
+        notch
+    }
+}
+fn location() -> Dock needs { Mac } {
+    let screen = Mac.main_screen(Mac.screens())
+    let bounds = Mac.bounds(screen)
+    let top = Mac.safe_area(screen).x
+    let w = if top>0.0 { bounds.w-Mac.left_area(screen).w-Mac.right_area(screen).w } else { 0.0 }
+    anchor(bounds,top,if w>0.0 && w<312.0 { w } else { 220.0 })
+}
+
+fn footprint(d:Dock, amount:f64) -> Rect {
+    let w = d.width+(404.0-d.width)*amount
+    let h = d.cap+133.0*amount
+    rect(d.center-w*0.5,d.top-h,w,h)
+}
+
+fn inside(d:Dock, pos:Point, amount:f64) -> bool {
+    let r = footprint(d,amount)
+    pos.x>=r.x && pos.x<=r.x+r.w && pos.y>=r.y-3.0 && pos.y<=d.top
+}
+
+fn fit(p:Panel,d:Dock,amount:f64) needs { Mac } {
+    let r = footprint(d,amount)
+    Mac.resize(p.window,r,false)
+    Mac.frame(p.root,rect(0.0,0.0,r.w,r.h))
+    Mac.radius(Mac.layer(p.root),11.0+14.0*amount)
+    Mac.frame(p.mark,rect(11.0+7.0*amount,r.h-d.cap*0.5-7.5,14.0,15.0))
+    Mac.frame(p.provider,rect(37.0,r.h-d.cap*0.5-8.5,150.0,17.0))
+    Mac.hidden(p.provider,d.notch || amount<0.88)
+    Mac.frame(p.body,rect((r.w-404.0)*0.5,0.0,404.0,133.0))
+    Mac.alpha(p.body,amount*amount*amount)
+    Mac.hidden(p.body,amount<0.1)
+    for i in 0u64..p.bars.len() {
+        Mac.frame(p.bars[i],rect(r.w-40.0-7.0*amount+i.to_f64()*4.0,r.h-d.cap*0.5-2.0,2.4,4.0))
+    }
+}
+
+fn animate(p:Panel,app:Id,d:Dock,expand:bool) needs { Mac,std.sys.Clock } {
+    let t = std.sys.Clock.now()
+    loop {
+        let elapsed = std.sys.Clock.now()-t
+        if elapsed>=185_000_000 { break }
+        let q = elapsed.to_f64()/185_000_000.0
+        let eased = q*q*(3.0-2.0*q)
+        fit(p,d,if expand { eased } else { 1.0-eased })
+        events(app,0.009)
+    }
+    fit(p,d,if expand { 1.0 } else { 0.0 })
+}
+
+fn wave(bars:Vec<Id>, phase:f64, active:bool) needs { Mac } {
+    for i in 0u64..bars.len() {
+        let x = i.to_f64()
+        let h = if active { 8.5+5.5*Mac.sin(phase*6.0+x*1.35) } else { 4.0 }
+        let r = Mac.bounds(bars[i])
+        Mac.frame(bars[i],rect(r.x,r.y+(r.h-h)*0.5,2.4,h))
+    }
+}
+
+fn create_panel() -> Panel needs { Mac } {
+    let d = location()
+    let bounds = footprint(d,1.0)
+    let win = Mac.make_panel(Mac.alloc(Mac.panel()),bounds,128,2,false)
+    Mac.title(win,ns("bloodyagent"))
+    Mac.opaque(win,false)
+    Mac.background(win,color(0.0,0.0,0.0,0.0))
+    Mac.shadow(win,true)
+    Mac.movable(win,false)
+    Mac.level(win,26)
+    Mac.hides(win,false)
+    Mac.behavior(win,257)
+    Mac.set_appearance(win,Mac.named(Mac.appearance(),ns("NSAppearanceNameDarkAqua")))
+    let root = view(Mac.view(),rect(0.0,0.0,bounds.w,bounds.h))
+    Mac.content(win,root)
+    Mac.wants_layer(root,true)
+    Mac.background(Mac.layer(root),Mac.cg(color(0.0,0.0,0.0,1.0)))
+    Mac.corners(Mac.layer(root),3)
+    Mac.masks(Mac.layer(root),true)
+    let body = view(Mac.view(),rect(0.0,0.0,404.0,133.0))
+    Mac.wants_layer(body,true)
+    Mac.add(root,body)
+    gradient(body,rect(-95.0,-100.0,360.0,200.0),color(0.75,0.0,0.1,0.22),color(0.25,0.0,0.02,0.0),true)
+    let mark = view(Mac.picture(),rect(0.0,0.0,15.0,15.0))
+    Mac.set_icon(mark,symbol("drop.fill","bloodyagent"))
+    Mac.icon_color(mark,color(1.0,0.12,0.26,1.0))
+    Mac.scaling(mark,3)
+    Mac.add(root,mark)
+    let provider = label(root,rect(0.0,0.0,100.0,16.0),"bloodyagent",12.0,0.26,0.9,0)
+    let bars:Vec<Id> = []
+    for i in 0u64..6u64 {
+        let bar = view(Mac.view(),rect(0.0,0.0,2.4,4.0))
+        Mac.wants_layer(bar,true)
+        Mac.radius(Mac.layer(bar),1.2)
+        Mac.background(Mac.layer(bar),Mac.cg(color(1.0,0.13,0.25,1.0)))
+        Mac.add(root,bar)
+        bars.push(bar)
+    }
+    let heading = label(body,rect(18.0,96.0,257.0,26.0),"Voice control",18.0,0.3,1.0,0)
+    let detail = label(body,rect(18.0,51.0,368.0,42.0),"",13.0,0.0,0.78,0)
+    Mac.lines(detail,3)
+    Mac.wrap(detail,0)
+    let style:i64 = if Mac.class_named(c"NSGlassEffectView") is .Some { 16 } else { 2 }
+    let mode = button(body,rect(277.0,97.0,109.0,26.0),"Practice","shield",style)
+    Mac.tip(mode,ns("Switch between Control and Practice"))
+    let start = button(body,rect(17.0,13.0,164.0,34.0),"Start control","mic.fill",style)
+    Mac.set_font(start,Mac.font(Mac.fonts(),13.0,0.26))
+    let shortcut = label(body,rect(187.0,20.0,124.0,18.0),"⌃ ⌥ Space",12.0,0.12,0.7,1)
+    let help = button(body,rect(318.0,15.0,30.0,30.0),"","gearshape",style)
+    Mac.tip(help,ns("Permissions and shortcuts"))
+    let close = button(body,rect(356.0,15.0,30.0,30.0),"","xmark",style)
+    Mac.tip(close,ns("Quit bloodyagent"))
+    let p = Panel { window:win,root,body,mark,heading,detail,start,mode,close,help,provider,shortcut,bars }
+    fit(p,d,0.0)
+    Mac.front(win)
+    p
+}
+
+test "the camera stays between the wings on a second display" {
+    let d = anchor(rect(-1512.0,80.0,1512.0,982.0),36.0,200.0)
+    let r = footprint(d,0.0)
+    assert r.x == -901.0 && r.y == 1026.0 && r.w == 290.0
+    assert inside(d,Point{x:-886.0,y:1040.0},0.0)
+    assert !inside(d,Point{x:55.0,y:1040.0},0.0)
+}
+test "a display without a camera cutout has a compact top tab" {
+    let d = anchor(rect(0.0,0.0,1920.0,1080.0),0.0,0.0)
+    let r = footprint(d,1.0)
+    assert footprint(d,0.0).w == 84.0
+    assert r.y+r.h==1080.0 && r.x+r.w*0.5==960.0
+}

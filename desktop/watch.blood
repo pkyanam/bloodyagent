@@ -1,0 +1,144 @@
+namespace desktop
+
+@derive(Copy)
+struct RuntimeState {
+    engine: WatchState = WatchState {}
+    tap: u64 = 0u64
+    pid: i64 = 0i64
+}
+
+fn write_text(text: str) needs { Libc } {
+    if text.is_empty() {
+        return
+    }
+    let bytes: [u8] = text
+    let n = Libc.write(1i32, bytes, bytes.len())
+    if n != bytes.len().to_i64() {
+        Libc.exit_now(0i32)
+    }
+}
+
+fn emit_output(e: Emit) needs { Libc } {
+    let text = emit_text(e)
+    if !text.is_empty() {
+        write_text(text)
+    }
+}
+
+/// CGEventTapCallBack: never modifies or consumes an event; returns it intact.
+@c_fn("bagdesktop_event_callback")
+fn on_tap_event(_proxy: u64, etype: u32, event: u64, user_info: u64) -> u64 needs { Cg, Libc } {
+    if user_info == 0u64 {
+        return event
+    }
+    if etype == EV_TAP_DISABLED_BY_TIMEOUT || etype == EV_TAP_DISABLED_BY_USER_INPUT {
+        let tap_opt = std.hot.try_with_box<RuntimeState, u64>(user_info, |st: RuntimeState| -> u64 {
+            st.tap
+        })
+        if tap_opt is .Some(tap) {
+            if tap != 0u64 {
+                Cg.event_tap_enable(tap, true)
+            }
+        }
+        return event
+    }
+    if event == 0u64 {
+        return event
+    }
+    let user_data = Cg.event_get_integer_value_field(event, FIELD_SOURCE_USER_DATA)
+    let source_pid = Cg.event_get_integer_value_field(event, FIELD_SOURCE_PID)
+    let keycode_raw = Cg.event_get_integer_value_field(event, FIELD_KEYBOARD_KEYCODE)
+    let autorepeat = Cg.event_get_integer_value_field(event, FIELD_KEYBOARD_AUTOREPEAT) != 0i64
+    let flags = Cg.event_get_flags(event)
+    let now = Libc.clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)
+    let keycode: u16 = if keycode_raw >= 0i64 && keycode_raw <= 65535i64 {
+        keycode_raw.to_u16()
+    } else {
+        0u16
+    }
+    let emitted = std.hot.try_with_box_mut<RuntimeState, Emit>(user_info, |mut st: RuntimeState| -> Emit {
+        if is_own_event(user_data, source_pid, st.pid) {
+            return Emit.None
+        }
+        let (next, out) = on_event(st.engine, etype, keycode, flags, autorepeat, now)
+        st.engine = next
+        out
+    })
+    if emitted is .Some(e) {
+        emit_output(e)
+    }
+    event
+}
+
+pub fn run_watch() -> u8 needs { std.sys.Stdio, Cg, Libc } {
+    let own_pid = Libc.getpid().to_i64()
+    let handle = std.hot.box_new<RuntimeState>(RuntimeState {
+        engine: WatchState {},
+        tap: 0u64,
+        pid: own_pid,
+    })
+    defer std.hot.box_drop<RuntimeState>(handle)
+
+    let tap = Cg.event_tap_create(
+        TAP_LOCATION_HID,
+        TAP_PLACE_HEAD_INSERT,
+        TAP_OPTION_LISTEN_ONLY,
+        tap_event_mask(),
+        Cg.event_callback(),
+        handle,
+    )
+    if tap == 0u64 {
+        std.sys.Stdio.eprintln("bagdesktop: could not create event tap (allow Accessibility and Input Monitoring)")
+        return 1u8
+    }
+
+    let source = Cg.mach_port_create_run_loop_source(0u64, tap, 0i64)
+    if source == 0u64 {
+        Cg.mach_port_invalidate(tap)
+        Cg.cf_release(tap)
+        std.sys.Stdio.eprintln("bagdesktop: could not create run loop source")
+        return 1u8
+    }
+
+    let run_loop = Cg.run_loop_get_current()
+    let mode = Cg.string_create_with_c_string(0u64, c"kCFRunLoopDefaultMode", 0x08000100u32)
+    if run_loop == 0u64 || mode == 0u64 {
+        if mode != 0u64 {
+            Cg.cf_release(mode)
+        }
+        Cg.cf_release(source)
+        Cg.mach_port_invalidate(tap)
+        Cg.cf_release(tap)
+        std.sys.Stdio.eprintln("bagdesktop: could not create run loop mode")
+        return 1u8
+    }
+
+    let _ = std.hot.try_with_box_mut<RuntimeState, bool>(handle, |mut st: RuntimeState| -> bool {
+        st.tap = tap
+        true
+    })
+    Cg.run_loop_add_source(run_loop, source, mode)
+    Cg.event_tap_enable(tap, true)
+    write_text("ready\n")
+
+    let parent_pid = Libc.getppid()
+    while parent_alive(parent_pid, Libc.getppid()) {
+        let now = Libc.clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)
+        let tick_emit = std.hot.try_with_box_mut<RuntimeState, Emit>(handle, |mut st: RuntimeState| -> Emit {
+            let (next, out) = on_tick(st.engine, now)
+            st.engine = next
+            out
+        })
+        if tick_emit is .Some(e) {
+            emit_output(e)
+        }
+        let _ = Cg.run_loop_run_in_mode(mode, 0.05f64, false)
+    }
+
+    Cg.event_tap_enable(tap, false)
+    Cg.mach_port_invalidate(tap)
+    Cg.cf_release(source)
+    Cg.cf_release(mode)
+    Cg.cf_release(tap)
+    0u8
+}

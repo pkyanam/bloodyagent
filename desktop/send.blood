@@ -1,0 +1,158 @@
+namespace desktop
+
+fn tag_event(event: u64) needs { Cg } {
+    Cg.event_set_integer_value_field(event, FIELD_SOURCE_USER_DATA, TAG_USER_DATA.to_i64())
+}
+
+fn set_click_state(event: u64) needs { Cg } {
+    Cg.event_set_integer_value_field(event, FIELD_MOUSE_CLICK_STATE, 1i64)
+}
+
+fn release_events(events: Vec<u64>) needs { Cg } {
+    for event in events {
+        Cg.cf_release(event)
+    }
+}
+
+pub fn post_scroll(value: i32) -> bool needs { Cg } {
+    if value == 0i32 {
+        return true
+    }
+    let event = Cg.event_create_scroll_wheel_event2(
+        0u64, SCROLL_UNIT_LINE, 1u32, value, 0i32, 0i32,
+    )
+    if event == 0u64 {
+        return false
+    }
+    tag_event(event)
+    Cg.event_post(TAP_LOCATION_HID, event)
+    Cg.cf_release(event)
+    true
+}
+
+pub fn post_key(chord: KeyChord) -> bool needs { Cg } {
+    let events: Vec<u64> = Vec.with_capacity(8u64)
+    let flags: u64 = 0u64
+    let ok = true
+    let i: u64 = 0u64
+    while i < chord.mod_count && ok {
+        let modifier = chord.mod_at(i)
+        flags = flags | mod_flag(modifier)
+        let event = Cg.event_create_keyboard_event(0u64, mod_keycode(modifier), true)
+        if event == 0u64 {
+            ok = false
+        } else {
+            tag_event(event)
+            Cg.event_set_flags(event, flags)
+            events.push(event)
+        }
+        i += 1u64
+    }
+    if ok {
+        let down = Cg.event_create_keyboard_event(0u64, chord.keycode, true)
+        if down == 0u64 {
+            ok = false
+        } else {
+            tag_event(down)
+            Cg.event_set_flags(down, flags)
+            events.push(down)
+        }
+    }
+    if ok {
+        let up = Cg.event_create_keyboard_event(0u64, chord.keycode, false)
+        if up == 0u64 {
+            ok = false
+        } else {
+            tag_event(up)
+            Cg.event_set_flags(up, flags)
+            events.push(up)
+        }
+    }
+    let j: u64 = chord.mod_count
+    while j > 0u64 && ok {
+        j -= 1u64
+        let modifier = chord.mod_at(j)
+        flags = flags & ~mod_flag(modifier)
+        let event = Cg.event_create_keyboard_event(0u64, mod_keycode(modifier), false)
+        if event == 0u64 {
+            ok = false
+        } else {
+            tag_event(event)
+            Cg.event_set_flags(event, flags)
+            events.push(event)
+        }
+    }
+    if !ok {
+        release_events(events)
+        return false
+    }
+    for event in events {
+        Cg.event_post(TAP_LOCATION_HID, event)
+        Cg.cf_release(event)
+    }
+    true
+}
+
+pub fn post_click(x_normalized: i64, y_normalized: i64) -> bool needs { Cg } {
+    let display = Cg.main_display_id()
+    let bounds = Cg.display_bounds(display)
+    let point = CGPoint {
+        x: map_coordinate(x_normalized, bounds.origin.x, bounds.size.width),
+        y: map_coordinate(y_normalized, bounds.origin.y, bounds.size.height),
+    }
+    let moved = Cg.event_create_mouse_event(0u64, EV_MOUSE_MOVED, point, 0u32)
+    if moved == 0u64 {
+        return false
+    }
+    let down = Cg.event_create_mouse_event(0u64, EV_LEFT_MOUSE_DOWN, point, 0u32)
+    if down == 0u64 {
+        Cg.cf_release(moved)
+        return false
+    }
+    let up = Cg.event_create_mouse_event(0u64, EV_LEFT_MOUSE_UP, point, 0u32)
+    if up == 0u64 {
+        Cg.cf_release(moved)
+        Cg.cf_release(down)
+        return false
+    }
+    tag_event(moved)
+    tag_event(down)
+    tag_event(up)
+    set_click_state(down)
+    set_click_state(up)
+    Cg.event_post(TAP_LOCATION_HID, moved)
+    Cg.event_post(TAP_LOCATION_HID, down)
+    Cg.event_post(TAP_LOCATION_HID, up)
+    Cg.cf_release(moved)
+    Cg.cf_release(down)
+    Cg.cf_release(up)
+    true
+}
+
+pub fn post_text(text: str) -> bool needs { Cg } {
+    for c in text.chars() {
+        let codepoint: u32 = c
+        let encoded = utf16_encode(codepoint)
+        let units: [u16; 2] = [encoded.first, encoded.second]
+        let down = Cg.event_create_keyboard_event(0u64, 0u16, true)
+        if down == 0u64 {
+            return false
+        }
+        tag_event(down)
+        Cg.event_set_flags(down, 0u64)
+        Cg.event_keyboard_set_unicode_string(down, encoded.len, units)
+        let up = Cg.event_create_keyboard_event(0u64, 0u16, false)
+        if up == 0u64 {
+            Cg.cf_release(down)
+            return false
+        }
+        tag_event(up)
+        Cg.event_set_flags(up, 0u64)
+        Cg.event_keyboard_set_unicode_string(up, encoded.len, units)
+        Cg.event_post(TAP_LOCATION_HID, down)
+        Cg.cf_release(down)
+        Cg.event_post(TAP_LOCATION_HID, up)
+        Cg.cf_release(up)
+    }
+    true
+}

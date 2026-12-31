@@ -1,0 +1,178 @@
+namespace panel
+
+fn spawn(dir:str, name:str, mode:str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let c = std.sys.command("${dir}/${name}")
+    c.args = [mode.clone()]
+    std.sys.spawn_io(c, std.sys.SpawnOptions { stdin:.Pipe,stdout:.Capture,stderr:.MergeStdout,own_group:true,reset_sigpipe:true })?
+}
+
+struct Stream {
+    pending: std.bytes.Bytes = std.bytes.Bytes.new()
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    eof: bool = false
+}
+
+fn Stream.read(mut s:Stream,mut proc:std.sys.IoChild) -> Vec<str> {
+    let lines:Vec<str> = []
+    if s.eof { return lines }
+    s.bytes.clear()
+    let count = try { proc.read_stdout_within(mut s.bytes,0)? } catch {
+        std.sys.IoError {kind,..} => { if kind != .TimedOut { s.eof=true }; return lines }
+    }
+    if count==0 { s.eof=true }
+    for b in s.bytes.view_of() {
+        if b==10 {
+            lines.push(s.pending.to_str() ?? "")
+            s.pending.clear()
+        } else if s.pending.len()<16384 { s.pending.push_byte(b) }
+    }
+    lines
+}
+
+fn check_access(dir:str) -> str needs { std.sys.Process } {
+    let c = std.sys.command("${dir}/bagdesktop")
+    c.args = ["check"]
+    let r = std.sys.Process.run_status(c) ?? return "Missing helper"
+    if !r.stdout.contains("listen_events=1") { return "ListenEvent" }
+    if !r.stdout.contains("accessibility=1") && !r.stdout.contains("post_events=1") { return "Accessibility" }
+    if !r.stdout.contains("screen_capture=1") { return "ScreenCapture" }
+    ""
+}
+
+fn settings(key:str) needs { std.sys.Process } {
+    let c = std.sys.command("/usr/bin/open")
+    c.args = ["x-apple.systempreferences:com.apple.preference.security?Privacy_${key}"]
+    let _ = std.sys.Process.run_status(c) ?? return
+}
+
+fn status(p:Panel, heading:str, detail:str) needs { Mac } {
+    Mac.value(p.heading,ns(heading))
+    Mac.value(p.detail,ns(detail))
+    Mac.tip(p.detail,ns(detail))
+}
+
+fn primary(p:Panel, title:str, icon:str) needs { Mac } {
+    Mac.title(p.start,ns(title))
+    Mac.set_icon(p.start,symbol(icon,title))
+}
+
+fn idle(p:Panel, control:bool, ready:bool, paused:bool) needs { Mac } {
+    Mac.title(p.mode,ns(if control { "Try practice" } else { "Use control" }))
+    Mac.set_icon(p.mode,symbol(if control { "shield" } else { "cursorarrow" },"Change mode"))
+    Mac.value(p.shortcut,ns(if ready { "⌃ ⌥ Space" } else { "Click to start" }))
+    primary(p,if control { if paused { "Resume control" } else { "Start control" } } else { "Start practice" },"mic.fill")
+    status(p,if paused { "Paused" } else if control { "Voice control" } else { "Practice only" },if control { "Try “Open Safari”. Other requests can share your words and main display with your AI provider." } else { "See what I’d do without opening apps, controlling your Mac or sharing your screen." })
+    wave(p.bars,0.0,false)
+}
+
+fn hint(p:Panel,access:str) needs { Mac } {
+    if access=="ListenEvent" {
+        status(p,"Set up voice control","Enable Input Monitoring so you can pause control with the mouse or keyboard. Then reopen bloodyagent.")
+        primary(p,"Open Settings","gearshape")
+    } else if access=="Accessibility" {
+        status(p,"App control","Try “Open Safari”. For clicks and typing, enable Accessibility using the gear. Other requests go to AI.")
+    } else if access=="ScreenCapture" {
+        status(p,"Voice control","Try “Open Safari” or ask a question. Use the gear to allow screen sharing for visual tasks.")
+    }
+}
+
+fn after(line:str, prefix:str) -> str { line[prefix.len()..] }
+
+fn report(p:Panel, line:str, control:bool, mut review:bool) needs { Mac } {
+    if line.starts_with("Review · ") {
+        review=true
+        let raw = after(line,"Review · ")
+        let doc = std.json.Doc.parse(raw) ?? return
+        let o = doc.root()
+        let kind = o.get("kind") ?? return
+        let value = o.get("value") ?? return
+        let reason = o.get("reason") ?? return
+        let x = o.get("x") ?? return
+        let y = o.get("y") ?? return
+        let pos = if kind.as_str() == .Some("click") { " (${x.as_u64() ?? 0}, ${y.as_u64() ?? 0})" } else { "" }
+        status(p,"Say “confirm” to approve","${kind.as_str() ?? ""}${pos} ${value.as_str() ?? ""}  ·  ${reason.as_str() ?? ""}")
+        Mac.value(p.shortcut,ns("Esc to cancel"))
+    } else if line.starts_with("Listening") || line=="Cancelled" || line=="Review expired" {
+        review=false
+        status(p,"Listening…",if control { "Say a command. Move the mouse to pause." } else { "Practice is on. Your Mac stays untouched." })
+    } else if line.starts_with("Caption · ") && !review {
+        status(p,"Listening…",after(line,"Caption · "))
+    } else if line.starts_with("Heard · ") && !review {
+        let words = std.json.decode<str>(after(line,"Heard · ")) ?? ""
+        if !words.is_empty() { Mac.value(p.detail,ns(words)) }
+    } else if line.starts_with("executed · ") || line.starts_with("preview · ") {
+        review=false
+        let label = if control { "Done · listening" } else { "Preview only" }
+        status(p,label,after(line,if control { "executed · " } else { "preview · " }))
+    } else if line.starts_with("Answer · ") {
+        status(p,"Answer",after(line,"Answer · "))
+    } else if line.starts_with("Question · ") {
+        status(p,"Tell me more",after(line,"Question · "))
+    } else if line.starts_with("Done · ") {
+        status(p,"Done",after(line,"Done · "))
+    } else if line.starts_with("Blocked · ") {
+        status(p,"Action paused",after(line,"Blocked · "))
+    } else if line.starts_with("Thinking without") {
+        status(p,"Thinking…","Using your words only. Move the mouse to pause.")
+    } else if line.starts_with("Thinking") {
+        status(p,"Looking at your screen…","Say “stop” or move the mouse to interrupt.")
+    } else if line.starts_with("Rejected invalid") {
+        status(p,"Couldn’t read the reply","Try asking again or change the model.")
+    } else if line.starts_with("Vision · ") {
+        status(p,"Screen checked",after(line,"Vision · "))
+    } else if line.starts_with("Visual request skipped") {
+        status(p,"Local commands only",if control { "Configure a vision provider to use the screen." } else { "Switch to Control for visual tasks." })
+    } else if line.starts_with("Visual step failed") || line.starts_with("Vision timeout") {
+        status(p,"Couldn’t complete that step","Check Screen Recording access and the provider.")
+    }
+}
+
+// The UI owns the hardware monitor. It always drains physical input first.
+fn active(p:Panel, app:Id, dir:str, control:bool, mut watch:std.sys.IoChild, mut keys:Stream)
+    -> bool needs { Mac, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let core = spawn(dir,"bagcore",if control { "panel-live" } else { "panel-practice" })?
+    defer std.sys.IoChild.abort(move core)
+    let output = Stream {}
+    let review = false
+    let start = std.sys.Clock.now()
+    let frame: u64 = 0
+    let done = false
+    let quit = false
+    let failed = false
+    primary(p,if control { "Pause control" } else { "Pause practice" },"pause.fill")
+    status(p,"Starting Hex…","Waiting for local speech recognition")
+    core.write_all(b"toggle\n")?
+    while !done {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        events(app,0.012)
+        for key in keys.read(mut watch) {
+            if key=="stop" { quit=true; done=true }
+            if key=="toggle" || key=="pause" { done=true }
+            if key=="confirm" && review { core.write_all(b"confirm\n")? }
+            if key=="cancel" { core.write_all(b"cancel\n")? }
+        }
+        if control && keys.eof { done=true }
+        if pressed(p.close) { quit=true; done=true }
+        if pressed(p.start) || Mac.state(p.mode)!=0 || Mac.state(p.help)!=0 { done=true }
+        if done { break }
+        for line in output.read(mut core) {
+            if line.starts_with("Paused") { done=true }
+            if line.starts_with("bagvoice:") || line.starts_with("bloodyagent could not") || line.starts_with("error:") || line.starts_with("Hex 4 missing") { failed=true }
+            report(p,line,control,mut review)
+        }
+        if output.eof { failed=true; break }
+        let now = std.sys.Clock.now()
+        if now-frame > 40_000_000 {
+            wave(p.bars,(now-start).to_f64()/620_000_000.0,true)
+            frame=now
+        }
+    }
+    if !output.eof {
+        let _ = core.write_all(b"stop\n") ?? ()
+        let _ = core.wait_within(100_000_000) ?? .None
+    }
+    idle(p,control,!keys.eof,true)
+    if failed { status(p,"Speech unavailable","Check microphone access in System Settings and verify your Hex model.") }
+    quit
+}

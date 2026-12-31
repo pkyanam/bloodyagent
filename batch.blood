@@ -1,0 +1,136 @@
+namespace bloodyagent
+
+fn batch_sep_ok(seps: Vec<str>) -> bool {
+    if seps.len() == 1 {
+        return seps[0] == "," || seps[0] == "and" || seps[0] == "then"
+    }
+    if seps.len() == 2 {
+        return (seps[0] == "and" && seps[1] == "then")
+            || (seps[0] == "," && (seps[1] == "then" || seps[1] == "and"))
+    }
+    if seps.len() == 3 {
+        return seps[0] == "," && seps[1] == "and" && seps[2] == "then"
+    }
+    false
+}
+
+// Split a final utterance into explicitly separated clauses. Any empty clause,
+// unknown separator word, or dangling separator rejects the whole batch.
+fn batch_clauses(text: str) -> Vec<str> {
+    let s = normalize(text)
+    let words: Vec<str> = []
+    for w in s.replace(",", " , ").split(" ") {
+        if !w.is_empty() { words.push(w.clone()) }
+    }
+    let parts: Vec<str> = []
+    let cur: Vec<str> = []
+    let seps: Vec<str> = []
+    for w in words {
+        if w == "," || w == "and" || w == "then" {
+            if cur.is_empty() {
+                if seps.is_empty() { return [] }
+            } else {
+                parts.push(std.text.join(cur, " "))
+                cur = Vec.new<str>()
+            }
+            seps.push(w.clone())
+        } else {
+            if !seps.is_empty() {
+                if !batch_sep_ok(seps) { return [] }
+                seps.clear()
+            }
+            cur.push(w.clone())
+        }
+    }
+    if !seps.is_empty() || cur.is_empty() { return [] }
+    parts.push(std.text.join(cur, " "))
+    parts
+}
+
+// Final-only local optimization: 2-4 explicit, reversible app launch/switch or
+// scroll steps that direct() already understands. No implicit or sensitive work.
+fn local_batch(text: str, already: str) -> Vec<Action> {
+    let parts = batch_clauses(text)
+    if parts.len() < 2 || parts.len() > 4 { return [] }
+    let steps: Vec<Action> = []
+    for part in parts {
+        let .Some(a) = direct(part) else { return [] }
+        if a.kind != "open" && a.kind != "scroll" { return [] }
+        steps.push(a)
+    }
+    let prior = normalize(already)
+    if prior.is_empty() { return steps }
+    let .Some(done) = direct(prior) else { return [] }
+    // Only a matching first step may have been performed already.
+    if done != steps[0] { return [] }
+    let rest: Vec<Action> = []
+    let i: u64 = 1
+    while i < steps.len() {
+        rest.push(steps[i].clone())
+        i += 1
+    }
+    rest
+}
+
+test "batch parses two explicit reversible steps" {
+    let a = local_batch("open Safari and scroll down", "")
+    assert a.len() == 2
+    assert a[0] == action("open", "Safari")
+    assert a[1] == action("scroll", "down")
+    let b = local_batch("Open Mail, then scroll up", "")
+    assert b.len() == 2
+    assert b[0] == action("open", "Mail")
+    assert b[1] == action("scroll", "up")
+}
+
+test "batch accepts app switch synonyms and three or four steps" {
+    let a = local_batch("Switch to Notes and scroll up", "")
+    assert a.len() == 2 && a[0] == action("open", "Notes") && a[1] == action("scroll", "up")
+    let b = local_batch("launch Calendar, then open Finder, and scroll down", "")
+    assert b.len() == 3
+    assert b[0] == action("open", "Calendar")
+    assert b[1] == action("open", "Finder")
+    assert b[2] == action("scroll", "down")
+    let c = local_batch("open Safari and open Mail then scroll down and scroll up", "")
+    assert c.len() == 4 && c[3] == action("scroll", "up")
+    let d = local_batch("OPEN SAFARI, AND THEN SCROLL DOWN!", "")
+    assert d.len() == 2 && d[0].value == "Safari" && d[1].value == "down"
+}
+
+test "batch rejects wrong step counts and malformed separators" {
+    for text in ["", "open Safari", "scroll down",
+                 "open Safari and open Mail and scroll down and scroll up and scroll down",
+                 "open Safari and", "and open Safari and scroll down",
+                 "open Safari and and scroll down", "open Safari, , scroll down",
+                 "open Safari scroll down", "open Safari; scroll down", "open Safari, then",
+                 "open Safari then and scroll down"] {
+        assert local_batch(text, "").is_empty()
+    }
+}
+
+test "batch rejects unrecognized, ambiguous, sensitive, and key steps" {
+    for text in ["open Safari and close Mail", "open Safari and send email",
+                 "open Safari and type hello", "open Safari and press return",
+                 "open Safari and switch apps", "open Safari and scroll sideways",
+                 "open Safari and open Unknown", "open Safari and scroll down and orbit Mars",
+                 "open Safari and scroll down twice", "open Safari and click submit"] {
+        assert local_batch(text, "").is_empty()
+    }
+}
+
+test "batch skips only a matching first action already performed" {
+    let a = local_batch("Open Mail, then scroll up", "open mail")
+    assert a.len() == 1 && a[0] == action("scroll", "up")
+    let b = local_batch("Open Mail, then scroll up", "  OPEN MAIL! ")
+    assert b.len() == 1 && b[0] == action("scroll", "up")
+    let c = local_batch("open Safari and scroll down", "launch Safari")
+    assert c.len() == 1 && c[0] == action("scroll", "down")
+    let d = local_batch("scroll down and open Safari", "scroll down")
+    assert d.len() == 1 && d[0] == action("open", "Safari")
+    let e = local_batch("Open Mail, then scroll up", "   ")
+    assert e.len() == 2
+    assert local_batch("Open Mail, then scroll up", "open Safari").is_empty()
+    assert local_batch("Open Mail, then scroll up", "scroll up").is_empty()
+    assert local_batch("Open Mail, then scroll up", "open mail and scroll up").is_empty()
+    assert local_batch("Open Mail, then scroll up", "switch apps").is_empty()
+}

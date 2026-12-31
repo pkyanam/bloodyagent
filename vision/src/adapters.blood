@@ -50,17 +50,24 @@ fn common_headers() -> Vec<Header> {
     headers
 }
 
-fn build_chat_body(cfg: Config, system: str, user_text: str, data_url: str) -> str {
+fn build_chat_body(cfg: Config, system: str, user_text: str, data_url: str, has_image: bool) -> str {
     let b = std.bytes.Bytes.new()
     b.push_str("{\"model\":")
     b.push_str(std.json.encode(cfg.model))
     b.push_str(",\"messages\":[{\"role\":\"system\",\"content\":")
     b.push_str(std.json.encode(system))
-    b.push_str("},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":")
-    b.push_str(std.json.encode(user_text))
-    b.push_str("},{\"type\":\"image_url\",\"image_url\":{\"url\":")
-    b.push_str(std.json.encode(data_url))
-    b.push_str("}}]}]")
+    b.push_str("},{\"role\":\"user\",\"content\":")
+    if has_image {
+        b.push_str("[{\"type\":\"text\",\"text\":")
+        b.push_str(std.json.encode(user_text))
+        b.push_str("},{\"type\":\"image_url\",\"image_url\":{\"url\":")
+        b.push_str(std.json.encode(data_url))
+        b.push_str("}}]")
+    } else {
+        b.push_str(std.json.encode(user_text))
+    }
+    b.push_str("}]")
+    if cfg.base_url == GO_BASE && cfg.model == GO_MODEL { b.push_str(r#","reasoning_effort":"low""#) }
     if !cfg.service_tier.is_empty() {
         b.push_str(",\"service_tier\":")
         b.push_str(std.json.encode(cfg.service_tier))
@@ -74,7 +81,7 @@ fn build_chat_body(cfg: Config, system: str, user_text: str, data_url: str) -> s
     b.to_str() ?? ""
 }
 
-fn build_responses_body(cfg: Config, system: str, user_text: str, data_url: str) -> str {
+fn build_responses_body(cfg: Config, system: str, user_text: str, data_url: str, has_image: bool) -> str {
     let b = std.bytes.Bytes.new()
     b.push_str("{\"model\":")
     b.push_str(std.json.encode(cfg.model))
@@ -82,9 +89,13 @@ fn build_responses_body(cfg: Config, system: str, user_text: str, data_url: str)
     b.push_str(std.json.encode(system))
     b.push_str(",\"input\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":")
     b.push_str(std.json.encode(user_text))
-    b.push_str("},{\"type\":\"input_image\",\"image_url\":")
-    b.push_str(std.json.encode(data_url))
-    b.push_str("}]}],\"store\":false")
+    b.push_str("}")
+    if has_image {
+        b.push_str(",{\"type\":\"input_image\",\"image_url\":")
+        b.push_str(std.json.encode(data_url))
+        b.push_str("}")
+    }
+    b.push_str("]}],\"store\":false")
     if !cfg.service_tier.is_empty() {
         b.push_str(",\"service_tier\":")
         b.push_str(std.json.encode(cfg.service_tier))
@@ -93,34 +104,42 @@ fn build_responses_body(cfg: Config, system: str, user_text: str, data_url: str)
     b.to_str() ?? ""
 }
 
-fn build_anthropic_body(cfg: Config, system: str, user_text: str, image_b64: str) -> str {
+fn build_anthropic_body(cfg: Config, system: str, user_text: str, image_b64: str, has_image: bool) -> str {
     let b = std.bytes.Bytes.new()
     b.push_str("{\"model\":")
     b.push_str(std.json.encode(cfg.model))
     b.push_str(",\"max_tokens\":1024,\"system\":")
     b.push_str(std.json.encode(system))
-    b.push_str(",\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/jpeg\",\"data\":")
-    b.push_str(std.json.encode(image_b64))
-    b.push_str("}},{\"type\":\"text\",\"text\":")
+    b.push_str(",\"messages\":[{\"role\":\"user\",\"content\":[")
+    if has_image {
+        b.push_str("{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/jpeg\",\"data\":")
+        b.push_str(std.json.encode(image_b64))
+        b.push_str("}},")
+    }
+    b.push_str("{\"type\":\"text\",\"text\":")
     b.push_str(std.json.encode(user_text))
     b.push_str("}]}]}")
     b.to_str() ?? ""
 }
 
-pub fn build_request(cfg: Config, jpeg: [u8], task: str, history: str) -> Request fails { Failure } {
-    validate_jpeg(jpeg)?
+fn build_provider_request(
+    cfg: Config,
+    task: str,
+    history: str,
+    has_image: bool,
+    data_url: str,
+    image_b64: str,
+) -> Request fails { Failure } {
     validate_prompt_inputs(task, history)?
-    let image_b64 = std.enc.base64_str(jpeg, std.enc.Base64.Standard)
-    let data_url = "data:image/jpeg;base64,"
-    data_url.push(image_b64)
-    let user_text = build_user_text(task, history)
+    let system = system_prompt(has_image)
+    let user_text = build_user_text_for(task, history, has_image)
     match cfg.api {
         Api.Chat => {
             let headers = common_headers()
             let auth = "Bearer "
             auth.push(cfg.api_key)
             headers.push(Header { name: "Authorization", value: auth })
-            let body = build_chat_body(cfg, SYSTEM_PROMPT, user_text, data_url)
+            let body = build_chat_body(cfg, system, user_text, data_url, has_image)
             Request { url: "${cfg.base_url}/chat/completions", headers, body, api: Api.Chat }
         }
         Api.Responses => {
@@ -128,16 +147,37 @@ pub fn build_request(cfg: Config, jpeg: [u8], task: str, history: str) -> Reques
             let auth = "Bearer "
             auth.push(cfg.api_key)
             headers.push(Header { name: "Authorization", value: auth })
-            let body = build_responses_body(cfg, SYSTEM_PROMPT, user_text, data_url)
+            let body = build_responses_body(cfg, system, user_text, data_url, has_image)
             Request { url: "${cfg.base_url}/responses", headers, body, api: Api.Responses }
         }
         Api.Anthropic => {
             let headers = common_headers()
             headers.push(Header { name: "x-api-key", value: cfg.api_key.clone() })
             headers.push(Header { name: "anthropic-version", value: "2023-06-01" })
-            let body = build_anthropic_body(cfg, SYSTEM_PROMPT, user_text, image_b64)
+            let body = build_anthropic_body(cfg, system, user_text, image_b64, has_image)
             Request { url: "${cfg.base_url}/messages", headers, body, api: Api.Anthropic }
         }
+    }
+}
+
+pub fn build_request(cfg: Config, jpeg: [u8], task: str, history: str) -> Request fails { Failure } {
+    validate_jpeg(jpeg)?
+    let image_b64 = std.enc.base64_str(jpeg, std.enc.Base64.Standard)
+    let data_url = "data:image/jpeg;base64,"
+    data_url.push(image_b64)
+    build_provider_request(cfg, task, history, true, data_url, image_b64)?
+}
+
+pub fn build_text_request(cfg: Config, task: str, history: str) -> Request fails { Failure } {
+    build_provider_request(cfg, task, history, false, "", "")?
+}
+
+// The CLI passes "-" as the image path when no screen is available.
+pub fn build_act_request(cfg: Config, image_path: str, jpeg: [u8], task: str, history: str) -> Request fails { Failure } {
+    if image_path == "-" {
+        build_text_request(cfg, task, history)?
+    } else {
+        build_request(cfg, jpeg, task, history)?
     }
 }
 

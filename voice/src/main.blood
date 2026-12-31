@@ -1,0 +1,249 @@
+namespace bagvoice
+
+@derive(Copy, Eq, Show)
+pub enum Mode {
+    Help,
+    Live,
+    Synthetic { count: u64, realtime: bool },
+}
+
+@derive(Copy, Eq, Show)
+pub enum CliError {
+    UnknownArgument,
+    BadCount,
+}
+
+const USAGE: str = "usage: bagvoice [--synthetic [N] [--realtime]] [--help]\n  no arguments   capture microphone as tagged 16 kHz mono PCM packets\n  --synthetic N  emit N deterministic 321-byte packets (default 100)\n"
+
+pub fn parse_args(args: [str]) -> Result<Mode, CliError> {
+    if args.is_empty() {
+        return .Ok(Mode.Live)
+    }
+    if args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
+        if args.len() != 1u64 {
+            return .Err(.UnknownArgument)
+        }
+        return .Ok(Mode.Help)
+    }
+    if args[0] == "--synthetic" || args[0] == "--synth" || args[0] == "--synthetic-mode" {
+        let count: u64 = 100u64
+        let realtime = false
+        let saw_count = false
+        let i: u64 = 1u64
+        while i < args.len() {
+            let a = args[i]
+            if a == "--realtime" || a == "--pace" {
+                realtime = true
+            } else if !saw_count && !a.starts_with("--") {
+                let n = try { std.num.parse_u64(a)? } catch {
+                    std.Overflow { .. } => return .Err(.BadCount),
+                    std.Malformed { .. } => return .Err(.BadCount),
+                }
+                count = n
+                saw_count = true
+            } else {
+                return .Err(.UnknownArgument)
+            }
+            i += 1u64
+        }
+        return .Ok(Mode.Synthetic { count, realtime })
+    }
+    .Err(.UnknownArgument)
+}
+
+fn error_text(e: VoiceError) -> str {
+    match e {
+        VoiceError.AllocFailed => "could not allocate the audio ring",
+        VoiceError.QueueCreate { code } => "could not open the microphone (OSStatus ${code})",
+        VoiceError.BufferAlloc { code } => "could not allocate an audio buffer (OSStatus ${code})",
+        VoiceError.BufferEnqueue { code } => "could not enqueue an audio buffer (OSStatus ${code})",
+        VoiceError.StartFailed { code } => "could not start microphone capture (OSStatus ${code})",
+        VoiceError.Denied => "microphone access is denied; allow it in System Settings > Privacy & Security > Microphone",
+        VoiceError.Restricted => "microphone access is restricted on this Mac",
+        VoiceError.PermissionTimeout => "timed out waiting for microphone permission",
+        VoiceError.NoAudio => "microphone opened but produced no audio",
+        VoiceError.Unsupported => "live capture requires macOS",
+        VoiceError.ParentGone => "",
+    }
+}
+
+fn write_packet(pkt: [u8]) -> bool needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out_or_broken_pipe(pkt)? } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+fn run_synthetic(count: u64, realtime: bool) -> u8 needs { Capture, std.sys.Stdio, std.sys.Clock } {
+    ignore_sigpipe()
+    let parent = parent_pid()
+    let i: u64 = 0u64
+    while i < count {
+        if realtime && i > 0u64 && !parent_alive(parent) {
+            return 0u8
+        }
+        let pkt = build_synthetic_packet(i)
+        if !write_packet(pkt) {
+            return 0u8
+        }
+        i += 1u64
+        if realtime && i < count {
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+    }
+    0u8
+}
+
+fn print_error(e: VoiceError) needs { std.sys.Stdio } {
+    let msg = error_text(e)
+    if !msg.is_empty() {
+        std.sys.Stdio.eprintln("bagvoice: ${msg}")
+    }
+}
+
+fn sleep_ms(ms: i64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(ms))
+}
+
+fn open_when_ready(parent: i32) -> Result<Mic, VoiceError> needs { Capture, std.Unsafe, std.sys.Stdio, std.sys.Clock } {
+    let status = microphone_authorization()
+    if permission_error(status) is .Some(e) {
+        return .Err(e)
+    }
+    if status == AUTH_NOT_DETERMINED {
+        std.sys.Stdio.eprintln("bagvoice: waiting for microphone permission")
+    }
+    match try { capture_open()? } {
+        .Ok(m) => return .Ok(m),
+        .Err(e) => {
+            if status != AUTH_NOT_DETERMINED {
+                return .Err(e)
+            }
+        }
+    }
+    // The system prompt may have been raised by the failed start attempt.
+    let waited: u64 = 0u64
+    while waited < 300u64 {
+        if !parent_alive(parent) {
+            return .Err(.ParentGone)
+        }
+        sleep_ms(100)
+        waited += 1u64
+        let s = microphone_authorization()
+        if permission_error(s) is .Some(e) {
+            return .Err(e)
+        }
+        if s == AUTH_AUTHORIZED || s == -1i32 {
+            return try { capture_open()? }
+        }
+    }
+    .Err(.PermissionTimeout)
+}
+
+fn run_live() -> u8 needs { Capture, std.Unsafe, std.sys.Stdio, std.sys.Clock } {
+    if !(std.os.target() is std.os.Os.MacOs) {
+        print_error(.Unsupported)
+        return 1u8
+    }
+    ignore_sigpipe()
+    let parent = parent_pid()
+    if !parent_alive(parent) {
+        return 0u8
+    }
+    let mic = match open_when_ready(parent) {
+        .Ok(m) => m,
+        .Err(.ParentGone) => return 0u8,
+        .Err(e) => {
+            print_error(e)
+            return 1u8
+        }
+    }
+    defer close_mic(mic)
+    let state = capture_state(mic)
+    let packetizer = Packetizer.new()
+    let packets: Vec<[u8; 321]> = []
+    let scratch: [u8; 640] = [0u8; 640]
+    let got_audio = false
+    let idle_ticks: u64 = 0u64
+    let last_status = microphone_authorization()
+    while true {
+        if !parent_alive(parent) {
+            return 0u8
+        }
+        let n = capture_pop(state, mut scratch)
+        if n > 0u64 {
+            got_audio = true
+            let _ = packetizer.push(scratch[0..n], mut packets)
+            let i: u64 = 0u64
+            let broken = false
+            while i < packets.len() {
+                if !write_packet(packets[i]) {
+                    broken = true
+                    break
+                }
+                i += 1u64
+            }
+            packets.clear()
+            if broken {
+                return 0u8
+            }
+        } else {
+            if !got_audio {
+                idle_ticks += 1u64
+                if idle_ticks % 20u64 == 0u64 {
+                    let s = microphone_authorization()
+                    if s == AUTH_DENIED {
+                        print_error(.Denied)
+                        return 1u8
+                    }
+                    if s == AUTH_RESTRICTED {
+                        print_error(.Restricted)
+                        return 1u8
+                    }
+                    if last_status == AUTH_NOT_DETERMINED && s != AUTH_NOT_DETERMINED {
+                        idle_ticks = 0u64
+                    }
+                    last_status = s
+                    if s == AUTH_NOT_DETERMINED && idle_ticks >= 6000u64 {
+                        print_error(.PermissionTimeout)
+                        return 1u8
+                    }
+                    if s != AUTH_NOT_DETERMINED && idle_ticks >= 2000u64 {
+                        print_error(.NoAudio)
+                        return 1u8
+                    }
+                }
+            }
+            sleep_ms(5)
+        }
+    }
+    0u8
+}
+
+fn run() -> u8 needs { Capture, std.Unsafe, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    let args = std.os.args()
+    match parse_args(args) {
+        .Ok(Mode.Help) => {
+            let _ = write_packet(USAGE)
+            0u8
+        }
+        .Ok(Mode.Synthetic { count, realtime }) => run_synthetic(count, realtime),
+        .Ok(Mode.Live) => run_live(),
+        .Err(CliError.BadCount) => {
+            std.sys.Stdio.eprintln("bagvoice: synthetic packet count must be a non-negative integer")
+            2u8
+        }
+        .Err(CliError.UnknownArgument) => {
+            std.sys.Stdio.eprintln("bagvoice: unknown argument\n${USAGE}")
+            2u8
+        }
+    }
+}
+
+pub fn main() {
+    provide { std.sys.Host, Capture, std.Unsafe } {
+        let code = run()
+        if code != 0u8 {
+            std.sys.Process.exit(code)
+        }
+    }
+}

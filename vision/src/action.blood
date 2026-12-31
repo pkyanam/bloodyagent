@@ -87,7 +87,81 @@ fn contains_nul(s: str) -> bool {
     false
 }
 
-pub fn parse_action_object(text: str) -> Action fails { Failure } {
+fn is_plain_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+fn is_plain_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+fn is_plain_app_byte(b: u8) -> bool {
+    is_plain_alpha(b)
+        || is_plain_digit(b)
+        || b == 32
+        || b == 45
+        || b == 95
+        || b == 43
+        || b == 46
+        || b == 38
+        || b == 39
+        || b == 40
+        || b == 41
+        || b == 44
+        || b >= 128
+}
+
+fn ends_with_app_suffix(name: str) -> bool {
+    if name.len() < 4 {
+        return false
+    }
+    let tail_raw = name[name.len()-4..].clone()
+    let tail = std.text.ascii_lower_str(tail_raw)
+    tail == ".app"
+}
+
+fn validate_app_name(raw: str) -> str fails { Failure } {
+    let name = raw.trim()
+    if name.is_empty() {
+        fail failure("open requires a non-empty app name in value")
+    }
+    if name.len() > MAX_APP_BYTES {
+        fail failure("open app name is too long")
+    }
+    if contains_nul(name) {
+        fail failure("open value contains a NUL character")
+    }
+    if ends_with_app_suffix(name) {
+        fail failure("open value must be a plain app name, not an .app bundle")
+    }
+    let i: u64 = 0
+    let prev: u8 = 0
+    let at_token_start = true
+    while i < name.len() {
+        let b = name.byte(i)
+        if b < 32 || b == 127 {
+            fail failure("open value must be a plain app name")
+        }
+        if b == 47 || b == 92 {
+            fail failure("open value must be a plain app name, not a path")
+        }
+        if !is_plain_app_byte(b) {
+            fail failure("open value must be a plain app name")
+        }
+        if at_token_start && (b == 45 || b == 46) {
+            fail failure("open value must be a plain app name, not a path or flag")
+        }
+        if prev == 45 && b == 45 {
+            fail failure("open value must be a plain app name, not a flag")
+        }
+        at_token_start = b == 32
+        prev = b
+        i += 1
+    }
+    name.clone()
+}
+
+fn parse_action_with_screen(text: str, screen_available: bool) -> Action fails { Failure } {
     let doc = try { std.json.Doc.parse(text)? } catch { std.json.Bad { .. } => { fail failure("action is not valid JSON") } }
     let root = doc.root()
     if !root.is_object() {
@@ -99,6 +173,11 @@ pub fn parse_action_object(text: str) -> Action fails { Failure } {
     let value_opt = optional_string(root, "value")?
     let raw_value = value_opt ?? ""
     let reason = extract_reason(root)?
+    if !screen_available {
+        if kind == "click" || kind == "scroll" || kind == "type" || kind == "key" {
+            fail failure("$kind requires a screenshot; the screen is unavailable")
+        }
+    }
     match kind {
         "click" => {
             let x_opt = read_coord(root, "x")?
@@ -137,6 +216,23 @@ pub fn parse_action_object(text: str) -> Action fails { Failure } {
             }
             Action { kind: "key", x: 0, y: 0, value: key, reason }
         }
+        "open" => {
+            let app = validate_app_name(raw_value)?
+            Action { kind: "open", x: 0, y: 0, value: app, reason }
+        }
+        "answer" => {
+            let answer = raw_value.trim()
+            if answer.is_empty() {
+                fail failure("answer requires a non-empty text value")
+            }
+            if answer.len() > MAX_ANSWER_BYTES {
+                fail failure("answer value is too long")
+            }
+            if contains_nul(answer) {
+                fail failure("answer value contains a NUL character")
+            }
+            Action { kind: "answer", x: 0, y: 0, value: answer.clone(), reason }
+        }
         "done" => Action { kind: "done", x: 0, y: 0, value: "", reason },
         "ask" => {
             let question = raw_value.trim()
@@ -156,4 +252,90 @@ pub fn parse_action_object(text: str) -> Action fails { Failure } {
             fail failure("unsupported action kind: $shown")
         }
     }
+}
+
+pub fn parse_action_object(text: str) -> Action fails { Failure } {
+    parse_action_with_screen(text, true)?
+}
+
+pub fn parse_action_object_no_screen(text: str) -> Action fails { Failure } {
+    parse_action_with_screen(text, false)?
+}
+
+test "answer ask and open structured actions validate and normalize" {
+    let answer = parse_action_object(r#"{"kind":"answer","x":0,"y":0,"value":"  The capital is Paris.  ","reason":"informational"}"#)?
+    assert answer.kind == "answer" && answer.value == "The capital is Paris." && answer.x == 0 && answer.y == 0
+    let encoded_answer = encode_action(answer)
+    assert encoded_answer.contains(r#""kind":"answer""#) && encoded_answer.contains(r#""value":"The capital is Paris.""#)
+    let ask = parse_action_object(r#"{"kind":"ask","x":0,"y":0,"value":" Which account should I use? ","reason":"needs detail"}"#)?
+    assert ask.kind == "ask" && ask.value == "Which account should I use?" && ask.x == 0 && ask.y == 0
+    let safari = parse_action_object(r#"{"kind":"open","value":" Safari ","reason":"launch browser"}"#)?
+    assert safari.kind == "open" && safari.value == "Safari" && safari.x == 0 && safari.y == 0
+    let chrome = parse_action_object(r#"{"kind":"open","value":"Google Chrome","reason":""}"#)?
+    assert chrome.kind == "open" && chrome.value == "Google Chrome"
+    let vscode = parse_action_object(r#"{"kind":"open","value":"Visual Studio Code","reason":""}"#)?
+    assert vscode.kind == "open" && vscode.value == "Visual Studio Code"
+    let settings = parse_action_object(r#"{"kind":"open","value":"System Settings","reason":""}"#)?
+    assert settings.value == "System Settings"
+    for bad in [
+        r#"{"kind":"answer","value":"   "}"#,
+        r#"{"kind":"answer"}"#,
+        r#"{"kind":"ask","value":"   "}"#,
+        r#"{"kind":"open","value":""}"#,
+        r#"{"kind":"open","value":"/Applications/Safari.app"}"#,
+        r#"{"kind":"open","value":"Safari.app"}"#,
+        r#"{"kind":"open","value":"Safari --new-window"}"#,
+        r#"{"kind":"open","value":"Safari; rm -rf /"}"#,
+        r#"{"kind":"open","value":"Safari\nother"}"#,
+        r#"{"kind":"open","value":"../Safari"}"#,
+        r#"{"kind":"open","value":"open -a Safari"}"#,
+        r#"{"kind":"open","value":"file:///Applications/Safari.app"}"#,
+        r#"{"kind":"open","value":"Safari\u0000"}"#,
+        r#"{"kind":"open","value":"Safari -a"}"#,
+        r#"{"kind":"open","value":"Safari | cat"}"#,
+    ] {
+        assert (try { parse_action_object(bad)? }).is_err()
+    }
+    let long_app = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i <= MAX_APP_BYTES {
+        long_app.push_byte(65)
+        i += 1
+    }
+    let app_json = "{\"kind\":\"open\",\"value\":"
+    app_json.push(std.json.encode(long_app.to_str() ?? ""))
+    app_json.push("}")
+    assert (try { parse_action_object(app_json)? }).is_err()
+    let long_answer = std.bytes.Bytes.new()
+    let j: u64 = 0
+    while j <= MAX_ANSWER_BYTES {
+        long_answer.push_byte(65)
+        j += 1
+    }
+    let answer_json = "{\"kind\":\"answer\",\"value\":"
+    answer_json.push(std.json.encode(long_answer.to_str() ?? ""))
+    answer_json.push("}")
+    assert (try { parse_action_object(answer_json)? }).is_err()
+}
+
+test "screenless mode rejects screen-dependent actions" {
+    let answer = parse_action_object_no_screen(r#"{"kind":"answer","value":"42","reason":"reply"}"#)?
+    assert answer.kind == "answer" && answer.value == "42"
+    let ask = parse_action_object_no_screen(r#"{"kind":"ask","value":"Which one?","reason":"clarify"}"#)?
+    assert ask.kind == "ask"
+    let open = parse_action_object_no_screen(r#"{"kind":"open","value":"Safari","reason":"launch"}"#)?
+    assert open.kind == "open" && open.value == "Safari"
+    let done = parse_action_object_no_screen(r#"{"kind":"done","reason":"done"}"#)?
+    assert done.kind == "done"
+    let click = r#"{"kind":"click","x":10,"y":20,"value":"","reason":"menu"}"#
+    let scroll = r#"{"kind":"scroll","value":"down","reason":"page"}"#
+    let typing = r#"{"kind":"type","value":"hello","reason":"field"}"#
+    let key = r#"{"kind":"key","value":"return","reason":"submit"}"#
+    for raw in [click.clone(), scroll.clone(), typing.clone(), key.clone()] {
+        assert (try { parse_action_object_no_screen(raw)? }).is_err()
+    }
+    assert parse_action_object(click)?.kind == "click"
+    assert parse_action_object(scroll)?.value == "down"
+    assert parse_action_object(typing)?.value == "hello"
+    assert parse_action_object(key)?.value == "return"
 }

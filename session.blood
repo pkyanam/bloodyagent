@@ -1,31 +1,81 @@
 namespace bloodyagent
 
 struct Session {
+    session_id: u64 = 0
     state: Controller = Controller {}
     speech: Lines = Lines {}
     audio: std.bytes.Bytes = std.bytes.Bytes.new()
     ready: bool = false
+    input_allowed: bool = false
+    screen_allowed: bool = false
     simulate: bool = false
 }
 
+struct ControlResult {
+    action: Option<Action> = .None
+    intervened: bool = false
+    dismissed: bool = false
+    expired: bool = false
+}
+
 // Drain physical input first. A pause tears down the entire session including the
-// microphone, any unconfirmed operation and any in-flight vision request.
-fn controls(mut c: Controller, mut keys: Lines, mut watch: std.sys.IoChild) -> Option<Action> needs { std.sys.Clock } fails { std.sys.IoError } {
-    let result: Option<Action> = .None
+// microphone, any unconfirmed operation and any in-flight vision request. Any key
+// input also drops queued batch steps before they can dispatch.
+fn controls(mut c: Controller, mut keys: Lines, mut watch: std.sys.IoChild) -> ControlResult needs { std.sys.Clock } fails { std.sys.IoError } {
+    let result = ControlResult {}
     for line in keys.poll(mut watch,0)? {
-        if c.input(line,std.sys.Clock.now()) is .Some(a) { result = .Some(move a) }
-        if line == "cancel" || c.paused { result = .None }
+        let epoch = c.epoch
+        let pending = c.pending is .Some
+        let deadline = c.deadline
+        let now = std.sys.Clock.now()
+        result.intervened = true
+        c.clear_batch()
+        if c.input(line,now) is .Some(a) { result.action = .Some(move a) }
+        if line == "cancel" || c.paused || c.epoch != epoch { result.action = .None }
+        if pending && c.pending is .None {
+            if line == "confirm" && result.action is .None && now > deadline {
+                result.expired = true
+            } else if result.action is .None {
+                result.dismissed = true
+            }
+        }
     }
     result
 }
 
+fn report_controls(r: ControlResult) needs { std.sys.Stdio } {
+    if r.expired { log("Review expired") }
+    else if r.dismissed { log("Cancelled") }
+}
+
+fn plain_line(text: str) -> str {
+    text.replace("\r"," ").replace("\n"," ").trim()
+}
+
 fn enact(mut s: Session, cfg: Setup, a: Action) needs { std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
-    if s.state.paused { return }
+    if s.state.paused { s.state.clear_batch(); return }
     let start = std.sys.Clock.now()
-    if !s.simulate { dispatch(cfg.dir,a)? }
+    if !s.simulate {
+        if a.kind!="open" && !s.input_allowed {
+            log("Blocked · Enable Accessibility using the gear, then restart control.")
+            s.state.cancel()
+            return
+        }
+        try { dispatch(cfg.host,a)? } catch {
+            std.sys.IoError { .. } => {
+                log("Blocked · Couldn’t ${a.kind} ${plain_line(a.value)}. Check the app name and permissions.")
+                s.state.cancel()
+                return
+            }
+        }
+    }
     let end = std.sys.Clock.now()
-    log("${if s.simulate { "preview" } else { "executed" }} · ${a.kind} · ${(end-start)/1000} µs dispatch")
+    let target = if a.kind=="click" { "(${a.x}, ${a.y})" } else { plain_line(a.value) }
+    let label = if a.kind=="open" { "Open" } else if a.kind=="scroll" { "Scroll" } else { a.kind.clone() }
+    log("${if s.simulate { "preview" } else { "executed" }} · ${label} ${target}")
+    log("Dispatch · ${(end-start)/1000} µs")
     s.state.executed(a,end)
+    s.state.hold_batch(std.sys.Clock.now())
 }
 
 fn review_prompt(c: Controller) needs { std.sys.Stdio } {
@@ -37,19 +87,61 @@ fn review_prompt(c: Controller) needs { std.sys.Stdio } {
 
 fn pump(mut s: Session, cfg: Setup, mut keys: Lines, mut watch: std.sys.IoChild, mut mic: std.sys.IoChild, mut hex: std.sys.IoChild)
     needs { std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
-    if controls(mut s.state,mut keys,mut watch)? is .Some(a) { enact(mut s,cfg,a)? }
+    let cancels = s.state.cancel_count
+    let ctl = controls(mut s.state,mut keys,mut watch)?
+    report_controls(ctl)
+    if ctl.action is .Some(a) { enact(mut s,cfg,a)? }
+    let cancelled = s.state.cancel_count != cancels
     if s.state.paused { return }
-    if s.state.pending is .Some && std.sys.Clock.now() > s.state.deadline { s.state.cancel(); log("Review expired") }
+    if cancelled {
+        for line in s.speech.poll(mut hex,0)? {
+            let e = std.json.decode<VoiceEvent>(line) ?? continue
+            if e.action == "ready" { s.ready = true; log("Listening · ⌃⌥Space to pause"); continue }
+            if e.action == "start" || e.action == "suggest" || e.action == "final" { s.state.suppress(e.seq) }
+        }
+    }
+    if (s.state.pending is .Some || !s.state.question.is_empty()) && std.sys.Clock.now() > s.state.deadline { s.state.clear_work(); log("Review expired") }
     if s.ready && pull(mut mic,mut s.audio,3_000_000)? > 0 { hex.write_all(s.audio.view_of())? }
     for line in s.speech.poll(mut hex,if s.ready { 0 } else { 5_000_000 })? {
         let e = std.json.decode<VoiceEvent>(line) ?? continue
         if e.action == "ready" { s.ready = true; log("Listening · ⌃⌥Space to pause"); continue }
-        if e.action == "final" { log("Heard · ${std.json.encode(e.text)}") }
-        let before = s.state.pending is .Some
-        if s.state.voice(e,std.sys.Clock.now()) is .Some(a) {
-            if controls(mut s.state,mut keys,mut watch)? is .None && !s.state.paused { enact(mut s,cfg,a)? }
+        if e.action == "suggest" && (e.seq!=s.state.phrase.seq || s.state.phrase.early.is_empty()) {
+            let caption = plain_line(e.text)
+            if !caption.is_empty() { log("Caption · ${caption}") }
         }
-        if !before { review_prompt(s.state) }
+        if e.action == "final" && (e.seq!=s.state.phrase.seq || s.state.phrase.early.is_empty()) { log("Heard · ${std.json.encode(e.text)}") }
+        let prior = if s.state.pending is .Some(p) { std.json.encode(p) } else { "" }
+        let outcome = s.state.voice(e,std.sys.Clock.now())
+        let current = if s.state.pending is .Some(p) { std.json.encode(p) } else { "" }
+        if !prior.is_empty() && current != prior {
+            let accepted_confirm = e.action == "final" && normalize(e.text) == "confirm"
+            if !accepted_confirm { log("Cancelled") }
+        }
+        if outcome is .Some(a) {
+            let epoch = s.state.epoch
+            let guard = controls(mut s.state,mut keys,mut watch)?
+            report_controls(guard)
+            if guard.action is .Some(confirmed) {
+                enact(mut s,cfg,confirmed)?
+            } else if !guard.intervened && s.state.can_dispatch(epoch) {
+                enact(mut s,cfg,a)?
+            } else {
+                s.state.clear_batch()
+            }
+        }
+        if !current.is_empty() && current != prior { review_prompt(s.state) }
+        if s.state.paused { return }
+    }
+    if s.state.batch_active() && !s.state.paused {
+        let guard = controls(mut s.state,mut keys,mut watch)?
+        report_controls(guard)
+        if guard.action is .Some(confirmed) {
+            enact(mut s,cfg,confirmed)?
+        } else if !guard.intervened && !s.state.paused {
+            if s.state.next_batch(std.sys.Clock.now()) is .Some(step) {
+                enact(mut s,cfg,step)?
+            }
+        }
         if s.state.paused { return }
     }
 }
@@ -63,11 +155,15 @@ fn visual_step(mut s: Session, cfg: Setup, mut keys: Lines, mut watch: std.sys.I
     let t = std.sys.Clock.now()
     let file = std.fs_ops.TempFile.create("bloodyagent-frame")?
     defer file.remove()
-    let _ = run("/usr/sbin/screencapture",["-x","-m","-t","jpg",file.path()])?
+    let share = s.screen_allowed
+    if share {
+        try { capture(cfg.host,file.path())? } catch { std.sys.IoError { .. } => { share=false } }
+    }
     pump(mut s,cfg,mut keys,mut watch,mut mic,mut hex)?
     if s.state.epoch != epoch { return }
-    let job = child("${cfg.dir}/bagvision",["act",file.path(),s.state.goal.clone(),s.state.history.clone()])?
+    let job = child(cfg.host.helper(.Vision),["act",if share { file.path() } else { "-" },s.state.goal.clone(),s.state.history.clone(),"${s.session_id}"])?
     defer std.sys.IoChild.abort(move job)
+    log(if share { "Thinking" } else { "Thinking without screen" })
     let output = Lines {}
     loop {
         pump(mut s,cfg,mut keys,mut watch,mut mic,mut hex)?
@@ -78,8 +174,26 @@ fn visual_step(mut s: Session, cfg: Setup, mut keys: Lines, mut watch: std.sys.I
         let a = std.json.decode<Action>(replies[0]) ?? { log("Rejected invalid action"); s.state.cancel(); return }
         let now = std.sys.Clock.now()
         log("Vision · ${(now-t)/1_000_000} ms with capture · ${a.kind} · ${std.json.encode(a.reason)}")
-        if a.kind == "ask" { log(std.json.encode(a.value)) }
-        if s.state.response(epoch,a,now) is .Some(accepted) { enact(mut s,cfg,accepted)? }
+        if a.kind=="ask" { log("Question · ${plain_line(a.value)}") }
+        if a.kind=="answer" { log("Answer · ${plain_line(a.value)}") }
+        if a.kind=="done" { log("Done · ${plain_line(if a.value.is_empty() {a.reason} else {a.value})}") }
+        if !share && a.kind!="open" && a.kind!="answer" && a.kind!="ask" && a.kind!="done" {
+            s.state.cancel()
+            log("Blocked · Allow Screen Recording for visual tasks.")
+            return
+        }
+        if s.state.response(epoch,a,now) is .Some(accepted) {
+            let current = s.state.epoch
+            let guard = controls(mut s.state,mut keys,mut watch)?
+            report_controls(guard)
+            if guard.action is .Some(confirmed) {
+                enact(mut s,cfg,confirmed)?
+            } else if !guard.intervened && s.state.can_dispatch(current) {
+                enact(mut s,cfg,accepted)?
+            } else {
+                s.state.clear_batch()
+            }
+        }
         review_prompt(s.state)
         return
     }
@@ -90,12 +204,18 @@ fn listen(cfg: Setup, mut keys: Lines, mut watch: std.sys.IoChild, simulate: boo
     log("Starting local speech…")
     let hex = worker(cfg)?
     defer std.sys.IoChild.abort(move hex)
-    let mic = child("${cfg.dir}/bagvoice",[])?
+    let mic = child(cfg.host.helper(.Voice),[])?
     defer std.sys.IoChild.abort(move mic)
-    let s = Session { simulate }
+    let permissions = if simulate { "" } else { run_program(cfg.host.helper(.Desktop),["check"])? }
+    let s = Session {
+        simulate
+        session_id: std.sys.Clock.now()
+        input_allowed: permissions.contains("accessibility=1") || permissions.contains("post_events=1")
+        screen_allowed: permissions.contains("screen_capture=1")
+    }
     while !s.state.paused {
         pump(mut s,cfg,mut keys,mut watch,mut mic,mut hex)?
-        if !s.state.paused && !s.state.goal.is_empty() && s.state.pending is .None && std.sys.Clock.now() >= s.state.earliest {
+        if !s.state.paused && s.state.question.is_empty() && !s.state.goal.is_empty() && s.state.pending is .None && std.sys.Clock.now() >= s.state.earliest {
             try { visual_step(mut s,cfg,mut keys,mut watch,mut mic,mut hex)? } catch {
                 std.sys.IoError { path, .. } => { log("Visual step failed · ${path}"); s.state.cancel() }
             }
@@ -104,11 +224,8 @@ fn listen(cfg: Setup, mut keys: Lines, mut watch: std.sys.IoChild, simulate: boo
     s.state.quit
 }
 
-fn live(cfg: Setup, simulate: bool)
+fn serve(cfg: Setup, mut watch: std.sys.IoChild, simulate: bool)
     needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
-    if cfg.worker.is_empty() { log("Hex 4 missing. See make setup."); return }
-    let watch = child("${cfg.dir}/bagdesktop",["watch"])?
-    defer std.sys.IoChild.abort(move watch)
     let keys = Lines {}
     log("bloodyagent · ⌃⌥Space to listen · manual input pauses · double Escape quits")
     if simulate { log("Practice mode · no screen capture or desktop actions") }
@@ -119,6 +236,26 @@ fn live(cfg: Setup, simulate: bool)
                 if listen(cfg,mut keys,mut watch,simulate)? { return }
                 log("Paused · ⌃⌥Space to resume")
             }
+        }
+    }
+}
+
+fn live(cfg: Setup, simulate: bool)
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    if cfg.worker.is_empty() { log("Hex 4 missing. See make setup."); return }
+    let watch = child(cfg.host.helper(.Desktop),["watch"])?
+    defer std.sys.IoChild.abort(move watch)
+    serve(cfg,mut watch,simulate)?
+}
+
+fn panel(cfg: Setup, simulate: bool)
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    if cfg.worker.is_empty() { log("Hex 4 missing. See make setup."); return }
+    let watch = panel_watch(cfg.host)?
+    defer std.sys.IoChild.abort(move watch)
+    try { serve(cfg,mut watch,simulate)? } catch {
+        std.sys.IoError { kind, path } => {
+            if kind != .UnexpectedEof { fail std.sys.IoError { kind: kind, path: path } }
         }
     }
 }

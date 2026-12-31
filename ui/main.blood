@@ -1,0 +1,106 @@
+namespace panel
+
+fn events(app: Id, delay:f64) needs { Mac } {
+    if Mac.next_event(app,std.u64.MAX,Mac.until(Mac.date(),delay),ns("kCFRunLoopDefaultMode"),true) is .Some(ev) {
+        Mac.send(app,ev)
+    }
+    Mac.update(app)
+}
+
+fn run(p:Panel,app:Id) needs { Mac,std.sys.Process,std.sys.Clock } fails { std.sys.IoError } {
+    let dir = std.path.parent(std.sys.Process.self_path()?) ?? "."
+    let watch = spawn(dir,"bagdesktop","watch")?
+    defer std.sys.IoChild.abort(move watch)
+    let keys = Stream {}
+    let ready = false
+    let control = true
+    let help = false
+    let expanded = true
+    let dock = location()
+    let last = std.sys.Clock.now()
+    let check = last
+    let access = check_access(dir)
+    idle(p,control,ready,false)
+    hint(p,access)
+    animate(p,app,dock,true)
+    loop {
+        let cycle = Mac.pool()
+        defer Mac.drain(cycle)
+        events(app,0.05)
+        let now = std.sys.Clock.now()
+        if now-check > 1_000_000_000 {
+            check=now
+            let next = location()
+            if next.center!=dock.center || next.top!=dock.top || next.width!=dock.width {
+                dock=next
+                fit(p,dock,if expanded {1.0} else {0.0})
+            }
+        }
+        let hover = inside(dock,Mac.mouse(Mac.event()),if expanded {1.0} else {0.0})
+        if hover { last=now }
+        let start = pressed(p.start)
+        if pressed(p.close) { return }
+        for key in keys.read(mut watch) {
+            if key=="stop" { return }
+            if key=="toggle" { start=true }
+            if key=="ready" { ready=true; Mac.value(p.shortcut,ns("⌃ ⌥ Space")) }
+        }
+        if !expanded && (hover || start) {
+            animate(p,app,dock,true)
+            expanded=true
+            last=std.sys.Clock.now()
+        } else if expanded && !hover && !start && now-last>4_000_000_000 {
+            animate(p,app,dock,false)
+            expanded=false
+            help=false
+            idle(p,control,ready,false)
+            if control { hint(p,access) }
+            continue
+        }
+        if pressed(p.help) {
+            help = !help
+            access=check_access(dir)
+            idle(p,control,ready,false)
+            if help {
+                status(p,"Permissions","Enable Input Monitoring for takeover, Accessibility for actions and Screen Recording for visual tasks.")
+                primary(p,if access=="ListenEvent" { "Input Monitoring" } else if access=="Accessibility" { "Accessibility" } else if access=="ScreenCapture" { "Screen Recording" } else { "Microphone" },"gearshape")
+            } else if control { hint(p,access) }
+            continue
+        }
+        if pressed(p.mode) {
+            control = !control
+            help=false
+            idle(p,control,ready,false)
+            if control { access=check_access(dir); hint(p,access) }
+            continue
+        }
+        if !start { continue }
+        if help { settings(if access.is_empty() { "Microphone" } else { access }); help=false; idle(p,control,ready,false); continue }
+        access=check_access(dir)
+        if control && (!ready || keys.eof || access=="ListenEvent") {
+            status(p,"Enable Input Monitoring","Allow bloodyagent, then reopen it. This lets you take over with your mouse or keyboard.")
+            primary(p,"Open Settings","gearshape")
+            settings("ListenEvent")
+            continue
+        }
+        let quit = try { active(p,app,dir,control,mut watch,mut keys)? } catch {
+            std.sys.IoError { .. } => { idle(p,control,ready,true); status(p,"Couldn’t start","Check your microphone and Hex installation."); false }
+        }
+        last=std.sys.Clock.now()
+        if quit { return }
+    }
+}
+
+pub fn main() {
+    provide { Mac, std.sys.Host } {
+        let pool = Mac.pool()
+        let app = Mac.shared(Mac.app_class())
+        let _ = Mac.policy(app,1)
+        Mac.finish(app)
+        let p = create_panel()
+        try { run(p,app)? } catch {
+            std.sys.IoError { path,.. } => std.sys.Stdio.eprintln("Missing desktop helper: ${path}")
+        }
+        Mac.drain(pool)
+    }
+}

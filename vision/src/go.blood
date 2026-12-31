@@ -1,0 +1,37 @@
+namespace bagvision
+
+const GO_BASE: str = "https://opencode.ai/inference/go/openai/v1"
+const GO_MODEL: str = "deepseek-v4.1-flash"
+
+fn active_key(raw: str) -> str fails { Failure } {
+    let doc = std.json.Doc.parse(raw) ?? fail failure("OpenCode credentials unavailable")
+    let list = doc.root()
+    for i in 0u64..list.len() {
+        let item = list.at(i) ?? continue
+        if (node_string(item,"integrationID") ?? "") != "opencode-go" { continue }
+        let active = item.get("active") ?? continue
+        if !(active.as_bool() ?? false) { continue }
+        let v = item.get("value") ?? continue
+        if (node_string(v,"type") ?? "") == "key" { return node_string(v,"key") ?? "" }
+    }
+    fail failure("Connect OpenCode Go in OpenCode first")
+}
+
+// An explicit URL always uses the user's own provider settings.
+// The Go credential can only reach the fixed official endpoint.
+fn provider() -> Config needs { std.sys.Env, std.sys.Process, std.sys.Fs } fails { Failure } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if std.sys.Env.var("BLOODYAGENT_BASE_URL") is .Some || !(std.sys.Fs.exists("${home}/Library/Application Support/bloodyagent/opencode-go") ?? false) {
+        return read_config()?
+    }
+    let command = std.sys.command("${home}/.opencode/bin/opencode")
+    command.args = ["auth","export","opencode-go"]
+    command.timeout_ns = 4_000_000_000
+    let result = std.sys.Process.run_status(command) ?? fail failure("OpenCode CLI unavailable")
+    if result.status != (std.sys.Exit.Code { code: 0 }) { fail failure("Cannot read OpenCode Go credential") }
+    parse_config(GO_BASE,GO_MODEL,active_key(result.stdout)?,"chat","","")?
+}
+
+test "only active OpenCode Go key can be selected" {
+    assert active_key(r#"[{"integrationID":"other","active":true,"value":{"type":"key","key":"a"}},{"integrationID":"opencode-go","active":false,"value":{"type":"key","key":"b"}},{"integrationID":"opencode-go","active":true,"value":{"type":"key","key":"c"}}]"#)? == "c"
+}

@@ -4,6 +4,7 @@ struct Controller {
     phrase: Phrase = Phrase {}
     pending: Option<Action> = .None
     deadline: u64 = 0
+    question: str = ""
     goal: str = ""
     history: str = ""
     count: u64 = 0
@@ -11,14 +12,105 @@ struct Controller {
     paused: bool = false
     quit: bool = false
     earliest: u64 = 0
+    cancel_count: u64 = 0
+    batch: Vec<Action> = Vec.new<Action>()
+    batch_index: u64 = 0
+    batch_epoch: u64 = 0
+    batch_at: u64 = 0
+    batch_deadline: u64 = 0
 }
 
-fn Controller.cancel(mut c: Controller) {
+const BATCH_GAP_NS: u64 = 200_000_000
+const BATCH_TTL_NS: u64 = 15_000_000_000
+
+fn Controller.clear_batch(mut c: Controller) {
+    c.batch.clear()
+    c.batch_index = 0
+    c.batch_epoch = 0
+    c.batch_at = 0
+    c.batch_deadline = 0
+}
+
+fn Controller.batch_active(c: Controller) -> bool {
+    c.batch_index < c.batch.len()
+}
+
+fn Controller.start_batch(mut c: Controller, move steps: Vec<Action>, now: u64) -> Option<Action> {
+    if steps.is_empty() { return .None }
+    for step in steps {
+        if !permitted(step, false) { c.clear_batch(); return .None }
+    }
+    c.batch = steps
+    c.batch_index = 1
+    c.batch_epoch = c.epoch
+    c.batch_at = now + BATCH_GAP_NS
+    c.batch_deadline = now + BATCH_TTL_NS
+    let first = c.batch[0].clone()
+    if c.batch_index >= c.batch.len() {
+        c.batch.clear()
+        c.batch_index = 0
+        c.batch_epoch = 0
+        c.batch_at = 0
+        c.batch_deadline = 0
+    }
+    .Some(move first)
+}
+
+fn Controller.hold_batch(mut c: Controller, now: u64) {
+    if c.batch_active() { c.batch_at = now + BATCH_GAP_NS }
+}
+
+fn Controller.next_batch(mut c: Controller, now: u64) -> Option<Action> {
+    if !c.batch_active() { c.clear_batch(); return .None }
+    if c.paused || c.batch_epoch != c.epoch || now > c.batch_deadline {
+        c.clear_batch()
+        return .None
+    }
+    if now < c.batch_at { return .None }
+    let next = c.batch[c.batch_index].clone()
+    c.batch_index += 1
+    c.batch_at = now + BATCH_GAP_NS
+    if c.batch_index >= c.batch.len() { c.clear_batch() }
+    .Some(move next)
+}
+
+fn Controller.clear_work(mut c: Controller) {
     c.pending = .None
+    c.clear_batch()
+    c.deadline = 0
+    c.question = ""
     c.goal = ""
     c.history = ""
     c.count = 0
     c.epoch += 1
+    c.earliest = 0
+}
+
+// New speech interrupts provider work, but keeps an explicit review long enough
+// for a spoken "confirm" to reach it.
+fn Controller.interrupt(mut c: Controller) {
+    c.clear_batch()
+    if c.pending is .None && c.question.is_empty() {
+        c.goal = ""
+        c.history = ""
+        c.count = 0
+    }
+    c.epoch += 1
+    c.earliest = 0
+}
+
+fn Controller.cancel(mut c: Controller) {
+    c.clear_work()
+    c.phrase.invalidate()
+    c.cancel_count += 1
+}
+
+fn Controller.suppress(mut c: Controller, seq: u64) {
+    c.phrase.block(seq)
+}
+
+fn Controller.can_dispatch(c: Controller, epoch: u64) -> bool {
+    !c.paused && c.epoch == epoch
 }
 
 fn Controller.input(mut c: Controller, signal: str, now: u64) -> Option<Action> {
@@ -26,9 +118,10 @@ fn Controller.input(mut c: Controller, signal: str, now: u64) -> Option<Action> 
         if now <= c.deadline && c.pending is .Some(a) {
             let accepted = a.clone()
             c.pending = .None
+            c.deadline = 0
             return .Some(move accepted)
         }
-        c.cancel()
+        c.clear_work()
     } else if signal == "pause" || signal == "toggle" || signal == "stop" || signal == "stop listening" || signal == "cancel" {
         c.cancel()
         if signal != "cancel" { c.paused = true }
@@ -38,7 +131,9 @@ fn Controller.input(mut c: Controller, signal: str, now: u64) -> Option<Action> 
 }
 
 fn Controller.propose(mut c: Controller, a: Action, remote: bool, now: u64) -> Option<Action> {
-    if c.paused || !permitted(a, remote) { c.cancel(); return .None }
+    if c.paused || !permitted(a, remote) { c.clear_work(); return .None }
+    c.pending = .None
+    c.deadline = 0
     if review(a, remote) {
         c.pending = .Some(a.clone())
         c.deadline = now + 15_000_000_000
@@ -50,14 +145,42 @@ fn Controller.propose(mut c: Controller, a: Action, remote: bool, now: u64) -> O
 fn Controller.voice(mut c: Controller, event: VoiceEvent, now: u64) -> Option<Action> {
     if c.paused || event.mode != "captions" { return .None }
     if event.action == "start" {
-        // Interrupt outstanding work at speech onset. Preserve only an explicit review.
-        if c.pending is .None { c.cancel() }
+        if !c.phrase.stale(event.seq) {
+            if event.seq > c.phrase.seq { c.phrase.begin(event.seq) }
+            c.interrupt()
+        }
         return .None
     }
     if event.action != "suggest" && event.action != "final" { return .None }
-    let .Some(a) = c.phrase.accept(event.seq, event.action == "final", event.text) else { return .None }
+    if c.phrase.stale(event.seq) { return .None }
+    if event.seq > c.phrase.seq { c.interrupt() }
+    if !c.question.is_empty() {
+        let s = normalize(event.text)
+        if s=="pause" || s=="stop" || s=="stop listening" || s=="cancel" { return c.input(s,now) }
+        if event.action!="final" || s.is_empty() { return .None }
+        c.phrase.begin(event.seq)
+        c.phrase.ended=true
+        c.history.push("\nQuestion: ${std.json.encode(c.question)}\nUser replied: ${std.json.encode(event.text)}")
+        c.question=""
+        c.deadline=0
+        return .None
+    }
+    let .Some(a) = c.phrase.accept(event.seq, event.action == "final", event.text) else {
+        let s = normalize(event.text)
+        if c.pending is .Some && !s.is_empty() && !"confirm".starts_with(s) {
+            c.clear_work()
+        }
+        return .None
+    }
+    if event.action == "final" {
+        let steps = local_batch(event.text, c.phrase.early)
+        if !steps.is_empty() {
+            c.clear_work()
+            return c.start_batch(move steps, now)
+        }
+    }
     if a.kind == "control" { return c.input(a.value, now) }
-    c.cancel()
+    c.clear_work()
     if a.kind == "goal" {
         c.goal = a.value.clone()
         c.history = a.reason.clone()
@@ -68,14 +191,25 @@ fn Controller.voice(mut c: Controller, event: VoiceEvent, now: u64) -> Option<Ac
 
 fn Controller.response(mut c: Controller, epoch: u64, a: Action, now: u64) -> Option<Action> {
     if c.paused || epoch != c.epoch || c.goal.is_empty() { return .None }
-    if a.kind == "done" || a.kind == "ask" { c.cancel(); return .None }
+    if a.kind == "ask" && !a.value.trim().is_empty() && a.value.len()<=2048 && c.count<7 {
+        c.question=a.value.clone()
+        c.count+=1
+        c.deadline=now+45_000_000_000
+        return .None
+    }
+    if a.kind=="done" || a.kind=="ask" || a.kind=="answer" { c.clear_work(); return .None }
+    if a.kind=="open" && safe_app_name(a.value) {
+        c.pending=.Some(a.clone())
+        c.deadline=now+15_000_000_000
+        return .None
+    }
     c.propose(a, true, now)
 }
 
 fn Controller.executed(mut c: Controller, a: Action, now: u64) {
     if c.goal.is_empty() { return }
     c.count += 1
-    if c.count >= 8 { c.cancel(); return }
+    if c.count >= 8 { c.clear_work(); return }
     c.history.push("\nExecuted ")
     c.history.push(std.json.encode(a))
     c.earliest = now + 240_000_000
@@ -100,4 +234,221 @@ test "confirmation is single use and expires" {
     assert c.input("confirm",121) is .None
     assert c.propose(enter,false,130) is .None
     assert c.input("confirm",16_000_000_000) is .None
+}
+
+priv fn caption_event(seq: u64, action: str, text: str) -> VoiceEvent {
+    let steps: Vec<str> = []
+    VoiceEvent {
+        seq: seq
+        sample: 0
+        mode: "captions"
+        action: action.clone()
+        text: text.clone()
+        steps: steps
+        asr_us: 0
+    }
+}
+
+test "cancel suppresses delayed preview and final of the current phrase" {
+    let c = Controller {}
+    assert c.voice(caption_event(1, "start", ""), 100) is .None
+    assert c.voice(caption_event(1, "suggest", "Open Mail"), 110) is .Some(a) && a.kind == "open"
+    let _ = c.input("cancel", 120)
+    assert c.voice(caption_event(1, "suggest", "Open Safari"), 130) is .None
+    assert c.voice(caption_event(1, "final", "Open Mail and find Alex"), 140) is .None
+    assert c.goal.is_empty()
+    assert c.voice(caption_event(2, "start", ""), 150) is .None
+    assert c.voice(caption_event(2, "suggest", "Scroll down"), 160) is .Some(b) && b.kind == "scroll"
+}
+
+test "queued cancel withdraws a preview just before dispatch" {
+    let c = Controller {}
+    let preview = c.voice(caption_event(1, "suggest", "Open Mail"), 100)
+    assert preview is .Some
+    let epoch = c.epoch
+    assert c.can_dispatch(epoch)
+    let _ = c.input("cancel", 101)
+    assert !c.can_dispatch(epoch)
+    assert c.voice(caption_event(1, "final", "Open Mail"), 102) is .None
+}
+
+test "new speech cancels provider work and new task clears review" {
+    let c = Controller { goal: "send" }
+    assert c.response(0, action("key", "return"), 100) is .None
+    assert c.pending is .Some
+    let before = c.epoch
+    assert c.voice(caption_event(2, "start", ""), 110) is .None
+    assert c.goal == "send"
+    assert c.epoch > before
+    assert c.pending is .Some
+    assert c.voice(caption_event(2, "suggest", "Confirm"), 120) is .None
+    assert c.pending is .Some
+    assert c.voice(caption_event(2, "suggest", "Open"), 130) is .None
+    assert c.pending is .None
+    assert c.goal.is_empty()
+}
+
+test "spoken confirm requires a final and is single use" {
+    let c = Controller {}
+    assert c.propose(action("key", "return"), false, 100) is .None
+    assert c.voice(caption_event(2, "start", ""), 110) is .None
+    assert c.voice(caption_event(2, "suggest", "Confirm"), 120) is .None
+    assert c.pending is .Some
+    assert c.voice(caption_event(2, "final", "Confirm"), 130) is .Some(a) && a.kind == "key"
+    assert c.pending is .None
+    assert c.voice(caption_event(2, "final", "Confirm"), 131) is .None
+}
+
+test "expired confirm clears pending and task work" {
+    let c = Controller { goal: "send" }
+    assert c.propose(action("key", "return"), false, 100) is .None
+    assert c.input("confirm", 15_000_000_101) is .None
+    assert c.pending is .None
+    assert c.goal.is_empty()
+    assert c.input("confirm", 120) is .None
+}
+
+test "new proposal replaces stale pending confirmation" {
+    let c = Controller {}
+    assert c.propose(action("key", "return"), false, 100) is .None
+    assert c.pending is .Some
+    assert c.propose(action("scroll", "down"), false, 200) is .Some(a) && a.kind == "scroll"
+    assert c.pending is .None
+    assert c.input("confirm", 210) is .None
+}
+
+test "remote sensitive actions cannot skip confirmation" {
+    let c = Controller { goal: "task" }
+    assert c.response(0, Action { kind: "click", x: 500, y: 500 }, 100) is .None
+    assert c.pending is .Some
+    let _ = c.input("cancel", 110)
+    assert c.pending is .None
+    let d = Controller { goal: "task" }
+    assert d.response(0, action("type", "delete all"), 120) is .None
+    assert d.pending is .Some
+    assert d.input("confirm", 130) is .Some(a) && a.kind == "type"
+    let h = Controller { goal: "task" }
+    assert h.response(0, action("open", "Mail"), 140) is .None
+    assert h.pending is .Some
+    let _ = h.input("cancel",150)
+    assert h.goal.is_empty()
+}
+
+test "final local batch schedules reversible steps in order with a brief gap" {
+    let c = Controller {}
+    assert c.voice(caption_event(1, "start", ""), 100) is .None
+    let first = c.voice(caption_event(1, "final", "open Safari and scroll down"), 110)
+    assert first is .Some(a) && a == action("open", "Safari")
+    assert c.batch_active()
+    assert c.next_batch(110 + BATCH_GAP_NS - 1) is .None
+    let next = c.next_batch(110 + BATCH_GAP_NS)
+    assert next is .Some(b) && b == action("scroll", "down")
+    assert !c.batch_active()
+}
+
+test "interim batch words do not schedule steps" {
+    let c = Controller {}
+    assert c.voice(caption_event(1, "start", ""), 100) is .None
+    assert c.voice(caption_event(1, "suggest", "open Safari and scroll down"), 110) is .None
+    assert !c.batch_active()
+    assert c.goal.is_empty()
+    assert c.voice(caption_event(1, "suggest", "open Safari"), 120) is .Some(a) && a == action("open", "Safari")
+    assert !c.batch_active()
+}
+
+test "final batch skips a step already performed from interim speech" {
+    let c = Controller {}
+    assert c.voice(caption_event(1, "start", ""), 100) is .None
+    assert c.voice(caption_event(1, "suggest", "Open Safari"), 110) is .Some(a) && a == action("open", "Safari")
+    let rest = c.voice(caption_event(1, "final", "open Safari and scroll down"), 120)
+    assert rest is .Some(b) && b == action("scroll", "down")
+    assert !c.batch_active()
+}
+
+test "final batch without interim skips nothing and accepts three steps" {
+    let c = Controller {}
+    assert c.voice(caption_event(1, "start", ""), 100) is .None
+    assert c.voice(caption_event(1, "final", "open Safari, then scroll down, and open Mail"), 110) is .Some(a) && a == action("open", "Safari")
+    assert c.next_batch(110 + BATCH_GAP_NS) is .Some(b) && b == action("scroll", "down")
+    assert c.next_batch(110 + 2 * BATCH_GAP_NS) is .Some(d) && d == action("open", "Mail")
+    assert !c.batch_active()
+}
+
+test "batch clears on pause, cancel, new speech, interruption and expiry" {
+    let p = Controller {}
+    assert p.voice(caption_event(1, "start", ""), 100) is .None
+    assert p.voice(caption_event(1, "final", "open Safari and scroll down"), 110) is .Some
+    let _ = p.input("pause", 120)
+    assert p.paused && !p.batch_active()
+    assert p.next_batch(1_000_000_000) is .None
+
+    let c = Controller {}
+    assert c.voice(caption_event(1, "start", ""), 100) is .None
+    assert c.voice(caption_event(1, "final", "open Safari and scroll down"), 110) is .Some
+    let _ = c.input("cancel", 120)
+    assert !c.batch_active()
+    assert c.next_batch(1_000_000_000) is .None
+
+    let n = Controller {}
+    assert n.voice(caption_event(1, "start", ""), 100) is .None
+    assert n.voice(caption_event(1, "final", "open Safari and scroll down"), 110) is .Some
+    assert n.voice(caption_event(2, "start", ""), 120) is .None
+    assert !n.batch_active()
+    assert n.next_batch(1_000_000_000) is .None
+
+    let x = Controller {}
+    assert x.voice(caption_event(1, "start", ""), 100) is .None
+    assert x.voice(caption_event(1, "final", "open Safari and scroll down"), 110) is .Some
+    assert x.next_batch(110 + BATCH_TTL_NS + 1) is .None
+    assert !x.batch_active()
+}
+
+test "batch never dispatches after the epoch changes or after expiry" {
+    let c = Controller {}
+    assert c.voice(caption_event(1, "start", ""), 100) is .None
+    assert c.voice(caption_event(1, "final", "open Safari and scroll down"), 110) is .Some
+    let epoch = c.batch_epoch
+    assert c.can_dispatch(epoch)
+    c.epoch += 1
+    assert !c.can_dispatch(epoch)
+    assert c.next_batch(110 + BATCH_GAP_NS) is .None
+    assert !c.batch_active()
+}
+
+test "spoken confirmation keeps the visual task and its step limit" {
+    let c = Controller { goal:"next field", count:6, history:"opened" }
+    assert c.response(0, action("key","tab"), 10) is .None
+    assert c.voice(caption_event(2,"start",""), 20) is .None
+    assert c.response(0, action("scroll","down"), 25) is .None
+    let .Some(a) = c.voice(caption_event(2,"final","confirm"), 30) else { assert false; return }
+    c.executed(a,40)
+    assert c.goal == "next field" && c.history.starts_with("opened") && c.count == 7
+}
+
+// Model-suggested app launches always require a fresh review. The helper
+// passes the name as one argument to open -a, never as a shell command.
+fn safe_app_name(name:str) -> bool {
+    if name.trim()!=name || name.is_empty() || name.len()>100 || name.starts_with("-") || name.starts_with(".") { return false }
+    for c in name.chars() {
+        if c<32 || c==127 || c==47 || c==58 || c==92 { return false }
+    }
+    true
+}
+
+test "clarifications are context, never speculative actions" {
+    let c = Controller {goal:"Find my next meeting"}
+    assert c.response(0,action("ask","Which calendar?"),10) is .None
+    assert c.voice(caption_event(1,"start",""),20) is .None
+    assert c.voice(caption_event(1,"suggest","Open Safari"),30) is .None
+    assert c.voice(caption_event(1,"final","My work calendar"),40) is .None
+    assert c.question.is_empty() && c.goal=="Find my next meeting"
+    assert c.history.contains("My work calendar") && c.count==1
+    assert c.response(c.epoch, action("answer","At noon"),50) is .None
+    assert c.goal.is_empty()
+}
+test "a model launch requires approval and refuses paths" {
+    let c=Controller {goal:"Show the web browser"}
+    assert c.response(0,action("open","Safari"),1) is .None
+    assert c.input("confirm",2) is .Some(a) && a.value=="Safari"
+    for name in ["-a","../../Example","https://example.org","test\nname",""] { assert !safe_app_name(name) }
 }

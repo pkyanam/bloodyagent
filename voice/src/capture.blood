@@ -1,0 +1,367 @@
+/// macOS microphone capture through the AudioToolbox C ABI. No C, Swift or shell
+/// helper sources are involved: Blood declares the C calls and exports the callback.
+namespace bagvoice
+
+@derive(Copy)
+@repr(C)
+pub struct AudioStreamBasicDescription {
+    sample_rate: f64,
+    format_id: u32,
+    format_flags: u32,
+    bytes_per_packet: u32,
+    frames_per_packet: u32,
+    bytes_per_frame: u32,
+    channels_per_frame: u32,
+    bits_per_channel: u32,
+    reserved: u32,
+}
+
+/// `AudioQueueBuffer` (AudioToolbox/AudioQueue.h), 56 bytes on 64-bit macOS.
+@derive(Copy)
+@repr(C)
+pub struct AudioQueueBuffer {
+    data_bytes_capacity: u32,
+    data: u64,
+    data_byte_size: u32,
+    user_data: u64,
+    packet_description_capacity: u32,
+    packet_descriptions: u64,
+    packet_description_count: u32,
+}
+
+/// C ABI surface used by capture and by the AudioQueue callback.
+pub shareable extern service Capture {
+    fn AudioQueueNewInput(
+        format: AudioStreamBasicDescription,
+        callback: u64,
+        user_data: u64,
+        callback_run_loop: u64,
+        callback_run_loop_mode: u64,
+        flags: u32,
+        mut queue: u64,
+    ) -> i32 = "AudioQueueNewInput"
+
+    fn AudioQueueAllocateBuffer(queue: u64, byte_size: u32, mut buffer: u64) -> i32 = "AudioQueueAllocateBuffer"
+    fn AudioQueueEnqueueBuffer(queue: u64, buffer: u64, packet_count: u32, packet_descs: u64) -> i32 = "AudioQueueEnqueueBuffer"
+    fn AudioQueueStart(queue: u64, start_time: u64) -> i32 = "AudioQueueStart"
+    fn AudioQueueStop(queue: u64, immediate: u8) -> i32 = "AudioQueueStop"
+    fn AudioQueueDispose(queue: u64, immediate: u8) -> i32 = "AudioQueueDispose"
+
+    @c_symbol("bagvoice_capture")
+    fn capture_proc() -> std.ffi.CFn<fn(u64, u64, u64, u64, u32, u64)>
+
+    fn memcpy(dst: u64, src: u64, len: u64) -> u64 = "memcpy"
+    fn copy_to_raw(dst: u64, @ptr src: [u8], len: u64) -> u64 = "memcpy"
+    fn copy_from_raw(@ptr mut dst: [u8], src: u64, len: u64) -> u64 = "memcpy"
+
+    fn calloc(count: u64, size: u64) -> u64 = "calloc"
+    fn free(ptr: u64) = "free"
+    fn getppid() -> i32 = "getppid"
+    fn signal(sig: i32, handler: u64) -> u64 = "signal"
+
+    fn atomic_load_8(ptr: u64, order: i32) -> u64 = "__atomic_load_8"
+    fn atomic_store_8(ptr: u64, value: u64, order: i32) = "__atomic_store_8"
+    fn atomic_fetch_add_8(ptr: u64, value: u64, order: i32) -> u64 = "__atomic_fetch_add_8"
+
+    fn dlsym(handle: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    fn dlopen(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
+    fn objc_getClass(name: std.ffi.CStr) -> u64 = "objc_getClass"
+    fn sel_registerName(name: std.ffi.CStr) -> u64 = "sel_registerName"
+
+    @indirect fn msg_send_i64(fp: u64, receiver: u64, selector: u64, arg: u64) -> i64
+    @indirect fn msg_send_u64(fp: u64, receiver: u64, selector: u64, arg: u64) -> u64
+}
+
+pub const RING_CAPACITY: u64 = 65536u64
+const RING_MASK: u64 = RING_CAPACITY - 1u64
+const STATE_HEAD: u64 = 0u64
+const STATE_TAIL: u64 = 8u64
+const STATE_OVERFLOW: u64 = 16u64
+const STATE_BYTES: u64 = 64u64
+const RING_OFFSET: u64 = 64u64
+// Mirrored back half: a wrapped consumer read is always one contiguous memcpy.
+const STATE_ALLOC: u64 = STATE_BYTES + RING_CAPACITY * 2u64
+const ORDER_ACQUIRE: i32 = 2i32
+const ORDER_RELEASE: i32 = 3i32
+const ORDER_RELAXED: i32 = 0i32
+const SIGPIPE: i32 = 13i32
+const SIG_DFL: u64 = 0u64
+
+const BUFFER_BYTES: u32 = 320u32
+const BUFFER_COUNT: u64 = 6u64
+const AUDIO_FORMAT_LINEAR_PCM: u32 = 0x6c70_636du32
+const LINEAR_PCM_FLAGS: u32 = 0xcu32
+
+const RTLD_DEFAULT: u64 = 0xffff_ffff_ffff_fffeu64
+
+pub const AUTH_NOT_DETERMINED: i32 = 0i32
+pub const AUTH_RESTRICTED: i32 = 1i32
+pub const AUTH_DENIED: i32 = 2i32
+pub const AUTH_AUTHORIZED: i32 = 3i32
+
+@derive(Copy, Eq, Show)
+pub enum VoiceError {
+    AllocFailed,
+    QueueCreate { code: i32 },
+    BufferAlloc { code: i32 },
+    BufferEnqueue { code: i32 },
+    StartFailed { code: i32 },
+    Denied,
+    Restricted,
+    PermissionTimeout,
+    NoAudio,
+    Unsupported,
+    ParentGone,
+}
+
+@derive(Copy) pub struct Mic {
+    queue: u64,
+    state: u64,
+}
+
+pub fn pcm_format() -> AudioStreamBasicDescription {
+    AudioStreamBasicDescription {
+        sample_rate: 16000.0,
+        format_id: AUDIO_FORMAT_LINEAR_PCM,
+        format_flags: LINEAR_PCM_FLAGS,
+        bytes_per_packet: 2u32,
+        frames_per_packet: 1u32,
+        bytes_per_frame: 2u32,
+        channels_per_frame: 1u32,
+        bits_per_channel: 16u32,
+        reserved: 0u32,
+    }
+}
+
+/// Producer side (AudioQueue thread): lock-free SPSC ring push. Never allocates or blocks.
+fn ring_push_raw(state: u64, src: u64, len: u64) needs { Capture } {
+    if len == 0u64 {
+        return
+    }
+    let head = Capture.atomic_load_8(state + STATE_HEAD, ORDER_RELAXED)
+    let tail = Capture.atomic_load_8(state + STATE_TAIL, ORDER_ACQUIRE)
+    let used = head - tail
+    let free = if used >= RING_CAPACITY { 0u64 } else { RING_CAPACITY - used }
+    if free == 0u64 {
+        let _ = Capture.atomic_fetch_add_8(state + STATE_OVERFLOW, len, ORDER_RELAXED)
+        return
+    }
+    let take = if len <= free { len } else { free }
+    if take < len {
+        let _ = Capture.atomic_fetch_add_8(state + STATE_OVERFLOW, len - take, ORDER_RELAXED)
+    }
+    let pos = head & RING_MASK
+    let first = if take <= RING_CAPACITY - pos { take } else { RING_CAPACITY - pos }
+    let _ = Capture.memcpy(state + RING_OFFSET + pos, src, first)
+    let _ = Capture.memcpy(state + RING_OFFSET + RING_CAPACITY + pos, src, first)
+    let second = take - first
+    if second > 0u64 {
+        let _ = Capture.memcpy(state + RING_OFFSET, src + first, second)
+        let _ = Capture.memcpy(state + RING_OFFSET + RING_CAPACITY, src + first, second)
+    }
+    Capture.atomic_store_8(state + STATE_HEAD, head + take, ORDER_RELEASE)
+}
+
+/// Producer helper for tests: push from a Blood byte slice.
+priv fn ring_push_slice(state: u64, bytes: [u8]) needs { Capture } {
+    let len = bytes.len()
+    if len == 0u64 {
+        return
+    }
+    let head = Capture.atomic_load_8(state + STATE_HEAD, ORDER_RELAXED)
+    let tail = Capture.atomic_load_8(state + STATE_TAIL, ORDER_ACQUIRE)
+    let used = head - tail
+    let free = if used >= RING_CAPACITY { 0u64 } else { RING_CAPACITY - used }
+    if free == 0u64 {
+        let _ = Capture.atomic_fetch_add_8(state + STATE_OVERFLOW, len, ORDER_RELAXED)
+        return
+    }
+    let take = if len <= free { len } else { free }
+    if take < len {
+        let _ = Capture.atomic_fetch_add_8(state + STATE_OVERFLOW, len - take, ORDER_RELAXED)
+    }
+    let pos = head & RING_MASK
+    let first = if take <= RING_CAPACITY - pos { take } else { RING_CAPACITY - pos }
+    let _ = Capture.copy_to_raw(state + RING_OFFSET + pos, bytes, first)
+    let _ = Capture.copy_to_raw(state + RING_OFFSET + RING_CAPACITY + pos, bytes, first)
+    let second = take - first
+    if second > 0u64 {
+        let _ = Capture.copy_to_raw(state + RING_OFFSET, bytes[first..take], second)
+        let _ = Capture.copy_to_raw(state + RING_OFFSET + RING_CAPACITY, bytes[first..take], second)
+    }
+    Capture.atomic_store_8(state + STATE_HEAD, head + take, ORDER_RELEASE)
+}
+
+/// Consumer side (main thread): copy available bytes forward in `out`; returns bytes copied.
+fn ring_pop(state: u64, mut out: [u8]) -> u64 needs { Capture } {
+    let want = out.len()
+    if want == 0u64 {
+        return 0u64
+    }
+    let tail = Capture.atomic_load_8(state + STATE_TAIL, ORDER_RELAXED)
+    let head = Capture.atomic_load_8(state + STATE_HEAD, ORDER_ACQUIRE)
+    let available = head - tail
+    if available == 0u64 {
+        return 0u64
+    }
+    let take = if available < want { available } else { want }
+    let pos = tail & RING_MASK
+    let _ = Capture.copy_from_raw(mut out, state + RING_OFFSET + pos, take)
+    Capture.atomic_store_8(state + STATE_TAIL, tail + take, ORDER_RELEASE)
+    take
+}
+
+priv fn ring_snapshot(state: u64) -> (u64, u64, u64) needs { Capture } {
+    let head = Capture.atomic_load_8(state + STATE_HEAD, ORDER_ACQUIRE)
+    let tail = Capture.atomic_load_8(state + STATE_TAIL, ORDER_ACQUIRE)
+    let overflow = Capture.atomic_load_8(state + STATE_OVERFLOW, ORDER_ACQUIRE)
+    (head, tail, overflow)
+}
+
+priv fn ring_alloc() -> u64 needs { Capture } {
+    Capture.calloc(1u64, STATE_ALLOC)
+}
+
+priv fn ring_free(state: u64) needs { Capture } {
+    if state != 0u64 {
+        Capture.free(state)
+    }
+}
+
+priv fn ring_push_test(state: u64, bytes: [u8]) needs { Capture } {
+    ring_push_slice(state, bytes)
+}
+
+/// AudioQueue input callback. Runs on the queue's internal thread; it only copies
+/// finished PCM into the ring and re-enqueues the buffer, never allocating or blocking.
+@c_fn("bagvoice_capture")
+pub fn capture_callback(state: u64, queue: u64, buffer: u64, _start: u64, _packets: u32, _descs: u64) {
+    provide { Capture, std.Unsafe } {
+        if buffer != 0u64 {
+            let b = std.ffi.Ptr<AudioQueueBuffer>.from_raw(buffer).read()
+            let bytes = b.data_byte_size.to_u64()
+            if b.data != 0u64 && bytes > 0u64 {
+                ring_push_raw(state, b.data, bytes)
+            }
+        }
+        let _ = Capture.AudioQueueEnqueueBuffer(queue, buffer, 0u32, 0u64)
+    }
+}
+
+fn open_mic() -> Mic needs { Capture } fails { VoiceError } {
+    let state = Capture.calloc(1u64, STATE_ALLOC)
+    if state == 0u64 {
+        fail .AllocFailed
+    }
+    let queue: u64 = 0u64
+    let code = Capture.AudioQueueNewInput(pcm_format(), Capture.capture_proc().raw(), state, 0u64, 0u64, 0u32, mut queue)
+    if code != 0i32 || queue == 0u64 {
+        Capture.free(state)
+        fail .QueueCreate { code }
+    }
+    let i: u64 = 0u64
+    while i < BUFFER_COUNT {
+        let buffer: u64 = 0u64
+        let a = Capture.AudioQueueAllocateBuffer(queue, BUFFER_BYTES, mut buffer)
+        if a != 0i32 || buffer == 0u64 {
+            let _ = Capture.AudioQueueDispose(queue, 1u8)
+            Capture.free(state)
+            fail .BufferAlloc { code: a }
+        }
+        let e = Capture.AudioQueueEnqueueBuffer(queue, buffer, 0u32, 0u64)
+        if e != 0i32 {
+            let _ = Capture.AudioQueueDispose(queue, 1u8)
+            Capture.free(state)
+            fail .BufferEnqueue { code: e }
+        }
+        i += 1u64
+    }
+    let started = Capture.AudioQueueStart(queue, 0u64)
+    if started != 0i32 {
+        let _ = Capture.AudioQueueDispose(queue, 1u8)
+        Capture.free(state)
+        fail .StartFailed { code: started }
+    }
+    Mic { queue, state }
+}
+
+pub fn close_mic(m: Mic) needs { Capture } {
+    let _ = Capture.AudioQueueStop(m.queue, 1u8)
+    let _ = Capture.AudioQueueDispose(m.queue, 1u8)
+    Capture.free(m.state)
+}
+
+fn audio_media_type(send: u64) -> u64 needs { Capture, std.Unsafe } {
+    let sym = Capture.dlsym(RTLD_DEFAULT, c"AVMediaTypeAudio")
+    if sym != 0u64 {
+        return std.ffi.Ptr<u64>.from_raw(sym).read()
+    }
+    let cls = Capture.objc_getClass(c"NSString")
+    if cls == 0u64 {
+        return 0u64
+    }
+    let sel = Capture.sel_registerName(c"stringWithUTF8String:")
+    Capture.msg_send_u64(send, cls, sel, std.ffi.CStr.as_ptr(c"public.audio"))
+}
+
+/// AVAuthorizationStatus without prompting: 0 not determined, 1 restricted,
+/// 2 denied, 3 authorized; -1 when AVFoundation cannot answer.
+pub fn microphone_authorization() -> i32 needs { Capture, std.Unsafe } {
+    let cls = Capture.objc_getClass(c"AVCaptureDevice")
+    if cls == 0u64 {
+        // Ensure the framework is loaded even if the linker dropped the unused load command.
+        let lib = Capture.dlopen(c"/System/Library/Frameworks/AVFoundation.framework/AVFoundation", 2i32)
+        if lib != 0u64 {
+            cls = Capture.objc_getClass(c"AVCaptureDevice")
+        }
+    }
+    if cls == 0u64 {
+        return -1i32
+    }
+    let send = Capture.dlsym(RTLD_DEFAULT, c"objc_msgSend")
+    if send == 0u64 {
+        return -1i32
+    }
+    let media = audio_media_type(send)
+    if media == 0u64 {
+        return -1i32
+    }
+    let sel = Capture.sel_registerName(c"authorizationStatusForMediaType:")
+    Capture.msg_send_i64(send, cls, sel, media).to_i32()
+}
+
+pub fn permission_error(status: i32) -> Option<VoiceError> {
+    if status == AUTH_DENIED {
+        .Some(VoiceError.Denied)
+    } else if status == AUTH_RESTRICTED {
+        .Some(VoiceError.Restricted)
+    } else {
+        .None
+    }
+}
+
+pub fn ignore_sigpipe() needs { Capture } {
+    let _ = Capture.signal(SIGPIPE, SIG_DFL)
+}
+
+pub fn parent_pid() -> i32 needs { Capture } {
+    Capture.getppid()
+}
+
+pub fn parent_alive(original: i32) -> bool needs { Capture } {
+    let now = Capture.getppid()
+    now > 1i32 && now == original
+}
+
+/// Public wrappers used by main.blood (keeping raw capture helpers package-private).
+pub fn capture_open() -> Mic needs { Capture } fails { VoiceError } {
+    open_mic()?
+}
+
+pub fn capture_pop(state: u64, mut out: [u8]) -> u64 needs { Capture } {
+    ring_pop(state, mut out)
+}
+
+pub fn capture_state(m: Mic) -> u64 {
+    m.state
+}

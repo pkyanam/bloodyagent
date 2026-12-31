@@ -1,0 +1,320 @@
+namespace desktop
+
+// Pure-logic tests only. No CoreGraphics calls, real input, or helper processes.
+
+fn chord_key(etype: u32, code: u16, flags: u64, repeat: bool, now: u64) -> (WatchState, Emit) {
+    on_event(WatchState {}, etype, code, flags, repeat, now)
+}
+
+test "signed integer parsing, i64 edges and i32 clamping" {
+    assert parse_signed_i64("0") == .Some(0i64)
+    assert parse_signed_i64("+5") == .Some(5i64)
+    assert parse_signed_i64("-5") == .Some(-5i64)
+    assert parse_signed_i64("0007") == .Some(7i64)
+    assert parse_signed_i64("-0") == .Some(0i64)
+    assert parse_signed_i64("9223372036854775807") == .Some(9223372036854775807i64)
+    assert parse_signed_i64("-9223372036854775808") == .Some(-9223372036854775807i64 - 1i64)
+    assert parse_signed_i64("9223372036854775808") is .None
+    assert parse_signed_i64("-9223372036854775809") is .None
+    assert parse_signed_i64("") is .None
+    assert parse_signed_i64("+") is .None
+    assert parse_signed_i64("-") is .None
+    assert parse_signed_i64("--1") is .None
+    assert parse_signed_i64(" 1") is .None
+    assert parse_signed_i64("1 ") is .None
+    assert parse_signed_i64("1x") is .None
+    assert parse_signed_i64("1.0") is .None
+    assert parse_signed_i64("+99999999999999999999") is .None
+
+    assert clamp_i32(0i64) == 0i32
+    assert clamp_i32(2147483647i64) == 2147483647i32
+    assert clamp_i32(2147483648i64) == 2147483647i32
+    assert clamp_i32(-2147483648i64) == -2147483647i32 - 1i32
+    assert clamp_i32(-2147483649i64) == -2147483647i32 - 1i32
+    assert clamp_i32(9223372036854775807i64) == 2147483647i32
+    assert clamp_i32(-9223372036854775807i64 - 1i64) == -2147483647i32 - 1i32
+}
+
+test "click coordinates accept only integers in 0..1000" {
+    assert parse_coord("0") == .Some(0i64)
+    assert parse_coord("1000") == .Some(1000i64)
+    assert parse_coord("+250") == .Some(250i64)
+    assert parse_coord("-1") is .None
+    assert parse_coord("1001") is .None
+    assert parse_coord("500.0") is .None
+    assert parse_coord("") is .None
+    assert parse_coord(" 500") is .None
+}
+
+test "named key map covers every contract key and alias" {
+    let names: Vec<str> = [
+        "tab", "escape", "esc", "return", "enter", "space", "delete", "backspace",
+        "forwarddelete", "up", "down", "left", "right", "home", "end", "pageup",
+        "pagedown", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l",
+        "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z",
+        "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "comma", "period",
+        "slash", "minus", "equal", "semicolon", "quote", "backslash", "grave",
+        "leftbracket", "rightbracket",
+    ]
+    let codes: Vec<u16> = [
+        48u16, 53u16, 53u16, 36u16, 36u16, 49u16, 51u16, 51u16,
+        117u16, 126u16, 125u16, 123u16, 124u16, 115u16, 119u16, 116u16,
+        121u16, 0u16, 11u16, 8u16, 2u16, 14u16, 3u16, 5u16, 4u16, 34u16, 38u16,
+        40u16, 37u16, 46u16, 45u16, 31u16, 35u16, 12u16, 15u16, 1u16, 17u16,
+        32u16, 9u16, 13u16, 7u16, 16u16, 6u16, 29u16, 18u16, 19u16, 20u16,
+        21u16, 23u16, 22u16, 26u16, 28u16, 25u16, 43u16, 47u16, 44u16, 27u16,
+        24u16, 41u16, 39u16, 42u16, 50u16, 33u16, 30u16,
+    ]
+    for i in 0..names.len() {
+        let parsed = parse_key(names[i])
+        assert parsed is .Some
+        if parsed is .Some(k) {
+            assert k.keycode == codes[i]
+            assert k.mod_count == 0u64
+        }
+    }
+    assert parse_key("A") is .None
+    assert parse_key("unknown") is .None
+    assert parse_key("cmd-") is .None
+    assert parse_key("-a") is .None
+}
+
+test "chords order modifiers and reject unknown prefixes" {
+    let .Some(k) = parse_key("cmd-shift-z") else { assert false; return }
+    assert k.keycode == 6u16
+    assert k.mod_count == 2u64
+    assert k.mod_at(0) == MOD_CMD
+    assert k.mod_at(1) == MOD_SHIFT
+    assert mod_flag(k.mod_at(0)) == FLAG_COMMAND
+    assert mod_flag(k.mod_at(1)) == FLAG_SHIFT
+    assert mod_keycode(k.mod_at(0)) == 55u16
+    assert mod_keycode(k.mod_at(1)) == 56u16
+
+    let .Some(k2) = parse_key("ctrl-opt-space") else { assert false; return }
+    assert k2.keycode == 49u16
+    assert k2.mod_count == 2u64
+    assert k2.mod_at(0) == MOD_CTRL
+    assert k2.mod_at(1) == MOD_OPT
+    assert mod_flag(k2.mod_at(0)) == FLAG_CONTROL
+    assert mod_flag(k2.mod_at(1)) == FLAG_OPTION
+    assert mod_flag(0u8) == 0u64
+    assert mod_keycode(0u8) == 0u16
+
+    let .Some(k3) = parse_key("alt-down") else { assert false; return }
+    assert k3.keycode == 125u16
+    assert k3.mod_count == 1u64
+    assert k3.mod_at(0) == MOD_OPT
+
+    let .Some(dup) = parse_key("cmd-cmd-a") else { assert false; return }
+    assert dup.keycode == 0u16
+    assert dup.mod_count == 1u64
+    assert dup.mod_at(0) == MOD_CMD
+
+    assert parse_key("Cmd-a") is .None
+    assert parse_key("cmd--a") is .None
+    assert parse_key("cmd-a-") is .None
+    assert parse_key("cmd-a-b") is .None
+    assert parse_key("ctrl-") is .None
+}
+
+test "type arguments join with single spaces and empty text is empty" {
+    let a: Vec<str> = ["hello", "world"]
+    assert join_type_args(a.view_of()) == "hello world"
+    let b: Vec<str> = ["hello", "", "world"]
+    assert join_type_args(b.view_of()) == "hello  world"
+    let c: Vec<str> = [""]
+    assert join_type_args(c.view_of()) == ""
+    let d: Vec<str> = []
+    assert join_type_args(d.view_of()) == ""
+}
+
+test "UTF-16 encoding covers BMP and surrogate pairs" {
+    let a = utf16_encode(65u32)
+    assert a.first == 65u16 && a.second == 0u16 && a.len == 1u64
+    let e = utf16_encode(0xE9u32)
+    assert e.first == 0xE9u16 && e.len == 1u64
+    let cjk = utf16_encode(0x4E2Du32)
+    assert cjk.first == 0x4E2Du16 && cjk.len == 1u64
+    let high = utf16_encode(0x10000u32)
+    assert high.first == 0xD800u16 && high.second == 0xDC00u16 && high.len == 2u64
+    let emoji = utf16_encode(0x1F600u32)
+    assert emoji.first == 0xD83Du16 && emoji.second == 0xDE00u16 && emoji.len == 2u64
+    let max = utf16_encode(0x10FFFFu32)
+    assert max.first == 0xDBFFu16 && max.second == 0xDFFFu16 && max.len == 2u64
+}
+
+test "normalized coordinates map to display edge pixels" {
+    assert map_coordinate(0i64, 0.0, 100.0) == 0.0
+    assert map_coordinate(1000i64, 0.0, 100.0) == 99.0
+    assert map_coordinate(500i64, 0.0, 101.0) == 50.0
+    assert map_coordinate(0i64, -1280.0, 1440.0) == -1280.0
+    assert map_coordinate(1000i64, -1280.0, 1440.0) == 159.0
+    assert map_coordinate(1000i64, 0.0, 1.0) == 0.0
+}
+
+test "own events are excluded by tag or process id" {
+    assert is_own_event(TAG_USER_DATA.to_i64(), 999i64, 123i64)
+    assert is_own_event(0i64, 123i64, 123i64)
+    assert !is_own_event(0i64, 999i64, 123i64)
+    assert !is_own_event(1i64, 0i64, 123i64)
+    assert TAG_USER_DATA == 0x4241474445534B31u64
+}
+
+test "control-option chords emit only toggle or confirm; modifiers and releases stay silent" {
+    let ctrl_opt = FLAG_CONTROL | FLAG_OPTION
+
+    let (s0, e0) = chord_key(EV_FLAGS_CHANGED, 59u16, FLAG_CONTROL, false, 0u64)
+    assert e0 == Emit.None && !s0.pending_escape && !s0.has_pause
+    let (s1, e1) = chord_key(EV_FLAGS_CHANGED, 58u16, ctrl_opt, false, 1_000_000u64)
+    assert e1 == Emit.None && !s1.has_pause
+
+    let (s2, e2) = on_event(WatchState {}, EV_KEY_DOWN, 49u16, ctrl_opt, false, 2_000_000u64)
+    assert e2 == Emit.Toggle && !s2.has_pause
+    let (s3, e3) = on_event(s2, EV_KEY_UP, 49u16, ctrl_opt, false, 3_000_000u64)
+    assert e3 == Emit.None
+    let (s4, e4) = on_event(s3, EV_FLAGS_CHANGED, 58u16, FLAG_CONTROL, false, 4_000_000u64)
+    assert e4 == Emit.None
+    let (s5, e5) = on_event(s4, EV_FLAGS_CHANGED, 59u16, 0u64, false, 5_000_000u64)
+    assert e5 == Emit.None && !s5.has_pause
+
+    let (_, ret) = chord_key(EV_KEY_DOWN, 36u16, ctrl_opt, false, 10_000_000u64)
+    assert ret == Emit.Confirm
+    let (_, kp) = chord_key(EV_KEY_DOWN, 76u16, ctrl_opt, false, 10_000_000u64)
+    assert kp == Emit.Confirm
+
+    let (_, repeat_chord) = chord_key(EV_KEY_DOWN, 49u16, ctrl_opt, true, 10_000_000u64)
+    assert repeat_chord == Emit.None
+    let (_, no_opt) = chord_key(EV_KEY_DOWN, 49u16, FLAG_CONTROL, false, 10_000_000u64)
+    assert no_opt == Emit.Pause
+    let (_, other_chord_key) = chord_key(EV_KEY_DOWN, 0u16, ctrl_opt, false, 10_000_000u64)
+    assert other_chord_key == Emit.Pause
+}
+
+test "pause throttle allows one pause per 125 ms and ignores non-activity" {
+    let (s0, e0) = on_event(WatchState {}, EV_MOUSE_MOVED, 0u16, 0u64, false, 0u64)
+    assert e0 == Emit.Pause
+    let (s1, e1) = on_event(s0, EV_MOUSE_MOVED, 0u16, 0u64, false, 124_999_999u64)
+    assert e1 == Emit.None
+    let (s2, e2) = on_event(s1, EV_MOUSE_MOVED, 0u16, 0u64, false, 125_000_000u64)
+    assert e2 == Emit.Pause
+    let (s3, e3) = on_event(s2, EV_LEFT_MOUSE_DOWN, 0u16, 0u64, false, 250_000_000u64)
+    assert e3 == Emit.Pause
+    let (s4, e4) = on_event(s3, EV_SCROLL_WHEEL, 0u16, 0u64, false, 375_000_000u64)
+    assert e4 == Emit.Pause
+    let (s5, e5) = on_event(s4, EV_OTHER_MOUSE_UP, 0u16, 0u64, false, 500_000_000u64)
+    assert e5 == Emit.Pause
+
+    for kind in [EV_KEY_UP, EV_FLAGS_CHANGED, EV_TAP_DISABLED_BY_TIMEOUT] {
+        let (_, quiet) = chord_key(kind, 0u16, FLAG_CONTROL, false, 1_000_000u64)
+        assert quiet == Emit.None
+    }
+    let (_, modifier_down) = chord_key(EV_KEY_DOWN, 59u16, FLAG_CONTROL, false, 1_000_000u64)
+    assert modifier_down == Emit.None
+    let (_, auto) = chord_key(EV_KEY_DOWN, 0u16, 0u64, true, 1_000_000u64)
+    assert auto == Emit.None
+}
+
+test "Escape window: single cancel, double stop, strict 400 ms boundary" {
+    let (s0, e0) = on_event(WatchState {}, EV_KEY_DOWN, 53u16, 0u64, false, 1_000_000_000u64)
+    assert e0 == Emit.None && s0.pending_escape
+    let (_, tick_early) = on_tick(s0, 1_399_999_999u64)
+    assert tick_early == Emit.None
+    let (_, tick_edge) = on_tick(s0, 1_400_000_000u64)
+    assert tick_edge == Emit.Cancel
+    let (expired_state, tick_late) = on_tick(s0, 1_500_000_000u64)
+    assert tick_late == Emit.Cancel && !expired_state.pending_escape
+
+    let (s1, e1) = on_event(s0, EV_KEY_DOWN, 53u16, 0u64, false, 1_399_999_999u64)
+    assert e1 == Emit.Stop && !s1.pending_escape
+    let (s_at, e_at) = on_event(s0, EV_KEY_DOWN, 53u16, 0u64, false, 1_400_000_000u64)
+    assert e_at == Emit.Cancel && s_at.pending_escape
+    assert s_at.escape_start_ns == 1_400_000_000u64
+
+    let (_, repeat_esc) = on_event(s0, EV_KEY_DOWN, 53u16, 0u64, true, 1_100_000_000u64)
+    assert repeat_esc == Emit.None
+    let (s_after_repeat, _) = on_event(s0, EV_KEY_DOWN, 53u16, 0u64, true, 1_100_000_000u64)
+    assert s_after_repeat.pending_escape
+}
+
+test "pending Escape cancels before the next event output in one emission" {
+    let (s0, _) = on_event(WatchState {}, EV_KEY_DOWN, 53u16, 0u64, false, 0u64)
+    assert s0.pending_escape
+    let (s1, pause) = on_event(s0, EV_KEY_DOWN, 0u16, 0u64, false, 100_000_000u64)
+    assert pause == Emit.CancelPause && !s1.pending_escape
+    let (_, throttled) = on_event(s1, EV_MOUSE_MOVED, 0u16, 0u64, false, 110_000_000u64)
+    assert throttled == Emit.None
+
+    let (s2, _) = on_event(WatchState {}, EV_KEY_DOWN, 53u16, 0u64, false, 0u64)
+    let (s3, toggle) = on_event(s2, EV_KEY_DOWN, 49u16, FLAG_CONTROL | FLAG_OPTION, false, 50_000_000u64)
+    assert toggle == Emit.CancelToggle && !s3.pending_escape
+    let (_, confirm) = on_event(s2, EV_KEY_DOWN, 36u16, FLAG_CONTROL | FLAG_OPTION, false, 50_000_000u64)
+    assert confirm == Emit.CancelConfirm
+
+    let (_, cancelled_quiet) = on_event(s2, EV_MOUSE_MOVED, 0u16, 0u64, false, 50_000_000u64)
+    assert cancelled_quiet == Emit.CancelPause
+    let (s4, _) = on_event(WatchState {}, EV_MOUSE_MOVED, 0u16, 0u64, false, 0u64)
+    assert s4.has_pause
+    let (s5, _) = on_event(s4, EV_KEY_DOWN, 53u16, 0u64, false, 10_000_000u64)
+    assert s5.pending_escape
+    let (_, quiet_cancel) = on_event(s5, EV_MOUSE_MOVED, 0u16, 0u64, false, 20_000_000u64)
+    assert quiet_cancel == Emit.Cancel
+
+    let (expired_input, at_deadline) = on_event(s2, EV_MOUSE_MOVED, 0u16, 0u64, false, 400_000_000u64)
+    assert at_deadline == Emit.CancelPause && !expired_input.pending_escape
+}
+
+test "watcher emission text and event subscribe mask" {
+    assert emit_text(Emit.Pause) == "pause\n"
+    assert emit_text(Emit.Toggle) == "toggle\n"
+    assert emit_text(Emit.Confirm) == "confirm\n"
+    assert emit_text(Emit.Stop) == "stop\n"
+    assert emit_text(Emit.Cancel) == "cancel\n"
+    assert emit_text(Emit.CancelPause) == "cancel\npause\n"
+    assert emit_text(Emit.CancelToggle) == "cancel\ntoggle\n"
+    assert emit_text(Emit.CancelConfirm) == "cancel\nconfirm\n"
+    assert emit_text(Emit.None) == ""
+
+    let mask = tap_event_mask()
+    assert (mask & (1u64 << EV_KEY_DOWN)) != 0u64
+    assert (mask & (1u64 << EV_KEY_UP)) != 0u64
+    assert (mask & (1u64 << EV_FLAGS_CHANGED)) != 0u64
+    assert (mask & (1u64 << EV_MOUSE_MOVED)) != 0u64
+    assert (mask & (1u64 << EV_LEFT_MOUSE_DOWN)) != 0u64
+    assert (mask & (1u64 << EV_SCROLL_WHEEL)) != 0u64
+    assert (mask & (1u64 << EV_OTHER_MOUSE_DRAGGED)) != 0u64
+    assert is_activity_type(EV_RIGHT_MOUSE_UP)
+    assert !is_activity_type(EV_KEY_DOWN)
+    assert is_modifier_keycode(59u16) && !is_modifier_keycode(49u16)
+    assert FIELD_MOUSE_CLICK_STATE == 1u32
+}
+
+test "check report keeps original lines and adds clear AX/listen readiness" {
+    let all = check_report(true, true, true, true)
+    assert all == "accessibility=1\npost_events=1\nlisten_events=1\nscreen_capture=1\ncontrol_ready=1\nmissing=none\n"
+    let no_screen = check_report(true, false, true, false)
+    assert no_screen == "accessibility=1\npost_events=0\nlisten_events=1\nscreen_capture=0\ncontrol_ready=1\nmissing=none\n"
+    let post_only = check_report(false, true, true, false)
+    assert post_only == "accessibility=0\npost_events=1\nlisten_events=1\nscreen_capture=0\ncontrol_ready=1\nmissing=none\n"
+    let no_listen = check_report(true, true, false, true)
+    assert no_listen == "accessibility=1\npost_events=1\nlisten_events=0\nscreen_capture=1\ncontrol_ready=0\nmissing=listen_events\n"
+    let no_access = check_report(false, false, true, true)
+    assert no_access == "accessibility=0\npost_events=0\nlisten_events=1\nscreen_capture=1\ncontrol_ready=0\nmissing=accessibility\n"
+    let none = check_report(false, false, false, false)
+    assert none == "accessibility=0\npost_events=0\nlisten_events=0\nscreen_capture=0\ncontrol_ready=0\nmissing=accessibility,listen_events\n"
+
+    assert posting_ready(true, false)
+    assert posting_ready(false, true)
+    assert !posting_ready(false, false)
+    assert control_ready(false, true, true)
+    assert !control_ready(true, true, false)
+    assert !control_ready(false, false, true)
+}
+
+test "watch treats a missing or reparented parent as gone" {
+    assert parent_alive(4321i32, 4321i32)
+    assert !parent_alive(4321i32, 4322i32)
+    assert !parent_alive(4321i32, 1i32)
+    assert !parent_alive(1i32, 1i32)
+    assert !parent_alive(0i32, 0i32)
+    assert !parent_alive(-1i32, -1i32)
+}

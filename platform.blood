@@ -1,0 +1,258 @@
+namespace bloodyagent
+
+// Host boundary for everything that differs between operating systems. macOS is
+// the only implemented backend today; other targets fail explicitly instead of
+// falling back to macOS paths or commands. See docs/hosts.md for the contracts.
+
+@derive(Copy, Eq)
+enum Platform { MacOS, Linux, Windows, Ios, Android, Unknown }
+
+@derive(Copy, Eq)
+enum Helper { Desktop, Voice, Vision }
+
+@derive(Copy)
+struct Capabilities {
+    desktop_actions: bool = false
+    screen_capture: bool = false
+    key_watch: bool = false
+    panel_stdin: bool = false
+}
+
+struct Host {
+    platform: Platform = .Unknown
+    home: str = ""
+    dir: str = ""
+    support: str = ""
+    bundle_exe: str = ""
+    speech_model: str = ""
+}
+
+fn platform_name(p: Platform) -> str {
+    match p {
+        .MacOS => "macOS"
+        .Linux => "Linux"
+        .Windows => "Windows"
+        .Ios => "iOS"
+        .Android => "Android"
+        .Unknown => "unknown"
+    }
+}
+
+fn capabilities_for(p: Platform) -> Capabilities {
+    match p {
+        .MacOS => Capabilities {
+            desktop_actions: true
+            screen_capture: true
+            key_watch: true
+            panel_stdin: true
+        }
+        _ => Capabilities {}
+    }
+}
+
+fn unsupported_error(h: Host) -> std.sys.IoError {
+    std.sys.IoError {
+        kind: .Other { code: 1 }
+        path: "unsupported host · ${platform_name(h.platform)} · macOS is the only implemented backend"
+    }
+}
+
+fn Host.supported(h: Host) -> bool {
+    match h.platform {
+        .MacOS => true
+        _ => false
+    }
+}
+
+fn Host.capabilities(h: Host) -> Capabilities {
+    capabilities_for(h.platform)
+}
+
+fn Host.macos(home: str, dir: str) -> Host {
+    Host {
+        platform: .MacOS
+        home: home.clone()
+        dir: dir.clone()
+        support: "${home}/Library/Application Support"
+        bundle_exe: "Hex.app/Contents/MacOS/blood-hex"
+        speech_model: "parakeet-unified-en-0.6b-Q8_0.gguf"
+    }
+}
+
+fn host_for(platform: Platform, home: str, dir: str) -> Host {
+    if platform is .MacOS { return Host.macos(home, dir) }
+    Host { platform, home: home.clone(), dir: dir.clone() }
+}
+
+fn detect_platform() -> Platform {
+    if std.os.macos() { return .MacOS }
+    if std.os.linux() { return .Linux }
+    if std.os.windows() { return .Windows }
+    .Unknown
+}
+
+fn current_host() -> Host needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let dir = std.path.parent(std.sys.Process.self_path()?) ?? "."
+    host_for(detect_platform(), env("HOME"), dir)
+}
+
+fn Helper.binary_name(k: Helper) -> str {
+    match k {
+        .Desktop => "bagdesktop"
+        .Voice => "bagvoice"
+        .Vision => "bagvision"
+    }
+}
+
+fn Host.helper(h: Host, k: Helper) -> str {
+    "${h.dir}/${k.binary_name()}"
+}
+
+fn Host.data_dir(h: Host) -> str {
+    "${h.support}/bloodyagent"
+}
+
+fn Host.go_marker(h: Host) -> str {
+    "${h.data_dir()}/opencode-go"
+}
+
+fn Host.worker_candidates(h: Host, override_path: str) -> Vec<str> {
+    if !h.supported() { return [] }
+    [
+        override_path.clone()
+        "/Applications/${h.bundle_exe}"
+        "${h.home}/Applications/${h.bundle_exe}"
+        "${h.dir}/../Helpers/${h.bundle_exe}"
+        "${h.support}/bloodyagent/${h.bundle_exe}"
+    ]
+}
+
+fn Host.model_candidates(h: Host, override_path: str) -> Vec<str> {
+    if !h.supported() { return [] }
+    [
+        override_path.clone()
+        "${h.support}/hex/models/${h.speech_model}"
+        "${h.home}/.blood-hex/models/${h.speech_model}"
+        "${h.support}/bloodyagent/models/${h.speech_model}"
+    ]
+}
+
+fn locate(paths: Vec<str>) -> str needs { std.sys.Fs } {
+    for path in paths {
+        if !path.is_empty() && (std.sys.Fs.exists(path) ?? false) { return path.clone() }
+    }
+    ""
+}
+
+fn Host.worker(h: Host, override_path: str) -> str needs { std.sys.Fs } {
+    locate(h.worker_candidates(override_path))
+}
+
+fn Host.model(h: Host, override_path: str) -> str needs { std.sys.Fs } {
+    locate(h.model_candidates(override_path))
+}
+
+fn opencode_go(base_url_set: bool, marker_exists: bool) -> bool {
+    !base_url_set && marker_exists
+}
+
+fn visual_ready(base_url_set: bool, api_key_set: bool, model_set: bool, go_default: bool) -> bool {
+    go_default || api_key_set && model_set && base_url_set
+}
+
+fn run_program(program: str, args: Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command(program)
+    for a in args { std.sys.arg(mut command, a) }
+    command.timeout_ns = 4_000_000_000
+    let out = std.sys.Process.run_status(command)?
+    if out.status != (std.sys.Exit.Code { code: 0 }) {
+        fail std.sys.IoError { kind: .Other { code: 1 }, path: program.clone() }
+    }
+    out.stdout.trim()
+}
+
+fn desktop_args(a: Action) -> Vec<str> {
+    if a.kind == "click" { return ["click", "${a.x}", "${a.y}"] }
+    if a.kind == "scroll" { return ["scroll", if a.value == "up" { "6" } else { "-6" }] }
+    [a.kind.clone(), a.value.clone()]
+}
+
+fn dispatch(h: Host, a: Action) needs { std.sys.Process } fails { std.sys.IoError } {
+    if !h.capabilities().desktop_actions { fail unsupported_error(h) }
+    let _ = run_program(h.helper(.Desktop), desktop_args(a))?
+}
+
+fn capture(h: Host, path: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    if !h.capabilities().screen_capture { fail unsupported_error(h) }
+    let _ = run_program("/usr/sbin/screencapture", ["-x", "-m", "-t", "jpg", path.clone()])?
+}
+
+fn panel_watch(h: Host) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    if !h.capabilities().panel_stdin { fail unsupported_error(h) }
+    let command = std.sys.command("/bin/cat")
+    std.sys.spawn_io(command, std.sys.SpawnOptions {
+        stdin: .Inherit, stdout: .Capture, stderr: .Inherit, own_group: true, reset_sigpipe: true
+    })?
+}
+
+test "macOS host keeps helper, model, marker and binary names identical" {
+    let h = Host.macos("/Users/ada", "/Applications/bloodyagent")
+    assert h.supported()
+    assert h.capabilities().desktop_actions
+    assert h.capabilities().screen_capture
+    assert h.capabilities().key_watch
+    assert h.capabilities().panel_stdin
+    assert h.helper(.Desktop) == "/Applications/bloodyagent/bagdesktop"
+    assert h.helper(.Voice) == "/Applications/bloodyagent/bagvoice"
+    assert h.helper(.Vision) == "/Applications/bloodyagent/bagvision"
+    assert h.worker_candidates("") == [
+        ""
+        "/Applications/Hex.app/Contents/MacOS/blood-hex"
+        "/Users/ada/Applications/Hex.app/Contents/MacOS/blood-hex"
+        "/Applications/bloodyagent/../Helpers/Hex.app/Contents/MacOS/blood-hex"
+        "/Users/ada/Library/Application Support/bloodyagent/Hex.app/Contents/MacOS/blood-hex"
+    ]
+    assert h.worker_candidates("/opt/hex")[0] == "/opt/hex"
+    assert h.model_candidates("") == [
+        ""
+        "/Users/ada/Library/Application Support/hex/models/parakeet-unified-en-0.6b-Q8_0.gguf"
+        "/Users/ada/.blood-hex/models/parakeet-unified-en-0.6b-Q8_0.gguf"
+        "/Users/ada/Library/Application Support/bloodyagent/models/parakeet-unified-en-0.6b-Q8_0.gguf"
+    ]
+    assert h.model_candidates("/opt/model.gguf")[0] == "/opt/model.gguf"
+    assert h.go_marker() == "/Users/ada/Library/Application Support/bloodyagent/opencode-go"
+}
+
+test "unsupported hosts have no capabilities and no macOS fallback paths" {
+    for p in [Platform.Linux, Platform.Windows, Platform.Ios, Platform.Android, Platform.Unknown] {
+        let h = host_for(p, "/home/ada", "/opt/bloodyagent")
+        assert !h.supported()
+        let c = h.capabilities()
+        assert !c.desktop_actions && !c.screen_capture && !c.key_watch && !c.panel_stdin
+        assert h.worker_candidates("/opt/hex").is_empty()
+        assert h.model_candidates("/opt/model.gguf").is_empty()
+        assert unsupported_error(h).path.contains(platform_name(p))
+    }
+    assert platform_name(Platform.Linux) == "Linux"
+    assert platform_name(Platform.Windows) == "Windows"
+    assert platform_name(Platform.Ios) == "iOS"
+    assert platform_name(Platform.Android) == "Android"
+}
+
+test "opencode-go marker and visual reasoning readiness" {
+    assert opencode_go(false, true)
+    assert !opencode_go(true, true)
+    assert !opencode_go(false, false)
+    assert visual_ready(false, false, false, true)
+    assert visual_ready(true, true, true, false)
+    assert !visual_ready(false, true, true, false)
+    assert !visual_ready(true, false, true, false)
+    assert !visual_ready(true, true, false, false)
+}
+
+test "single desktop boundary for applications, keys, mouse and text" {
+    assert desktop_args(action("open", "Safari")) == ["open", "Safari"]
+    assert desktop_args(action("scroll", "down")) == ["scroll", "-6"]
+    assert desktop_args(Action { kind: "click", x: 100, y: 900 }) == ["click", "100", "900"]
+    assert desktop_args(action("type", "one two")) == ["type", "one two"]
+}

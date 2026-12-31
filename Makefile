@@ -1,9 +1,12 @@
 SHELL := /bin/bash
 .SHELLFLAGS := -eu -o pipefail -c
-APP := dist/bloodyagent.app
+# Keep release builds within a laptop's memory budget even under make -j.
+.NOTPARALLEL:
+export BLOOD_JOBS ?= 2
+APP := .build/release/bloodyagent.app
 BIN := $(APP)/Contents/MacOS
 SUPPORT := $(HOME)/Library/Application Support/bloodyagent
-HEX_APP ?= $(SUPPORT)/Hex.app
+HEX_APP ?= $(if $(wildcard /Applications/Hex.app/Contents/MacOS/blood-hex),/Applications/Hex.app,$(SUPPORT)/Hex.app)
 HEX_HASH := 4b2f10ec1889980efdcc751d1ce757d49f6ae8c78fc1b8d95b8c6e267f242ad7
 MODEL := parakeet-unified-en-0.6b-Q8_0.gguf
 MODEL_HASH := 4b50b6dd862bf6e346929aaf4f5eaacec003bfa3f56462d6c874b41ef2f38795
@@ -11,10 +14,21 @@ IDENTITY ?= -
 .PHONY: all build check test bench setup hex speech bundle sign clean
 all: build
 
-build:
-	mkdir -p $(BIN)
+.build/bloodyagent.icns: artwork/bloodyagent.svg
+	mkdir -p .build/bloodyagent.iconset
+	sips -s format png $< --out .build/icon.png >/dev/null
+	@for sz in 16 32 128 256 512; do \
+	   sips -Z $$sz .build/icon.png --out ".build/bloodyagent.iconset/icon_$${sz}x$${sz}.png" >/dev/null || exit 1; \
+	   sips -Z $$((2*sz)) .build/icon.png --out ".build/bloodyagent.iconset/icon_$${sz}x$${sz}@2x.png" >/dev/null || exit 1; done
+	iconutil --convert icns --output $@ .build/bloodyagent.iconset
+
+build: .build/bloodyagent.icns
+	rm -rf $(APP)/Contents/Helpers/Hex.app
+	mkdir -p $(BIN) $(APP)/Contents/Resources
+	cp .build/bloodyagent.icns $(APP)/Contents/Resources/
 	cp Info.plist $(APP)/Contents/
-	blood build --release -o $(BIN)/bloodyagent
+	blood build --release -o $(BIN)/bagcore
+	cd ui && blood build --release -o ../$(BIN)/bloodyagent
 	for part in voice desktop vision; do (cd "$$part" && blood build --release -o "../$(BIN)/bag$$part") || exit 1; done
 	$(MAKE) sign
 
@@ -24,10 +38,10 @@ sign:
 	codesign --verify --deep --strict $(APP)
 
 check:
-	for part in . voice desktop vision; do (cd "$$part" && blood check && blood lint) || exit 1; done
+	for part in . voice desktop vision ui; do (cd "$$part" && blood check && blood lint) || exit 1; done
 
 test:
-	for part in . voice desktop vision; do (cd "$$part" && blood test) || exit 1; done
+	for part in . voice desktop vision ui; do (cd "$$part" && blood test) || exit 1; done
 
 bench:
 	blood run --release -- bench

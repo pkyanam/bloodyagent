@@ -1,46 +1,71 @@
 # bloodyagent
 
-A macOS voice controller written in Blood 0.0.28. The controller runs the official [Hex 4 beta](https://anoma.ly/hex/blood/) voice worker locally. A separate vision provider can propose an action on a screenshot.
+Voice control for your Mac, written in [Blood](https://blood-lang.org/). A small panel lives at the top of the display. Ask it to open an app, scroll, or work through a task on screen. Move the mouse or type to take over.
 
-## Build and test
+[Website](https://bloodyagent.com) · [Source](https://github.com/pkyanam/bloodyagent) · [MIT license](LICENSE)
 
-The controller and vision adapter build independently on Apple silicon. Live input still needs the microphone and desktop helpers. The desktop contract is a design document.
+**Early macOS build.** Use it on a non-sensitive desktop. It can send real input to the focused app. A successful input event doesn't establish that the app did what you intended.
+
+## Build on Apple silicon
+
+Requires macOS 15 or newer, Xcode Command Line Tools and Blood (tested with 0.0.28). On macOS 26 and newer the panel uses Apple's glass controls.
 
 ```sh
-blood check && blood test
-blood run -- replay tests/hex.ndjson
-blood run --release -- bench
-(cd vision && blood check && blood test && blood build)
+git clone https://github.com/pkyanam/bloodyagent.git
+cd bloodyagent
+make setup
+make build
+open .build/release/bloodyagent.app
 ```
 
-Replay is offline. The included fixture was produced by Hex 4.0.0-beta.40 with synthetic speech. Expect two decisions from ten events, opening Safari and scrolling down. Replay only prints decisions. Bench measures decoding a Hex event and matching a direct command. It excludes speech, desktop dispatch, visual reasoning and rendering.
+For stable permission grants, move the built app into Applications before your first launch. Local builds use ad hoc signing by default. To sign with a local development certificate, use `make build IDENTITY="Apple Development"`.
 
-## Voice
+`make setup` reuses an installed [Hex 4](https://anoma.ly/hex/blood/) and English Parakeet 0.6B speech model when available. Missing dependencies download separately to `~/Library/Application Support/bloodyagent`. The build checks pinned downloads and the Hex signature. The model download is about 697 MiB. `make bundle` embeds a verified copy of the official Hex app, keeping the model separate. Hex, model weights and fonts have their own licenses. See [Hex notices](https://github.com/anomalyco/hex/blob/fbcfd2e5fcd4a24a55d00f583ae6073b3be2dc33/THIRD_PARTY_NOTICES.md).
 
-`make setup` looks for a compatible installed Hex 4 and English Parakeet 0.6B. It downloads missing dependencies separately to `~/Library/Application Support/bloodyagent` and verifies the pinned downloads. The [Hex third-party notices](https://github.com/anomalyco/hex/blob/fbcfd2e5fcd4a24a55d00f583ae6073b3be2dc33/THIRD_PARTY_NOTICES.md) describe the model terms. Both Hex 3 and 4 use the same bundle ID. The controller looks specifically for the Blood executable.
+## First session
 
-Override the executable or GGUF path with `BLOODYAGENT_HEX` or `BLOODYAGENT_SPEECH_MODEL`. Run `blood run -- doctor` to check discovery. For offline timing, `probe FILE.pcm` feeds Hex 10 ms frames at real-time speed. Each frame is byte 0x76 followed by 160 mono signed 16-bit little-endian samples at 16 kHz.
+1. Hover at the top center of your display. Choose **Start control** or press **Control–Option–Space**. The microphone stays off until you start. **Try practice** switches to local previews with no actions or screen capture.
+2. Allow Microphone and Input Monitoring in System Settings → Privacy & Security. Reopen the app after granting Input Monitoring. Say “Open Safari”. Enable Accessibility for scrolling, clicks and keyboard actions. Enable Screen Recording only if you want a configured provider to see the main display.
+3. Say “scroll down” or “open Notes and scroll down”. Clear local commands can begin before you finish speaking. A short sequence of reversible commands can run locally. A new utterance or manual takeover clears queued steps.
+4. Review clicks, typing, Return, undo and model-proposed app launches or keys. Say **confirm** or use **Control–Option–Return** within 15 seconds. Escape cancels. Check the target before approving a send, purchase, deletion or change to access.
+5. Mouse or keyboard input pauses control. Use the shortcut to resume, or double Escape to quit.
 
-## Session behavior
+## Free-form requests
 
-- Control-Option-Space toggles listening. Physical input pauses the session until the hotkey is pressed again. Escape cancels, double Escape exits.
-- Clear local commands such as “open Safari”, “switch apps” and “scroll down” can run on an interim transcript. A revised transcript cannot trigger another early action in the same phrase.
-- Clicks, typing, Return, undo and model-proposed keys require explicit confirmation. Say “confirm” or use Control-Option-Return within 15 seconds. This conservative rule covers sends, purchases, deletion and permission prompts without trusting a model's description of a button.
-- Visual requests are bounded to eight actions. Each step uses a fresh main-display image. A new utterance interrupts a pending model call. Practice mode skips screen capture and desktop execution.
+Hex processes audio locally. A model server is optional for local commands. With a provider configured, other requests can send the transcript, recent actions and a JPEG of the main display. Without screen permission the model can answer, ask a follow-up or propose opening an app. In Control, keep private material off the main display. Practice stays local.
 
-## Vision endpoints
+For [OpenCode Go](https://opencode.ai/docs/console/go/), sign in using the OpenCode CLI at `~/.opencode/bin/opencode` and opt in with an empty marker file. Restart bloodyagent.
 
-Set the following environment variables in the launching terminal. Keep keys outside the repository.
+```sh
+mkdir -p "$HOME/Library/Application Support/bloodyagent"
+touch "$HOME/Library/Application Support/bloodyagent/opencode-go"
+```
+
+The adapter reads the active Go key through the CLI for each request and uses the official OpenAI-compatible Go endpoint with `deepseek-v4.1-flash`. Remove the marker to opt out.
+
+For another provider, set these environment variables and launch `.build/release/bloodyagent.app/Contents/MacOS/bloodyagent` from that shell. An explicit URL overrides Go. Keep secrets outside the repository.
 
 | Variable | Meaning |
 | --- | --- |
-| BLOODYAGENT_BASE_URL | HTTPS API base ending in /v1. Local loopback HTTP is supported. |
-| BLOODYAGENT_MODEL | A model that accepts image input and returns structured text |
+| BLOODYAGENT_BASE_URL | HTTPS base including the API version, or local loopback HTTP |
+| BLOODYAGENT_MODEL | Model that supports structured text, plus image input for visual tasks |
 | BLOODYAGENT_API_KEY | Provider secret |
 | BLOODYAGENT_API | chat (default), responses, or anthropic |
-| BLOODYAGENT_SERVICE_TIER | Optional provider tier such as priority for a supported OpenAI model |
-| BLOODYAGENT_PROVIDER_SORT | Optional OpenRouter chat routing preference such as latency or throughput |
+| BLOODYAGENT_SERVICE_TIER | Optional service tier on supported models |
+| BLOODYAGENT_PROVIDER_SORT | Optional OpenRouter preference such as latency or throughput |
 
-Choose the protocol supported by the specific model. The vision adapter uses system curl for HTTPS. A request sends a JPEG, spoken task and recent action history to the configured provider. Keep sensitive content off the display. Transcript text and review prompts appear in the terminal. No provider is configured by default.
+Visual tasks use a fresh observation per step, with an eight-step limit. Premium inference is optional. Network time, image processing and time to first output can dominate a short action. Measure end-to-end response on your own provider.
 
-The controller borrows the fast and slow decision pattern from [SkyCUA](https://arxiv.org/abs/2612.48821). The direct command layer is deterministic. Generic vision providers do not reproduce the paper's trained action heads.
+## Development
+
+```sh
+make check
+make test
+make bench
+blood run -- replay tests/hex.ndjson
+.build/release/bloodyagent.app/Contents/MacOS/bagcore doctor
+```
+
+Replay uses synthetic speech events and prints decisions without acting. Bench measures decoding and local matching only. For speech timing, `bagcore probe FILE.pcm` replays 10 ms packets in real time. Each packet is byte 0x76 followed by 160 mono signed 16-bit little-endian samples at 16 kHz. Override speech paths with `BLOODYAGENT_HEX` and `BLOODYAGENT_SPEECH_MODEL`.
+
+The controller, AppKit panel, audio capture, input helper and model adapters are Blood packages. The design takes inspiration from [SkyCUA](https://arxiv.org/abs/2612.48821) and its [implementation](https://github.com/Accio-org/SkyCUA). Model serving and training remain external. See the [host interfaces](docs/hosts.md) for the Windows, Linux, Omarchy and mobile roadmap. Only macOS has a working backend.

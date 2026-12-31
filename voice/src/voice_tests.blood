@@ -1,0 +1,146 @@
+namespace bagvoice
+
+test "wire packets are tagged deterministic 16 kHz mono little-endian PCM" {
+    assert SAMPLE_RATE == 16000u32
+    assert SAMPLES_PER_PACKET == 160u64
+    assert PACKET_BYTES == 321u64
+    let p0 = build_synthetic_packet(0u64)
+    let p0_again = build_synthetic_packet(0u64)
+    let p1 = build_synthetic_packet(1u64)
+    assert p0.len() == 321u64
+    assert p0[0] == 118u8
+    assert p0 == p0_again
+    assert p0 != p1
+    // Sample 0 is -8000 (0xE0C0 little-endian); sample 16 is +8000 (0x401F).
+    assert p0[1] == 0xc0u8 && p0[2] == 0xe0u8
+    assert p0[1u64 + 16u64 * 2u64] == 0x40u8 && p0[1u64 + 16u64 * 2u64 + 1u64] == 0x1fu8
+    assert synthetic_sample(0u64) == -8000i16
+    assert synthetic_sample(8u64) == 0i16
+    assert synthetic_sample(16u64) == 8000i16
+    // Packet 1 starts at global sample 160; 160 % 37 = 12, level 4000 = 0x0FA0.
+    assert p1[1] == 0xa0u8 && p1[2] == 0x0fu8
+}
+
+test "packetizer handles arbitrary fragmentation and preserves bytes" {
+    let p = Packetizer.new()
+    let out: Vec<[u8; 321]> = []
+    let src = std.bytes.Bytes.zeroed(1000u64)
+    let j: u64 = 0u64
+    while j < 1000u64 {
+        src.set(j, (j % 251u64).to_u8())
+        j += 1u64
+    }
+    assert Packetizer.push(mut p, src.view_range(0u64, 100u64), mut out) == 0u64
+    assert pending_bytes(p) == 100u64
+    assert Packetizer.push(mut p, src.view_range(100u64, 320u64), mut out) == 1u64
+    assert pending_bytes(p) == 0u64
+    assert out[0][0] == 0x76u8
+    assert out[0][1] == 0u8 && out[0][320] == 0x44u8
+    assert Packetizer.push(mut p, src.view_range(320u64, 1000u64), mut out) == 2u64
+    assert out.len() == 3u64
+    assert pending_bytes(p) == 40u64
+    // Third packet starts at stream offset 640 (640 % 251 = 138) and spans 640..959.
+    assert out[2][1] == 138u8
+    assert out[2][320] == 206u8
+}
+
+test "parse_args covers live, synthetic, pacing, help and errors" {
+    let none: [str] = []
+    assert parse_args(none) == Result.Ok(Mode.Live)
+    let syn: [str] = ["--synthetic"]
+    assert parse_args(syn) == Result.Ok(Mode.Synthetic { count: 100u64, realtime: false })
+    let paced: [str] = ["--synthetic", "7", "--realtime"]
+    assert parse_args(paced) == Result.Ok(Mode.Synthetic { count: 7u64, realtime: true })
+    let help: [str] = ["--help"]
+    assert parse_args(help) == Result.Ok(Mode.Help)
+    let bad: [str] = ["--synthetic", "x"]
+    assert parse_args(bad) == Result.Err(CliError.BadCount)
+    let unknown: [str] = ["--wat"]
+    assert parse_args(unknown) == Result.Err(CliError.UnknownArgument)
+}
+
+test "capture format and C ABI struct sizes" {
+    let f = pcm_format()
+    assert f.sample_rate == 16000.0
+    assert f.format_id == 0x6c70_636du32
+    assert f.format_flags == 0xcu32
+    assert f.bytes_per_packet == 2u32
+    assert f.frames_per_packet == 1u32
+    assert f.bytes_per_frame == 2u32
+    assert f.channels_per_frame == 1u32
+    assert f.bits_per_channel == 16u32
+    assert std.mem.size_of<AudioStreamBasicDescription>() == 40u64
+    assert std.mem.size_of<AudioQueueBuffer>() == 56u64
+}
+
+test "permission status mapping" {
+    assert permission_error(AUTH_NOT_DETERMINED) is .None
+    assert permission_error(AUTH_AUTHORIZED) is .None
+    assert permission_error(AUTH_DENIED) == Option.Some(VoiceError.Denied)
+    assert permission_error(AUTH_RESTRICTED) == Option.Some(VoiceError.Restricted)
+}
+
+test "lock-free ring wraps, mirrors, overflows and frees" {
+    provide { Capture, std.Unsafe } {
+        let state = ring_alloc()
+        assert state != 0u64
+        let big = std.bytes.Bytes.zeroed(65500u64)
+        let i: u64 = 0u64
+        while i < 65500u64 {
+            big.set(i, (i % 251u64).to_u8())
+            i += 1u64
+        }
+        ring_push_test(state, big.view_of())
+        let (h1, t1, o1) = ring_snapshot(state)
+        assert h1 == 65500u64 && t1 == 0u64 && o1 == 0u64
+
+        let first: [u8; 1000] = [0u8; 1000]
+        assert capture_pop(state, mut first) == 1000u64
+        let k: u64 = 0u64
+        while k < 1000u64 {
+            assert first[k] == (k % 251u64).to_u8()
+            k += 1u64
+        }
+
+        // Fill the remaining free space across the ring boundary.
+        let tail_bytes = std.bytes.Bytes.zeroed(1036u64)
+        let j: u64 = 0u64
+        while j < 1036u64 {
+            tail_bytes.set(j, 7u8)
+            j += 1u64
+        }
+        ring_push_test(state, tail_bytes.view_of())
+        let (h2, t2, o2) = ring_snapshot(state)
+        assert h2 == 66536u64 && t2 == 1000u64 && o2 == 0u64
+
+        let chunk: [u8; 4096] = [0u8; 4096]
+        let total: u64 = 0u64
+        while total < 65536u64 {
+            let n = capture_pop(state, mut chunk)
+            assert n > 0u64
+            let c: u64 = 0u64
+            while c < n {
+                let abs = 1000u64 + total + c
+                let expected: u8 = if abs < 65500u64 { (abs % 251u64).to_u8() } else { 7u8 }
+                assert chunk[c] == expected
+                c += 1u64
+            }
+            total += n
+        }
+        let (h3, t3, o3) = ring_snapshot(state)
+        assert h3 == t3 && o3 == 0u64
+
+        // Overflow: a push larger than capacity keeps the prefix and counts the drop.
+        let huge = std.bytes.Bytes.zeroed(70000u64)
+        let z: u64 = 0u64
+        while z < 70000u64 {
+            huge.set(z, (z % 13u64).to_u8())
+            z += 1u64
+        }
+        ring_push_test(state, huge.view_of())
+        let (h4, t4, o4) = ring_snapshot(state)
+        assert h4 - t4 == 65536u64
+        assert o4 == 4464u64
+        ring_free(state)
+    }
+}

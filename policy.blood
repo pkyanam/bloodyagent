@@ -92,8 +92,35 @@ struct Phrase {
     ended: bool = false
 }
 
+fn Phrase.stale(p: Phrase, seq: u64) -> bool {
+    seq < p.seq || (p.ended && seq == p.seq)
+}
+
+fn Phrase.begin(mut p: Phrase, seq: u64) {
+    if seq > p.seq {
+        p.seq = seq
+        p.early = ""
+        p.ended = false
+    }
+}
+
+fn Phrase.invalidate(mut p: Phrase) {
+    p.early = ""
+    p.ended = true
+}
+
+fn Phrase.block(mut p: Phrase, seq: u64) {
+    if seq >= p.seq {
+        if seq > p.seq {
+            p.seq = seq
+            p.early = ""
+        }
+        p.ended = true
+    }
+}
+
 fn Phrase.accept(mut p: Phrase, seq: u64, final_text: bool, text: str) -> Option<Action> {
-    if seq < p.seq || (p.ended && seq == p.seq) { return .None }
+    if p.stale(seq) { return .None }
     if seq > p.seq { p.seq = seq; p.early = ""; p.ended = false }
     let s = normalize(text)
     if final_text { p.ended = true }
