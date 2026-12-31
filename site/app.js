@@ -10,7 +10,15 @@ function motion() {
 motion()
 $('#motion').onclick=()=>{paused=!paused;motion();if(paused)clearTimeout(pending)}
 const dialog=$('dialog'), film=$('video')
-$('#watch').onclick=()=>{dialog.showModal();film.currentTime=0;film.play().catch(()=>{})}
+function showFilm(cli){
+  film.src=cli?'assets/teammates.mp4':'assets/notch.mp4'
+  $('#screenFilm').setAttribute('aria-pressed',String(!cli))
+  $('#cliFilm').setAttribute('aria-pressed',String(cli))
+  if(!dialog.open)dialog.showModal()
+  film.play().catch(()=>{})
+}
+$('#watch').onclick=$('#screenFilm').onclick=()=>showFilm(false)
+$('#cliFilm').onclick=()=>showFilm(true)
 $('#close').onclick=()=>dialog.close()
 dialog.onclose=()=>film.pause()
 function choices(id,select){
@@ -29,6 +37,7 @@ function play(index){
   const show=step=>{
     mac.className=['screen','screen down','screen ask'][step]
     $('#phrase').textContent=['Find the elevation','Scrolling down','Found it'][step]
+    window.notchDemoPhase?.(step)
   }
   if(index||paused){show(index||2);return}
   show(0)
@@ -80,3 +89,21 @@ $('#copy').onclick=async()=>{
   catch{getSelection().selectAllChildren(code);$('#copy').textContent='⌘ C'}
   setTimeout(()=>$('#copy').textContent='Copy',1800)
 }
+
+choices('#threads',i=>{
+  const path=i?'assets/mention.png':'assets/ivy.png'
+  $('#fullChat').href=path
+  $('#chat').src=path
+  $('#chat').alt=i?'Atlas replies to the mention with 14,409.45 ft.':'Ivy proposes Notes from Mount Rainier and adds a subtitle with the elevation.'
+  $('#timing').textContent=i?'atlas · 1.51 s':'ivy · 1.31 s'
+})
+const readings=[
+  ['2.13 ms','Warm history read · median of 20 runs'],
+  ['2.36 MiB','Peak resident memory · median of 3 history reads'],
+  ['947 KiB','Local arm64 CLI · 970,195 bytes before distribution signing'],
+  ['197 ms','Incremental blood check after one edit']
+]
+choices('#measures',i=>{
+  $('#reading').textContent=readings[i][0]
+  $('#method').textContent=readings[i][1]
+})
