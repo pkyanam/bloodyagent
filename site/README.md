@@ -6,20 +6,14 @@ Run `make source` at the repository root to create the local download from the c
 
 The [app README](../README.md) explains voice control, permissions and provider setup. See [third-party notices](THIRD-PARTY.md) for asset credits.
 
-## Files
+## Interactive examples
 
-| Path | Purpose |
-| --- | --- |
-| `index.html` | All marketing copy and semantic structure |
-| `styles.css` | Visual system, layout, paper insert, responsive rules |
-| `app.js` | Loop player, confirmation-gate demo, provider tabs, protocol selector, copy buttons, mobile nav, active section nav |
-| `LICENSE` | MIT license (mirrors the repository root) |
-| `THIRD-PARTY.md` | Fonts, models, tools, attribution and paper reference |
-| `site.webmanifest` | Small web app manifest for icons |
-| `assets/` | Icon, OG card, native notch-panel captures, font subsets and loop media |
-| `assets/licenses/` | SIL OFL 1.1 texts for the four font families |
-| `demo/film.html` | Deterministic source for the silent loop, with a tiny local player |
-| `demo/fonts/` | Static TTFs used only by the loop source |
+The microphone and cursor in `art.js` use a two-tone halftone pattern. The
+waveform responds to the pointer and respects reduced motion. The desktop,
+notch, field notes and approval example in `app.js` are local simulations.
+They do not access a microphone, send a message or call a provider. The
+approval demo cancels when you move over the draft and expires after 15
+seconds. Use the Terminal or Coding agent tab to copy build instructions.
 
 ## The loop
 
