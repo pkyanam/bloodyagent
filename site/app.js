@@ -8,7 +8,7 @@ function motion() {
   document.body.classList.toggle('still',paused)
 }
 motion()
-$('#motion').onclick=()=>{paused=!paused;motion()}
+$('#motion').onclick=()=>{paused=!paused;motion();if(paused)clearTimeout(pending)}
 const dialog=$('dialog'), film=$('video')
 $('#watch').onclick=()=>{dialog.showModal();film.currentTime=0;film.play().catch(()=>{})}
 $('#close').onclick=()=>dialog.close()
@@ -20,23 +20,31 @@ function choices(id,select){
     select(index)
   })
 }
-let scene=0, pending
+let scene=0, pending, started=false
 function play(index){
   scene=index
+  started=true
   clearTimeout(pending)
   const mac=$('#mac')
-  $('#phrase').textContent=['Open Safari','Scroll down','How tall is it?'][index]
-  mac.className='screen'
-  if(!paused){
-    if(index===0)mac.classList.add('opening')
-    void mac.offsetWidth
+  const show=step=>{
+    mac.className=['screen','screen down','screen ask'][step]
+    $('#phrase').textContent=['Find the elevation','Scrolling down','Found it'][step]
   }
-  const finish=()=>{mac.className='screen '+['','down','ask'][index]}
-  if(paused)finish()
-  else pending=setTimeout(finish,230)
+  if(index||paused){show(index||2);return}
+  show(0)
+  pending=setTimeout(()=>{
+    show(1)
+    pending=setTimeout(()=>show(2),1529)
+  },1758)
 }
 choices('#commands',play)
 $('#again').onclick=()=>play(scene)
+const demo=new IntersectionObserver(([entry])=>{
+  if(!entry.isIntersecting)return
+  demo.disconnect()
+  if(!started&&!paused)play(0)
+},{threshold:.6})
+demo.observe($('#mac'))
 let expiry
 function review(state,visible=true){
   clearTimeout(expiry)
