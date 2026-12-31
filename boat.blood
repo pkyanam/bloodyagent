@@ -1,0 +1,1082 @@
+namespace bloodyagent
+
+// Boat.dev client: a read-only subset of the documented
+// https://boat.dev/api/v1 API plus local sign-in state. No sandbox lifecycle
+// writes, remote commands, credential issuance or proxy changes are exposed.
+
+struct BoatGlobals {
+    api_url: str,
+    org: str,
+    json: bool,
+}
+
+struct BoatParsed {
+    globals: BoatGlobals,
+    rest: Vec<str>,
+}
+
+struct BoatSandbox {
+    id: str,
+    name: str,
+    state: str,
+    type_name: str,
+    ip: str,
+    ssh_endpoint: str,
+    archive_after: str,
+    created_at: str,
+    stopped_at: str,
+    error: str,
+    health: str,
+    health_reason: str,
+    desktop_available: bool,
+    snapshot_available: bool,
+}
+
+struct BoatListOptions {
+    all: bool,
+    filter: str,
+}
+
+struct BoatLoginOptions {
+    key_stdin: bool,
+    email: str,
+    wait: bool,
+    replace: bool,
+}
+
+fn boat_print(text: str) needs { std.sys.Stdio } fails { BoatFailure } {
+    try { std.sys.Stdio.write_out(text)? } catch {
+        std.sys.IoError { .. } => fail boat_failure("could not write to standard output")
+    }
+}
+
+fn boat_println(text: str) needs { std.sys.Stdio } fails { BoatFailure } {
+    boat_print("${text}\n")?
+}
+
+fn boat_json_bool(value: bool) -> str {
+    if value { "true" } else { "false" }
+}
+
+fn boat_json_opt_string(value: str) -> str {
+    if value.is_empty() {
+        "null"
+    } else {
+        std.json.encode(value)
+    }
+}
+
+fn boat_bool_field(mut b: std.bytes.Bytes, key: str, value: bool) {
+    b.push_str(",\"")
+    b.push_str(key)
+    b.push_str("\":")
+    b.push_str(boat_json_bool(value))
+}
+
+fn boat_string_field(mut b: std.bytes.Bytes, key: str, value: str) {
+    b.push_str(",\"")
+    b.push_str(key)
+    b.push_str("\":")
+    b.push_str(std.json.encode(value))
+}
+
+fn boat_opt_string_field(mut b: std.bytes.Bytes, key: str, value: str) {
+    b.push_str(",\"")
+    b.push_str(key)
+    b.push_str("\":")
+    b.push_str(boat_json_opt_string(value))
+}
+
+fn boat_extract_globals(args: Vec<str>) -> BoatParsed fails { BoatFailure } {
+    let api_url = ""
+    let org = ""
+    let json = false
+    let rest = Vec.new<str>()
+    let i: u64 = 1
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--json" {
+            json = true
+            i += 1
+        } else if arg == "--api-url" {
+            if i + 1 >= args.len() {
+                fail boat_failure("--api-url requires a URL")
+            }
+            api_url = args[i + 1].clone()
+            i += 2
+        } else if arg.starts_with("--api-url=") {
+            api_url = arg[10..].clone()
+            i += 1
+        } else if arg == "--org" {
+            if i + 1 >= args.len() {
+                fail boat_failure("--org requires an organization name or id")
+            }
+            org = args[i + 1].clone()
+            i += 2
+        } else if arg.starts_with("--org=") {
+            org = arg[6..].clone()
+            i += 1
+        } else {
+            rest.push(arg.clone())
+            i += 1
+        }
+    }
+    BoatParsed {
+        globals: BoatGlobals { api_url, org, json },
+        rest,
+    }
+}
+
+fn boat_resolve_api_base(globals: BoatGlobals) -> str needs { std.sys.Env } fails { BoatFailure } {
+    let raw = globals.api_url.clone()
+    if raw.is_empty() {
+        raw = std.sys.Env.var_non_empty("BOAT_API_URL") ?? BOAT_DEFAULT_API
+    }
+    boat_validate_api_base(raw)?
+}
+
+fn boat_resolve_org(globals: BoatGlobals) -> str needs { std.sys.Env } fails { BoatFailure } {
+    let raw = globals.org.clone()
+    if raw.is_empty() {
+        raw = std.sys.Env.var_non_empty("BOAT_ORG") ?? ""
+    }
+    if raw.is_empty() {
+        return ""
+    }
+    boat_validate_org(raw)?
+}
+
+fn boat_require_signed_in(auth: Option<BoatAuth>) -> BoatAuth fails { BoatFailure } {
+    match auth {
+        .Some(value) => value.clone(),
+        .None => fail boat_failure("not signed in; set BOAT_API_KEY or run boat login --key-stdin / boat login --email ADDRESS"),
+    }
+}
+
+fn boat_api_interpret_error(what: str, resp: BoatResponse, auth: BoatAuth) -> BoatFailure {
+    let failure = boat_api_failure(what, resp)
+    let message = boat_redact_secret(failure.message, auth.token)
+    if resp.status == 401 {
+        return boat_failure("${message}; check BOAT_API_KEY or sign in again")
+    }
+    if resp.status == 403 && message.contains("api_key_sandbox_forbidden") {
+        return boat_failure("${message}; this key is limited to other sandboxes or environments")
+    }
+    boat_failure(message)
+}
+
+fn boat_api_get_ok(
+    api_base: str,
+    path: str,
+    auth: BoatAuth,
+    org: str,
+    what: str,
+) -> BoatResponse needs { std.sys.Process } fails { BoatFailure } {
+    let resp = try { boat_api_get(api_base, path, auth.token, org)? } catch {
+        BoatFailure { message } => fail boat_failure(boat_redact_secret(message, auth.token))
+    }
+    if resp.status < 200 || resp.status >= 300 {
+        fail boat_api_interpret_error(what, resp, auth)
+    }
+    resp
+}
+
+fn boat_valid_state(state: str) -> bool {
+    state == "init"
+        || state == "provisioning"
+        || state == "provisioned"
+        || state == "cloning"
+        || state == "ready"
+        || state == "idle"
+        || state == "running"
+        || state == "archiving"
+        || state == "archived"
+        || state == "error"
+        || state == "cancelled"
+}
+
+fn boat_parse_sandbox(node: std.json.DocNode) -> BoatSandbox fails { BoatFailure } {
+    if !node.is_object() {
+        fail boat_failure("Boat returned an invalid sandbox object")
+    }
+    let id_raw = boat_required_string(node, "id")?
+    let id = try { boat_validate_sandbox_id(id_raw)? } catch {
+        BoatFailure { .. } => fail boat_failure("Boat returned a sandbox with an invalid id")
+    }
+    let name = boat_required_string(node, "name")?
+    let state = boat_required_string(node, "state")?
+    if !boat_valid_state(state) {
+        fail boat_failure("Boat returned a sandbox with an unsupported state")
+    }
+    let type_name = boat_optional_string(node, "type")? ?? ""
+    if !type_name.is_empty() {
+        if !(type_name == "small" || type_name == "default" || type_name == "large" || type_name == "xlarge") {
+            fail boat_failure("Boat returned a sandbox with an unsupported size")
+        }
+    }
+    let ip = boat_optional_string(node, "ip")? ?? ""
+    let ssh_endpoint = boat_optional_string(node, "sshEndpoint")? ?? ""
+    let archive_after = boat_optional_string(node, "archiveAfter")? ?? ""
+    let created_at = boat_optional_string(node, "createdAt")? ?? ""
+    let stopped_at = boat_optional_string(node, "stoppedAt")? ?? ""
+    let error = boat_optional_string(node, "error")? ?? ""
+    let health = boat_optional_string(node, "health")? ?? ""
+    let health_reason = boat_optional_string(node, "healthReason")? ?? ""
+    let desktop_available = boat_optional_bool(node, "desktopAvailable", false)?
+    let snapshot_available = boat_optional_bool(node, "snapshotAvailable", false)?
+    BoatSandbox {
+        id,
+        name,
+        state,
+        type_name,
+        ip,
+        ssh_endpoint,
+        archive_after,
+        created_at,
+        stopped_at,
+        error,
+        health,
+        health_reason,
+        desktop_available,
+        snapshot_available,
+    }
+}
+
+fn boat_sandbox_json(mut b: std.bytes.Bytes, sandbox: BoatSandbox) {
+    b.push_str("{\"id\":")
+    b.push_str(std.json.encode(sandbox.id))
+    b.push_str(",\"name\":")
+    b.push_str(std.json.encode(sandbox.name))
+    b.push_str(",\"state\":")
+    b.push_str(std.json.encode(sandbox.state))
+    b.push_str(",\"type\":")
+    b.push_str(boat_json_opt_string(sandbox.type_name))
+    b.push_str(",\"ip\":")
+    b.push_str(boat_json_opt_string(sandbox.ip))
+    b.push_str(",\"sshEndpoint\":")
+    b.push_str(boat_json_opt_string(sandbox.ssh_endpoint))
+    b.push_str(",\"archiveAfter\":")
+    b.push_str(boat_json_opt_string(sandbox.archive_after))
+    b.push_str(",\"createdAt\":")
+    b.push_str(boat_json_opt_string(sandbox.created_at))
+    b.push_str(",\"stoppedAt\":")
+    b.push_str(boat_json_opt_string(sandbox.stopped_at))
+    b.push_str(",\"error\":")
+    b.push_str(boat_json_opt_string(sandbox.error))
+    b.push_str(",\"health\":")
+    b.push_str(boat_json_opt_string(sandbox.health))
+    b.push_str(",\"healthReason\":")
+    b.push_str(boat_json_opt_string(sandbox.health_reason))
+    boat_bool_field(mut b, "desktopAvailable", sandbox.desktop_available)
+    boat_bool_field(mut b, "snapshotAvailable", sandbox.snapshot_available)
+    b.push_byte(125)
+}
+
+fn boat_sandbox_text(sandbox: BoatSandbox) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str(boat_sanitize_inline(sandbox.id, 64))
+    b.push_str("  ")
+    b.push_str(boat_sanitize_inline(sandbox.state, 32))
+    b.push_str("  ")
+    if sandbox.type_name.is_empty() {
+        b.push_str("-")
+    } else {
+        b.push_str(boat_sanitize_inline(sandbox.type_name, 32))
+    }
+    b.push_str("  ")
+    b.push_str(boat_sanitize_inline(sandbox.name, 160))
+    if !sandbox.ip.is_empty() {
+        b.push_str("  ip=")
+        b.push_str(boat_sanitize_inline(sandbox.ip, 64))
+    }
+    if !sandbox.archive_after.is_empty() {
+        b.push_str("  auto-stop=")
+        b.push_str(boat_sanitize_inline(sandbox.archive_after, 64))
+    }
+    if !sandbox.error.is_empty() {
+        b.push_str("  error=")
+        b.push_str(boat_sanitize_inline(sandbox.error, 160))
+    }
+    b.to_str() ?? ""
+}
+
+fn boat_validate_filter(raw: str) fails { BoatFailure } {
+    if raw.is_empty() {
+        fail boat_failure("--filter needs one or more of r, s, p, t, e")
+    }
+    let i: u64 = 0
+    while i < raw.len() {
+        let c = raw.byte(i)
+        if !(c == 114 || c == 115 || c == 112 || c == 116 || c == 101) {
+            fail boat_failure("--filter accepts only the letters r, s, p, t and e")
+        }
+        i += 1
+    }
+}
+
+fn boat_filter_has(filter: str, letter: u8) -> bool {
+    let i: u64 = 0
+    while i < filter.len() {
+        if filter.byte(i) == letter {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn boat_state_matches(state: str, filter: str) -> bool {
+    if filter == "all" {
+        return true
+    }
+    if boat_filter_has(filter, 114) {
+        if state == "ready" || state == "cloning" || state == "idle" || state == "running" {
+            return true
+        }
+    }
+    if boat_filter_has(filter, 115) && state == "archived" {
+        return true
+    }
+    if boat_filter_has(filter, 112) {
+        if state == "init" || state == "provisioning" || state == "provisioned" {
+            return true
+        }
+    }
+    if boat_filter_has(filter, 116) && state == "archiving" {
+        return true
+    }
+    if boat_filter_has(filter, 101) && state == "error" {
+        return true
+    }
+    false
+}
+
+fn boat_parse_list_args(args: Vec<str>) -> BoatListOptions fails { BoatFailure } {
+    let all = false
+    let filter = ""
+    let has_filter = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--all" {
+            all = true
+            i += 1
+        } else if arg == "--filter" {
+            if i + 1 >= args.len() {
+                fail boat_failure("--filter needs one or more of r, s, p, t, e")
+            }
+            filter = args[i + 1].clone()
+            has_filter = true
+            i += 2
+        } else if arg.starts_with("--filter=") {
+            filter = arg[9..].clone()
+            has_filter = true
+            i += 1
+        } else {
+            fail boat_failure("unknown boat list argument: ${boat_sanitize_inline(arg, 80)}")
+        }
+    }
+    if all && has_filter {
+        fail boat_failure("use either --all or --filter, not both")
+    }
+    let effective = if all {
+        "all"
+    } else if has_filter {
+        boat_validate_filter(filter)?
+        filter
+    } else {
+        "r"
+    }
+    BoatListOptions { all, filter: effective }
+}
+
+fn boat_fetch_sandboxes(api_base: str, auth: BoatAuth, org: str) -> Vec<BoatSandbox> needs { std.sys.Process } fails { BoatFailure } {
+    let result = Vec.new<BoatSandbox>()
+    let cursor = ""
+    let pages: u64 = 0
+    while true {
+        pages += 1
+        if pages > 100 {
+            fail boat_failure("Boat sandbox list exceeded the pagination safety limit")
+        }
+        let path = "/sandboxes"
+        if !cursor.is_empty() {
+            path = boat_with_query(path, "cursor", cursor)
+        }
+        let resp = boat_api_get_ok(api_base, path, auth, org, "Boat sandbox list")?
+        let doc = boat_parse_json(resp.body)?
+        let root = doc.root()
+        if !root.is_object() {
+            fail boat_failure("Boat sandbox list returned an invalid response")
+        }
+        if root.get("ok") is .Some(ok_node) {
+            if ok_node.as_bool() is .Some(ok) {
+                if !ok {
+                    fail boat_api_failure("Boat sandbox list", resp)
+                }
+            }
+        }
+        let sandboxes = root.get("sandboxes") ?? fail boat_failure("Boat sandbox list is missing sandboxes")
+        if !sandboxes.is_array() {
+            fail boat_failure("Boat sandbox list returned invalid sandboxes")
+        }
+        let elems = sandboxes.elems()
+        loop {
+            let next = elems.next(sandboxes)
+            if next is .Some(item) {
+                result.push(boat_parse_sandbox(item)?)
+            } else {
+                break
+            }
+        }
+        let more = false
+        let next_cursor = ""
+        if root.get("pageInfo") is .Some(page_info) {
+            if page_info.is_null() {
+                more = false
+            } else if !page_info.is_object() {
+                fail boat_failure("Boat sandbox list returned invalid pageInfo")
+            } else {
+                more = boat_optional_bool(page_info, "hasMore", false)?
+                if more {
+                    next_cursor = boat_optional_string(page_info, "nextCursor")? ?? ""
+                    if next_cursor.is_empty() {
+                        fail boat_failure("Boat sandbox list pageInfo is missing nextCursor")
+                    }
+                }
+            }
+        }
+        if !more {
+            break
+        }
+        if !cursor.is_empty() && next_cursor == cursor {
+            fail boat_failure("Boat sandbox list repeated a pagination cursor")
+        }
+        cursor = next_cursor.clone()
+    }
+    result
+}
+
+fn boat_print_list_json(
+    api_base: str,
+    org: str,
+    options: BoatListOptions,
+    sandboxes: Vec<BoatSandbox>,
+) needs { std.sys.Stdio } fails { BoatFailure } {
+    let b = std.bytes.Bytes.new()
+    let count = sandboxes.len()
+    b.push_str("{\"ok\":true,\"command\":\"list\",\"apiUrl\":")
+    b.push_str(std.json.encode(api_base))
+    boat_opt_string_field(mut b, "org", org)
+    b.push_str(",\"filter\":")
+    b.push_str(std.json.encode(options.filter))
+    b.push_str(",\"count\":")
+    b.push_u64(count)
+    b.push_str(",\"sandboxes\":[")
+    let i: u64 = 0
+    for sandbox in sandboxes {
+        if i > 0 {
+            b.push_byte(44)
+        }
+        boat_sandbox_json(mut b, sandbox)
+        i += 1
+    }
+    b.push_str("]}\n")
+    boat_print(b.to_str() ?? "")?
+}
+
+fn boat_print_list_text(options: BoatListOptions, sandboxes: Vec<BoatSandbox>) needs { std.sys.Stdio } fails { BoatFailure } {
+    if sandboxes.is_empty() {
+        let which = if options.filter == "all" { "all states" } else { "${options.filter} states" }
+        boat_println("No Boat sandboxes in ${which}.")?
+        return
+    }
+    for sandbox in sandboxes {
+        boat_println(boat_sandbox_text(sandbox))?
+    }
+}
+
+fn boat_cmd_list(
+    api_base: str,
+    auth: BoatAuth,
+    org: str,
+    json: bool,
+    args: Vec<str>,
+) needs { std.sys.Process, std.sys.Stdio } fails { BoatFailure } {
+    let options = boat_parse_list_args(args)?
+    let all_sandboxes = boat_fetch_sandboxes(api_base, auth, org)?
+    let shown = Vec.new<BoatSandbox>()
+    for sandbox in all_sandboxes {
+        if boat_state_matches(sandbox.state, options.filter) {
+            shown.push(sandbox.clone())
+        }
+    }
+    if json {
+        boat_print_list_json(api_base, org, options, shown)?
+    } else {
+        boat_print_list_text(options, shown)?
+    }
+}
+
+fn boat_cmd_info(
+    api_base: str,
+    auth: BoatAuth,
+    json: bool,
+    args: Vec<str>,
+) needs { std.sys.Process, std.sys.Stdio } fails { BoatFailure } {
+    if args.len() != 1 {
+        fail boat_failure("usage: boat info <bx_...>")
+    }
+    let id = boat_validate_sandbox_id(args[0])?
+    let path = "/sandboxes/${id}"
+    let resp = boat_api_get_ok(api_base, path, auth, "", "Boat sandbox info")?
+    let doc = boat_parse_json(resp.body)?
+    let root = doc.root()
+    if !root.is_object() {
+        fail boat_failure("Boat sandbox info returned an invalid response")
+    }
+    if root.get("ok") is .Some(ok_node) {
+        if ok_node.as_bool() is .Some(ok) {
+            if !ok {
+                fail boat_api_failure("Boat sandbox info", resp)
+            }
+        }
+    }
+    let node = root.get("sandbox") ?? fail boat_failure("Boat sandbox info is missing sandbox")
+    let sandbox = boat_parse_sandbox(node)?
+    if json {
+        let b = std.bytes.Bytes.new()
+        b.push_str("{\"ok\":true,\"command\":\"info\",\"apiUrl\":")
+        b.push_str(std.json.encode(api_base))
+        b.push_str(",\"sandbox\":")
+        boat_sandbox_json(mut b, sandbox)
+        b.push_str("}\n")
+        boat_print(b.to_str() ?? "")?
+    } else {
+        boat_println(boat_sandbox_text(sandbox))?
+        if !sandbox.created_at.is_empty() {
+            boat_println("created  ${boat_sanitize_inline(sandbox.created_at, 64)}")?
+        }
+        if !sandbox.health.is_empty() {
+            boat_println("health   ${boat_sanitize_inline(sandbox.health, 64)}")?
+        }
+        if !sandbox.health_reason.is_empty() {
+            boat_println("reason   ${boat_sanitize_inline(sandbox.health_reason, 200)}")?
+        }
+        boat_println("desktop  ${boat_json_bool(sandbox.desktop_available)} · snapshots ${boat_json_bool(sandbox.snapshot_available)}")?
+    }
+}
+
+fn boat_cmd_proxy(
+    api_base: str,
+    auth: BoatAuth,
+    org: str,
+    json: bool,
+    args: Vec<str>,
+) needs { std.sys.Process, std.sys.Stdio } fails { BoatFailure } {
+    if !args.is_empty() {
+        fail boat_failure("usage: boat proxy [--json] (see also: boat ai proxy)")
+    }
+    let resp = try { boat_api_get(api_base, "/ai-proxy", auth.token, org)? } catch {
+        BoatFailure { message } => fail boat_failure(boat_redact_secret(message, auth.token))
+    }
+    if resp.status < 200 || resp.status >= 300 {
+        let failure = boat_api_interpret_error("Boat AI credentials proxy read", resp, auth)
+        if resp.status == 403 {
+            if failure.message.contains("api_key_action_forbidden")
+                || failure.message.contains("api_key_org_forbidden")
+                || failure.message.contains("api_key_org_mismatch") {
+                fail boat_failure("${failure.message}; reading proxy settings needs an API key with account.admin")
+            }
+        }
+        fail boat_failure(failure.message)
+    }
+    let doc = boat_parse_json(resp.body)?
+    let root = doc.root()
+    if !root.is_object() {
+        fail boat_failure("Boat AI credentials proxy read returned an invalid response")
+    }
+    let enabled = boat_required_bool(root, "enabled")?
+    let proxy_url = try { boat_validate_public_url(boat_required_string(root, "proxyUrl")?)? } catch {
+        BoatFailure { message } => fail boat_failure(message)
+    }
+    let org_scoped = boat_required_bool(root, "org")?
+    let account_id = boat_required_string(root, "accountId")?
+    let enabled_at = boat_optional_string(root, "enabledAt")? ?? ""
+    let pricing = root.get("pricing") ?? fail boat_failure("Boat AI credentials proxy response is missing pricing")
+    if !pricing.is_object() {
+        fail boat_failure("Boat AI credentials proxy response has invalid pricing")
+    }
+    let daily = boat_number_text(pricing, "dailyDollars")?
+    let per_thousand = boat_number_text(pricing, "dollarsPer1000Requests")?
+    if json {
+        let b = std.bytes.Bytes.new()
+        b.push_str("{\"ok\":true,\"command\":\"proxy\",\"apiUrl\":")
+        b.push_str(std.json.encode(api_base))
+        boat_opt_string_field(mut b, "org", org)
+        boat_bool_field(mut b, "enabled", enabled)
+        b.push_str(",\"proxyUrl\":")
+        b.push_str(std.json.encode(proxy_url))
+        boat_string_field(mut b, "accountId", account_id)
+        boat_bool_field(mut b, "orgScoped", org_scoped)
+        b.push_str(",\"enabledAt\":")
+        b.push_str(boat_json_opt_string(enabled_at))
+        b.push_str(",\"pricing\":{\"dailyDollars\":")
+        b.push_str(daily)
+        b.push_str(",\"dollarsPer1000Requests\":")
+        b.push_str(per_thousand)
+        b.push_str("}}\n")
+        boat_print(b.to_str() ?? "")?
+    } else {
+        let state = if enabled { "on" } else { "off" }
+        boat_println("Boat AI credentials proxy: ${state}")?
+        boat_println("Proxy URL: ${proxy_url}")?
+        boat_println("Pricing: ${daily} per day · ${per_thousand} per 1000 requests")?
+        if !enabled_at.is_empty() {
+            boat_println("Enabled at: ${boat_sanitize_inline(enabled_at, 64)}")?
+        }
+        boat_println("Scope: ${if org_scoped { "organization" } else { "personal" }} · account ${boat_sanitize_inline(account_id, 80)}")?
+    }
+}
+
+fn boat_cmd_status(
+    api_base: str,
+    auth: Option<BoatAuth>,
+    json: bool,
+) needs { std.sys.Process, std.sys.Stdio } fails { BoatFailure } {
+    match auth {
+        .None => {
+            if json {
+                let b = std.bytes.Bytes.new()
+                b.push_str("{\"ok\":true,\"command\":\"status\",\"apiUrl\":")
+                b.push_str(std.json.encode(api_base))
+                b.push_str(",\"signedIn\":false,\"credentialSource\":null}\n")
+                boat_print(b.to_str() ?? "")?
+            } else {
+                boat_println("Boat: not signed in · API ${api_base}")?
+                boat_println("Set BOAT_API_KEY or run boat login --key-stdin / boat login --email ADDRESS.")?
+            }
+        }
+        .Some(value) => {
+            let resp = boat_api_get_ok(api_base, "/me", value, "", "Boat account status")?
+            let doc = boat_parse_json(resp.body)?
+            let root = doc.root()
+            if !root.is_object() {
+                fail boat_failure("Boat account status returned an invalid response")
+            }
+            if root.get("ok") is .Some(ok_node) {
+                if ok_node.as_bool() is .Some(ok) {
+                    if !ok {
+                        fail boat_api_failure("Boat account status", resp)
+                    }
+                }
+            }
+            let user = root.get("user") ?? fail boat_failure("Boat account status is missing user")
+            if !user.is_object() {
+                fail boat_failure("Boat account status returned an invalid user")
+            }
+            let id = boat_optional_string(user, "id")? ?? ""
+            let login = boat_optional_string(user, "login")? ?? ""
+            let email = boat_optional_string(user, "email")? ?? ""
+            let display_name = boat_optional_string(user, "displayName")? ?? ""
+            let account_plan = boat_optional_string(user, "accountPlan")? ?? ""
+            let connection_method = boat_optional_string(user, "connectionMethod")? ?? ""
+            let zdr = boat_optional_bool(user, "zeroDataRetention", false)?
+            if json {
+                let b = std.bytes.Bytes.new()
+                b.push_str("{\"ok\":true,\"command\":\"status\",\"apiUrl\":")
+                b.push_str(std.json.encode(api_base))
+                b.push_str(",\"signedIn\":true,\"credentialSource\":")
+                b.push_str(std.json.encode(value.source))
+                b.push_str(",\"targetSelection\":\"explicit-required\",\"account\":{")
+                let first = true
+                if !id.is_empty() {
+                    b.push_str("\"id\":")
+                    b.push_str(std.json.encode(id))
+                    first = false
+                }
+                if !login.is_empty() {
+                    if !first { b.push_byte(44) }
+                    b.push_str("\"login\":")
+                    b.push_str(std.json.encode(login))
+                    first = false
+                }
+                if !email.is_empty() {
+                    if !first { b.push_byte(44) }
+                    b.push_str("\"email\":")
+                    b.push_str(std.json.encode(email))
+                    first = false
+                }
+                if !display_name.is_empty() {
+                    if !first { b.push_byte(44) }
+                    b.push_str("\"displayName\":")
+                    b.push_str(std.json.encode(display_name))
+                    first = false
+                }
+                if !account_plan.is_empty() {
+                    if !first { b.push_byte(44) }
+                    b.push_str("\"accountPlan\":")
+                    b.push_str(std.json.encode(account_plan))
+                    first = false
+                }
+                if !connection_method.is_empty() {
+                    if !first { b.push_byte(44) }
+                    b.push_str("\"connectionMethod\":")
+                    b.push_str(std.json.encode(connection_method))
+                    first = false
+                }
+                if !first { b.push_byte(44) }
+                b.push_str("\"zeroDataRetention\":")
+                b.push_str(boat_json_bool(zdr))
+                b.push_str("}}\n")
+                boat_print(b.to_str() ?? "")?
+            } else {
+                boat_println("Boat: signed in (${value.source}) · API ${api_base}")?
+                if !login.is_empty() || !id.is_empty() {
+                    let label = if !login.is_empty() { login } else { id.clone() }
+                    if !email.is_empty() {
+                        boat_println("Account: ${boat_sanitize_inline(label, 120)} <${boat_sanitize_inline(email, 200)}>")?
+                    } else {
+                        boat_println("Account: ${boat_sanitize_inline(label, 120)}")?
+                    }
+                }
+                if !account_plan.is_empty() {
+                    boat_println("Plan: ${boat_sanitize_inline(account_plan, 80)}")?
+                }
+                if !display_name.is_empty() {
+                    boat_println("Name: ${boat_sanitize_inline(display_name, 120)}")?
+                }
+                if zdr {
+                    boat_println("Zero data retention: enabled")?
+                }
+            }
+        }
+    }
+}
+
+fn boat_parse_login_args(args: Vec<str>) -> BoatLoginOptions fails { BoatFailure } {
+    let options = BoatLoginOptions { key_stdin: false, email: "", wait: false, replace: false }
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "--key-stdin" {
+            options.key_stdin = true
+            i += 1
+        } else if arg == "--wait" {
+            options.wait = true
+            i += 1
+        } else if arg == "--new" {
+            options.replace = true
+            i += 1
+        } else if arg == "--email" {
+            if i + 1 >= args.len() {
+                fail boat_failure("--email requires an address")
+            }
+            options.email = args[i + 1].clone()
+            i += 2
+        } else if arg.starts_with("--email=") {
+            options.email = arg[8..].clone()
+            i += 1
+        } else if arg.starts_with("-") {
+            fail boat_failure("unknown boat login flag: ${boat_sanitize_inline(arg, 80)}")
+        } else {
+            fail boat_failure("credentials and addresses in argv are refused; use boat login --key-stdin or --email ADDRESS")
+        }
+    }
+    if options.key_stdin && (!options.email.is_empty() || options.wait || options.replace) {
+        fail boat_failure("--key-stdin cannot be combined with --email, --wait or --new")
+    }
+    if options.replace && options.email.is_empty() {
+        fail boat_failure("--new is only valid with --email ADDRESS")
+    }
+    options
+}
+
+fn boat_read_key_stdin() -> str needs { std.sys.Stdio } fails { BoatFailure } {
+    let bytes = try { std.sys.Stdio.read_all_bytes(16384)? } catch {
+        std.sys.IoError { .. } => fail boat_failure("could not read the API key from standard input")
+    }
+    let raw = bytes.to_str() ?? fail boat_failure("standard input was not valid UTF-8")
+    let token = raw.trim()
+    if token.is_empty() {
+        fail boat_failure("no API key was provided on standard input")
+    }
+    token.clone()
+}
+
+fn boat_print_login_outcome(outcome: BoatLoginOutcome, json: bool) needs { std.sys.Stdio } fails { BoatFailure } {
+    if json {
+        let b = std.bytes.Bytes.new()
+        b.push_str("{\"ok\":true,\"command\":\"login\",\"status\":\"signedIn\",\"apiUrl\":")
+        b.push_str(std.json.encode(outcome.api_url))
+        boat_bool_field(mut b, "signedIn", true)
+        if outcome.expires_in > 0 {
+            b.push_str(",\"expiresIn\":")
+            b.push_u64(outcome.expires_in)
+        }
+        if !outcome.account_login.is_empty() {
+            boat_string_field(mut b, "accountLogin", outcome.account_login)
+        }
+        if !outcome.account_email.is_empty() {
+            boat_string_field(mut b, "accountEmail", outcome.account_email)
+        }
+        b.push_str("}\n")
+        boat_print(b.to_str() ?? "")?
+    } else {
+        let b = std.bytes.Bytes.new()
+        b.push_str("Signed in to Boat · ${outcome.api_url}")
+        if !outcome.account_login.is_empty() {
+            b.push_str(" · ${boat_sanitize_inline(outcome.account_login, 120)}")
+        }
+        if outcome.expires_in > 0 {
+            b.push_str(" · access token expires in ${outcome.expires_in}s")
+        }
+        b.push_byte(10)
+        boat_print(b.to_str() ?? "")?
+    }
+}
+
+fn boat_print_pending(pending: BoatPending, json: bool) needs { std.sys.Stdio } fails { BoatFailure } {
+    if json {
+        let b = std.bytes.Bytes.new()
+        b.push_str("{\"ok\":true,\"command\":\"login\",\"status\":\"pending\",\"apiUrl\":")
+        b.push_str(std.json.encode(pending.api_url))
+        b.push_str(",\"claim\":{\"verification_uri\":")
+        b.push_str(std.json.encode(pending.verification_uri))
+        b.push_str(",\"user_code\":")
+        b.push_str(std.json.encode(pending.user_code))
+        b.push_str(",\"expires_in\":")
+        b.push_u64(pending.expires_in)
+        b.push_str(",\"interval\":")
+        b.push_u64(pending.interval)
+        b.push_str("},\"nextCommand\":\"boat login --wait\"}\n")
+        boat_print(b.to_str() ?? "")?
+    } else {
+        boat_println("Open this link and sign in to Boat:")?
+        boat_println(pending.verification_uri)?
+        boat_println("Then enter this agent code: ${pending.user_code}")?
+        boat_println("After signing in, finish with: boat login --wait")?
+    }
+}
+
+fn boat_cmd_login(
+    api_base: str,
+    json: bool,
+    args: Vec<str>,
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { BoatFailure } {
+    let options = boat_parse_login_args(args)?
+    if options.key_stdin {
+        let token = boat_read_key_stdin()?
+        let outcome = boat_login_key(api_base, token)?
+        boat_print_login_outcome(outcome, json)?
+        return
+    }
+    if !options.email.is_empty() {
+        let pending = boat_start_email_login(api_base, options.email, options.replace)?
+        boat_print_pending(pending, json)?
+        if !options.wait {
+            return
+        }
+    } else if !options.wait {
+        fail boat_failure("usage: boat login --key-stdin | --email ADDRESS [--new] [--wait] | --wait")
+    }
+    let outcome = boat_poll_login(api_base)?
+    boat_print_login_outcome(outcome, json)?
+}
+
+fn boat_cmd_logout(json: bool, args: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { BoatFailure } {
+    if !args.is_empty() {
+        fail boat_failure("usage: boat logout [--json]")
+    }
+    boat_clear_state()?
+    let env_key = std.sys.Env.var_non_empty("BOAT_API_KEY") is .Some
+    if json {
+        let b = std.bytes.Bytes.new()
+        b.push_str("{\"ok\":true,\"command\":\"logout\",\"localSessionCleared\":true")
+        boat_bool_field(mut b, "environmentKeyStillSet", env_key)
+        b.push_str("}\n")
+        boat_print(b.to_str() ?? "")?
+    } else {
+        boat_println("Local Boat session cleared.")?
+        if env_key {
+            boat_println("BOAT_API_KEY is still set in the environment; unset it to sign out completely.")?
+        }
+    }
+}
+
+fn boat_print_help() needs { std.sys.Stdio } fails { BoatFailure } {
+    boat_println("bloody boat · read-only Boat.dev client")?
+    boat_println("")?
+    boat_println("Usage: boat [--api-url URL] [--org ORG] [--json] <command>")?
+    boat_println("")?
+    boat_println("Commands:")?
+    boat_println("  status                 Show sign-in state and GET /me for the signed-in account")?
+    boat_println("  list [--all]           List existing sandboxes (default: running/up; --filter r|s|p|t|e)")?
+    boat_println("  info <bx_...>          Show one explicitly named sandbox (safe fields only)")?
+    boat_println("  proxy                  Read AI credentials proxy switch, URL and pricing (alias: ai proxy)")?
+    boat_println("  login --key-stdin      Read an existing boat_/box_ key from stdin, verify via /me, save locally")?
+    boat_println("  login --email ADDRESS  Start documented Boat OAuth agent sign-in (--new replaces pending)")?
+    boat_println("  login --wait           Poll the pending OAuth sign-in and save the access token")?
+    boat_println("  logout                 Clear the local session and pending login")?
+    boat_println("")?
+    boat_println("Environment: BOAT_API_KEY (preferred), BOAT_API_URL, BOAT_ORG")?
+    boat_println("No sandbox create/start/stop/resume/fork/exec/delete and no proxy update commands exist here.")?
+    boat_println("Secrets are sent only through curl stdin config and are never printed.")?
+}
+
+fn boat_dispatch(
+    globals: BoatGlobals,
+    rest: Vec<str>,
+) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { BoatFailure } {
+    if rest.is_empty() {
+        boat_print_help()?
+        return
+    }
+    let command = rest[0]
+    let sub_args = Vec.new<str>()
+    let i: u64 = 1
+    while i < rest.len() {
+        sub_args.push(rest[i].clone())
+        i += 1
+    }
+    if command == "help" || command == "--help" || command == "-h" {
+        if !sub_args.is_empty() {
+            fail boat_failure("usage: boat help")
+        }
+        boat_print_help()?
+        return
+    }
+    if command == "logout" {
+        boat_cmd_logout(globals.json, sub_args)?
+        return
+    }
+    let api_base = boat_resolve_api_base(globals)?
+    if command == "login" {
+        boat_cmd_login(api_base, globals.json, sub_args)?
+        return
+    }
+    if command == "status" {
+        if !sub_args.is_empty() {
+            fail boat_failure("usage: boat status [--json]")
+        }
+        let auth = boat_resolve_auth(api_base)?
+        boat_cmd_status(api_base, auth, globals.json)?
+        return
+    }
+    if command == "list" {
+        let maybe_auth = boat_resolve_auth(api_base)?
+        let auth = boat_require_signed_in(maybe_auth)?
+        let org = boat_resolve_org(globals)?
+        boat_cmd_list(api_base, auth, org, globals.json, sub_args)?
+        return
+    }
+    if command == "info" {
+        let maybe_auth = boat_resolve_auth(api_base)?
+        let auth = boat_require_signed_in(maybe_auth)?
+        boat_cmd_info(api_base, auth, globals.json, sub_args)?
+        return
+    }
+    if command == "proxy" {
+        let maybe_auth = boat_resolve_auth(api_base)?
+        let auth = boat_require_signed_in(maybe_auth)?
+        let org = boat_resolve_org(globals)?
+        boat_cmd_proxy(api_base, auth, org, globals.json, sub_args)?
+        return
+    }
+    if command == "ai" {
+        if sub_args.is_empty() {
+            fail boat_failure("usage: boat ai proxy [--json] (only read-only proxy info is supported)")
+        }
+        if sub_args[0] != "proxy" {
+            fail boat_failure("only read-only boat ai proxy is supported")
+        }
+        let rest_args = Vec.new<str>()
+        let j: u64 = 1
+        while j < sub_args.len() {
+            rest_args.push(sub_args[j].clone())
+            j += 1
+        }
+        let maybe_auth = boat_resolve_auth(api_base)?
+        let auth = boat_require_signed_in(maybe_auth)?
+        let org = boat_resolve_org(globals)?
+        boat_cmd_proxy(api_base, auth, org, globals.json, rest_args)?
+        return
+    }
+    fail boat_failure("unknown boat command: ${boat_sanitize_inline(command, 80)} (run boat help)")
+}
+
+pub fn boat_cli(args: Vec<str>) needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    if args.is_empty() || args[0] != "boat" {
+        fail std.sys.IoError {
+            kind: .Other { code: 1 },
+            path: "boat: invocation must start with \"boat\"",
+        }
+    }
+    try {
+        let parsed = boat_extract_globals(args)?
+        let _ = boat_dispatch(parsed.globals, parsed.rest)?
+    } catch {
+        BoatFailure { message } => fail std.sys.IoError {
+            kind: .Other { code: 1 },
+            path: "boat: ${message}",
+        }
+    }
+}
+
+test "Boat CLI lists explicit filters and refuses unsafe arguments" {
+    let options = boat_parse_list_args([])?
+    assert !options.all && options.filter == "r"
+    assert boat_state_matches("ready", options.filter)
+    assert boat_state_matches("archived", options.filter) == false
+    let stopped = boat_parse_list_args(["--filter", "s"])?
+    assert boat_state_matches("archived", stopped.filter)
+    assert boat_state_matches("stopped", stopped.filter) == false
+    let everything = boat_parse_list_args(["--all"])?
+    assert everything.filter == "all"
+    assert (try { boat_parse_list_args(["--all", "--filter", "r"])? }).is_err()
+    assert (try { boat_parse_list_args(["--filter", "x"])? }).is_err()
+    assert (try { boat_parse_list_args(["--bogus"])? }).is_err()
+}
+
+test "Boat CLI login parser refuses credentials in argv and conflicting flows" {
+    let key = boat_parse_login_args(["--key-stdin"])?
+    assert key.key_stdin
+    let email = boat_parse_login_args(["--email", "dev@example.com", "--wait"])?
+    assert email.email == "dev@example.com" && email.wait
+    assert (try { boat_parse_login_args(["boat_abcdef"])? }).is_err()
+    assert (try { boat_parse_login_args(["--key-stdin", "--wait"])? }).is_err()
+    assert (try { boat_parse_login_args(["--new"])? }).is_err()
+    assert (try { boat_parse_login_args(["--email", "a@b.c", "--key-stdin"])? }).is_err()
+}
+
+test "Boat CLI global flags do not leak into subcommands" {
+    let parsed = boat_extract_globals(["boat", "list", "--all", "--json", "--org=acme", "--api-url", "https://boat.dev/api/v1"])?
+    assert parsed.globals.json && parsed.globals.org == "acme"
+    assert parsed.globals.api_url == "https://boat.dev/api/v1"
+    assert parsed.rest == ["list", "--all"]
+}
+
+test "Boat sandbox presentation omits secret-bearing fields" {
+    let doc = std.json.Doc.parse("{\"id\":\"bx_23456789\",\"name\":\"Box\",\"state\":\"idle\",\"type\":\"default\",\"desktopAvailable\":true,\"snapshotAvailable\":false,\"desktopUrl\":\"https://desktop.example/?token=SECRET\",\"ip\":\"203.0.113.10\"}")?
+    let sandbox = boat_parse_sandbox(doc.root())?
+    assert sandbox.id == "bx_23456789" && sandbox.state == "idle"
+    let b = std.bytes.Bytes.new()
+    boat_sandbox_json(mut b, sandbox.clone())
+    let out = b.to_str()?
+    assert out.contains("bx_23456789")
+    assert !out.contains("desktopUrl")
+    assert !out.contains("SECRET")
+    let text = boat_sandbox_text(sandbox)
+    assert text.contains("bx_23456789") && !text.contains("SECRET")
+}
+
+test "Boat CLI help is available without authentication" {
+    provide { std.sys.Stdio.Capture } {
+        boat_print_help()?
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("status")
+        assert out.contains("read-only")
+        assert out.contains("BOAT_API_KEY")
+        assert out.contains("login --wait")
+    }
+}

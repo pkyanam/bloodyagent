@@ -275,6 +275,9 @@ fn active(p:Panel, app:Id, dir:str, control:bool, mut watch:std.sys.IoChild, mut
     -> bool needs { Mac, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
     let core = spawn(dir,"bagcore",if control { "panel-live" } else { "panel-practice" })?
     defer std.sys.IoChild.abort(move core)
+    let marker=target_ring()
+    Mac.released_when_closed(marker,true)
+    defer Mac.close_window(marker)
     let output = Stream {}
     let review = false
     let start = std.sys.Clock.now()
@@ -293,10 +296,11 @@ fn active(p:Panel, app:Id, dir:str, control:bool, mut watch:std.sys.IoChild, mut
         for key in keys.read(mut watch) {
             if key=="stop" { quit=true; done=true }
             if key=="toggle" || key=="pause" { done=true }
-            if key=="confirm" && review { core.write_all(b"confirm\n")? }
+            if key=="confirm" && review { Mac.hide(marker,.None); core.write_all(b"confirm\n")? }
             if key=="cancel" { core.write_all(b"cancel\n")? }
         }
         if control && keys.eof { done=true }
+        if pressed(p.chat) { done=true; open_chat(std.sys.Process.self_path()?) }
         if pressed(p.dismiss) { clear_reply(p) }
         if pressed(p.close) { quit=true; done=true }
         if pressed(p.start) || Mac.state(p.mode)!=0 || Mac.state(p.help)!=0 { done=true }
@@ -304,7 +308,10 @@ fn active(p:Panel, app:Id, dir:str, control:bool, mut watch:std.sys.IoChild, mut
         for line in output.read(mut core) {
             if line.starts_with("Paused") { done=true }
             if line.starts_with("bagvoice:") || line.starts_with("bloodyagent could not") || line.starts_with("error:") || line.starts_with("Hex 4 missing") { failed=true }
+            let was_review=review
             report(p,line,control,mut review)
+            if control && line.starts_with("Review · ") { show_target(marker,line) }
+            if was_review && !review { Mac.hide(marker,.None) }
         }
         if output.eof { failed=true; break }
         let now = std.sys.Clock.now()

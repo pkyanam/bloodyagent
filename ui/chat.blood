@@ -1,0 +1,1506 @@
+namespace panel
+
+// Native AppKit team chat window. No web view, no microphone, no shell.
+
+const SIDEBAR_W: f64 = 236.0
+const COMPOSER_H: f64 = 62.0
+const COMPOSER_Y: f64 = 18.0
+const ROW_H: f64 = 50.0
+const ROW_GAP: f64 = 6.0
+const SHEET_W: f64 = 440.0
+const SHEET_H: f64 = 324.0
+
+struct Agent {
+    name: str
+    role: str
+}
+
+struct Row {
+    kind: str
+    agent: str
+    text: str
+    id: u64
+}
+
+struct ChatState {
+    agents: Vec<Agent>
+    selected: str
+    rows: Vec<Row>
+    sheet_open: bool
+    busy: bool
+    busy_agent: str
+    pending: str
+    notice: str
+    notice_error: bool
+}
+
+@derive(Copy)
+struct Glossy {
+    surface: Id
+    button: Id
+}
+
+@derive(Copy)
+struct Measured {
+    id: Id
+    w: f64
+    h: f64
+}
+
+@derive(Copy)
+struct Placed {
+    root: Id
+    x: f64
+    w: f64
+    top: f64
+    h: f64
+}
+
+struct Chat {
+    window: Id
+    root: Id
+    sidebar: Id
+    sidebar_glow: Id
+    glow_a: Id
+    glow_b: Id
+    divider: Id
+    mark: Id
+    brand: Id
+    agents_title: Id
+    add: Glossy
+    list_scroll: Id
+    list_doc: Id
+    agent_roots: Vec<Id>
+    agent_hits: Vec<Id>
+    agent_names: Vec<str>
+    header_avatar: Id
+    header_initial: Id
+    header_name: Id
+    header_role: Id
+    status_spinner: Id
+    status_label: Id
+    refresh: Glossy
+    header_line: Id
+    messages: Id
+    msg_doc: Id
+    msg_roots: Vec<Id>
+    composer: Id
+    input: Id
+    send: Glossy
+    scrim: Id
+    scrim_hit: Id
+    sheet: Id
+    name_wrap: Id
+    name_icon: Id
+    name_input: Id
+    role_wrap: Id
+    role_icon: Id
+    role_input: Id
+    sheet_title: Id
+    sheet_sub: Id
+    sheet_error: Id
+    cancel: Glossy
+    create: Glossy
+    sheet_close: Glossy
+}
+
+// ----- Protocol helpers (pure, testable) -----
+
+fn valid_agent_name(name: str) -> bool {
+    if name.len() == 0u64 || name.len() > 32u64 {
+        return false
+    }
+    let first = name.byte(0u64)
+    if first < 97u8 || first > 122u8 {
+        return false
+    }
+    let i: u64 = 1u64
+    while i < name.len() {
+        let b = name.byte(i)
+        let lower = b >= 97u8 && b <= 122u8
+        let digit = b >= 48u8 && b <= 57u8
+        if !lower && !digit && b != 95u8 && b != 45u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+fn agent_list_args() -> Vec<str> {
+    let args: Vec<str> = ["agent", "list"]
+    args
+}
+
+fn agent_add_args(name: str, role: str) -> Vec<str> {
+    let args: Vec<str> = ["agent", "add"]
+    args.push(name.clone())
+    args.push(role.clone())
+    args
+}
+
+fn history_args(name: str) -> Vec<str> {
+    let args: Vec<str> = ["history"]
+    args.push(name.clone())
+    args
+}
+
+fn chat_args(name: str) -> Vec<str> {
+    let args: Vec<str> = ["chat-stdin"]
+    args.push(name.clone())
+    args
+}
+
+fn parse_row(line: str) -> Option<Row> {
+    let text = line.trim()
+    if text.is_empty() {
+        return .None
+    }
+    let doc = std.json.Doc.parse(text) ?? return .None
+    let o = doc.root()
+    let kind_node = o.get("kind") ?? return .None
+    let agent_node = o.get("agent") ?? return .None
+    let text_node = o.get("text") ?? return .None
+    let id_node = o.get("id") ?? return .None
+    let kind = kind_node.as_str() ?? return .None
+    let agent = agent_node.as_str() ?? return .None
+    let body = text_node.as_str() ?? return .None
+    let id = id_node.as_u64() ?? return .None
+    .Some(Row { kind: kind.clone(), agent: agent.clone(), text: body.clone(), id })
+}
+
+fn parse_rows(output: str) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    for line in output.lines() {
+        if parse_row(line) is .Some(row) {
+            rows.push(row)
+        }
+    }
+    rows
+}
+
+fn first_error(rows: [Row]) -> Option<str> {
+    for row in rows {
+        if row.kind == "error" {
+            return .Some(row.text.clone())
+        }
+    }
+    .None
+}
+
+fn parse_agent_rows(rows: [Row]) -> Vec<Agent> {
+    let agents: Vec<Agent> = []
+    for row in rows {
+        if row.kind == "agent" && valid_agent_name(row.agent) {
+            let role = if row.text.trim().is_empty() { "teammate" } else { row.text.trim().clone() }
+            agents.push(Agent { name: row.agent.clone(), role })
+        }
+    }
+    agents
+}
+
+fn ensure_default_agent(move agents: Vec<Agent>) -> Vec<Agent> {
+    for agent in agents {
+        if agent.name == "atlas" {
+            return agents
+        }
+    }
+    let out: Vec<Agent> = [Agent { name: "atlas", role: "default teammate" }]
+    for agent in agents {
+        out.push(Agent { name: agent.name.clone(), role: agent.role.clone() })
+    }
+    out
+}
+
+fn has_agent(agents: [Agent], name: str) -> bool {
+    for agent in agents {
+        if agent.name == name {
+            return true
+        }
+    }
+    false
+}
+
+fn role_of(agents: [Agent], name: str) -> str {
+    for agent in agents {
+        if agent.name == name {
+            if agent.role.trim().is_empty() {
+                return "teammate"
+            }
+            return agent.role.trim().clone()
+        }
+    }
+    if name == "atlas" {
+        return "default teammate"
+    }
+    "teammate"
+}
+
+fn initial_of(name: str) -> str {
+    if name.len() == 0u64 {
+        return "a"
+    }
+    let b = name.byte(0u64)
+    if b >= 128u8 {
+        return "a"
+    }
+    let lower = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+    std.text.from_scalar(lower.to_u32())
+}
+
+fn ordered_rows(move rows: Vec<Row>) -> Vec<Row> {
+    rows.sort_by_key { row => row.id }
+    rows
+}
+
+fn max_row_id(rows: [Row]) -> u64 {
+    let top = 0u64
+    for row in rows {
+        if row.id > top {
+            top = row.id
+        }
+    }
+    top
+}
+
+fn row_label(row: Row) -> str {
+    if row.text.trim().is_empty() {
+        return "…"
+    }
+    row.text.clone()
+}
+
+fn row_icon(kind: str) -> str {
+    if kind == "error" {
+        return "exclamationmark.triangle.fill"
+    }
+    if kind == "handoff" {
+        return "arrow.left.arrow.right.circle.fill"
+    }
+    if kind == "agent" {
+        return "person.fill"
+    }
+    "ellipsis.bubble.fill"
+}
+
+fn is_user_row(row: Row) -> bool {
+    row.kind == "user"
+}
+
+fn is_reply_row(row: Row) -> bool {
+    row.kind == "reply" || row.kind == "result"
+}
+
+// ----- bagcore process boundary -----
+
+struct CommandResult {
+    ok: bool
+    timed_out: bool
+    code: u8
+    stdout: str
+    stderr: str
+    error: str
+}
+
+fn bagcore_command(dir: str, args: Vec<str>) -> std.sys.Command {
+    let command = std.sys.command("${dir}/bagcore")
+    for arg in args {
+        std.sys.arg(mut command, arg)
+    }
+    command
+}
+
+fn run_bagcore(dir: str, args: Vec<str>) -> CommandResult needs { std.sys.Process } {
+    let command = bagcore_command(dir, args)
+    command.timeout_ns = 4_000_000_000u64
+    let out = try { std.sys.Process.run_status(command)? } catch {
+        std.sys.IoError { .. } => {
+            return CommandResult {
+                ok: false, timed_out: false, code: 1u8,
+                stdout: "", stderr: "", error: "Couldn’t run bagcore"
+            }
+        }
+    }
+    let code = match out.status {
+        std.sys.Exit.Code { code } => code
+        _ => 1u8
+    }
+    CommandResult {
+        ok: code == 0u8 && !out.timed_out
+        timed_out: out.timed_out
+        code
+        stdout: out.stdout
+        stderr: out.stderr
+        error: ""
+    }
+}
+
+fn command_failure(result: CommandResult) -> str {
+    if !result.error.is_empty() {
+        return result.error.clone()
+    }
+    if result.timed_out {
+        return "bagcore timed out"
+    }
+    let rows = parse_rows(result.stdout)
+    if first_error(rows.view_of()) is .Some(message) && !message.trim().is_empty() {
+        return message.trim().clone()
+    }
+    let stderr = result.stderr.trim()
+    if !stderr.is_empty() {
+        return stderr.clone()
+    }
+    if result.ok {
+        return ""
+    }
+    "bagcore exited with code ${result.code}"
+}
+
+struct ActiveJob {
+    child: std.sys.IoChild
+    out: std.bytes.Bytes
+    err: std.bytes.Bytes
+    out_eof: bool
+    err_eof: bool
+}
+
+struct JobOutput {
+    stdout: str
+    stderr: str
+    exit: std.sys.Exit
+    error: str
+}
+
+fn open_chat(exe: str) needs { std.sys.Process } {
+    let command = std.sys.command(exe)
+    std.sys.arg(mut command, "chat")
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true
+    }) ?? return
+    let detached = child.detach()
+    match move detached {
+        .Ok(pid) => {
+            let _ = pid
+        }
+        .Err(failure) => {
+            let std.sys.IoDetachError { child, error } = move failure
+            let _ = error
+            std.sys.IoChild.abort(move child)
+        }
+    }
+}
+
+fn start_chat(dir: str, name: str, message: str) -> Result<ActiveJob, str> needs { std.sys.Process } {
+    if message.len()>4096u64 { return .Err("Shorten this message to 4 KB.") }
+    let command = bagcore_command(dir, chat_args(name))
+    let child = try {
+        std.sys.spawn_io(command, std.sys.SpawnOptions {
+            stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true
+        })?
+    } catch {
+        std.sys.IoError { .. } => return .Err("Couldn’t start bagcore chat")
+    }
+    try { child.write_all(message)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.IoChild.abort(move child)
+            return .Err("Couldn’t send this message")
+        }
+    }
+    child.close_stdin()
+    .Ok(ActiveJob { child, out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new(), out_eof: false, err_eof: false })
+}
+
+fn drain_stdout(mut proc: std.sys.IoChild, mut into: std.bytes.Bytes) -> bool {
+    let tmp = std.bytes.Bytes.new()
+    let count = try { proc.read_stdout_within(mut tmp, 0u64)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .TimedOut { return false }
+            return true
+        }
+    }
+    if count == 0u64 {
+        return true
+    }
+    into.push_bytes(tmp.view_of())
+    false
+}
+
+fn drain_stderr(mut proc: std.sys.IoChild, mut into: std.bytes.Bytes) -> bool {
+    let tmp = std.bytes.Bytes.new()
+    let count = try { proc.read_stderr_within(mut tmp, 0u64)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .TimedOut { return false }
+            return true
+        }
+    }
+    if count == 0u64 {
+        return true
+    }
+    into.push_bytes(tmp.view_of())
+    false
+}
+
+fn finish_job(move job: ActiveJob) -> JobOutput needs { std.sys.Process } {
+    let stdout = job.out.to_str() ?? std.text.from_utf8_lossy(job.out.view_of())
+    let stderr = job.err.to_str() ?? std.text.from_utf8_lossy(job.err.view_of())
+    let exit = try { job.child.close_exit()? } catch {
+        std.sys.IoError { .. } => std.sys.Exit.Unknown
+    }
+    JobOutput { stdout, stderr, exit, error: "" }
+}
+
+fn job_ok(job: JobOutput) -> bool {
+    if !job.error.is_empty() {
+        return false
+    }
+    job.exit == (std.sys.Exit.Code { code: 0u8 })
+}
+
+fn job_failure(job: JobOutput) -> str {
+    if !job.error.is_empty() {
+        return job.error.clone()
+    }
+    let rows = parse_rows(job.stdout)
+    if first_error(rows.view_of()) is .Some(message) && !message.trim().is_empty() {
+        return message.trim().clone()
+    }
+    let stderr = job.stderr.trim()
+    if !stderr.is_empty() {
+        return stderr.clone()
+    }
+    match job.exit {
+        std.sys.Exit.Code { code } => "bagcore chat exited with code ${code}"
+        std.sys.Exit.Signal { number } => "bagcore chat stopped by signal ${number}"
+        std.sys.Exit.Unknown => "bagcore chat ended unexpectedly"
+    }
+}
+
+fn abort_job(move job: ActiveJob) needs { std.sys.Process } {
+    std.sys.IoChild.abort(move job.child)
+}
+
+// ----- State refresh -----
+
+fn refresh_agents(dir: str, mut state: ChatState) -> Option<str> needs { std.sys.Process } {
+    let result = run_bagcore(dir, agent_list_args())
+    let parsed = parse_rows(result.stdout)
+    let failure = if result.ok { first_error(parsed.view_of()) } else { .Some(command_failure(result)) }
+    state.agents = ensure_default_agent(parse_agent_rows(parsed.view_of()))
+    if !has_agent(state.agents.view_of(), state.selected) {
+        state.selected = "atlas"
+    }
+    failure
+}
+
+fn refresh_history(dir: str, mut state: ChatState) -> Option<str> needs { std.sys.Process } {
+    let target = state.selected.clone()
+    let result = run_bagcore(dir, history_args(target))
+    if result.ok {
+        let rows = ordered_rows(parse_rows(result.stdout))
+        let failure = first_error(rows.view_of())
+        state.rows = rows
+        if failure is .Some(message) && !message.trim().is_empty() {
+            return .Some(message.trim().clone())
+        }
+        return failure
+    }
+    let message = command_failure(result)
+    let rows: Vec<Row> = [Row { kind: "error", agent: target, text: message.clone(), id: 0u64 }]
+    state.rows = rows
+    .Some(message)
+}
+
+fn select_agent(dir: str, name: str, mut state: ChatState) needs { std.sys.Process } {
+    state.selected = name.clone()
+    state.notice = ""
+    state.notice_error = false
+    if refresh_history(dir, mut state) is .Some(err) {
+        state.notice = err
+        state.notice_error = true
+    }
+}
+
+// ----- AppKit helpers -----
+
+fn glow(parent: Id, r: Rect, a: Id, b: Id, radial: bool) -> Id needs { Mac } {
+    let layer = Mac.layer(Mac.gradient_class())
+    Mac.frame(layer, r)
+    Mac.colors(layer, Mac.append(Mac.single(Mac.array_class(), Mac.cg(a)), Mac.cg(b)))
+    if radial {
+        Mac.gradient_type(layer, ns("radial"))
+        Mac.from_point(layer, Point { x: 0.5, y: 0.5 })
+        Mac.to_point(layer, Point { x: 1.0, y: 1.0 })
+    }
+    Mac.sublayer(Mac.layer(parent), layer)
+    layer
+}
+
+fn chat_label(parent: Id, r: Rect, text: str, size: f64, weight: f64, alpha: f64, align: i64) -> Id needs { Mac } {
+    label(parent, r, text, size, weight, alpha, align)
+}
+
+fn glyph_view(parent: Id, r: Rect, name: str, desc: str, alpha: f64) -> Id needs { Mac } {
+    let v = view(Mac.picture(), r)
+    Mac.set_icon(v, symbol(name, desc))
+    Mac.icon_color(v, color(1.0, 1.0, 1.0, alpha))
+    Mac.scaling(v, 3)
+    Mac.add(parent, v)
+    v
+}
+
+fn layer_box(parent: Id, r: Rect, radius: f64, bg: Id, border: Id, width: f64) -> Id needs { Mac } {
+    let v = view(Mac.view(), r)
+    Mac.wants_layer(v, true)
+    let layer = Mac.layer(v)
+    Mac.radius(layer, radius)
+    Mac.masks(layer, true)
+    Mac.background(layer, Mac.cg(bg))
+    Mac.border_width(layer, width)
+    Mac.border_color(layer, Mac.cg(border))
+    Mac.add(parent, v)
+    v
+}
+
+fn chrome_button(parent: Id, r: Rect, title: str, icon: str, primary: bool) -> Glossy needs { Mac } {
+    let surface = view(Mac.view(), r)
+    Mac.wants_layer(surface, true)
+    let layer = Mac.layer(surface)
+    Mac.radius(layer, r.h * 0.5)
+    Mac.masks(layer, true)
+    Mac.border_width(layer, 0.8)
+    Mac.border_color(layer, Mac.cg(color(1.0, 0.9, 0.94, if primary { 0.28 } else { 0.15 })))
+    if primary {
+        let _ = glow(surface, rect(0.0, 0.0, r.w, r.h), color(0.69, 0.0, 0.11, 1.0), color(1.0, 0.105, 0.235, 1.0), false)
+    } else {
+        Mac.background(layer, Mac.cg(color(1.0, 0.97, 0.97, 0.065)))
+    }
+    Mac.add(parent, surface)
+    let v = view(Mac.button(), r)
+    Mac.button_type(v, 1u64)
+    Mac.bezel(v, 2i64)
+    Mac.bordered(v, false)
+    Mac.hugs(v, true)
+    Mac.enable(v, true)
+    Mac.icon_color(v, color(1.0, 1.0, 1.0, 1.0))
+    Mac.title(v, ns(title))
+    if !icon.is_empty() {
+        Mac.set_icon(v, symbol(icon, title))
+        Mac.position(v, if title.is_empty() { 1i64 } else { 2i64 })
+    }
+    Mac.add(parent, v)
+    Glossy { surface, button: v }
+}
+
+fn attach_button(parent: Id, r: Rect, title: str, icon: str, primary: bool, tip_text: str) -> Glossy needs { Mac } {
+    let g = chrome_button(parent, r, title, icon, primary)
+    if !title.is_empty() {
+        Mac.set_font(g.button, Mac.font(Mac.fonts(), 13.0, 0.26))
+    }
+    if !tip_text.is_empty() {
+        Mac.tip(g.button, ns(tip_text))
+        Mac.a11y(g.button, ns(tip_text))
+    }
+    g
+}
+
+fn input_field(parent: Id, r: Rect, hint: str, label_text: str, size: f64) -> Id needs { Mac } {
+    let v = Mac.init(Mac.alloc(Mac.text()), r)
+    Mac.bezeled(v, false)
+    Mac.bordered(v, false)
+    Mac.draws(v, false)
+    Mac.editable(v, true)
+    Mac.selectable(v, true)
+    Mac.focus_ring(v, 0u64)
+    Mac.placeholder(v, ns(hint))
+    Mac.set_font(v, Mac.font(Mac.fonts(), size, 0.0))
+    Mac.ink(v, color(1.0, 0.98, 0.98, 0.97))
+    Mac.align(v, 0i64)
+    Mac.a11y(v, ns(label_text))
+    Mac.tip(v, ns(label_text))
+    Mac.add(parent, v)
+    v
+}
+
+fn field_text(id: Id) -> str needs { Mac } {
+    Mac.utf8(Mac.string_value(id)).to_str() ?? ""
+}
+
+fn styled_label(text: str, size: f64, weight: f64, alpha: f64, max_w: f64) -> Measured needs { Mac } {
+    let v = Mac.label(Mac.text(), ns(text))
+    Mac.set_font(v, Mac.font(Mac.fonts(), size, weight))
+    Mac.ink(v, color(1.0, 0.99, 0.99, alpha))
+    Mac.align(v, 0i64)
+    Mac.wrap(v, 0i64)
+    Mac.lines(v, 0i64)
+    Mac.frame(v, rect(0.0, 0.0, max_w, 10000.0))
+    let one = Mac.measure(Mac.cell(v), rect(0.0, 0.0, 4000.0, 16000.0))
+    let natural = one.x + 2.0
+    let width = if natural > max_w { max_w } else if natural < 8.0 { 8.0 } else { natural }
+    let sized = Mac.measure(Mac.cell(v), rect(0.0, 0.0, width, 16000.0))
+    let height = if sized.y < size + 4.0 { size + 4.0 } else { sized.y + 2.0 }
+    Mac.frame(v, rect(0.0, 0.0, width, height))
+    Measured { id: v, w: width, h: height }
+}
+
+fn roomy_label(text: str, size: f64, weight: f64, alpha: f64) -> Measured needs { Mac } {
+    styled_label(text, size, weight, alpha, 1600.0)
+}
+
+fn put(parent: Id, m: Measured, x: f64, y: f64) needs { Mac } {
+    Mac.frame(m.id, rect(x, y, m.w, m.h))
+    Mac.add(parent, m.id)
+}
+
+// ----- Message rendering -----
+
+fn build_user_bubble(text: str, meta_text: str, max_w: f64) -> Measured needs { Mac } {
+    let max_text = if max_w - 28.0 > 120.0 { max_w - 28.0 } else { 120.0 }
+    let body = styled_label(text, 13.8, 0.0, 0.98, max_text)
+    let meta = roomy_label(meta_text, 10.0, 0.28, 0.82)
+    let inner = if body.w > meta.w { body.w } else { meta.w }
+    let w = inner + 28.0
+    let h = 11.0 + meta.h + 4.0 + body.h + 11.0
+    let root = view(Mac.view(), rect(0.0, 0.0, w, h))
+    Mac.wants_layer(root, true)
+    let layer = Mac.layer(root)
+    Mac.radius(layer, 16.0)
+    Mac.masks(layer, true)
+    Mac.border_color(layer, Mac.cg(color(1.0, 0.72, 0.78, 0.30)))
+    Mac.border_width(layer, 0.8)
+    let _ = glow(root, rect(0.0, 0.0, w, h), color(0.84, 0.03, 0.14, 0.98), color(0.56, 0.0, 0.085, 0.98), false)
+    put(root, body, 14.0, 11.0)
+    put(root, meta, 14.0, 11.0 + body.h + 4.0)
+    Mac.ink(meta.id, color(1.0, 0.93, 0.94, 0.76))
+    Measured { id: root, w, h }
+}
+
+fn build_reply_bubble(text: str, meta_text: str, agent: str, max_w: f64) -> Measured needs { Mac } {
+    let max_text = if max_w - 28.0 > 120.0 { max_w - 28.0 } else { 120.0 }
+    let body = styled_label(text, 13.8, 0.0, 0.96, max_text)
+    let meta = roomy_label(meta_text, 10.0, 0.28, 0.86)
+    let inner = if body.w > meta.w { body.w } else { meta.w }
+    let w = inner + 28.0
+    let h = 11.0 + meta.h + 4.0 + body.h + 11.0
+    let root = view(Mac.view(), rect(0.0, 0.0, w + 38.0, h))
+    let avatar = layer_box(root, rect(0.0, h - 28.0, 28.0, 28.0), 9.0, color(0.58, 0.01, 0.09, 1.0), color(1.0, 0.6, 0.68, 0.26), 0.8)
+    let initial = initial_of(agent)
+    let _ = chat_label(avatar, rect(0.0, 5.0, 28.0, 17.0), initial, 13.0, 0.34, 0.98, 1i64)
+    let bubble = view(Mac.view(), rect(38.0, 0.0, w, h))
+    Mac.wants_layer(bubble, true)
+    let layer = Mac.layer(bubble)
+    Mac.radius(layer, 16.0)
+    Mac.masks(layer, true)
+    Mac.border_color(layer, Mac.cg(color(1.0, 0.88, 0.92, 0.11)))
+    Mac.border_width(layer, 0.8)
+    let _ = glow(bubble, rect(0.0, 0.0, w, h), color(0.135, 0.125, 0.155, 0.94), color(0.072, 0.068, 0.084, 0.96), false)
+    Mac.add(root, bubble)
+    put(bubble, body, 14.0, 11.0)
+    put(bubble, meta, 14.0, 11.0 + body.h + 4.0)
+    Mac.ink(meta.id, color(1.0, 0.5, 0.57, 0.92))
+    Measured { id: root, w: w + 38.0, h }
+}
+
+fn build_activity_card(row: Row, max_w: f64) -> Measured needs { Mac } {
+    let kind = row.kind.clone()
+    let meta_text = "${kind}  ·  ${row.agent}  ·  #${row.id}"
+    let max_card = if max_w - 38.0 > 150.0 { max_w - 38.0 } else { 150.0 }
+    let max_text = if max_card - 28.0 > 100.0 { max_card - 28.0 } else { 100.0 }
+    let body = styled_label(row_label(row), 12.5, 0.0, 0.92, max_text)
+    let meta = roomy_label(meta_text, 10.0, 0.28, 0.82)
+    let inner = if body.w > meta.w { body.w } else { meta.w }
+    let w = inner + 28.0
+    let h = 10.0 + meta.h + 3.0 + body.h + 10.0
+    let root = view(Mac.view(), rect(0.0, 0.0, w + 38.0, h))
+    let error = kind == "error"
+    let handoff = kind == "handoff"
+    let disc_bg = if error { color(0.34, 0.02, 0.07, 0.70) } else if handoff { color(0.28, 0.06, 0.10, 0.66) } else { color(1.0, 0.97, 0.97, 0.065) }
+    let disc_border = if error { color(1.0, 0.34, 0.42, 0.55) } else if handoff { color(1.0, 0.52, 0.6, 0.42) } else { color(1.0, 0.9, 0.94, 0.12) }
+    let disc = layer_box(root, rect(0.0, h - 28.0, 28.0, 28.0), 9.0, disc_bg, disc_border, 0.8)
+    let icon = glyph_view(disc, rect(7.0, 7.0, 14.0, 14.0), row_icon(kind), kind, 1.0)
+    if error {
+        Mac.icon_color(icon, color(1.0, 0.42, 0.5, 1.0))
+    } else if handoff {
+        Mac.icon_color(icon, color(1.0, 0.62, 0.68, 1.0))
+    } else {
+        Mac.icon_color(icon, color(1.0, 1.0, 1.0, 0.72))
+    }
+    let card = view(Mac.view(), rect(38.0, 0.0, w, h))
+    Mac.wants_layer(card, true)
+    let layer = Mac.layer(card)
+    Mac.radius(layer, 14.0)
+    Mac.masks(layer, true)
+    let card_bg = if error { color(0.25, 0.025, 0.06, 0.62) } else if handoff { color(0.16, 0.085, 0.11, 0.62) } else { color(0.055, 0.052, 0.064, 0.90) }
+    let card_border = if error { color(1.0, 0.28, 0.37, 0.42) } else if handoff { color(1.0, 0.46, 0.55, 0.30) } else { color(1.0, 0.9, 0.94, 0.09) }
+    Mac.border_color(layer, Mac.cg(card_border))
+    Mac.border_width(layer, 0.8)
+    Mac.background(layer, Mac.cg(card_bg))
+    Mac.add(root, card)
+    put(card, body, 14.0, 10.0)
+    put(card, meta, 14.0, 10.0 + body.h + 3.0)
+    if error {
+        Mac.ink(meta.id, color(1.0, 0.5, 0.57, 0.95))
+    } else {
+        Mac.ink(meta.id, color(1.0, 0.86, 0.89, 0.68))
+    }
+    Measured { id: root, w: w + 38.0, h }
+}
+
+fn clear_messages(mut p: Chat) needs { Mac } {
+    for root in p.msg_roots {
+        Mac.remove(root)
+    }
+    p.msg_roots.clear()
+}
+
+fn msg_geometry(w: f64, h: f64) -> Rect {
+    let cw = w - SIDEBAR_W
+    let msg_x = SIDEBAR_W + 22.0
+    let msg_w = if cw - 44.0 > 200.0 { cw - 44.0 } else { 200.0 }
+    let msg_bottom = COMPOSER_Y + COMPOSER_H + 14.0
+    let msg_top = h - 94.0
+    let msg_h = if msg_top - msg_bottom > 80.0 { msg_top - msg_bottom } else { 80.0 }
+    rect(msg_x, msg_bottom, msg_w, msg_h)
+}
+
+fn rebuild_messages(mut p: Chat, state: ChatState, w: f64, h: f64) needs { Mac } {
+    clear_messages(mut p)
+    let area = msg_geometry(w, h)
+    let content_w = if area.w - 10.0 > 160.0 { area.w - 10.0 } else { 160.0 }
+    let share = content_w * 0.70
+    let max_bubble = if share > 560.0 { 560.0 } else if share < 220.0 { 220.0 } else { share }
+    let placed: Vec<Placed> = []
+    let cursor: f64 = 0.0
+    let first = true
+    let row_count = state.rows.len()
+    for i in 0u64..row_count {
+        let row = state.rows[i].clone()
+        let user = is_user_row(row)
+        let card = if user {
+            let meta_text = "You"
+            build_user_bubble(row_label(row), meta_text, max_bubble)
+        } else if is_reply_row(row) {
+            let meta_text = "${row.agent}"
+            build_reply_bubble(row_label(row), meta_text, row.agent, max_bubble)
+        } else {
+            build_activity_card(row, content_w)
+        }
+        if !first {
+            cursor += 10.0
+        }
+        first = false
+        let x = if user { content_w - card.w } else { 0.0 }
+        placed.push(Placed { root: card.id, x, w: card.w, top: cursor, h: card.h })
+        cursor += card.h
+        p.msg_roots.push(card.id)
+    }
+    let has_pending = state.busy && state.selected == state.busy_agent && !state.pending.is_empty()
+    if has_pending {
+        let next_id = max_row_id(state.rows.view_of()) + 1u64
+        let meta_text = "you → ${state.busy_agent}  ·  #${next_id}  ·  sending"
+        let card = build_user_bubble(state.pending, meta_text, max_bubble)
+        if !first {
+            cursor += 10.0
+        }
+        first = false
+        placed.push(Placed { root: card.id, x: content_w - card.w, w: card.w, top: cursor, h: card.h })
+        cursor += card.h
+        p.msg_roots.push(card.id)
+    }
+    let viewport_h = area.h
+    let doc_h = if cursor > viewport_h { cursor } else { viewport_h }
+    if placed.len() == 0u64 {
+        let empty = view(Mac.view(), rect(0.0, 0.0, area.w, viewport_h))
+        let mid = viewport_h * 0.5
+        let badge = layer_box(empty, rect((area.w - 68.0) * 0.5, mid + 4.0, 68.0, 68.0), 22.0, color(0.26, 0.025, 0.065, 0.55), color(1.0, 0.42, 0.5, 0.34), 0.8)
+        let icon = glyph_view(badge, rect(21.0, 21.0, 26.0, 26.0), "bubble.left.and.bubble.right.fill", "Conversation", 1.0)
+        Mac.icon_color(icon, color(1.0, 0.32, 0.41, 1.0))
+        let _ = chat_label(empty, rect(0.0, mid - 36.0, area.w, 26.0), "Say hello to ${state.selected}", 18.0, 0.32, 0.92, 1i64)
+        let _ = chat_label(empty, rect(0.0, mid - 58.0, area.w, 18.0), "Ask a question, @mention someone or type /help.", 12.0, 0.0, 0.55, 1i64)
+        Mac.add(p.msg_doc, empty)
+        p.msg_roots.push(empty)
+    } else {
+        let content_h = cursor
+        for item in placed {
+            let y = content_h - item.top - item.h
+            Mac.frame(item.root, rect(item.x, y, item.w, item.h))
+            Mac.add(p.msg_doc, item.root)
+        }
+    }
+    Mac.frame(p.msg_doc, rect(0.0, 0.0, area.w, doc_h))
+    Mac.scroll_to(p.msg_doc, Point { x: 0.0, y: 0.0 })
+}
+
+// ----- Agent list -----
+
+fn clear_agents(mut p: Chat) needs { Mac } {
+    for root in p.agent_roots {
+        Mac.remove(root)
+    }
+    p.agent_roots.clear()
+    p.agent_hits.clear()
+    p.agent_names.clear()
+}
+
+fn rebuild_agents(mut p: Chat, state: ChatState, h: f64) needs { Mac } {
+    clear_agents(mut p)
+    let top = h - 90.0
+    let list_h = if top - 16.0 > 40.0 { top - 16.0 } else { 40.0 }
+    let count = state.agents.len()
+    let gaps = if count > 0u64 { (count - 1u64).to_f64() * ROW_GAP } else { 0.0 }
+    let total = 8.0 + count.to_f64() * ROW_H + gaps
+    let doc_h = if total > list_h { total } else { list_h }
+    Mac.frame(p.list_doc, rect(0.0, 0.0, 212.0, doc_h))
+    for i in 0u64..count {
+        let agent = state.agents[i].clone()
+        let selected = agent.name == state.selected
+        let y = doc_h - 4.0 - i.to_f64() * (ROW_H + ROW_GAP) - ROW_H
+        let root = view(Mac.view(), rect(0.0, y, 212.0, ROW_H))
+        Mac.wants_layer(root, true)
+        let layer = Mac.layer(root)
+        Mac.radius(layer, 12.0)
+        Mac.masks(layer, true)
+        let bg = if selected { color(0.52, 0.02, 0.09, 0.52) } else { color(1.0, 0.97, 0.97, 0.042) }
+        let border = if selected { color(1.0, 0.42, 0.52, 0.62) } else { color(1.0, 0.9, 0.94, 0.075) }
+        Mac.background(layer, Mac.cg(bg))
+        Mac.border_color(layer, Mac.cg(border))
+        Mac.border_width(layer, if selected { 1.0 } else { 0.8 })
+        if selected {
+            let _ = glow(root, rect(0.0, 0.0, 212.0, ROW_H), color(1.0, 0.12, 0.24, 0.26), color(0.4, 0.0, 0.06, 0.0), false)
+        }
+        let avatar_bg = if selected { color(0.76, 0.03, 0.13, 1.0) } else { color(1.0, 0.97, 0.97, 0.08) }
+        let avatar_border = if selected { color(1.0, 0.72, 0.78, 0.45) } else { color(1.0, 0.9, 0.94, 0.12) }
+        let avatar = layer_box(root, rect(12.0, 9.0, 32.0, 32.0), 10.0, avatar_bg, avatar_border, 0.8)
+        let initial = initial_of(agent.name)
+        let _ = chat_label(avatar, rect(0.0, 7.0, 32.0, 18.0), initial, 14.0, 0.34, 0.98, 1i64)
+        let name_weight = if selected { 0.34 } else { 0.24 }
+        let name_alpha = if selected { 0.98 } else { 0.88 }
+        let name = chat_label(root, rect(54.0, 24.0, 136.0, 18.0), agent.name, 13.5, name_weight, name_alpha, 0i64)
+        Mac.wrap(name, 4i64)
+        let role_alpha = if selected { 0.66 } else { 0.48 }
+        let role = chat_label(root, rect(54.0, 8.0, 140.0, 15.0), agent.role, 10.5, 0.0, role_alpha, 0i64)
+        Mac.wrap(role, 4i64)
+        if selected {
+            let dot = view(Mac.view(), rect(194.0, 22.0, 6.0, 6.0))
+            Mac.wants_layer(dot, true)
+            let dl = Mac.layer(dot)
+            Mac.radius(dl, 3.0)
+            Mac.masks(dl, true)
+            Mac.background(dl, Mac.cg(color(1.0, 0.24, 0.34, 1.0)))
+            Mac.add(root, dot)
+        }
+        let click = hit(root, rect(0.0, 0.0, 212.0, ROW_H), "Open chat with ${agent.name}")
+        Mac.add(p.list_doc, root)
+        p.agent_roots.push(root)
+        p.agent_hits.push(click)
+        p.agent_names.push(agent.name)
+    }
+    let selected_index = 0u64
+    for i in 0u64..count {
+        if state.agents[i].name == state.selected {
+            selected_index = i
+        }
+    }
+    let max_scroll = if doc_h > list_h { doc_h - list_h } else { 0.0 }
+    let row_top = doc_h - 4.0 - selected_index.to_f64() * (ROW_H + ROW_GAP)
+    let wanted = row_top - list_h + 8.0
+    let scroll_y = if wanted < 0.0 { 0.0 } else if wanted > max_scroll { max_scroll } else { wanted }
+    Mac.scroll_to(p.list_doc, Point { x: 0.0, y: scroll_y })
+}
+
+// ----- Window creation and layout -----
+
+fn create_chat() -> Chat needs { Mac } {
+    let win = Mac.make_panel(Mac.alloc(Mac.window_class()), rect(0.0, 0.0, 920.0, 720.0), 32783u64, 2u64, false)
+    Mac.title(win, ns("bloodyagent"))
+    Mac.opaque(win, false)
+    Mac.background(win, color(0.0, 0.0, 0.0, 0.0))
+    Mac.shadow(win, true)
+    Mac.movable(win, true)
+    Mac.hides(win, false)
+    Mac.released_when_closed(win, false)
+    Mac.titlebar_transparent(win, true)
+    Mac.title_visibility(win, 1i64)
+    Mac.titlebar_separator(win, 3i64)
+    Mac.set_appearance(win, Mac.named(Mac.appearance(), ns("NSAppearanceNameDarkAqua")))
+    Mac.min_content(win, Size { w: 780.0, h: 600.0 })
+    Mac.center(win)
+    let root = view(Mac.view(), rect(0.0, 0.0, 920.0, 720.0))
+    Mac.content(win, root)
+    Mac.wants_layer(root, true)
+    let root_layer = Mac.layer(root)
+    Mac.radius(root_layer, 20.0)
+    Mac.masks(root_layer, true)
+    Mac.background(root_layer, Mac.cg(color(0.028, 0.025, 0.033, 0.975)))
+    Mac.border_width(root_layer, 1.0)
+    Mac.border_color(root_layer, Mac.cg(color(1.0, 0.88, 0.92, 0.10)))
+    let glow_a = glow(root, rect(-140.0, 360.0, 560.0, 560.0), color(0.72, 0.0, 0.10, 0.22), color(0.30, 0.0, 0.04, 0.0), true)
+    let glow_b = glow(root, rect(560.0, -180.0, 520.0, 520.0), color(0.55, 0.0, 0.14, 0.14), color(0.20, 0.0, 0.04, 0.0), true)
+    let sidebar = view(Mac.view(), rect(0.0, 0.0, SIDEBAR_W, 720.0))
+    Mac.wants_layer(sidebar, true)
+    let sidebar_layer = Mac.layer(sidebar)
+    Mac.background(sidebar_layer, Mac.cg(color(1.0, 0.97, 0.97, 0.028)))
+    Mac.masks(sidebar_layer, true)
+    Mac.add(root, sidebar)
+    let sidebar_glow = glow(sidebar, rect(-120.0, 460.0, 420.0, 420.0), color(0.68, 0.0, 0.10, 0.16), color(0.2, 0.0, 0.03, 0.0), true)
+    let divider = view(Mac.view(), rect(SIDEBAR_W, 0.0, 1.0, 720.0))
+    Mac.wants_layer(divider, true)
+    Mac.background(Mac.layer(divider), Mac.cg(color(1.0, 0.9, 0.94, 0.08)))
+    Mac.add(root, divider)
+    let mark = glyph_view(root, rect(88.0, 693.0, 16.0, 16.0), "drop.fill", "bloodyagent", 1.0)
+    Mac.icon_color(mark, color(1.0, 0.16, 0.28, 1.0))
+    let brand = chat_label(root, rect(110.0, 690.0, 112.0, 22.0), "bloodyagent", 15.5, 0.34, 0.96, 0i64)
+    let agents_title = chat_label(root, rect(18.0, 646.0, 140.0, 16.0), "teammates", 11.0, 0.34, 0.48, 0i64)
+    let add = attach_button(root, rect(190.0, 640.0, 28.0, 28.0), "", "plus", false, "New teammate")
+    let list_scroll = view(Mac.scroll_view(), rect(12.0, 16.0, 212.0, 614.0))
+    Mac.draws(list_scroll, false)
+    Mac.vertical(list_scroll, true)
+    Mac.auto_hide(list_scroll, true)
+    Mac.add(root, list_scroll)
+    let list_doc = view(Mac.view(), rect(0.0, 0.0, 212.0, 614.0))
+    Mac.wants_layer(list_doc, true)
+    Mac.document(list_scroll, list_doc)
+    let header_avatar = layer_box(root, rect(SIDEBAR_W + 24.0, 655.0, 44.0, 44.0), 14.0, color(0.58, 0.0, 0.09, 1.0), color(1.0, 0.62, 0.70, 0.35), 0.8)
+    let _ = glow(header_avatar, rect(0.0, 0.0, 44.0, 44.0), color(0.82, 0.02, 0.13, 1.0), color(0.42, 0.0, 0.065, 1.0), false)
+    let header_initial = chat_label(header_avatar, rect(0.0, 10.0, 44.0, 24.0), "a", 20.0, 0.36, 0.98, 1i64)
+    let header_name = chat_label(root, rect(SIDEBAR_W + 82.0, 676.0, 200.0, 26.0), "atlas", 22.0, 0.34, 0.97, 0i64)
+    let header_role = chat_label(root, rect(SIDEBAR_W + 82.0, 657.0, 200.0, 16.0), "default teammate", 12.0, 0.0, 0.56, 0i64)
+    let status_spinner = Mac.init(Mac.alloc(Mac.progress_class()), rect(0.0, 0.0, 16.0, 16.0))
+    Mac.progress_style(status_spinner, 1u64)
+    Mac.size(status_spinner, 1i64)
+    Mac.displayed_when_stopped(status_spinner, false)
+    Mac.hidden(status_spinner, true)
+    Mac.add(root, status_spinner)
+    let status_label = chat_label(root, rect(0.0, 0.0, 190.0, 18.0), "Ready", 11.5, 0.23, 0.60, 2i64)
+    let refresh = attach_button(root, rect(0.0, 0.0, 34.0, 34.0), "", "arrow.clockwise", false, "Refresh history")
+    let header_line = view(Mac.view(), rect(SIDEBAR_W, 634.0, 684.0, 1.0))
+    Mac.wants_layer(header_line, true)
+    Mac.background(Mac.layer(header_line), Mac.cg(color(1.0, 0.9, 0.94, 0.08)))
+    Mac.add(root, header_line)
+    let messages = view(Mac.scroll_view(), rect(SIDEBAR_W + 22.0, 94.0, 640.0, 532.0))
+    Mac.draws(messages, false)
+    Mac.vertical(messages, true)
+    Mac.auto_hide(messages, true)
+    Mac.add(root, messages)
+    let msg_doc = view(Mac.view(), rect(0.0, 0.0, 640.0, 532.0))
+    Mac.wants_layer(msg_doc, true)
+    Mac.document(messages, msg_doc)
+    let composer = layer_box(root, rect(SIDEBAR_W + 20.0, COMPOSER_Y, 644.0, COMPOSER_H), 20.0, color(0.055, 0.052, 0.064, 0.86), color(1.0, 0.90, 0.94, 0.12), 0.9)
+    let input = input_field(composer, rect(18.0, 20.0, 574.0, 22.0), "Message atlas…", "Message atlas", 14.0)
+    let send = attach_button(root, rect(0.0, 0.0, 38.0, 38.0), "", "arrow.up", true, "Send message (Return)")
+    Mac.key_equivalent(send.button, ns("\r"))
+    Mac.key_mask(send.button, 0u64)
+    let scrim = view(Mac.view(), rect(0.0, 0.0, 920.0, 720.0))
+    Mac.wants_layer(scrim, true)
+    Mac.background(Mac.layer(scrim), Mac.cg(color(0.0, 0.0, 0.0, 0.68)))
+    Mac.add(root, scrim)
+    Mac.hidden(scrim, true)
+    let scrim_hit = hit(root, rect(0.0, 0.0, 920.0, 720.0), "Close new teammate")
+    Mac.hidden(scrim_hit, true)
+    let sheet = view(Mac.view(), rect(0.0, 0.0, SHEET_W, SHEET_H))
+    Mac.wants_layer(sheet, true)
+    let sheet_layer = Mac.layer(sheet)
+    Mac.radius(sheet_layer, 22.0)
+    Mac.masks(sheet_layer, true)
+    Mac.background(sheet_layer, Mac.cg(color(0.075, 0.068, 0.083, 0.99)))
+    Mac.border_width(sheet_layer, 1.0)
+    Mac.border_color(sheet_layer, Mac.cg(color(1.0, 0.55, 0.63, 0.26)))
+    Mac.shadow_color(sheet_layer, Mac.cg(color(0.0, 0.0, 0.0, 0.65)))
+    Mac.shadow_size(sheet_layer, 28.0)
+    Mac.shadow_alpha(sheet_layer, 0.65f32)
+    Mac.add(root, sheet)
+    let _ = glow(sheet, rect(SHEET_W - 180.0, SHEET_H - 150.0, 260.0, 260.0), color(0.8, 0.0, 0.12, 0.20), color(0.2, 0.0, 0.03, 0.0), true)
+    Mac.hidden(sheet, true)
+    let sheet_badge = layer_box(sheet, rect(26.0, 262.0, 38.0, 38.0), 12.0, color(0.58, 0.01, 0.09, 1.0), color(1.0, 0.65, 0.72, 0.35), 0.8)
+    let _ = glyph_view(sheet_badge, rect(10.0, 10.0, 18.0, 18.0), "person.badge.plus", "New teammate", 0.96)
+    let sheet_title = chat_label(sheet, rect(78.0, 274.0, 300.0, 24.0), "New teammate", 18.0, 0.34, 0.96, 0i64)
+    let sheet_sub = chat_label(sheet, rect(78.0, 256.0, 330.0, 16.0), "Create a named teammate with a short role.", 11.5, 0.0, 0.55, 0i64)
+    let sheet_close = attach_button(sheet, rect(388.0, 272.0, 28.0, 28.0), "", "xmark", false, "Close new teammate")
+    let _ = chat_label(sheet, rect(26.0, 228.0, 200.0, 14.0), "name", 11.0, 0.36, 0.62, 0i64)
+    let name_wrap = layer_box(sheet, rect(26.0, 184.0, 388.0, 38.0), 12.0, color(1.0, 0.97, 0.97, 0.06), color(1.0, 0.90, 0.94, 0.12), 0.8)
+    let name_icon = glyph_view(name_wrap, rect(13.0, 12.0, 14.0, 14.0), "tag.fill", "Name", 0.48)
+    let name_input = input_field(name_wrap, rect(36.0, 9.0, 340.0, 20.0), "lowercase · e.g. nova", "Teammate name", 13.5)
+    let _ = chat_label(sheet, rect(26.0, 165.0, 388.0, 14.0), "lowercase · a–z, 0–9, _ and - · up to 32", 10.0, 0.0, 0.47, 0i64)
+    let _ = chat_label(sheet, rect(26.0, 136.0, 200.0, 14.0), "role", 11.0, 0.36, 0.62, 0i64)
+    let role_wrap = layer_box(sheet, rect(26.0, 92.0, 388.0, 38.0), 12.0, color(1.0, 0.97, 0.97, 0.06), color(1.0, 0.90, 0.94, 0.12), 0.8)
+    let role_icon = glyph_view(role_wrap, rect(13.0, 12.0, 14.0, 14.0), "briefcase.fill", "Role", 0.48)
+    let role_input = input_field(role_wrap, rect(36.0, 9.0, 340.0, 20.0), "what should they help with?", "Teammate role", 13.5)
+    let sheet_error = chat_label(sheet, rect(26.0, 58.0, 388.0, 30.0), "", 11.2, 0.23, 0.95, 0i64)
+    Mac.ink(sheet_error, color(1.0, 0.52, 0.58, 1.0))
+    Mac.lines(sheet_error, 2i64)
+    Mac.wrap(sheet_error, 0i64)
+    Mac.hidden(sheet_error, true)
+    let cancel = attach_button(sheet, rect(158.0, 18.0, 92.0, 36.0), "Cancel", "", false, "Cancel new teammate")
+    let create = attach_button(sheet, rect(258.0, 18.0, 156.0, 36.0), "Create teammate", "person.badge.plus", true, "Create teammate")
+    Mac.key_equivalent(create.button, ns(""))
+    Mac.key_mask(create.button, 0u64)
+    let _ = sheet_title
+    let _ = sheet_sub
+    let _ = name_icon
+    let _ = role_icon
+    Chat {
+        window: win, root, sidebar, sidebar_glow, glow_a, glow_b, divider, mark, brand,
+        agents_title, add, list_scroll, list_doc,
+        agent_roots: [], agent_hits: [], agent_names: [],
+        header_avatar, header_initial, header_name, header_role,
+        status_spinner, status_label, refresh, header_line,
+        messages, msg_doc, msg_roots: [],
+        composer, input, send, scrim, scrim_hit, sheet,
+        name_wrap, name_icon, name_input, role_wrap, role_icon, role_input,
+        sheet_title, sheet_sub, sheet_error, cancel, create, sheet_close
+    }
+}
+
+fn layout_chat(p: Chat, w: f64, h: f64) needs { Mac } {
+    Mac.frame(p.root, rect(0.0, 0.0, w, h))
+    Mac.frame(p.glow_a, rect(-140.0, h - 360.0, 560.0, 560.0))
+    Mac.frame(p.glow_b, rect(w - 360.0, -180.0, 520.0, 520.0))
+    Mac.frame(p.sidebar, rect(0.0, 0.0, SIDEBAR_W, h))
+    Mac.frame(p.sidebar_glow, rect(-120.0, h - 260.0, 420.0, 420.0))
+    Mac.frame(p.divider, rect(SIDEBAR_W, 0.0, 1.0, h))
+    Mac.frame(p.mark, rect(88.0, h - 27.0, 16.0, 16.0))
+    Mac.frame(p.brand, rect(110.0, h - 30.0, 112.0, 22.0))
+    Mac.frame(p.agents_title, rect(18.0, h - 74.0, 140.0, 16.0))
+    Mac.frame(p.add.surface, rect(190.0, h - 80.0, 28.0, 28.0))
+    Mac.frame(p.add.button, rect(190.0, h - 80.0, 28.0, 28.0))
+    let list_top = h - 90.0
+    let list_h = if list_top - 16.0 > 40.0 { list_top - 16.0 } else { 40.0 }
+    Mac.frame(p.list_scroll, rect(12.0, 16.0, 212.0, list_h))
+    let cw = w - SIDEBAR_W
+    Mac.frame(p.header_avatar, rect(SIDEBAR_W + 24.0, h - 65.0, 44.0, 44.0))
+    let refresh_x = w - 24.0 - 34.0
+    let status_x = refresh_x - 12.0 - 190.0
+    let spinner_x = status_x - 12.0 - 16.0
+    let name_x = SIDEBAR_W + 82.0
+    let name_w = if spinner_x - 12.0 - name_x > 120.0 { spinner_x - 12.0 - name_x } else { 120.0 }
+    Mac.frame(p.header_name, rect(name_x, h - 44.0, name_w, 26.0))
+    Mac.frame(p.header_role, rect(name_x, h - 63.0, name_w, 16.0))
+    Mac.frame(p.status_spinner, rect(spinner_x, h - 50.0, 16.0, 16.0))
+    Mac.frame(p.status_label, rect(status_x, h - 51.0, 190.0, 18.0))
+    Mac.frame(p.refresh.surface, rect(refresh_x, h - 60.0, 34.0, 34.0))
+    Mac.frame(p.refresh.button, rect(refresh_x, h - 60.0, 34.0, 34.0))
+    Mac.frame(p.header_line, rect(SIDEBAR_W, h - 86.0, cw, 1.0))
+    let area = msg_geometry(w, h)
+    Mac.frame(p.messages, area)
+    let comp_x = SIDEBAR_W + 20.0
+    let comp_w = cw - 40.0
+    Mac.frame(p.composer, rect(comp_x, COMPOSER_Y, comp_w, COMPOSER_H))
+    let input_w = if comp_w - 18.0 - 58.0 > 120.0 { comp_w - 18.0 - 58.0 } else { 120.0 }
+    Mac.frame(p.input, rect(18.0, 20.0, input_w, 22.0))
+    let send_x = comp_x + comp_w - 50.0
+    let send_y = COMPOSER_Y + 12.0
+    Mac.frame(p.send.surface, rect(send_x, send_y, 38.0, 38.0))
+    Mac.frame(p.send.button, rect(send_x, send_y, 38.0, 38.0))
+    let sheet_x = (w - SHEET_W) * 0.5
+    let sheet_y = (h - SHEET_H) * 0.5
+    Mac.frame(p.scrim, rect(0.0, 0.0, w, h))
+    Mac.frame(p.scrim_hit, rect(0.0, 0.0, w, h))
+    Mac.frame(p.sheet, rect(sheet_x, sheet_y, SHEET_W, SHEET_H))
+}
+
+// ----- Header/sheet synchronisation -----
+
+fn sync_header(p: Chat, state: ChatState) needs { Mac } {
+    let selected = state.selected.clone()
+    let role = role_of(state.agents.view_of(), selected)
+    Mac.value(p.header_name, ns(selected))
+    Mac.value(p.header_role, ns(role))
+    let initial = initial_of(selected)
+    Mac.value(p.header_initial, ns(initial))
+    Mac.placeholder(p.input, ns("Message ${selected} or type /help"))
+    let status = if state.busy {
+        if state.selected == state.busy_agent {
+            "asking ${state.busy_agent}…"
+        } else {
+            "waiting on ${state.busy_agent}…"
+        }
+    } else if !state.notice.is_empty() {
+        state.notice.clone()
+    } else {
+        "Ready"
+    }
+    Mac.value(p.status_label, ns(status))
+    Mac.tip(p.status_label, ns(status))
+    if state.busy {
+        Mac.ink(p.status_label, color(1.0, 0.52, 0.58, 0.95))
+        Mac.hidden(p.status_spinner, false)
+        Mac.spin_start(p.status_spinner, .None)
+    } else {
+        Mac.spin_stop(p.status_spinner, .None)
+        Mac.hidden(p.status_spinner, true)
+        if state.notice_error {
+            Mac.ink(p.status_label, color(1.0, 0.56, 0.60, 0.95))
+        } else {
+            Mac.ink(p.status_label, color(1.0, 0.99, 0.99, 0.58))
+        }
+    }
+    let busy = state.busy
+    let dim = if busy { 0.36 } else { 1.0 }
+    Mac.enable(p.refresh.button, !busy)
+    Mac.alpha(p.refresh.button, dim)
+    Mac.alpha(p.refresh.surface, if busy { 0.55 } else { 1.0 })
+    Mac.enable(p.send.button, !busy)
+    Mac.alpha(p.send.button, dim)
+    Mac.alpha(p.send.surface, if busy { 0.55 } else { 1.0 })
+}
+
+fn show_sheet_error(p: Chat, message: str) needs { Mac } {
+    Mac.value(p.sheet_error, ns(message))
+    Mac.hidden(p.sheet_error, message.is_empty())
+}
+
+fn open_sheet(p: Chat) needs { Mac } {
+    Mac.value(p.name_input, ns(""))
+    Mac.value(p.role_input, ns(""))
+    show_sheet_error(p, "")
+    Mac.hidden(p.scrim, false)
+    Mac.hidden(p.scrim_hit, false)
+    Mac.hidden(p.sheet, false)
+    Mac.key_equivalent(p.create.button, ns("\r"))
+    Mac.key_equivalent(p.send.button, ns(""))
+    let _ = Mac.first_responder(p.window, p.name_input)
+}
+
+fn close_sheet(p: Chat, focus: bool) needs { Mac } {
+    show_sheet_error(p, "")
+    Mac.hidden(p.sheet, true)
+    Mac.hidden(p.scrim_hit, true)
+    Mac.hidden(p.scrim, true)
+    Mac.key_equivalent(p.create.button, ns(""))
+    Mac.key_equivalent(p.send.button, ns("\r"))
+    if focus {
+        let _ = Mac.first_responder(p.window, p.input)
+    }
+}
+
+// ----- Event pump and lifecycle -----
+
+fn pump(app: Id, wait_s: f64) needs { Mac } {
+    let first = true
+    while true {
+        let delay = if first { wait_s } else { 0.0 }
+        first = false
+        if Mac.next_event(app, std.u64.MAX, Mac.until(Mac.date(), delay), ns("kCFRunLoopDefaultMode"), true) is .Some(event) {
+            Mac.send(app, event)
+        } else {
+            break
+        }
+    }
+    Mac.update(app)
+}
+
+pub fn chat_main() -> u8 needs { Mac, std.sys.Process } {
+    let app = Mac.shared(Mac.app_class())
+    let _ = Mac.policy(app, 0i64)
+    Mac.finish(app)
+    let exe = std.sys.Process.self_path() ?? ""
+    let dir = if exe.is_empty() { "." } else { std.path.parent(exe) ?? "." }
+    let p = create_chat()
+    let state = ChatState {
+        agents: [], selected: "atlas", rows: [],
+        sheet_open: false, busy: false, busy_agent: "", pending: "",
+        notice: "", notice_error: false
+    }
+    if refresh_agents(dir, mut state) is .Some(err) {
+        state.notice = err
+        state.notice_error = true
+    }
+    if refresh_history(dir, mut state) is .Some(err) {
+        state.notice = err
+        state.notice_error = true
+    }
+    sync_header(p, state)
+    layout_chat(p, 920.0, 720.0)
+    rebuild_agents(mut p, state, 720.0)
+    rebuild_messages(mut p, state, 920.0, 720.0)
+    let job: Option<ActiveJob> = .None
+    let last_w = 920.0
+    let last_h = 720.0
+    let agents_dirty = false
+    let messages_dirty = false
+    Mac.front(p.window)
+    Mac.key_front(p.window, .None)
+    Mac.activate(app, true)
+    let _ = Mac.first_responder(p.window, p.input)
+    while true {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        pump(app, 0.010)
+        if !Mac.is_visible(p.window) && !Mac.is_minimized(p.window) {
+            break
+        }
+        let bounds = Mac.bounds(p.root)
+        let w = if bounds.w > 100.0 { bounds.w } else { last_w }
+        let h = if bounds.h > 100.0 { bounds.h } else { last_h }
+        if w != last_w || h != last_h {
+            last_w = w
+            last_h = h
+            layout_chat(p, w, h)
+            agents_dirty = true
+            messages_dirty = true
+        }
+        // Poll the synchronous bagcore chat child without blocking AppKit.
+        let taken = std.mem.replace(mut job, Option<ActiveJob>.None)
+        match move taken {
+            .Some(active) => {
+                let out_done = active.out_eof || drain_stdout(mut active.child, mut active.out)
+                active.out_eof = out_done
+                let err_done = active.err_eof || drain_stderr(mut active.child, mut active.err)
+                active.err_eof = err_done
+                if !out_done || !err_done {
+                    let previous = std.mem.replace(mut job, Option<ActiveJob>.Some(active))
+                    match move previous {
+                        .Some(stale) => abort_job(move stale)
+                        .None => {}
+                    }
+                } else {
+                    let out = finish_job(move active)
+                    let finished_agent = state.busy_agent.clone()
+                    let chat_rows = parse_rows(out.stdout)
+                    let failed = !job_ok(out) || first_error(chat_rows.view_of()).is_some()
+                    let message = if failed { job_failure(out) } else { "" }
+                    state.busy = false
+                    state.pending = ""
+                    state.busy_agent = ""
+                    if state.selected == finished_agent {
+                        state.notice = ""
+                        state.notice_error = false
+                        if refresh_history(dir, mut state) is .Some(err) {
+                            state.notice = err
+                            state.notice_error = true
+                        }
+                        if failed {
+                            if state.rows.is_empty() || state.rows[state.rows.len()-1].kind!="error" {
+                                let next_id = max_row_id(state.rows.view_of()) + 1u64
+                                state.rows.push(Row { kind: "error", agent: finished_agent.clone(), text: message.clone(), id: next_id })
+                            }
+                            state.notice = message
+                            state.notice_error = true
+                        }
+                    } else if failed {
+                        state.notice = message
+                        state.notice_error = true
+                    } else {
+                        state.notice = "reply from ${finished_agent}"
+                        state.notice_error = false
+                    }
+                    messages_dirty = true
+                    sync_header(p, state)
+                }
+            }
+            .None => {}
+        }
+        if !state.sheet_open {
+            // Agent selection rows.
+            let selected_index: Option<u64> = Option.None
+            for i in 0u64..p.agent_hits.len() {
+                if pressed(p.agent_hits[i]) {
+                    selected_index = .Some(i)
+                }
+            }
+            if selected_index is .Some(index) {
+                let name = p.agent_names[index].clone()
+                select_agent(dir, name, mut state)
+                agents_dirty = true
+                messages_dirty = true
+                sync_header(p, state)
+            }
+            if pressed(p.add.button) {
+                state.sheet_open = true
+                open_sheet(p)
+            } else if pressed(p.refresh.button) {
+                if !state.busy {
+                    let list_error = refresh_agents(dir, mut state)
+                    let history_error = refresh_history(dir, mut state)
+                    if list_error is .Some(err) {
+                        state.notice = err
+                        state.notice_error = true
+                    } else if history_error is .Some(err) {
+                        state.notice = err
+                        state.notice_error = true
+                    } else {
+                        state.notice = "history refreshed"
+                        state.notice_error = false
+                    }
+                    agents_dirty = true
+                    messages_dirty = true
+                    sync_header(p, state)
+                }
+            } else if pressed(p.send.button) {
+                if state.busy {
+                    state.notice = "Still waiting on ${state.busy_agent}…"
+                    state.notice_error = false
+                    sync_header(p, state)
+                } else {
+                    let message = field_text(p.input).trim().clone()
+                    if message.is_empty() {
+                        state.notice = "Type a message first"
+                        state.notice_error = false
+                        sync_header(p, state)
+                        let _ = Mac.first_responder(p.window, p.input)
+                    } else {
+                        let target = state.selected.clone()
+                        match start_chat(dir, target, message) {
+                            .Ok(active) => {
+                                state.busy = true
+                                state.busy_agent = target
+                                state.pending = message
+                                state.notice = ""
+                                state.notice_error = false
+                                let previous = std.mem.replace(mut job, Option<ActiveJob>.Some(active))
+                                match move previous {
+                                    .Some(stale) => abort_job(move stale)
+                                    .None => {}
+                                }
+                                Mac.value(p.input, ns(""))
+                                let _ = Mac.first_responder(p.window, p.input)
+                                messages_dirty = true
+                                sync_header(p, state)
+                            }
+                            .Err(message_err) => {
+                                state.notice = message_err
+                                state.notice_error = true
+                                sync_header(p, state)
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            let dismissed = pressed(p.sheet_close.button) || pressed(p.cancel.button) || pressed(p.scrim_hit)
+            if dismissed {
+                state.sheet_open = false
+                close_sheet(p, true)
+            } else if pressed(p.create.button) {
+                let name = field_text(p.name_input).trim().clone()
+                let role = field_text(p.role_input).trim().clone()
+                if name.is_empty() {
+                    show_sheet_error(p, "Give your teammate a name.")
+                } else if name.len() > 32u64 {
+                    show_sheet_error(p, "Names can be at most 32 characters.")
+                } else if !valid_agent_name(name) {
+                    show_sheet_error(p, "Use lowercase a–z, 0–9, _ or -, starting with a letter.")
+                } else if role.is_empty() {
+                    show_sheet_error(p, "Add a role so the team knows what they do.")
+                } else {
+                    let result = run_bagcore(dir, agent_add_args(name, role))
+                    let rows = parse_rows(result.stdout)
+                    let failed_text = first_error(rows.view_of())
+                    if !result.ok || failed_text.is_some() {
+                        let message = if failed_text is .Some(text) && !text.trim().is_empty() {
+                            text.trim().clone()
+                        } else {
+                            command_failure(result)
+                        }
+                        show_sheet_error(p, message)
+                    } else {
+                        state.sheet_open = false
+                        close_sheet(p, false)
+                        let list_error = refresh_agents(dir, mut state)
+                        if !has_agent(state.agents.view_of(), name) {
+                            state.agents.push(Agent { name: name.clone(), role: role.clone() })
+                        }
+                        state.selected = name.clone()
+                        state.notice = "created ${name}"
+                        state.notice_error = false
+                        if refresh_history(dir, mut state) is .Some(err) {
+                            state.notice = err
+                            state.notice_error = true
+                        }
+                        if list_error is .Some(err) {
+                            state.notice = err
+                            state.notice_error = true
+                        }
+                        agents_dirty = true
+                        messages_dirty = true
+                        sync_header(p, state)
+                        let _ = Mac.first_responder(p.window, p.input)
+                    }
+                }
+            }
+        }
+        if agents_dirty {
+            rebuild_agents(mut p, state, last_h)
+            agents_dirty = false
+        }
+        if messages_dirty {
+            rebuild_messages(mut p, state, last_w, last_h)
+            messages_dirty = false
+        }
+    }
+    match move job {
+        .Some(active) => abort_job(move active)
+        .None => {}
+    }
+    0u8
+}
+
+test "agent names accept lowercase slugs only up to 32 characters" {
+    assert valid_agent_name("atlas")
+    assert valid_agent_name("nova-2")
+    assert valid_agent_name("code_reviewer")
+    assert valid_agent_name("a")
+    assert !valid_agent_name("")
+    assert !valid_agent_name("Atlas")
+    assert !valid_agent_name("2nova")
+    assert !valid_agent_name("nova!")
+    assert !valid_agent_name("nova lane")
+    assert !valid_agent_name("n".repeat(33u64))
+}
+
+test "bagcore commands use exact argv words and never a shell" {
+    assert agent_list_args() == ["agent", "list"]
+    assert agent_add_args("nova", "reviews code") == ["agent", "add", "nova", "reviews code"]
+    assert history_args("atlas") == ["history", "atlas"]
+    assert chat_args("atlas") == ["chat-stdin", "atlas"]
+}
+
+test "rows parse exactly the four JSON fields and skip malformed lines" {
+    let text = "{\"kind\":\"agent\",\"agent\":\"atlas\",\"text\":\"default teammate\",\"id\":1}\nnot json\n{\"kind\":\"user\",\"agent\":\"atlas\",\"text\":\"hi\\nthere\",\"id\":2}\n{\"kind\":\"reply\",\"agent\":\"atlas\",\"text\":\"hello\",\"id\":3}\n"
+    let rows = parse_rows(text)
+    assert rows.len() == 3u64
+    assert rows[0].kind == "agent" && rows[0].agent == "atlas" && rows[0].text == "default teammate" && rows[0].id == 1u64
+    assert rows[1].kind == "user" && rows[1].text == "hi\nthere" && rows[1].id == 2u64
+    assert rows[2].kind == "reply" && rows[2].agent == "atlas" && rows[2].id == 3u64
+    assert parse_row("{\"kind\":\"reply\",\"agent\":\"atlas\",\"text\":\"x\"}") is .None
+    assert parse_row("{\"kind\":\"reply\",\"agent\":\"atlas\",\"text\":\"x\",\"id\":-2}") is .None
+    assert rows[0].kind == "agent"
+}
+
+test "history rows are ordered by id and errors are discovered" {
+    let rows: Vec<Row> = [
+        Row { kind: "reply", agent: "atlas", text: "second", id: 20u64 },
+        Row { kind: "user", agent: "atlas", text: "first", id: 10u64 },
+        Row { kind: "handoff", agent: "atlas", text: "to nova", id: 15u64 }
+    ]
+    let ordered = ordered_rows(rows)
+    assert ordered[0].id == 10u64 && ordered[1].id == 15u64 && ordered[2].id == 20u64
+    assert max_row_id(ordered.view_of()) == 20u64
+    assert first_error(ordered.view_of()) is .None
+    let broken: Vec<Row> = [Row { kind: "error", agent: "atlas", text: "model unavailable", id: 4u64 }]
+    assert first_error(broken.view_of()) == Option.Some("model unavailable")
+    assert row_icon("error") == "exclamationmark.triangle.fill"
+    assert row_icon("handoff") == "arrow.left.arrow.right.circle.fill"
+}
+
+test "agent rows keep the default atlas teammate available" {
+    let empty: Vec<Agent> = []
+    let agents = ensure_default_agent(empty)
+    assert agents.len() == 1u64 && agents[0].name == "atlas"
+    let listed: Vec<Agent> = [Agent { name: "nova", role: "reviews code" }]
+    let with_default = ensure_default_agent(listed)
+    assert with_default.len() == 2u64
+    assert with_default[0].name == "atlas" && has_agent(with_default.view_of(), "nova")
+    assert role_of(with_default.view_of(), "nova") == "reviews code"
+    assert role_of(with_default.view_of(), "missing") == "teammate"
+    assert initial_of("Atlas") == "a"
+    assert initial_of("nova") == "n"
+}
+
+test "agent list rows parse role text and ignore invalid names" {
+    let text = "{\"kind\":\"agent\",\"agent\":\"atlas\",\"text\":\"default teammate\",\"id\":1}\n{\"kind\":\"agent\",\"agent\":\"nova-2\",\"text\":\"reviews code\",\"id\":2}\n{\"kind\":\"agent\",\"agent\":\"Bad Name\",\"text\":\"nope\",\"id\":3}\n{\"kind\":\"error\",\"agent\":\"atlas\",\"text\":\"disk full\",\"id\":4}\n"
+    let rows = parse_rows(text)
+    let agents = parse_agent_rows(rows.view_of())
+    assert agents.len() == 2u64
+    assert agents[1].name == "nova-2" && agents[1].role == "reviews code"
+    assert first_error(rows.view_of()) == Option.Some("disk full")
+}

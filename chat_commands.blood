@@ -1,0 +1,132 @@
+namespace bloodyagent
+
+const CHAT_HELP:str = r#"@name message   Ask another teammate
+/remember key value   Save a note
+/share key value   Save for everyone
+/memory   Show active notes
+/forget key   Remove a note
+/unshare key   Remove a shared note
+/voice   Use this teammate for future Control sessions
+/unlink   Keep voice separate
+/computer goal   Request a local Mac task
+/approve ID or /deny ID   Review a request
+/handoff name message   Queue work for another teammate
+/every id seconds prompt   Schedule a routine
+/on id event prompt   Run on a local event
+/remove id   Remove a routine
+/routines   List active routines"#
+
+fn split_words(text:str,limit:u64) -> Vec<str> {
+    let rest=text.trim().clone()
+    let words:Vec<str>=[]
+    while !rest.is_empty() {
+        if words.len()+1>=limit { break }
+        let space=rest.find(" ") ?? break
+        words.push(rest[0..space].clone())
+        rest=rest[space+1..].trim().clone()
+    }
+    if !rest.is_empty() { words.push(rest.clone()) }
+    words
+}
+
+// Only direct user submissions enter this parser. Provider output, scheduled
+// prompts, retrieved memory and handoff bodies are always inert text.
+fn Book.shortcut(b:Book,name:str,msg:str,now:u64) -> Entry fails {std.sys.IoError} {
+    require_agent(b,name)?
+    let words=split_words(msg,3)
+    let op=arg_at(words,0)
+    let key=arg_at(words,1)
+    let body=arg_at(words,2)
+    if msg=="/help" { return event("activity",name,CHAT_HELP) }
+    if msg=="/voice" { return b.change(["agent","use",name.clone()],now)? }
+    if msg=="/unlink" { return event("unlink",name,"Voice disconnected") }
+    if msg=="/memory" || msg=="/routines" {
+        let lines:Vec<str>=[]
+        if msg=="/memory" {
+            for k in b.notes.keys_view() {
+                let e=b.notes.lookup(k) ?? continue
+                if e.agent==name || e.agent=="shared" { lines.push("${k} = ${e.text}") }
+            }
+        } else {
+            for k in b.schedules.keys_view() {
+                let r=b.schedules.lookup(k) ?? continue
+                if r.agent==name {
+                    let timing=if r.period>0 {"every ${r.period}s"} else {"on ${r.trigger}"}
+                    lines.push("${k} · ${timing} · ${r.text}")
+                }
+            }
+        }
+        return event("activity",name,if lines.is_empty() {"Nothing saved yet."} else {std.text.join(lines,"\n")})
+    }
+    if op=="/remember" || op=="/share" || op=="/forget" || op=="/unshare" {
+        let scope=if op=="/share" || op=="/unshare" {"shared"} else {name.clone()}
+        let note=if op=="/remember" || op=="/share" {
+            b.change(["memory","set",scope.clone(),key.clone(),body.clone()],now)?
+        } else {
+            if !body.is_empty() { fail team_error("Use /forget key or /unshare key") }
+            b.change(["memory","forget",scope.clone(),key.clone()],now)?
+        }
+        note.trigger=name.clone()
+        return move note
+    }
+    if op=="/handoff" { return b.change(["handoff",name.clone(),key.clone(),body.clone()],now)? }
+    if op=="/every" || op=="/on" {
+        let parts=split_words(body,2)
+        return b.change(["routine",op[1..].clone(),key.clone(),name.clone(),arg_at(parts,0),arg_at(parts,1)],now)?
+    }
+    if op=="/remove" && body.is_empty() {
+        let r=b.schedules.lookup(key) ?? fail team_error("Unknown routine")
+        if r.agent!=name { fail team_error("Open the owner's chat first") }
+        return event_removed(name,key)
+    }
+    if (op=="/approve" || op=="/deny") && body.is_empty() {
+        let decision=b.change([op[1..].clone(),key.clone()],now)?
+        if decision.agent!=name { fail team_error("Open the requesting teammate's chat first") }
+        return move decision
+    }
+    if op=="/computer" && !key.is_empty() {
+        return b.message(name,msg,false)?
+    }
+    fail team_error("Unknown command. Use /help.")
+}
+
+fn event_removed(name:str,key:str) -> Entry {
+    let e=event("remove",name,"Removed ${key}")
+    e.key=key.clone()
+    e
+}
+
+fn Book.activity(b:Book,e:Entry,name:str) -> Option<Row> {
+    if e.agent=="shared" && e.trigger!=name { return .None }
+    if e.agent!=name && e.agent!="shared" {
+        if (e.kind=="user" || e.kind=="queued") && e.parent==0 && e.key==name {
+            return .Some(Row {kind:"handoff",text:"@${e.agent} ${e.text}",id:e.id,agent:name.clone()})
+        }
+        if (e.kind=="reply" || e.kind=="error") && e.parent>0 && e.parent<e.id {
+            let source=b.entries[e.parent-1]
+            if source.parent==0 && source.key==name {
+                return .Some(Row {kind:"handoff",text:"@${e.agent} · ${e.text}",id:e.id,agent:name.clone()})
+            }
+        }
+        return .None
+    }
+    let row=e.row()
+    if e.kind=="memory" { row.text="Saved ${e.agent}/${e.key}" }
+    if e.kind=="forget" { row.text="Removed ${e.agent}/${e.key}" }
+    if e.kind=="request" { row.text="${e.text}\n/approve ${e.id}  ·  /deny ${e.id}  ·  5 min" }
+    if e.kind=="approve" { row.text="Start Control within 60 seconds to run “${e.text}”." }
+    if e.kind=="routine" { row.text="Routine ${e.key} saved. Run the daemon to process jobs." }
+    if e.kind=="claim" || e.kind=="dispatch" || e.kind=="agent" || e.kind=="proposal" || e.kind=="inference" { return .None }
+    .Some(move row)
+}
+
+test "chat commands remain separate from model replies and handoffs" {
+    let b=fresh_book()
+    let m=b.shortcut("atlas","/share theme ink black",0)?
+    assert m.agent=="shared" && m.key=="theme" && m.text=="ink black"
+    let r=b.shortcut("atlas","/on release ready Check results",0)?
+    assert r.kind=="routine" && r.trigger=="ready" && r.text=="Check results"
+    let queued=b.shortcut("atlas","/handoff atlas /approve 5",0)?
+    assert queued.kind=="queued" && queued.text=="/approve 5"
+    assert (try {b.shortcut("atlas","/approve 4 yes",0)?}).is_err()
+}

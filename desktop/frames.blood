@@ -1,0 +1,250 @@
+namespace desktop
+
+// Continuous local screen capture for `bagdesktop frames ABSOLUTE_PATH`.
+// One native loop captures the main display with CoreGraphics, encodes one
+// fresh JPEG with ImageIO, and atomically replaces the single destination
+// file. No subprocess, network, archive or history is involved.
+
+/// Capture cadence: 5 frames per second at most (200 ms start-to-start).
+pub const FRAME_RATE_HZ: u64 = 5u64;
+pub const FRAME_INTERVAL_NS: u64 = 200_000_000u64;
+
+/// Parent checks and stdout work happen at least every 50 ms while waiting.
+pub const FRAME_SLEEP_SLICE_NS: u64 = 50_000_000u64;
+
+/// Keep `path + ".tmp.XXXXXX" + NUL` below macOS PATH_MAX (1024).
+pub const MAX_FRAME_PATH_BYTES: u64 = 1000u64;
+
+/// Owner read/write only (0600). New files never inherit a broader umask.
+pub const PRIVATE_FILE_MODE: u32 = 384u32;
+
+pub const FRAME_TEMP_SUFFIX: str = ".tmp.XXXXXX";
+
+/// Absolute path to a single file, not a directory, with byte length leaving
+/// room for the sibling temporary suffix. NUL bytes are rejected.
+pub fn valid_frame_path(path: str) -> bool {
+    if path.is_empty() || path.len() > MAX_FRAME_PATH_BYTES {
+        return false
+    }
+    if path.byte(0u64) != 47u8 || path.byte(path.len() - 1u64) == 47u8 {
+        return false
+    }
+    let i: u64 = 0u64
+    let last_slash: u64 = 0u64
+    while i < path.len() {
+        let b = path.byte(i)
+        if b == 0u8 {
+            return false
+        }
+        if b == 47u8 {
+            last_slash = i
+        }
+        i += 1u64
+    }
+    let name = path[last_slash + 1u64..path.len()]
+    if name.is_empty() || name == "." || name == ".." {
+        return false
+    }
+    true
+}
+
+/// Sibling template for `mkstemp`: same directory as the destination, so the
+/// final rename is atomic on one filesystem.
+pub fn frame_temp_template(path: str) -> str {
+    "${path}${FRAME_TEMP_SUFFIX}"
+}
+
+/// Milliseconds are not used; wait time is pure monotonic nanoseconds and is
+/// capped by start-to-start interval so capture can never exceed 5 Hz.
+pub fn frame_wait_ns(last_start_ns: u64, now_ns: u64, started: bool) -> u64 {
+    if !started {
+        return 0u64
+    }
+    let elapsed = if now_ns < last_start_ns { 0u64 } else { now_ns - last_start_ns }
+    if elapsed >= FRAME_INTERVAL_NS {
+        0u64
+    } else {
+        FRAME_INTERVAL_NS - elapsed
+    }
+}
+
+/// Sleep in short chunks so parent exit and broken stdout are noticed promptly.
+pub fn frame_sleep_slice_ns(wait_ns: u64) -> u64 {
+    if wait_ns > FRAME_SLEEP_SLICE_NS {
+        FRAME_SLEEP_SLICE_NS
+    } else {
+        wait_ns
+    }
+}
+
+pub fn frame_line(sequence: u64) -> str {
+    "frame ${sequence}\n"
+}
+
+/// Outcome of one capture attempt. Only `.Wrote` permits one stdout line.
+@derive(Copy, Eq, Show)
+pub enum FrameOutcome {
+    Wrote,
+    Missed,
+    ParentGone,
+    Failed,
+}
+
+fn write_all_fd(fd: i32, ptr: u64, len: u64) -> bool needs { Libc } {
+    let offset: u64 = 0u64
+    while offset < len {
+        let n = Libc.write_ptr(fd, ptr + offset, len - offset)
+        if n <= 0i64 {
+            return false
+        }
+        offset += n.to_u64()
+    }
+    true
+}
+
+/// Write JPEG bytes to an exclusive 0600 sibling temp file and rename it over
+/// the destination. On failure the destination is untouched and temp removed.
+fn write_private_atomic(path: str, path_z: [u8], ptr: u64, len: u64) -> bool needs { Libc } {
+    let template_path = frame_temp_template(path)
+    let template = std.bytes.Bytes.with_capacity(template_path.len() + 1u64)
+    template.push_str(template_path)
+    template.push_byte(0u8)
+    let tmpl = template.slice_mut(0u64, template.len())
+    let fd = Libc.mkstemp(mut tmpl)
+    if fd < 0i32 {
+        return false
+    }
+
+    let wrote = write_all_fd(fd, ptr, len)
+    let chmod_ok = if wrote { Libc.fchmod(fd, PRIVATE_FILE_MODE) == 0i32 } else { false }
+    let closed = Libc.close_fd(fd) == 0i32
+    if !wrote || !chmod_ok || !closed {
+        let _ = Libc.unlink(template.view_of())
+        return false
+    }
+    if Libc.rename(template.view_of(), path_z) != 0i32 {
+        let _ = Libc.unlink(template.view_of())
+        return false
+    }
+    true
+}
+
+/// Capture one fresh main-display image, encode it as JPEG in memory, and
+/// replace the destination atomically. Every handle is released on return.
+fn capture_one_frame(jpeg_uti: u64, path: str, path_z: [u8], parent_pid: i32) -> FrameOutcome needs { Cg, Libc } {
+    if !Cg.preflight_screen_capture_access() {
+        return .Failed
+    }
+    if !parent_alive(parent_pid, Libc.getppid()) {
+        return .ParentGone
+    }
+    let image = Cg.display_create_image(Cg.main_display_id())
+    if image == 0u64 {
+        return .Missed
+    }
+    defer Cg.image_release(image)
+    if Cg.image_get_width(image) == 0u64 || Cg.image_get_height(image) == 0u64 {
+        return .Missed
+    }
+    let data = Cg.data_create_mutable(0u64, 0i64)
+    if data == 0u64 {
+        return .Missed
+    }
+    defer Cg.cf_release(data)
+    let dest = Cg.image_destination_create_with_data(data, jpeg_uti, 1u64, 0u64)
+    if dest == 0u64 {
+        return .Missed
+    }
+    defer Cg.cf_release(dest)
+    Cg.image_destination_add_image(dest, image, 0u64)
+    if !Cg.image_destination_finalize(dest) {
+        return .Missed
+    }
+    let len = Cg.data_get_length(data)
+    let ptr = Cg.data_get_byte_ptr(data)
+    if len <= 0i64 || ptr == 0u64 {
+        return .Missed
+    }
+    if !parent_alive(parent_pid, Libc.getppid()) {
+        return .ParentGone
+    }
+    if write_private_atomic(path, path_z, ptr, len.to_u64()) {
+        .Wrote
+    } else {
+        .Failed
+    }
+}
+
+fn write_frame_stdout(sequence: u64) -> bool needs { Libc } {
+    let text = frame_line(sequence)
+    let bytes: [u8] = text
+    let n = Libc.write(1i32, bytes, bytes.len())
+    n == bytes.len().to_i64()
+}
+
+/// `bagdesktop frames ABSOLUTE_PATH`: requires pre-existing Screen Recording
+/// permission (preflight only, never requests), then streams capped fresh
+/// frames into one atomically replaced private file.
+pub fn run_frames(path: str) -> u8 needs { std.sys.Stdio, Cg, Libc } {
+    let parent_pid = Libc.getppid()
+    if !parent_alive(parent_pid, parent_pid) {
+        return 0u8
+    }
+    if !Cg.preflight_screen_capture_access() {
+        std.sys.Stdio.eprintln("bagdesktop: screen recording permission is required for frames")
+        return 1u8
+    }
+    let jpeg_uti = Cg.string_create_with_c_string(0u64, c"public.jpeg", CF_STRING_ENCODING_UTF8)
+    if jpeg_uti == 0u64 {
+        std.sys.Stdio.eprintln("bagdesktop: could not create JPEG type")
+        return 1u8
+    }
+    defer Cg.cf_release(jpeg_uti)
+
+    let path_z = std.bytes.Bytes.with_capacity(path.len() + 1u64)
+    path_z.push_str(path)
+    path_z.push_byte(0u8)
+
+    let sequence: u64 = 0u64
+    let last_start_ns: u64 = 0u64
+    let started = false
+
+    while parent_alive(parent_pid, Libc.getppid()) {
+        let now = Libc.clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)
+        let wait_ns = frame_wait_ns(last_start_ns, now, started)
+        if wait_ns > 0u64 {
+            let slice_ns = frame_sleep_slice_ns(wait_ns)
+            let usec = (slice_ns + 999u64) / 1000u64
+            let _ = Libc.usleep(usec.to_u32())
+            continue
+        }
+        if !Cg.preflight_screen_capture_access() {
+            std.sys.Stdio.eprintln("bagdesktop: screen recording permission is unavailable for frames")
+            return 1u8
+        }
+        if !parent_alive(parent_pid, Libc.getppid()) {
+            return 0u8
+        }
+        last_start_ns = Libc.clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)
+        started = true
+        match capture_one_frame(jpeg_uti, path, path_z.view_of(), parent_pid) {
+            FrameOutcome.Wrote => {
+                sequence += 1u64
+                if !write_frame_stdout(sequence) {
+                    return 0u8
+                }
+            }
+            FrameOutcome.Missed => {}
+            FrameOutcome.ParentGone => return 0u8,
+            FrameOutcome.Failed => {
+                if !Cg.preflight_screen_capture_access() {
+                    std.sys.Stdio.eprintln("bagdesktop: screen recording permission is unavailable for frames")
+                } else {
+                    std.sys.Stdio.eprintln("bagdesktop: could not write frame file")
+                }
+                return 1u8
+            }
+        }
+    }
+    0u8
+}

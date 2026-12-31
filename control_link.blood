@@ -1,0 +1,102 @@
+namespace bloodyagent
+
+// Voice stays ephemeral unless the owner explicitly selects a teammate or
+// approves a specific local task. A grant can only be consumed on a new session.
+struct Link {
+    path:str = ""
+    name:str = ""
+    context:str = ""
+    request:u64 = 0
+    journal:Book = Book {}
+}
+
+fn Book.granted(b:Book,now:u64) -> Option<Entry> {
+    let i=b.entries.len()
+    while i>0 {
+        i-=1
+        let e=b.entries[i]
+        if e.kind=="take" || e.kind=="deny" { break }
+        if e.kind=="approve" {
+            if now>=e.at && now-e.at<=60 { return .Some(e.clone()) }
+            break
+        }
+    }
+    .None
+}
+
+fn join_control(mut s:Session) needs {std.sys.Fs,std.sys.Env,std.sys.Clock,std.sys.Stdio} fails {std.sys.IoError} {
+    if s.simulate { return }
+    let home=team_home()?
+    if !(std.sys.Fs.exists(std.path.join(home,"events.jsonl"))?) { return }
+    let path=journal_path(home)?
+    let lock=std.sys.Fs.lock_path(path)?
+    defer std.sys.Fs.Lock.release(move lock)
+    let b=fresh_book()
+    b.refresh(path)?
+    let name=b.active.clone()
+    if b.granted(seconds()) is .Some(grant) {
+        name=grant.agent.clone()
+        let take=event("take",name,"Local control")
+        take.parent=grant.parent
+        b.append(path,move take)?
+        s.link.request=grant.parent
+        s.state.goal=grant.text.clone()
+        log("Heard · ${std.json.encode(s.state.goal)}")
+    } else if !b.voice { return }
+    s.link.name=name.clone()
+    s.link.path=path.clone()
+    s.link.context=b.context(name,b.entries.len()+1)
+    s.link.journal=move b
+    if s.link.context.len()>12000 { s.link.context=s.link.context[0..s.link.context.floor_char_boundary(12000)].clone() }
+}
+
+fn Link.record(mut link:Link,kind:str,text:str,ms:u64) needs {std.sys.Fs,std.sys.Clock} fails {std.sys.IoError} {
+    if link.path.is_empty() { return }
+    let lock=std.sys.Fs.lock_path(link.path)?
+    defer std.sys.Fs.Lock.release(move lock)
+    link.journal.refresh(link.path)?
+    let e=event(kind,link.name,text)
+    e.parent=link.request
+    e.elapsed_ms=ms
+    link.journal.append(link.path,move e)?
+}
+
+fn frame_fresh(written:i64,now:i64,after:i64) -> bool {
+    written>after && now>=written && now-written<=350_000_000
+}
+
+fn observe_screen(s:Session,h:Host,dest:str) needs {std.sys.Clock,std.sys.Fs,std.sys.Process} fails {std.sys.IoError} {
+    if !s.latest.is_empty() && s.frame_seen {
+        let info=std.sys.Fs.stat(s.latest)?
+        if frame_fresh(info.modified.ns,std.sys.Clock.wall().ns,s.after_input) {
+            // Snapshot the atomically published JPEG once, so the guard and the
+            // model reason about exactly the same bytes even during inference.
+            let frame=std.sys.Fs.read_regular_bounded_nofollow(s.latest,10_485_760)?
+            if frame.len()>0 {
+                std.sys.Fs.write(dest,frame.view_of().to_vec())?
+                return
+            }
+        }
+    }
+    capture(h,dest)?
+}
+
+test "stale frames and frames before input are never reused" {
+    assert frame_fresh(200,300,150)
+    assert !frame_fresh(200,300,200)
+    assert !frame_fresh(200,350_000_201,100)
+    assert !frame_fresh(400,300,100)
+}
+
+test "a control grant is consumed once and expires at the next minute" {
+    let b=fresh_book()
+    let g=event("approve","atlas","Review this")
+    g.id=1
+    g.at=2
+    b.apply(g)?
+    assert b.granted(30) is .Some && b.granted(63) is .None
+    let t=event("take","atlas","Local control")
+    t.id=2
+    b.apply(t)?
+    assert b.granted(31) is .None
+}

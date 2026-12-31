@@ -1,0 +1,837 @@
+namespace bloodyagent
+
+// Documented Boat HTTP transport. Credentials travel only through curl's
+// stdin config file, never through argv or logs. No redirects, no curlrc,
+// and no shell are used.
+
+const BOAT_DEFAULT_API: str = "https://boat.dev/api/v1"
+const BOAT_MAX_RESPONSE: u64 = 4_194_304u64
+
+struct BoatFailure {
+    message: str,
+}
+
+struct BoatHeader {
+    name: str,
+    value: str,
+}
+
+struct BoatRequest {
+    method: str,
+    url: str,
+    headers: Vec<BoatHeader>,
+    body: str,
+    has_body: bool,
+}
+
+struct BoatResponse {
+    status: u16,
+    body: str,
+}
+
+fn boat_failure(message: str) -> BoatFailure {
+    BoatFailure { message: message.clone() }
+}
+
+fn boat_ascii_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+fn boat_ascii_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+fn boat_hex_digit(b: u8) -> bool {
+    boat_ascii_digit(b) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+}
+
+fn boat_is_url_byte(b: u8) -> bool {
+    boat_ascii_alpha(b) || boat_ascii_digit(b)
+        || b == 45 || b == 46 || b == 95 || b == 126
+        || b == 58 || b == 47 || b == 91 || b == 93 || b == 37
+}
+
+fn boat_is_host_byte(b: u8) -> bool {
+    boat_ascii_alpha(b) || boat_ascii_digit(b) || b == 45 || b == 46
+}
+
+fn boat_trim_trailing_slashes(s: str) -> str {
+    let n = s.len()
+    while n > 0 && s.byte(n - 1) == 47 {
+        n -= 1
+    }
+    if n == s.len() {
+        s.clone()
+    } else {
+        s[0..n].clone()
+    }
+}
+
+fn boat_is_loopback_host(host: str) -> bool {
+    host == "127.0.0.1"
+        || std.text.eq_ignore_ascii_case(host, "localhost")
+        || host == "[::1]"
+}
+
+fn boat_validate_port(port: str) fails { BoatFailure } {
+    if port.is_empty() || port.len() > 5 {
+        fail boat_failure("Boat API URL has an invalid port")
+    }
+    let i: u64 = 0
+    while i < port.len() {
+        if !boat_ascii_digit(port.byte(i)) {
+            fail boat_failure("Boat API URL has an invalid port")
+        }
+        i += 1
+    }
+    let value = std.num.parse_u64(port) ?? 0
+    if value < 1 || value > 65535 {
+        fail boat_failure("Boat API URL has an invalid port")
+    }
+}
+
+fn boat_validate_authority(authority: str, https: bool) fails { BoatFailure } {
+    if authority.is_empty() {
+        fail boat_failure("Boat API URL has no host")
+    }
+    if authority.starts_with("[") {
+        let close = authority.find("]") ?? fail boat_failure("Boat API URL has an invalid IPv6 host")
+        if close < 2 {
+            fail boat_failure("Boat API URL has an invalid IPv6 host")
+        }
+        let inside = authority[1..close]
+        let i: u64 = 0
+        while i < inside.len() {
+            let b = inside.byte(i)
+            if !(boat_hex_digit(b) || b == 58 || b == 46) {
+                fail boat_failure("Boat API URL has an invalid IPv6 host")
+            }
+            i += 1
+        }
+        let rest_start = close + 1
+        if rest_start < authority.len() {
+            if authority.byte(rest_start) != 58 {
+                fail boat_failure("Boat API URL has an invalid authority")
+            }
+            boat_validate_port(authority[rest_start + 1..])?
+        }
+        let host = authority[0..rest_start]
+        if !https && !boat_is_loopback_host(host) {
+            fail boat_failure("Boat API URL must use https (http is allowed only for loopback)")
+        }
+        return
+    }
+    let colon = std.text.find_byte_in(authority, 0, authority.len(), 58)
+    let host = if colon < authority.len() { authority[0..colon] } else { authority }
+    if host.is_empty() {
+        fail boat_failure("Boat API URL has no host")
+    }
+    let i: u64 = 0
+    while i < host.len() {
+        if !boat_is_host_byte(host.byte(i)) {
+            fail boat_failure("Boat API URL has an invalid host")
+        }
+        i += 1
+    }
+    if colon < authority.len() {
+        boat_validate_port(authority[colon + 1..])?
+    }
+    if !https && !boat_is_loopback_host(host) {
+        fail boat_failure("Boat API URL must use https (http is allowed only for loopback)")
+    }
+}
+
+// Accepts the documented API base, or an origin that is normalized to the
+// documented /api/v1 path. Query strings, fragments and userinfo are refused.
+fn boat_validate_api_base(raw: str) -> str fails { BoatFailure } {
+    if raw.is_empty() {
+        fail boat_failure("Boat API URL is required")
+    }
+    if raw.len() > 2048 {
+        fail boat_failure("Boat API URL is too long")
+    }
+    let i: u64 = 0
+    while i < raw.len() {
+        if !boat_is_url_byte(raw.byte(i)) {
+            fail boat_failure("Boat API URL contains unsupported characters")
+        }
+        i += 1
+    }
+    let normalized = boat_trim_trailing_slashes(raw)
+    let https = normalized.starts_with("https://")
+    let http = normalized.starts_with("http://")
+    if !https && !http {
+        fail boat_failure("Boat API URL must start with https://")
+    }
+    let scheme_len: u64 = if https { 8 } else { 7 }
+    if normalized.len() <= scheme_len {
+        fail boat_failure("Boat API URL has no host")
+    }
+    let rest = normalized[scheme_len..]
+    let slash = std.text.find_byte_in(rest, 0, rest.len(), 47)
+    let authority = if slash < rest.len() { rest[0..slash] } else { rest }
+    let path = if slash < rest.len() { rest[slash..] } else { "" }
+    boat_validate_authority(authority, https)?
+    if path.is_empty() {
+        return "${normalized}/api/v1"
+    }
+    if !path.ends_with("/v1") {
+        fail boat_failure("Boat API URL must end with /v1")
+    }
+    if path.len() > 1 && path.ends_with("//") {
+        fail boat_failure("Boat API URL has an invalid path")
+    }
+    normalized
+}
+
+fn boat_origin(api_base: str) -> str fails { BoatFailure } {
+    let https = api_base.starts_with("https://")
+    let scheme_len: u64 = if https { 8 } else { 7 }
+    if api_base.len() <= scheme_len {
+        fail boat_failure("Boat API URL is invalid")
+    }
+    let rest = api_base[scheme_len..]
+    let slash = std.text.find_byte_in(rest, 0, rest.len(), 47)
+    if slash >= rest.len() {
+        fail boat_failure("Boat API URL is invalid")
+    }
+    api_base[0..scheme_len + slash].clone()
+}
+
+fn boat_validate_endpoint(raw: str, origin: str) -> str fails { BoatFailure } {
+    if raw.is_empty() || raw.len() > 2048 {
+        fail boat_failure("Boat OAuth metadata returned an invalid endpoint")
+    }
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b < 33 || b > 126 || b == 34 || b == 92 || b == 63 || b == 35 {
+            fail boat_failure("Boat OAuth metadata returned an invalid endpoint")
+        }
+        i += 1
+    }
+    if !raw.starts_with(origin) || raw.len() <= origin.len() || raw.byte(origin.len()) != 47 {
+        fail boat_failure("Boat OAuth metadata endpoint is not on the API origin")
+    }
+    raw.clone()
+}
+
+fn boat_validate_public_url(raw: str) -> str fails { BoatFailure } {
+    if raw.is_empty() || raw.len() > 2048 {
+        fail boat_failure("Boat returned an invalid URL")
+    }
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b < 33 || b > 126 || b == 34 || b == 92 {
+            fail boat_failure("Boat returned an invalid URL")
+        }
+        i += 1
+    }
+    let https = raw.starts_with("https://")
+    let http = raw.starts_with("http://")
+    if !https && !http {
+        fail boat_failure("Boat returned a URL that is not HTTP(S)")
+    }
+    if !https {
+        let scheme_len: u64 = 7
+        let rest = raw[scheme_len..]
+        let slash = std.text.find_byte_in(rest, 0, rest.len(), 47)
+        let authority = if slash < rest.len() { rest[0..slash] } else { rest }
+        if authority.contains("@") {
+            fail boat_failure("Boat returned a URL with userinfo")
+        }
+        let colon = std.text.find_byte_in(authority, 0, authority.len(), 58)
+        let host = if colon < authority.len() { authority[0..colon] } else { authority }
+        if !boat_is_loopback_host(host) {
+            fail boat_failure("Boat returned a URL that does not use https")
+        }
+    } else {
+        let rest = raw[8..]
+        let slash = std.text.find_byte_in(rest, 0, rest.len(), 47)
+        let authority = if slash < rest.len() { rest[0..slash] } else { rest }
+        if authority.contains("@") {
+            fail boat_failure("Boat returned a URL with userinfo")
+        }
+    }
+    raw.clone()
+}
+
+fn boat_validate_sandbox_id(raw: str) -> str fails { BoatFailure } {
+    if raw.len() != 11 || !raw.starts_with("bx_") {
+        fail boat_failure("sandbox id must match bx_ followed by 8 id characters")
+    }
+    let allowed = "23456789abcdefghjkmnpqrstuvwxyz"
+    let i: u64 = 3
+    while i < raw.len() {
+        let c = raw.byte(i)
+        let found = false
+        let j: u64 = 0
+        while j < allowed.len() {
+            if allowed.byte(j) == c {
+                found = true
+                break
+            }
+            j += 1
+        }
+        if !found {
+            fail boat_failure("sandbox id must match bx_ followed by 8 id characters")
+        }
+        i += 1
+    }
+    raw.clone()
+}
+
+fn boat_validate_secret_token(raw: str, what: str) -> str fails { BoatFailure } {
+    if raw.is_empty() {
+        fail boat_failure("${what} is empty")
+    }
+    if raw.len() > 8192 {
+        fail boat_failure("${what} is too long")
+    }
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if b < 33 || b > 126 || b == 34 || b == 92 {
+            fail boat_failure("${what} contains unsupported characters")
+        }
+        i += 1
+    }
+    raw.clone()
+}
+
+fn boat_validate_token(raw: str) -> str fails { BoatFailure } {
+    let token = boat_validate_secret_token(raw, "Boat API key")?
+    if !token.starts_with("boat_") && !token.starts_with("box_") {
+        fail boat_failure("Boat API key must start with boat_ (or legacy box_)")
+    }
+    token
+}
+
+fn boat_validate_email(raw: str) -> str fails { BoatFailure } {
+    let email = raw.trim()
+    if email.is_empty() || email.len() > 254 {
+        fail boat_failure("email address is empty or too long")
+    }
+    let at_pos: u64 = 0
+    let at_count: u64 = 0
+    let i: u64 = 0
+    while i < email.len() {
+        let b = email.byte(i)
+        if b <= 32 || b >= 127 {
+            fail boat_failure("email address contains whitespace or control characters")
+        }
+        if b == 64 {
+            at_count += 1
+            at_pos = i
+        }
+        i += 1
+    }
+    if at_count != 1 || at_pos == 0 || at_pos + 1 >= email.len() {
+        fail boat_failure("email address is invalid")
+    }
+    email.clone()
+}
+
+fn boat_validate_org(raw: str) -> str fails { BoatFailure } {
+    let org = raw.trim()
+    if org.is_empty() || org.len() > 128 {
+        fail boat_failure("organization must be a non-empty name or id")
+    }
+    let i: u64 = 0
+    while i < org.len() {
+        let b = org.byte(i)
+        if b < 32 || b == 127 {
+            fail boat_failure("organization contains control characters")
+        }
+        i += 1
+    }
+    org.clone()
+}
+
+fn boat_hex_lower_digit(n: u8) -> u8 {
+    if n < 10 { 48 + n } else { 87 + n }
+}
+
+fn boat_percent_encode(raw: str) -> str {
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < raw.len() {
+        let c = raw.byte(i)
+        if boat_ascii_alpha(c) || boat_ascii_digit(c) || c == 45 || c == 46 || c == 95 || c == 126 {
+            b.push_byte(c)
+        } else {
+            b.push_byte(37)
+            b.push_byte(boat_hex_lower_digit(c >> 4))
+            b.push_byte(boat_hex_lower_digit(c & 15))
+        }
+        i += 1
+    }
+    b.to_str() ?? ""
+}
+
+fn boat_with_query(base: str, key: str, value: str) -> str {
+    let sep = if base.contains("?") { "&" } else { "?" }
+    "${base}${sep}${key}=${boat_percent_encode(value)}"
+}
+
+fn boat_with_org(base: str, org: str) -> str {
+    if org.is_empty() {
+        base.clone()
+    } else {
+        boat_with_query(base, "org", org)
+    }
+}
+
+fn boat_sanitize_inline(text: str, max_bytes: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    let limit = if text.len() < max_bytes { text.len() } else { max_bytes }
+    let n = std.text.floor_char_boundary(text, limit)
+    let i: u64 = 0
+    while i < n {
+        let c = text.byte(i)
+        if c == 10 || c == 13 || c == 9 {
+            b.push_byte(32)
+            i += 1
+        } else if c < 32 || c == 127 {
+            b.push_byte(63)
+            i += 1
+        } else if c < 128 {
+            b.push_bytes(text[i..i + 1])
+            i += 1
+        } else if c < 224 {
+            if i + 2 <= n {
+                b.push_bytes(text[i..i + 2])
+                i += 2
+            } else {
+                break
+            }
+        } else if c < 240 {
+            if i + 3 <= n {
+                b.push_bytes(text[i..i + 3])
+                i += 3
+            } else {
+                break
+            }
+        } else {
+            if i + 4 <= n {
+                b.push_bytes(text[i..i + 4])
+                i += 4
+            } else {
+                break
+            }
+        }
+    }
+    b.to_str() ?? ""
+}
+
+fn boat_json_string_array_join(items: Vec<str>) -> str {
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < items.len() {
+        if i > 0 {
+            b.push_byte(44)
+        }
+        b.push_str(std.json.encode(items[i]))
+        i += 1
+    }
+    b.to_str() ?? ""
+}
+
+fn boat_doc_str(node: std.json.DocNode, key: str) -> Option<str> {
+    if node.get(key) is .Some(v) {
+        v.as_str()
+    } else {
+        .None
+    }
+}
+
+fn boat_doc_bool(node: std.json.DocNode, key: str) -> Option<bool> {
+    if node.get(key) is .Some(v) {
+        v.as_bool()
+    } else {
+        .None
+    }
+}
+
+fn boat_doc_u64(node: std.json.DocNode, key: str) -> Option<u64> {
+    if node.get(key) is .Some(v) {
+        v.as_u64()
+    } else {
+        .None
+    }
+}
+
+fn boat_doc_f64(node: std.json.DocNode, key: str) -> Option<f64> {
+    if node.get(key) is .Some(v) {
+        v.as_f64()
+    } else {
+        .None
+    }
+}
+
+fn boat_optional_string(node: std.json.DocNode, key: str) -> Option<str> fails { BoatFailure } {
+    if node.get(key) is .Some(v) {
+        if v.is_null() {
+            return .None
+        }
+        if v.as_str() is .Some(s) {
+            return .Some(s)
+        }
+        fail boat_failure("Boat response field ${key} must be a string or null")
+    } else {
+        .None
+    }
+}
+
+fn boat_required_string(node: std.json.DocNode, key: str) -> str fails { BoatFailure } {
+    if node.get(key) is .Some(v) {
+        if v.as_str() is .Some(s) {
+            return s.clone()
+        }
+    }
+    fail boat_failure("Boat response is missing string field ${key}")
+}
+
+fn boat_optional_bool(node: std.json.DocNode, key: str, fallback: bool) -> bool fails { BoatFailure } {
+    if node.get(key) is .Some(v) {
+        if v.is_null() {
+            return fallback
+        }
+        if v.as_bool() is .Some(b) {
+            return b
+        }
+        fail boat_failure("Boat response field ${key} must be a boolean")
+    } else {
+        fallback
+    }
+}
+
+fn boat_required_bool(node: std.json.DocNode, key: str) -> bool fails { BoatFailure } {
+    if node.get(key) is .Some(v) {
+        if v.as_bool() is .Some(b) {
+            return b
+        }
+    }
+    fail boat_failure("Boat response is missing boolean field ${key}")
+}
+
+fn boat_number_text(node: std.json.DocNode, key: str) -> str fails { BoatFailure } {
+    if node.get(key) is .Some(v) {
+        if v.is_number() {
+            let raw = std.text.from_utf8_slice(v.raw_bytes()) ?? fail boat_failure("Boat response field ${key} is not a number")
+            return raw
+        }
+    }
+    fail boat_failure("Boat response is missing number field ${key}")
+}
+
+fn boat_parse_json(body: str) -> std.json.Doc fails { BoatFailure } {
+    try { std.json.Doc.parse(body)? } catch {
+        std.json.Bad { .. } => fail boat_failure("Boat returned invalid JSON")
+    }
+}
+
+fn boat_api_error_code(root: std.json.DocNode) -> str {
+    if boat_doc_str(root, "code") is .Some(code) {
+        return code.clone()
+    }
+    if root.get("error") is .Some(e) {
+        if e.is_object() {
+            if boat_doc_str(e, "code") is .Some(code) {
+                return code.clone()
+            }
+        }
+        if boat_doc_str(root, "error") is .Some(code) {
+            return code.clone()
+        }
+    }
+    ""
+}
+
+fn boat_api_error_message(root: std.json.DocNode) -> str {
+    if boat_doc_str(root, "message") is .Some(message) {
+        return message.clone()
+    }
+    if root.get("error") is .Some(e) {
+        if e.is_object() {
+            if boat_doc_str(e, "message") is .Some(message) {
+                return message.clone()
+            }
+        }
+    }
+    if boat_doc_str(root, "error_description") is .Some(message) {
+        return message.clone()
+    }
+    ""
+}
+
+fn boat_api_failure(what: str, resp: BoatResponse) -> BoatFailure {
+    let code = ""
+    let message = ""
+    let doc = try { std.json.Doc.parse(resp.body)? } catch {
+        std.json.Bad { .. } => { return boat_failure("${what} failed with HTTP ${resp.status}") }
+    }
+    let root = doc.root()
+    if root.is_object() {
+        code = boat_api_error_code(root)
+        message = boat_api_error_message(root)
+    }
+    if message.is_empty() && code.is_empty() {
+        return boat_failure("${what} failed with HTTP ${resp.status}")
+    }
+    let safe_message = boat_sanitize_inline(message, 300)
+    let safe_code = boat_sanitize_inline(code, 80)
+    if safe_message.is_empty() {
+        boat_failure("${what} failed with HTTP ${resp.status} (${safe_code})")
+    } else if safe_code.is_empty() {
+        boat_failure("${what} failed with HTTP ${resp.status}: ${safe_message}")
+    } else {
+        boat_failure("${what} failed with HTTP ${resp.status} (${safe_code}): ${safe_message}")
+    }
+}
+
+fn boat_api_require_ok(what: str, resp: BoatResponse) fails { BoatFailure } {
+    if resp.status < 200 || resp.status >= 300 {
+        fail boat_api_failure(what, resp)
+    }
+}
+
+fn boat_parse_response(stdout: str) -> BoatResponse fails { BoatFailure } {
+    if stdout.len() > BOAT_MAX_RESPONSE + 64 {
+        fail boat_failure("Boat response exceeded 4 MiB")
+    }
+    let split = std.text.rfind(stdout, "\n") ?? fail boat_failure("Boat response was not framed")
+    let body = stdout[0..split].clone()
+    let code_text = stdout[split + 1..]
+    let code = std.num.parse_u64(code_text) ?? fail boat_failure("Boat response had an invalid HTTP status")
+    if code < 100 || code > 599 {
+        fail boat_failure("Boat response had an invalid HTTP status")
+    }
+    BoatResponse { status: code.to_u16(), body }
+}
+
+fn boat_build_curl_config(req: BoatRequest) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("url = ")
+    b.push_str(std.json.encode(req.url))
+    b.push_byte(10)
+    b.push_str("request = ")
+    b.push_str(std.json.encode(req.method))
+    b.push_byte(10)
+    for h in req.headers {
+        b.push_str("header = ")
+        b.push_str(std.json.encode("${h.name}: ${h.value}"))
+        b.push_byte(10)
+    }
+    if req.has_body {
+        b.push_str("data-binary = ")
+        b.push_str(std.json.encode(req.body))
+        b.push_byte(10)
+    }
+    b.to_str() ?? ""
+}
+
+fn boat_curl_transport(req: BoatRequest) -> BoatResponse needs { std.sys.Process } fails { BoatFailure } {
+    let cfg = boat_build_curl_config(req)
+    let cmd = std.sys.command("/usr/bin/curl")
+    for arg in ["-q", "--silent", "--globoff", "--max-time", "20", "--max-filesize", "4194304",
+                "--proto", "=https,http", "--write-out", "\\n%{http_code}", "--config", "-"] {
+        std.sys.arg(mut cmd, arg)
+    }
+    let pipe = try { std.sys.spawn_stdin(cmd)? } catch {
+        std.sys.IoError { .. } => fail boat_failure("could not start /usr/bin/curl")
+    }
+    try { pipe.write_all(cfg)? } catch {
+        std.sys.IoError { .. } => {
+            pipe.abort()
+            fail boat_failure("could not send the Boat request")
+        }
+    }
+    pipe.close_stdin()
+    let out = try { pipe.close()? } catch {
+        std.sys.IoError { .. } => fail boat_failure("Boat request transport failed")
+    }
+    if out.status != (std.sys.Exit.Code { code: 0 }) {
+        fail boat_failure("Boat request transport failed or timed out")
+    }
+    boat_parse_response(out.stdout)?
+}
+
+fn boat_http_send(req: BoatRequest) -> BoatResponse needs { std.sys.Process } fails { BoatFailure } {
+    if req.method != "GET" && req.method != "POST" {
+        fail boat_failure("unsupported Boat HTTP method")
+    }
+    if !req.url.starts_with("https://") && !req.url.starts_with("http://") {
+        fail boat_failure("Boat request URL is not HTTP(S)")
+    }
+    let i: u64 = 0
+    while i < req.url.len() {
+        let b = req.url.byte(i)
+        if b < 33 || b > 126 || b == 34 || b == 92 {
+            fail boat_failure("Boat request URL contains unsupported characters")
+        }
+        i += 1
+    }
+    for h in req.headers {
+        let j: u64 = 0
+        while j < h.name.len() {
+            let b = h.name.byte(j)
+            if !(boat_ascii_alpha(b) || boat_ascii_digit(b) || b == 45) {
+                fail boat_failure("Boat request has an invalid header name")
+            }
+            j += 1
+        }
+        let k: u64 = 0
+        while k < h.value.len() {
+            let b = h.value.byte(k)
+            if b < 32 || b == 127 {
+                fail boat_failure("Boat request has an invalid header value")
+            }
+            k += 1
+        }
+    }
+    boat_curl_transport(req)?
+}
+
+fn boat_header(name: str, value: str) -> BoatHeader {
+    BoatHeader { name: name.clone(), value: value.clone() }
+}
+
+fn boat_api_get(
+    api_base: str,
+    path: str,
+    token: str,
+    org: str,
+) -> BoatResponse needs { std.sys.Process } fails { BoatFailure } {
+    let headers = Vec.new<BoatHeader>()
+    headers.push(boat_header("Accept", "application/json"))
+    headers.push(boat_header("Authorization", "Bearer ${token}"))
+    headers.push(boat_header("User-Agent", "bloodyagent/0.2.0"))
+    let path_with_org = boat_with_org(path, org)
+    let req = BoatRequest {
+        method: "GET",
+        url: "${api_base}${path_with_org}",
+        headers,
+        body: "",
+        has_body: false,
+    }
+    boat_http_send(req)?
+}
+
+fn boat_public_get(url: str) -> BoatResponse needs { std.sys.Process } fails { BoatFailure } {
+    let headers = Vec.new<BoatHeader>()
+    headers.push(boat_header("Accept", "application/json"))
+    headers.push(boat_header("User-Agent", "bloodyagent/0.2.0"))
+    let req = BoatRequest {
+        method: "GET",
+        url: url.clone(),
+        headers,
+        body: "",
+        has_body: false,
+    }
+    boat_http_send(req)?
+}
+
+fn boat_post_json(url: str, body: str) -> BoatResponse needs { std.sys.Process } fails { BoatFailure } {
+    let headers = Vec.new<BoatHeader>()
+    headers.push(boat_header("Accept", "application/json"))
+    headers.push(boat_header("Content-Type", "application/json"))
+    headers.push(boat_header("User-Agent", "bloodyagent/0.2.0"))
+    let req = BoatRequest {
+        method: "POST",
+        url: url.clone(),
+        headers,
+        body: body.clone(),
+        has_body: true,
+    }
+    boat_http_send(req)?
+}
+
+fn boat_post_form(url: str, body: str) -> BoatResponse needs { std.sys.Process } fails { BoatFailure } {
+    let headers = Vec.new<BoatHeader>()
+    headers.push(boat_header("Accept", "application/json"))
+    headers.push(boat_header("Content-Type", "application/x-www-form-urlencoded"))
+    headers.push(boat_header("User-Agent", "bloodyagent/0.2.0"))
+    let req = BoatRequest {
+        method: "POST",
+        url: url.clone(),
+        headers,
+        body: body.clone(),
+        has_body: true,
+    }
+    boat_http_send(req)?
+}
+
+test "Boat API URL validation accepts documented endpoints and refuses unsafe ones" {
+    assert boat_validate_api_base("https://boat.dev/api/v1")? == "https://boat.dev/api/v1"
+    assert boat_validate_api_base("https://boat.dev/api/v1/")? == "https://boat.dev/api/v1"
+    assert boat_validate_api_base("https://boat.dev")? == "https://boat.dev/api/v1"
+    assert boat_validate_api_base("http://127.0.0.1:8123/api/v1")? == "http://127.0.0.1:8123/api/v1"
+    assert boat_validate_api_base("http://localhost:8123")? == "http://localhost:8123/api/v1"
+    assert boat_origin("https://boat.dev/api/v1")? == "https://boat.dev"
+    assert boat_origin("http://127.0.0.1:8123/api/v1")? == "http://127.0.0.1:8123"
+    assert (try { boat_validate_api_base("http://example.com/api/v1")? }).is_err()
+    assert (try { boat_validate_api_base("https://user:pass@boat.dev/api/v1")? }).is_err()
+    assert (try { boat_validate_api_base("https://boat.dev/api/v1?x=1")? }).is_err()
+    assert (try { boat_validate_api_base("https://boat.dev/api/v1#x")? }).is_err()
+    assert (try { boat_validate_api_base("https://boat.dev/other")? }).is_err()
+    assert (try { boat_validate_api_base("file:///etc/passwd")? }).is_err()
+    assert boat_validate_sandbox_id("bx_23456789")? == "bx_23456789"
+    assert (try { boat_validate_sandbox_id("bx_00000000")? }).is_err()
+    assert (try { boat_validate_sandbox_id("../bx_23456789")? }).is_err()
+    assert boat_validate_token("boat_abc123")? == "boat_abc123"
+    assert boat_validate_token("box_legacy")? == "box_legacy"
+    assert (try { boat_validate_token("nope")? }).is_err()
+    assert (try { boat_validate_token("boat_a\nb")? }).is_err()
+}
+
+test "Boat OAuth metadata URLs stay on the discovered origin" {
+    let origin = "https://boat.dev"
+    assert boat_validate_endpoint("https://boat.dev/api/box/oauth2/token", origin)?
+        == "https://boat.dev/api/box/oauth2/token"
+    assert (try { boat_validate_endpoint("https://evil.example/token", origin)? }).is_err()
+    assert (try { boat_validate_endpoint("http://boat.dev/api/box/oauth2/token", origin)? }).is_err()
+    assert (try { boat_validate_endpoint("https://boat.dev/api/box/oauth2/token?x=1", origin)? }).is_err()
+    assert boat_validate_public_url("https://boat.dev/verify")? == "https://boat.dev/verify"
+    assert (try { boat_validate_public_url("http://boat.dev/verify")? }).is_err()
+}
+
+test "Boat query and form encoding is strict" {
+    assert boat_percent_encode("a b/c?d=e") == "a%20b%2fc%3fd%3de"
+    assert boat_with_query("/sandboxes", "org", "acme team") == "/sandboxes?org=acme%20team"
+    assert boat_with_query("/sandboxes?limit=200", "cursor", "a+b") == "/sandboxes?limit=200&cursor=a%2bb"
+    assert boat_with_org("/me", "") == "/me"
+    assert boat_with_org("/me", "team_1") == "/me?org=team_1"
+}
+
+test "curl config keeps the bearer token out of argv" {
+    let headers = Vec.new<BoatHeader>()
+    headers.push(boat_header("Authorization", "Bearer boat_dummy"))
+    let req = BoatRequest {
+        method: "GET",
+        url: "https://boat.dev/api/v1/me",
+        headers,
+        body: "",
+        has_body: false,
+    }
+    let cfg = boat_build_curl_config(req)
+    assert cfg.contains("url = \"https://boat.dev/api/v1/me\"")
+    assert cfg.contains("header = \"Authorization: Bearer boat_dummy\"")
+    assert cfg.contains("request = \"GET\"")
+    assert !cfg.contains("data-binary")
+}
+
+test "Boat error bodies are sanitized and bounded" {
+    let resp = BoatResponse {
+        status: 401,
+        body: "{\"ok\":false,\"code\":\"unauthorized\",\"message\":\"Bad key\\nsecret\"}",
+    }
+    let fail = boat_api_failure("Boat request", resp)
+    assert fail.message.contains("HTTP 401")
+    assert fail.message.contains("unauthorized")
+    assert !fail.message.contains("boat_")
+    let sample = "a\nb"
+    let cleaned = boat_sanitize_inline(sample, 100)
+    assert cleaned == "a b"
+}

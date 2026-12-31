@@ -91,16 +91,19 @@ fn detect_platform() -> Platform {
     .Unknown
 }
 
-fn current_host() -> Host needs { std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+fn current_host() -> Host needs { std.sys.Env, std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
     let dir = std.path.parent(std.sys.Process.self_path()?) ?? "."
-    host_for(detect_platform(), env("HOME"), dir)
+    let mac="/Applications/bloodyagent.app/Contents/MacOS"
+    let runtime=if std.os.macos() && !(std.sys.Fs.exists("${dir}/bagdesktop") ?? false)
+        && (std.sys.Fs.exists("${mac}/bagdesktop") ?? false) {mac} else {dir.clone()}
+    host_for(detect_platform(), env("HOME"), runtime)
 }
 
 fn Helper.binary_name(k: Helper) -> str {
     match k {
         .Desktop => "bagdesktop"
         .Voice => "bagvoice"
-        .Vision => "bagvision"
+        .Vision => "bagcore"
     }
 }
 
@@ -131,6 +134,7 @@ fn Host.model_candidates(h: Host, override_path: str) -> Vec<str> {
     if !h.supported() { return [] }
     [
         override_path.clone()
+        "${h.dir}/../Resources/models/${h.speech_model}"
         "${h.support}/hex/models/${h.speech_model}"
         "${h.home}/.blood-hex/models/${h.speech_model}"
         "${h.support}/bloodyagent/models/${h.speech_model}"
@@ -204,7 +208,7 @@ test "macOS host keeps helper, model, marker and binary names identical" {
     assert h.capabilities().panel_stdin
     assert h.helper(.Desktop) == "/Applications/bloodyagent/bagdesktop"
     assert h.helper(.Voice) == "/Applications/bloodyagent/bagvoice"
-    assert h.helper(.Vision) == "/Applications/bloodyagent/bagvision"
+    assert h.helper(.Vision) == "/Applications/bloodyagent/bagcore"
     assert h.worker_candidates("") == [
         ""
         "/Applications/Hex.app/Contents/MacOS/blood-hex"
@@ -215,6 +219,7 @@ test "macOS host keeps helper, model, marker and binary names identical" {
     assert h.worker_candidates("/opt/hex")[0] == "/opt/hex"
     assert h.model_candidates("") == [
         ""
+        "/Applications/bloodyagent/../Resources/models/parakeet-unified-en-0.6b-Q8_0.gguf"
         "/Users/ada/Library/Application Support/hex/models/parakeet-unified-en-0.6b-Q8_0.gguf"
         "/Users/ada/.blood-hex/models/parakeet-unified-en-0.6b-Q8_0.gguf"
         "/Users/ada/Library/Application Support/bloodyagent/models/parakeet-unified-en-0.6b-Q8_0.gguf"

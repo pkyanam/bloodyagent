@@ -1,0 +1,543 @@
+namespace bloodyagent
+
+// Local session storage and the documented Boat OAuth agent-registration flow.
+// Only access tokens from the documented token endpoint are stored, in a
+// private file under ~/.config/bloodyagent/boat. Tokens are never printed.
+
+const BOAT_SESSION_FILE: str = "session.json"
+const BOAT_PENDING_FILE: str = "pending-login.json"
+
+struct BoatSession {
+    api_url: str,
+    access_token: str,
+}
+
+struct BoatPending {
+    api_url: str,
+    token_endpoint: str,
+    claim_token: str,
+    interval: u64,
+    user_code: str,
+    verification_uri: str,
+    expires_in: u64,
+}
+
+struct BoatAuth {
+    token: str,
+    source: str,
+}
+
+struct BoatLoginOutcome {
+    api_url: str,
+    expires_in: u64,
+    account_login: str,
+    account_email: str,
+}
+
+struct BoatOAuth {
+    identity_endpoint: str,
+    token_endpoint: str,
+}
+
+fn boat_redact_secret(message: str, secret: str) -> str {
+    if secret.is_empty() {
+        message.clone()
+    } else {
+        message.replace(secret, "[redacted]")
+    }
+}
+
+fn boat_home_dir() -> str needs { std.sys.Env } fails { BoatFailure } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.is_empty() || home.len() > 4096 {
+        fail boat_failure("HOME is required to store the local Boat session")
+    }
+    let i: u64 = 0
+    while i < home.len() {
+        if home.byte(i) < 32 || home.byte(i) == 127 {
+            fail boat_failure("HOME contains control characters")
+        }
+        i += 1
+    }
+    home
+}
+
+fn boat_state_dir() -> str needs { std.sys.Env } fails { BoatFailure } {
+    "${boat_home_dir()?}/.config/bloodyagent/boat"
+}
+
+fn boat_session_path() -> str needs { std.sys.Env } fails { BoatFailure } {
+    "${boat_state_dir()?}/${BOAT_SESSION_FILE}"
+}
+
+fn boat_pending_path() -> str needs { std.sys.Env } fails { BoatFailure } {
+    "${boat_state_dir()?}/${BOAT_PENDING_FILE}"
+}
+
+fn boat_fs_exists(path: str) -> bool needs { std.sys.Fs } fails { BoatFailure } {
+    try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => fail boat_failure("could not inspect local Boat state")
+    }
+}
+
+fn boat_fs_read_text(path: str) -> str needs { std.sys.Fs } fails { BoatFailure } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => fail boat_failure("could not read local Boat state")
+        std.Malformed { .. } => fail boat_failure("local Boat state is not valid UTF-8")
+    }
+}
+
+fn boat_fs_write_private(path: str, text: str) needs { std.sys.Fs } fails { BoatFailure } {
+    let parent = std.path.parent(path) ?? ""
+    if !parent.is_empty() {
+        try { std.sys.Fs.make_dir_all(parent)? } catch {
+            std.sys.IoError { .. } => fail boat_failure("could not prepare local Boat state directory")
+        }
+    }
+    let file=std.sys.AtomicFile.create(path,384u32) ?? fail boat_failure("could not create private Boat state")
+    try { file.write_all(text)? } catch {
+        std.sys.IoError { .. } => { file.abort(); fail boat_failure("could not write private Boat state") }
+    }
+    file.commit_durable(.Stable) ?? fail boat_failure("could not save private Boat state")
+}
+
+fn boat_fs_remove(path: str) needs { std.sys.Fs } fails { BoatFailure } {
+    if boat_fs_exists(path)? {
+        try { std.sys.Fs.remove(path)? } catch {
+            std.sys.IoError { .. } => fail boat_failure("could not update local Boat state")
+        }
+    }
+}
+
+fn boat_encode_session(session: BoatSession) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"version\":1,\"apiUrl\":")
+    b.push_str(std.json.encode(session.api_url))
+    b.push_str(",\"accessToken\":")
+    b.push_str(std.json.encode(session.access_token))
+    b.push_str("}\n")
+    b.to_str() ?? ""
+}
+
+fn boat_decode_session(text: str) -> BoatSession fails { BoatFailure } {
+    let doc = boat_parse_json(text)?
+    let root = doc.root()
+    if !root.is_object() {
+        fail boat_failure("saved Boat session is invalid; run boat logout and sign in again")
+    }
+    let api_url = boat_required_string(root, "apiUrl")?
+    let token = boat_required_string(root, "accessToken")?
+    let base = try { boat_validate_api_base(api_url)? } catch {
+        BoatFailure { .. } => fail boat_failure("saved Boat session has an invalid API URL; run boat logout")
+    }
+    let valid_token = try { boat_validate_token(token)? } catch {
+        BoatFailure { .. } => fail boat_failure("saved Boat session has an invalid token; run boat logout and sign in again")
+    }
+    BoatSession { api_url: base, access_token: valid_token }
+}
+
+fn boat_save_session(api_base: str, token: str) -> () needs { std.sys.Env, std.sys.Fs } fails { BoatFailure } {
+    let session = BoatSession { api_url: api_base.clone(), access_token: token.clone() }
+    boat_fs_write_private(boat_session_path()?, boat_encode_session(session))?
+}
+
+fn boat_encode_pending(pending: BoatPending) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"version\":1,\"apiUrl\":")
+    b.push_str(std.json.encode(pending.api_url))
+    b.push_str(",\"tokenEndpoint\":")
+    b.push_str(std.json.encode(pending.token_endpoint))
+    b.push_str(",\"claimToken\":")
+    b.push_str(std.json.encode(pending.claim_token))
+    b.push_str(",\"interval\":")
+    b.push_u64(pending.interval)
+    b.push_str(",\"userCode\":")
+    b.push_str(std.json.encode(pending.user_code))
+    b.push_str(",\"verificationUri\":")
+    b.push_str(std.json.encode(pending.verification_uri))
+    b.push_str(",\"expiresIn\":")
+    b.push_u64(pending.expires_in)
+    b.push_str("}\n")
+    b.to_str() ?? ""
+}
+
+fn boat_decode_pending(text: str) -> BoatPending fails { BoatFailure } {
+    let doc = boat_parse_json(text)?
+    let root = doc.root()
+    if !root.is_object() {
+        fail boat_failure("saved pending login is invalid; run boat logout to discard it")
+    }
+    let api_url_raw = boat_required_string(root, "apiUrl")?
+    let token_endpoint_raw = boat_required_string(root, "tokenEndpoint")?
+    let claim_token = boat_required_string(root, "claimToken")?
+    let user_code = boat_required_string(root, "userCode")?
+    let verification_uri_raw = boat_required_string(root, "verificationUri")?
+    let interval = boat_doc_u64(root, "interval") ?? 0
+    let expires_in = boat_doc_u64(root, "expiresIn") ?? 0
+    let api_url = try { boat_validate_api_base(api_url_raw)? } catch {
+        BoatFailure { .. } => fail boat_failure("saved pending login has an invalid API URL")
+    }
+    let origin = boat_origin(api_url)?
+    let token_endpoint = try { boat_validate_endpoint(token_endpoint_raw, origin)? } catch {
+        BoatFailure { .. } => fail boat_failure("saved pending login has an invalid token endpoint")
+    }
+    let claim = try { boat_validate_secret_token(claim_token, "Boat claim token")? } catch {
+        BoatFailure { .. } => fail boat_failure("saved pending login has an invalid claim token")
+    }
+    let code = try { boat_validate_secret_token(user_code, "Boat user code")? } catch {
+        BoatFailure { .. } => fail boat_failure("saved pending login has an invalid user code")
+    }
+    let verify = try { boat_validate_public_url(verification_uri_raw)? } catch {
+        BoatFailure { .. } => fail boat_failure("saved pending login has an invalid verification URL")
+    }
+    if interval == 0 || interval > 300 || expires_in == 0 {
+        fail boat_failure("saved pending login has invalid timing metadata")
+    }
+    BoatPending {
+        api_url,
+        token_endpoint,
+        claim_token: claim,
+        interval,
+        user_code: code,
+        verification_uri: verify,
+        expires_in,
+    }
+}
+
+fn boat_save_pending(pending: BoatPending) -> () needs { std.sys.Env, std.sys.Fs } fails { BoatFailure } {
+    boat_fs_write_private(boat_pending_path()?, boat_encode_pending(pending))?
+}
+
+fn boat_load_pending() -> Option<BoatPending> needs { std.sys.Env, std.sys.Fs } fails { BoatFailure } {
+    let path = boat_pending_path()?
+    if !boat_fs_exists(path)? {
+        return .None
+    }
+    let text = boat_fs_read_text(path)?
+    .Some(boat_decode_pending(text)?)
+}
+
+fn boat_clear_pending() -> () needs { std.sys.Env, std.sys.Fs } fails { BoatFailure } {
+    boat_fs_remove(boat_pending_path()?)?
+}
+
+fn boat_resolve_auth(api_base: str) -> Option<BoatAuth> needs { std.sys.Env, std.sys.Fs } fails { BoatFailure } {
+    if std.sys.Env.var_non_empty("BOAT_API_KEY") is .Some(raw) {
+        if api_base!=BOAT_DEFAULT_API && std.sys.Env.var_non_empty("BOAT_API_URL")!=.Some(api_base.clone()) {
+            fail boat_failure("refusing to send BOAT_API_KEY to a different API origin")
+        }
+        let token = try { boat_validate_token(raw)? } catch {
+            BoatFailure { .. } => fail boat_failure("BOAT_API_KEY is not a valid boat_ or box_ API key")
+        }
+        return .Some(BoatAuth { token, source: "env" })
+    }
+    if std.sys.Env.var_non_empty("HOME") is .None {
+        return .None
+    }
+    let path = boat_session_path()?
+    if !boat_fs_exists(path)? {
+        return .None
+    }
+    let text = boat_fs_read_text(path)?
+    let session = boat_decode_session(text)?
+    if session.api_url != api_base {
+        fail boat_failure("saved Boat session is for ${session.api_url}; refusing to send it to ${api_base}; run boat login again or logout")
+    }
+    .Some(BoatAuth { token: session.access_token, source: "session" })
+}
+
+fn boat_clear_state() -> () needs { std.sys.Env, std.sys.Fs } fails { BoatFailure } {
+    if std.sys.Env.var_non_empty("HOME") is .None {
+        return
+    }
+    boat_fs_remove(boat_session_path()?)?
+    boat_fs_remove(boat_pending_path()?)?
+}
+
+fn boat_discover_oauth(api_base: str) -> BoatOAuth needs { std.sys.Process } fails { BoatFailure } {
+    let origin = boat_origin(api_base)?
+    let url = "${origin}/.well-known/oauth-authorization-server"
+    let resp = boat_public_get(url)?
+    if resp.status < 200 || resp.status >= 300 {
+        fail boat_api_failure("Boat OAuth discovery", resp)
+    }
+    let doc = boat_parse_json(resp.body)?
+    let root = doc.root()
+    if !root.is_object() {
+        fail boat_failure("Boat OAuth discovery returned an invalid document")
+    }
+    let agent = root.get("agent_auth") ?? fail boat_failure("Boat OAuth discovery does not advertise agent_auth")
+    if !agent.is_object() {
+        fail boat_failure("Boat OAuth discovery returned an invalid agent_auth block")
+    }
+    let supported = agent.get("identity_types_supported") ?? fail boat_failure("Boat OAuth discovery does not list supported identity types")
+    if !supported.is_array() {
+        fail boat_failure("Boat OAuth discovery returned invalid identity types")
+    }
+    let has_service_auth = false
+    let elems = supported.elems()
+    loop {
+        let next = elems.next(supported)
+        if next is .Some(item) {
+            if item.as_str() is .Some(name) {
+                if name == "service_auth" {
+                    has_service_auth = true
+                }
+            }
+        } else {
+            break
+        }
+    }
+    if !has_service_auth {
+        fail boat_failure("Boat OAuth discovery does not support service_auth login")
+    }
+    let identity_raw = boat_required_string(agent, "identity_endpoint")?
+    let token_raw = boat_required_string(root, "token_endpoint")?
+    let identity_endpoint = try { boat_validate_endpoint(identity_raw, origin)? } catch {
+        BoatFailure { message } => fail boat_failure(message)
+    }
+    let token_endpoint = try { boat_validate_endpoint(token_raw, origin)? } catch {
+        BoatFailure { message } => fail boat_failure(message)
+    }
+    BoatOAuth { identity_endpoint, token_endpoint }
+}
+
+fn boat_start_email_login(api_base: str, email_raw: str, replace: bool) -> BoatPending needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { BoatFailure } {
+    let email = boat_validate_email(email_raw)?
+    if !replace && boat_load_pending()? is .Some {
+        fail boat_failure("a Boat login is already pending; run boat login --wait, or add --new to replace it")
+    }
+    let oauth = boat_discover_oauth(api_base)?
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"type\":\"service_auth\",\"login_hint\":")
+    b.push_str(std.json.encode(email))
+    b.push_str("}")
+    let body = b.to_str() ?? ""
+    let resp = boat_post_json(oauth.identity_endpoint, body)?
+    if resp.status < 200 || resp.status >= 300 {
+        fail boat_api_failure("Boat login registration", resp)
+    }
+    let doc = boat_parse_json(resp.body)?
+    let root = doc.root()
+    if !root.is_object() {
+        fail boat_failure("Boat login registration returned an invalid response")
+    }
+    let claim_token = try { boat_validate_secret_token(boat_required_string(root, "claim_token")?, "Boat claim token")? } catch {
+        BoatFailure { message } => fail boat_failure(message)
+    }
+    let claim = root.get("claim") ?? fail boat_failure("Boat login registration did not return claim instructions")
+    if !claim.is_object() {
+        fail boat_failure("Boat login registration returned invalid claim instructions")
+    }
+    let user_code = try { boat_validate_secret_token(boat_required_string(claim, "user_code")?, "Boat user code")? } catch {
+        BoatFailure { message } => fail boat_failure(message)
+    }
+    let verification_uri = try { boat_validate_public_url(boat_required_string(claim, "verification_uri")?)? } catch {
+        BoatFailure { message } => fail boat_failure(message)
+    }
+    let expires_in = boat_doc_u64(claim, "expires_in") ?? 0
+    let interval = boat_doc_u64(claim, "interval") ?? 0
+    if expires_in == 0 || expires_in > 86_400 {
+        fail boat_failure("Boat login registration returned invalid claim expiry")
+    }
+    if interval == 0 || interval > 300 {
+        fail boat_failure("Boat login registration returned invalid polling interval")
+    }
+    let pending = BoatPending {
+        api_url: api_base.clone(),
+        token_endpoint: oauth.token_endpoint,
+        claim_token,
+        interval,
+        user_code,
+        verification_uri,
+        expires_in,
+    }
+    boat_save_pending(pending)?
+    pending
+}
+
+fn boat_sleep_seconds(seconds: u64) needs { std.sys.Clock } {
+    let value = if seconds == 0 { 1u64 } else if seconds > 300 { 300u64 } else { seconds }
+    std.sys.Clock.sleep(std.time.seconds(value.to_i64()))
+}
+
+fn boat_poll_login(api_base: str) -> BoatLoginOutcome needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { BoatFailure } {
+    let pending = boat_load_pending()? ?? fail boat_failure("no Boat login is pending; run boat login --email ADDRESS first")
+    if pending.api_url != api_base {
+        fail boat_failure("pending Boat login is for ${pending.api_url}; rerun with --api-url ${pending.api_url} or logout")
+    }
+    let body = "grant_type=urn%3Aworkos%3Aagent-auth%3Agrant-type%3Aclaim&claim_token=${boat_percent_encode(pending.claim_token)}"
+    let interval = pending.interval
+    let polls: u64 = 0
+    while polls < 200 {
+        polls += 1
+        let resp = try { boat_post_form(pending.token_endpoint, body)? } catch {
+            BoatFailure { message } => fail boat_failure(boat_redact_secret(message, pending.claim_token))
+        }
+        let access_token = ""
+        let poll_error = ""
+        let poll_description = ""
+        let doc = try { std.json.Doc.parse(resp.body)? } catch {
+            std.json.Bad { .. } => {
+                if resp.status < 200 || resp.status >= 300 {
+                    fail boat_api_failure("Boat login token poll", resp)
+                }
+                fail boat_failure("Boat login token poll returned invalid JSON")
+            }
+        }
+        let root = doc.root()
+        if root.is_object() {
+            if boat_doc_str(root, "access_token") is .Some(token) {
+                access_token = token.clone()
+            }
+            if boat_doc_str(root, "error") is .Some(err) {
+                poll_error = err.clone()
+            }
+            if boat_doc_str(root, "error_description") is .Some(description) {
+                poll_description = description.clone()
+            }
+        }
+        if (resp.status >= 200 && resp.status < 300) && !access_token.is_empty() {
+            let token = try { boat_validate_token(access_token)? } catch {
+                BoatFailure { message } => fail boat_failure(boat_redact_secret(message, pending.claim_token))
+            }
+            boat_save_session(pending.api_url, token)?
+            boat_clear_pending()?
+            let expires_in = boat_doc_u64(root, "expires_in") ?? 0
+            return BoatLoginOutcome {
+                api_url: pending.api_url,
+                expires_in,
+                account_login: "",
+                account_email: "",
+            }
+        }
+        if !poll_error.is_empty() {
+            if poll_error == "authorization_pending" {
+                boat_sleep_seconds(interval)
+                continue
+            }
+            if poll_error == "slow_down" {
+                interval += 5
+                if interval > 300 {
+                    interval = 300
+                }
+                boat_sleep_seconds(interval)
+                continue
+            }
+            if poll_error == "expired_token" {
+                boat_clear_pending()?
+                fail boat_failure("Boat login code expired; start again with boat login --email ADDRESS")
+            }
+            if poll_error == "invalid_grant" || poll_error == "invalid_request" || poll_error == "unsupported_grant_type" {
+                boat_clear_pending()?
+                let detail = boat_sanitize_inline(poll_description, 200)
+                let redacted = boat_redact_secret(detail, pending.claim_token)
+                if redacted.is_empty() {
+                    fail boat_failure("Boat login failed (${poll_error}); start again with boat login --email ADDRESS")
+                }
+                fail boat_failure("Boat login failed (${poll_error}): ${redacted}")
+            }
+            if poll_error == "rate_limited" {
+                fail boat_failure("Boat rate limited login polling; wait and run boat login --wait again")
+            }
+            let safe_error = boat_sanitize_inline(poll_error, 80)
+            let detail = boat_redact_secret(boat_sanitize_inline(poll_description, 200), pending.claim_token)
+            if detail.is_empty() {
+                fail boat_failure("Boat login failed (${safe_error})")
+            }
+            fail boat_failure("Boat login failed (${safe_error}): ${detail}")
+        }
+        if resp.status < 200 || resp.status >= 300 {
+            fail boat_api_failure("Boat login token poll", resp)
+        }
+        fail boat_failure("Boat login token poll returned no access token")
+    }
+    fail boat_failure("Boat login is still pending; run boat login --wait again")
+}
+
+fn boat_login_key(api_base: str, raw_token: str) -> BoatLoginOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { BoatFailure } {
+    let token = boat_validate_token(raw_token)?
+    let resp = try { boat_api_get(api_base, "/me", token, "")? } catch {
+        BoatFailure { message } => fail boat_failure(boat_redact_secret(message, token))
+    }
+    if resp.status < 200 || resp.status >= 300 {
+        let failure = boat_api_failure("Boat API key check", resp)
+        fail boat_failure(boat_redact_secret(failure.message, token))
+    }
+    let doc = boat_parse_json(resp.body)?
+    let root = doc.root()
+    if !root.is_object() {
+        fail boat_failure("Boat API key check returned an invalid response")
+    }
+    if root.get("ok") is .Some(ok_node) {
+        if ok_node.as_bool() is .Some(ok) {
+            if !ok {
+                fail boat_failure("Boat API key check failed")
+            }
+        }
+    }
+    let login = ""
+    let email = ""
+    if root.get("user") is .Some(user) {
+        if user.is_object() {
+            if boat_doc_str(user, "login") is .Some(value) {
+                login = value.clone()
+            }
+            if boat_doc_str(user, "email") is .Some(value) {
+                email = value.clone()
+            }
+        }
+    }
+    boat_save_session(api_base, token)?
+    boat_clear_pending()?
+    BoatLoginOutcome {
+        api_url: api_base.clone(),
+        expires_in: 0,
+        account_login: login,
+        account_email: email,
+    }
+}
+
+test "Boat session JSON round trips without exposing secrets in errors" {
+    let session = BoatSession { api_url: "https://boat.dev/api/v1", access_token: "boat_dummy" }
+    let encoded = boat_encode_session(session)
+    let decoded = boat_decode_session(encoded)?
+    assert decoded.api_url == "https://boat.dev/api/v1"
+    assert decoded.access_token == "boat_dummy"
+    let pending = BoatPending {
+        api_url: "https://boat.dev/api/v1",
+        token_endpoint: "https://boat.dev/api/box/oauth2/token",
+        claim_token: "clm_dummy",
+        interval: 5,
+        user_code: "123456",
+        verification_uri: "https://boat.dev/agent",
+        expires_in: 600,
+    }
+    let decoded_pending = boat_decode_pending(boat_encode_pending(pending))?
+    assert decoded_pending.claim_token == "clm_dummy"
+    assert decoded_pending.token_endpoint.ends_with("/oauth2/token")
+    assert boat_redact_secret("failed with boat_secret here", "boat_secret") == "failed with [redacted] here"
+}
+
+test "Boat pending login rejects cross-origin token endpoints" {
+    let bad = "{\"version\":1,\"apiUrl\":\"https://boat.dev/api/v1\",\"tokenEndpoint\":\"https://evil.example/token\",\"claimToken\":\"clm_dummy\",\"interval\":5,\"userCode\":\"123456\",\"verificationUri\":\"https://boat.dev/agent\",\"expiresIn\":600}"
+    assert (try { boat_decode_pending(bad)? }).is_err()
+    let insecure = "{\"version\":1,\"apiUrl\":\"http://boat.dev/api/v1\",\"tokenEndpoint\":\"https://boat.dev/token\",\"claimToken\":\"clm_dummy\",\"interval\":5,\"userCode\":\"123456\",\"verificationUri\":\"https://boat.dev/agent\",\"expiresIn\":600}"
+    assert (try { boat_decode_pending(insecure)? }).is_err()
+}
+
+test "Boat session storage uses the state directory and clears cleanly" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed } {
+        std.sys.Env.Test.set("HOME", "/home/boat-tester")
+        let missing = boat_resolve_auth("https://boat.dev/api/v1")?
+        assert missing.is_none()
+        boat_save_session("https://boat.dev/api/v1", "boat_dummy")?
+        let found = boat_resolve_auth("https://boat.dev/api/v1")?
+        assert found.is_some()
+        let auth = found ?? fail boat_failure("missing test session")
+        assert auth.source == "session" && auth.token == "boat_dummy"
+        boat_clear_state()?
+        let cleared = boat_resolve_auth("https://boat.dev/api/v1")?
+        assert cleared.is_none()
+    }
+}

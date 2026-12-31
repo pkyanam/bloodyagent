@@ -1,6 +1,10 @@
 namespace bloodyagent
 
 struct Session {
+    latest:str = ""
+    frame_seen:bool = false
+    after_input:i64 = 0
+    link:Link = Link {}
     session_id: u64 = 0
     state: Controller = Controller {}
     speech: Lines = Lines {}
@@ -87,6 +91,7 @@ fn enact(mut s: Session, cfg: Setup, proposal: Action) needs { std.sys.Stdio, st
             }
         }
     }
+    s.after_input=std.sys.Clock.wall().ns
     let end = std.sys.Clock.now()
     let target = if a.kind=="click" { "(${a.x}, ${a.y})" } else { plain_line(a.value) }
     let label = if a.kind=="open" { "Open" } else if a.kind=="scroll" { "Scroll" } else { a.kind.clone() }
@@ -94,6 +99,9 @@ fn enact(mut s: Session, cfg: Setup, proposal: Action) needs { std.sys.Stdio, st
     log("Dispatch · ${(end-start)/1000} µs")
     if !s.state.goal.is_empty() && s.state.count>=7 {
         log("Blocked · Reached the step limit. Check the last action before continuing.")
+    }
+    if !s.link.path.is_empty() {
+        s.link.record("dispatch",a.kind,(end-start)/1_000_000) ?? log("Could not save activity")
     }
     s.state.executed(a,end)
     s.state.hold_batch(std.sys.Clock.now())
@@ -190,7 +198,7 @@ fn visual_step(mut s: Session, cfg: Setup, mut keys: Lines, mut watch: std.sys.I
     defer file.remove()
     let share = s.screen_allowed
     if share {
-        try { capture(cfg.host,file.path())? } catch { std.sys.IoError { .. } => { share=false } }
+        try { observe_screen(s,cfg.host,file.path())? } catch { std.sys.IoError { .. } => { share=false } }
     }
     pump(mut s,cfg,mut keys,mut watch,mut mic,mut hex)?
     if s.state.epoch != epoch { return }
@@ -198,8 +206,14 @@ fn visual_step(mut s: Session, cfg: Setup, mut keys: Lines, mut watch: std.sys.I
         let frame=std.sys.Fs.read(file.path())?
         s.state.progress.observe(frame.view_of())
     } else { false }
-    let job = child(cfg.host.helper(.Vision),["act",if share { file.path() } else { "-" },s.state.goal.clone(),s.state.history.clone(),"${s.session_id}",if stall {"stall"} else {"normal"}])?
+    s.link.record("inference",if share {"main display"} else {"text only"},0)?
+    let job = child(cfg.host.helper(.Vision),["act",if share { file.path() } else { "-" },"-","-","${s.session_id}",if stall {"stall"} else {"normal"},"pipe"])?
     defer std.sys.IoChild.abort(move job)
+    let context=s.link.context.clone()
+    context.push(s.state.history)
+    let pair:Vec<str> = [s.state.goal.clone(),move context]
+    job.write_all(std.json.encode(pair))?
+    job.close_stdin()
     log(if share { "Thinking" } else { "Thinking without screen" })
     let output = Lines {}
     loop {
@@ -213,11 +227,13 @@ fn visual_step(mut s: Session, cfg: Setup, mut keys: Lines, mut watch: std.sys.I
         log("Vision · ${(now-t)/1_000_000} ms ${if share { "with capture" } else { "text only" }} · ${a.kind} · ${std.json.encode(a.reason)}")
         if a.kind=="ask" { log("Question · ${plain_line(a.value)}") }
         if a.kind=="answer" {
+            s.link.record("result",a.value,(now-t)/1_000_000)?
             s.conversation.remember(s.state.goal,a.value,now)
             log("Answer · ${std.json.encode(a.value)}")
         }
         if a.kind=="done" {
             let result=if a.value.is_empty() {a.reason} else {a.value}
+            s.link.record("result",result,(now-t)/1_000_000)?
             s.conversation.remember(s.state.goal,result,now)
             log("Done · ${plain_line(result)}")
         }
@@ -231,6 +247,7 @@ fn visual_step(mut s: Session, cfg: Setup, mut keys: Lines, mut watch: std.sys.I
             s.state.cancel()
             return
         }
+        if a.kind!="done" && a.kind!="answer" { s.link.record("proposal",a.kind,(now-t)/1_000_000)? }
         if s.state.response(epoch,a,now) is .Some(accepted) {
             let current = s.state.epoch
             let guard = controls(mut s.state,mut keys,mut watch)?
@@ -262,13 +279,22 @@ fn listen(cfg: Setup, mut keys: Lines, mut watch: std.sys.IoChild, simulate: boo
         input_allowed: permissions.contains("accessibility=1") || permissions.contains("post_events=1")
         screen_allowed: permissions.contains("screen_capture=1")
     }
-    while !s.state.paused {
-        pump(mut s,cfg,mut keys,mut watch,mut mic,mut hex)?
-        if !s.state.paused && s.state.question.is_empty() && !s.state.goal.is_empty() && s.state.pending is .None && std.sys.Clock.now() >= s.state.earliest {
-            try { visual_step(mut s,cfg,mut keys,mut watch,mut mic,mut hex)? } catch {
-                std.sys.IoError { path, .. } => { log("Visual step failed · ${path}"); s.state.cancel() }
+    join_control(mut s)?
+    if !simulate && s.screen_allowed && cfg.vision && env("BLOODYAGENT_PERCEPTION")=="continuous" {
+        let file=std.fs_ops.TempFile.create("bloodyagent-latest")?
+        defer file.remove()
+        s.latest=file.path().clone()
+        let stream=child(cfg.host.helper(.Desktop),["frames",s.latest.clone()])?
+        defer std.sys.IoChild.abort(move stream)
+        let frames=Lines {}
+        while !s.state.paused {
+            for notice in frames.poll(mut stream,0)? {
+                if notice.starts_with("frame ") { s.frame_seen=true }
             }
+            listen_cycle(mut s,cfg,mut keys,mut watch,mut mic,mut hex)?
         }
+    } else {
+        while !s.state.paused { listen_cycle(mut s,cfg,mut keys,mut watch,mut mic,mut hex)? }
     }
     s.state.quit
 }
@@ -307,4 +333,14 @@ fn panel(cfg: Setup, simulate: bool)
             if kind != .UnexpectedEof { fail std.sys.IoError { kind: kind, path: path } }
         }
     }
+}
+
+fn listen_cycle(mut s: Session, cfg: Setup, mut keys: Lines, mut watch: std.sys.IoChild, mut mic: std.sys.IoChild, mut hex: std.sys.IoChild)
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+        pump(mut s,cfg,mut keys,mut watch,mut mic,mut hex)?
+        if s.ready && !s.state.paused && s.state.question.is_empty() && !s.state.goal.is_empty() && s.state.pending is .None && std.sys.Clock.now() >= s.state.earliest {
+            try { visual_step(mut s,cfg,mut keys,mut watch,mut mic,mut hex)? } catch {
+                std.sys.IoError { path, .. } => { log("Visual step failed · ${path}"); s.state.cancel() }
+            }
+        }
 }

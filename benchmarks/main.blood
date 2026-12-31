@@ -1,0 +1,801 @@
+namespace benchmark
+
+const SCHEMA: str = "bloodyagent.benchmark.v1"
+const USAGE: str = "Usage: bench [--warm N] [--time N] [--bench-runs N] [--project DIR | --fixture] /absolute/path/to/cli\n\nOptions:\n  --warm N        warm history+startup samples (default 20, 1..200)\n  --time N        /usr/bin/time -l resource samples on macOS (default 3, 1..20)\n  --bench-runs N  CLI bench repetitions (default 3, 1..20)\n  --project DIR   copy this Blood package into a disposable temp dir for the incremental check\n  --fixture       use the built-in tiny Blood fixture instead of a project copy\n  -h, --help      show this help\n"
+const EDIT_SUFFIX: str = "\n\npub fn benchmark_incremental_probe() -> u64 { 1u64 }\n"
+const SCOPE: str = "One built CLI artifact on this machine. Measures file size, wall time of `history atlas` (startup + read-only history) in an isolated BLOODYAGENT_HOME with a clean environment and no model configuration, CPU time and peak RSS via /usr/bin/time -l on macOS, p50/p95 nanoseconds reported by the CLI `bench` subcommand, and wall time of real `blood check` on a disposable package copy before and after one source edit. Cold is the first invocation in this harness run; warm samples follow it. The OS page cache is not forcibly flushed. No comparisons or targets."
+
+struct Options {
+    cli: str
+    cli_name: str
+    warm: u64
+    time_runs: u64
+    bench_runs: u64
+    project: str
+    fixture: bool
+    help: bool
+}
+
+@derive(Copy)
+struct TimeParsed {
+    user_s: f64
+    sys_s: f64
+    rss_bytes: u64
+    instructions: u64
+    cycles: u64
+    footprint_bytes: u64
+}
+
+@derive(std.Json)
+struct MachineInfo {
+    arch: str
+    cpu: str
+    logical_cpus: u64
+}
+
+@derive(std.Json)
+struct OsInfo {
+    name: str
+    version: str
+    build: str
+}
+
+@derive(Copy, std.Json)
+struct Repetitions {
+    cold: u64
+    warm: u64
+    resources: u64
+    bench: u64
+    incremental_checks: u64
+}
+
+@derive(std.Json)
+struct Units {
+    size: str
+    wall: str
+    cpu: str
+    memory: str
+    decision: str
+}
+
+@derive(std.Json)
+struct CliInfo {
+    name: str
+    size_bytes: u64
+}
+
+@derive(Copy, std.Json)
+struct LatencyStats {
+    p50: f64
+    p95: f64
+    min: f64
+    max: f64
+}
+
+@derive(std.Json)
+struct ColdWall {
+    runs: u64
+    wall_ms: f64
+    note: str
+}
+
+@derive(std.Json)
+struct WarmWall {
+    runs: u64
+    wall_ms: LatencyStats
+    samples_ms: Vec<f64>
+}
+
+@derive(Copy, std.Json)
+struct ResourceSample {
+    user_ms: f64
+    sys_ms: f64
+    cpu_ms: f64
+    peak_rss_bytes: u64
+    instructions: u64
+    cycles: u64
+    footprint_bytes: u64
+}
+
+@derive(std.Json)
+struct ResourceSummary {
+    available: bool
+    note: str
+    runs: u64
+    user_ms_p50: f64
+    sys_ms_p50: f64
+    cpu_ms_p50: f64
+    peak_rss_bytes_p50: u64
+    peak_rss_bytes_max: u64
+    samples: Vec<ResourceSample>
+}
+
+@derive(std.Json)
+struct HistoryAtlas {
+    command: str
+    isolated_environment: bool
+    model_configured: bool
+    cold: ColdWall
+    warm: WarmWall
+    resources: ResourceSummary
+}
+
+@derive(Copy, std.Json)
+struct BenchSample {
+    p50_ns: u64
+    p95_ns: u64
+}
+
+@derive(std.Json)
+struct BenchResult {
+    command: str
+    runs: u64
+    p50_ns: u64
+    p95_ns: u64
+    samples: Vec<BenchSample>
+}
+
+@derive(std.Json)
+struct IncrementalCheck {
+    source: str
+    blood_files: u64
+    edit: str
+    initial_check_ms: f64
+    incremental_check_ms: f64
+}
+
+@derive(std.Json)
+struct Report {
+    schema: str
+    date: str
+    machine: MachineInfo
+    os: OsInfo
+    compiler: str
+    repetitions: Repetitions
+    scope: str
+    units: Units
+    cli: CliInfo
+    history_atlas: HistoryAtlas
+    controller_bench: BenchResult
+    incremental_check: IncrementalCheck
+}
+
+fn fail_with(message: str) -> std.sys.IoError {
+    std.sys.IoError { kind: .Invalid, path: message.clone() }
+}
+
+fn is_blank(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8
+}
+
+fn command(program: str, args: Vec<str>) -> std.sys.Command {
+    let c = std.sys.command(program)
+    for a in args { std.sys.arg(mut c, a) }
+    c
+}
+
+fn succeeded(out: std.sys.Output) -> bool {
+    match out.status {
+        std.sys.Exit.Code { code } => code == 0,
+        _ => false,
+    }
+}
+
+fn run_text(program: str, args: Vec<str>) -> str needs { std.sys.Process } {
+    let c = command(program, args)
+    c.timeout_ns = 10_000_000_000u64
+    let out = std.sys.Process.run_status(c) ?? return ""
+    if !succeeded(out) { return "" }
+    out.stdout.trim().clone()
+}
+
+fn base_name(path: str) -> str {
+    let end = path.len()
+    while end > 0 && path.byte(end - 1u64) == 47u8 { end -= 1u64 }
+    let i = end
+    while i > 0 {
+        i -= 1u64
+        if path.byte(i) == 47u8 { return path[i + 1u64..end].clone() }
+    }
+    path[0..end].clone()
+}
+
+fn parse_options() -> Options needs { std.sys.Env } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let opts = Options {
+        cli: ""
+        cli_name: ""
+        warm: 20u64
+        time_runs: 3u64
+        bench_runs: 3u64
+        project: ""
+        fixture: false
+        help: false
+    }
+    let have_cli = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args.get_cloned(i).unwrap_or("")
+        if a == "-h" || a == "--help" {
+            opts.help = true
+            i += 1u64
+            continue
+        }
+        if a == "--fixture" {
+            opts.fixture = true
+            i += 1u64
+            continue
+        }
+        if a == "--warm" || a == "--time" || a == "--bench-runs" || a == "--project" {
+            i += 1u64
+            if i >= args.len() { fail fail_with("${a} needs a value\n${USAGE}") }
+            let value = args.get_cloned(i).unwrap_or("")
+            if a == "--project" {
+                if value.is_empty() { fail fail_with("--project needs a directory") }
+                opts.project = value.clone()
+            } else {
+                let n = std.num.parse_u64(value) ?? 0u64
+                if a == "--warm" {
+                    if n < 1u64 || n > 200u64 { fail fail_with("--warm must be 1..200") }
+                    opts.warm = n
+                } else if a == "--time" {
+                    if n < 1u64 || n > 20u64 { fail fail_with("--time must be 1..20") }
+                    opts.time_runs = n
+                } else {
+                    if n < 1u64 || n > 20u64 { fail fail_with("--bench-runs must be 1..20") }
+                    opts.bench_runs = n
+                }
+            }
+            i += 1u64
+            continue
+        }
+        if a.starts_with("-") { fail fail_with("unknown option\n${USAGE}") }
+        if have_cli { fail fail_with("expected one CLI path\n${USAGE}") }
+        opts.cli = a.clone()
+        opts.cli_name = base_name(a)
+        have_cli = true
+        i += 1u64
+    }
+    if !opts.help {
+        if !have_cli { fail fail_with("missing CLI path\n${USAGE}") }
+        if !opts.cli.starts_with("/") { fail fail_with("CLI path must be absolute") }
+    }
+    opts
+}
+
+fn ns_to_ms(ns: u64) -> f64 {
+    let micros = (ns + 500u64) / 1_000u64
+    micros.to_f64() / 1_000.0
+}
+
+fn percentile_u64(sorted: [u64], p: u64) -> u64 {
+    let n = sorted.len()
+    if n == 0u64 { return 0u64 }
+    let rank = (p * n + 99u64) / 100u64
+    if rank == 0u64 { rank = 1u64 }
+    if rank > n { rank = n }
+    sorted[rank - 1u64]
+}
+
+fn find_index(text: str, needle: str) -> Option<u64> {
+    if needle.is_empty() || needle.len() > text.len() { return .None }
+    let i: u64 = 0
+    while i + needle.len() <= text.len() {
+        let j: u64 = 0
+        let same = true
+        while j < needle.len() {
+            if text.byte(i + j) != needle.byte(j) {
+                same = false
+                break
+            }
+            j += 1u64
+        }
+        if same { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+fn parse_u64_after(text: str, marker: str) -> Option<u64> {
+    let at = match find_index(text, marker) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let i = at + marker.len()
+    while i < text.len() && is_blank(text.byte(i)) { i += 1u64 }
+    let value: u64 = 0u64
+    let digits: u64 = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < 48u8 || b > 57u8 { break }
+        value = value * 10u64 + (b - 48u8).to_u64()
+        digits += 1u64
+        i += 1u64
+    }
+    if digits == 0u64 { return .None }
+    .Some(value)
+}
+
+fn split_ws(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < line.len() {
+        while i < line.len() && is_blank(line.byte(i)) { i += 1u64 }
+        let start = i
+        while i < line.len() && !is_blank(line.byte(i)) { i += 1u64 }
+        if i > start { out.push(line[start..i].clone()) }
+    }
+    out
+}
+
+fn parse_time_output(stderr: str) -> Option<TimeParsed> {
+    let have_time = false
+    let have_rss = false
+    let user_s: f64 = 0.0
+    let sys_s: f64 = 0.0
+    let instructions=0u64
+    let cycles=0u64
+    let footprint_bytes=0u64
+    let rss: u64 = 0u64
+    for line in stderr.lines() {
+        let tokens = split_ws(line)
+        if !have_time && tokens.len() == 6u64 && tokens[1] == "real" && tokens[3] == "user" && tokens[5] == "sys" {
+            let real = std.num.parse_f64(tokens[0]) ?? -1.0
+            user_s = std.num.parse_f64(tokens[2]) ?? -1.0
+            sys_s = std.num.parse_f64(tokens[4]) ?? -1.0
+            if real >= 0.0 && user_s >= 0.0 && sys_s >= 0.0 { have_time = true }
+        }
+        if line.ends_with("instructions retired") { instructions=std.num.parse_u64(tokens[0]) ?? 0 }
+        if line.ends_with("cycles elapsed") { cycles=std.num.parse_u64(tokens[0]) ?? 0 }
+        if line.ends_with("peak memory footprint") { footprint_bytes=std.num.parse_u64(tokens[0]) ?? 0 }
+        if !have_rss && tokens.len() == 5u64 && tokens[1] == "maximum" && tokens[2] == "resident" && tokens[3] == "set" && tokens[4] == "size" {
+            rss = std.num.parse_u64(tokens[0]) ?? 0u64
+            if rss > 0u64 { have_rss = true }
+        }
+    }
+    if have_time && have_rss {
+        .Some(TimeParsed { user_s, sys_s, rss_bytes: rss, instructions, cycles, footprint_bytes })
+    } else {
+        .None
+    }
+}
+
+fn run_cli(cli: str, args: Vec<str>, env: Vec<str>) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let c = command(cli, args)
+    c.env = std.Option.Some(env.clone())
+    c.timeout_ns = 30_000_000_000u64
+    std.sys.Process.run_status(c)?
+}
+
+fn run_timed_opt(cli: str, env: Vec<str>) -> Option<std.sys.Output> needs { std.sys.Process } {
+    let c = command("/usr/bin/time", ["-l", cli.clone(), "history", "atlas"])
+    c.env = std.Option.Some(env.clone())
+    c.timeout_ns = 30_000_000_000u64
+    let out = std.sys.Process.run_status(c) ?? return .None
+    .Some(out)
+}
+
+fn run_blood_check(dir: str) -> Option<std.sys.Output> needs { std.sys.Process } {
+    let c = command("blood", ["check"])
+    c.cwd = dir.clone()
+    c.timeout_ns = 120_000_000_000u64
+    let out = std.sys.Process.run_status(c) ?? return .None
+    .Some(out)
+}
+
+fn timed_check(dir: str) -> f64 needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    let out = match run_blood_check(dir) {
+        .Some(v) => v,
+        .None => fail fail_with("could not run blood check"),
+    }
+    let elapsed = std.sys.Clock.now() - start
+    if !succeeded(out) { fail fail_with("blood check failed") }
+    ns_to_ms(elapsed)
+}
+
+fn write_file(path: str, content: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(content))?
+}
+
+fn copy_sources(dir: str, rel: str, dest: str, mut files: Vec<str>) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = std.sys.Fs.list(dir)?
+    for entry in entries {
+        let name = entry.name.clone()
+        if entry.kind == .Dir {
+            if name.starts_with(".") { continue }
+            if name == "benchmarks" || name == "node_modules" || name == "target" || name == "site" || name == "dist" || name == "artwork" || name == "licenses" { continue }
+            let child = std.path.join(dir, name)
+            if std.sys.Fs.exists(std.path.join(child, "package.blood"))? { continue }
+            let child_rel = if rel.is_empty() { name.clone() } else { "${rel}/${name}" }
+            std.sys.Fs.make_dir_all(std.path.join(dest, child_rel))?
+            copy_sources(child, child_rel, dest, mut files)?
+        } else if entry.kind == .File && name.ends_with(".blood") {
+            let child_rel = if rel.is_empty() { name.clone() } else { "${rel}/${name}" }
+            let bytes = std.sys.Fs.read(std.path.join(dir, name))?
+            std.sys.Fs.write(std.path.join(dest, child_rel), bytes)?
+            files.push(child_rel)
+        }
+    }
+}
+
+fn write_fixture(root: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let pkg = "Package {\n    name: \"benchfixture\"\n    version: \"0.1.0\"\n    entry: \"benchfixture.main\"\n}\n"
+    let main = "namespace benchfixture\n\npub fn main() {\n    let total = value() + 1u64\n    if total == 0u64 { return }\n}\n"
+    let state = "namespace benchfixture\n\npub fn value() -> u64 { 41u64 }\n"
+    write_file(std.path.join(root, "package.blood"), pkg)?
+    write_file(std.path.join(root, "main.blood"), main)?
+    write_file(std.path.join(root, "state.blood"), state)?
+    let files: Vec<str> = ["package.blood", "main.blood", "state.blood"]
+    files
+}
+
+fn choose_edit_target(root: str, files: Vec<str>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(std.path.join(root, "state.blood"))? { return "state.blood" }
+    if std.sys.Fs.exists(std.path.join(root, "main.blood"))? { return "main.blood" }
+    for file in files {
+        if file != "package.blood" { return file.clone() }
+    }
+    fail fail_with("no Blood source file available for the incremental edit")
+}
+
+fn apply_edit(root: str, rel: str) -> () needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let path = std.path.join(root, rel)
+    let text = std.sys.Fs.read_text(path)?
+    std.sys.Fs.write(path, std.bytes.of_str("${text}${EDIT_SUFFIX}"))?
+}
+
+fn isolated_env(root: str) -> Vec<str> {
+    let home = "${root}/home"
+    let history = "${root}/history"
+    [
+        "HOME=${home}",
+        "TMPDIR=${home}/tmp",
+        "BLOODYAGENT_HOME=${history}",
+        "PATH=/usr/bin:/bin:/usr/sbin:/sbin",
+        "LC_ALL=C",
+        "LANG=C",
+        "TZ=UTC",
+    ]
+}
+
+fn detect_project() -> str needs { std.sys.Fs } {
+    for candidate in ["..", "."] {
+        let pkg = std.path.join(candidate, "package.blood")
+        let state = std.path.join(candidate, "state.blood")
+        if (std.sys.Fs.exists(pkg) ?? false) && (std.sys.Fs.exists(state) ?? false) { return candidate.clone() }
+    }
+    ""
+}
+
+fn fill_or(text: str, fallback: str) -> str {
+    if text.is_empty() { fallback.clone() } else { text }
+}
+
+fn gather_machine() -> MachineInfo needs { std.sys.Process } {
+    let arch = fill_or(run_text("/usr/bin/uname", ["-m"]), "unknown")
+    let cpu = arch.clone()
+    let cpus: u64 = 0u64
+    if std.os.macos() {
+        cpu = fill_or(run_text("/usr/sbin/sysctl", ["-n", "machdep.cpu.brand_string"]), arch)
+        cpus = std.num.parse_u64(run_text("/usr/sbin/sysctl", ["-n", "hw.logicalcpu"])) ?? 0u64
+    } else if std.os.linux() {
+        cpus = std.num.parse_u64(run_text("nproc", [])) ?? 0u64
+    }
+    MachineInfo { arch, cpu, logical_cpus: cpus }
+}
+
+fn gather_os() -> OsInfo needs { std.sys.Process } {
+    if std.os.macos() {
+        let name = fill_or(run_text("/usr/bin/sw_vers", ["-productName"]), "macOS")
+        let version = fill_or(run_text("/usr/bin/sw_vers", ["-productVersion"]), "unknown")
+        let build = fill_or(run_text("/usr/bin/sw_vers", ["-buildVersion"]), "unknown")
+        return OsInfo { name, version, build }
+    }
+    let name = fill_or(run_text("/usr/bin/uname", ["-s"]), "unknown")
+    let version = fill_or(run_text("/usr/bin/uname", ["-r"]), "unknown")
+    OsInfo { name, version, build: "" }
+}
+
+fn gather_date() -> str needs { std.sys.Process } {
+    fill_or(run_text("/bin/date", ["-u", "+%Y-%m-%dT%H:%M:%SZ"]), "unknown")
+}
+
+fn gather_compiler() -> str needs { std.sys.Process } {
+    let raw = run_text("blood", ["--version"])
+    if raw.is_empty() { return "blood (version unavailable)" }
+    for line in raw.lines() {
+        let trimmed = line.trim()
+        if !trimmed.is_empty() { return trimmed.clone() }
+    }
+    raw
+}
+
+fn warm_wall_stats(samples_ns: Vec<u64>, samples_ms: Vec<f64>) -> WarmWall {
+    let sorted = samples_ns.clone()
+    sorted.sort()
+    let n = sorted.len()
+    let stats = if n == 0u64 {
+        LatencyStats { p50: 0.0, p95: 0.0, min: 0.0, max: 0.0 }
+    } else {
+        LatencyStats {
+            p50: ns_to_ms(percentile_u64(sorted.view_of(), 50u64))
+            p95: ns_to_ms(percentile_u64(sorted.view_of(), 95u64))
+            min: ns_to_ms(sorted[0])
+            max: ns_to_ms(sorted[n - 1u64])
+        }
+    }
+    WarmWall { runs: n, wall_ms: stats, samples_ms: samples_ms.clone() }
+}
+
+fn measure_history(cli: str, env: Vec<str>, warm_n: u64, time_n: u64) -> HistoryAtlas needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    let first = run_cli(cli, ["history", "atlas"], env)?
+    let first_elapsed = std.sys.Clock.now() - start
+    if !succeeded(first) { fail fail_with("CLI `history atlas` failed") }
+    let cold = ColdWall {
+        runs: 1u64
+        wall_ms: ns_to_ms(first_elapsed)
+        note: "first invocation in this harness run with a fresh isolated home; OS file cache is not forcibly purged"
+    }
+
+    let samples_ns: Vec<u64> = []
+    let samples_ms: Vec<f64> = []
+    for _ in 0u64..warm_n {
+        let begin = std.sys.Clock.now()
+        let out = run_cli(cli, ["history", "atlas"], env)?
+        let elapsed = std.sys.Clock.now() - begin
+        if !succeeded(out) { fail fail_with("CLI `history atlas` failed") }
+        samples_ns.push(elapsed)
+        samples_ms.push(ns_to_ms(elapsed))
+    }
+
+    let resources = ResourceSummary {
+        available: false
+        note: "requires macOS /usr/bin/time -l"
+        runs: 0u64
+        user_ms_p50: 0.0
+        sys_ms_p50: 0.0
+        cpu_ms_p50: 0.0
+        peak_rss_bytes_p50: 0u64
+        peak_rss_bytes_max: 0u64
+        samples: []
+    }
+    if std.os.macos() {
+        let ok = true
+        let user_us: Vec<u64> = []
+        let sys_us: Vec<u64> = []
+        let cpu_us: Vec<u64> = []
+        let rss_values: Vec<u64> = []
+        let resource_samples: Vec<ResourceSample> = []
+        let i: u64 = 0
+        while i < time_n && ok {
+            let out = run_timed_opt(cli, env)
+            if out is .Some(result) {
+                if succeeded(result) {
+                    if parse_time_output(result.stderr) is .Some(parsed) {
+                        let user_ms = parsed.user_s * 1_000.0
+                        let sys_ms = parsed.sys_s * 1_000.0
+                        let cpu_ms = user_ms + sys_ms
+                        user_us.push((user_ms * 1_000.0 + 0.5).to_u64())
+                        sys_us.push((sys_ms * 1_000.0 + 0.5).to_u64())
+                        cpu_us.push((cpu_ms * 1_000.0 + 0.5).to_u64())
+                        rss_values.push(parsed.rss_bytes)
+                        resource_samples.push(ResourceSample {
+                            user_ms
+                            sys_ms
+                            cpu_ms
+                            peak_rss_bytes: parsed.rss_bytes
+                            instructions: parsed.instructions
+                            cycles: parsed.cycles
+                            footprint_bytes: parsed.footprint_bytes
+                        })
+                    } else {
+                        ok = false
+                    }
+                } else {
+                    ok = false
+                }
+            } else {
+                ok = false
+            }
+            i += 1u64
+        }
+        if ok && resource_samples.len() > 0u64 {
+            user_us.sort()
+            sys_us.sort()
+            cpu_us.sort()
+            rss_values.sort()
+            resources = ResourceSummary {
+                available: true
+                note: "Isolated history after warm-up, macOS time -l. CPU fields have 10 ms resolution. 0 ms means below resolution. Zero hardware counters indicate unavailable readings."
+                runs: resource_samples.len()
+                user_ms_p50: percentile_u64(user_us.view_of(), 50u64).to_f64() / 1_000.0
+                sys_ms_p50: percentile_u64(sys_us.view_of(), 50u64).to_f64() / 1_000.0
+                cpu_ms_p50: percentile_u64(cpu_us.view_of(), 50u64).to_f64() / 1_000.0
+                peak_rss_bytes_p50: percentile_u64(rss_values.view_of(), 50u64)
+                peak_rss_bytes_max: rss_values[rss_values.len() - 1u64]
+                samples: resource_samples
+            }
+        } else {
+            resources.note = "/usr/bin/time -l was unavailable or its output could not be parsed"
+        }
+    }
+
+    HistoryAtlas {
+        command: "history atlas"
+        isolated_environment: true
+        model_configured: false
+        cold
+        warm: warm_wall_stats(samples_ns, samples_ms)
+        resources
+    }
+}
+
+fn measure_bench(cli: str, env: Vec<str>, runs: u64) -> BenchResult needs { std.sys.Process } fails { std.sys.IoError } {
+    let p50s: Vec<u64> = []
+    let p95s: Vec<u64> = []
+    let samples: Vec<BenchSample> = []
+    for _ in 0u64..runs {
+        let out = run_cli(cli, ["bench"], env)?
+        if !succeeded(out) { fail fail_with("CLI `bench` failed") }
+        let text = "${out.stdout}\n${out.stderr}"
+        let p50 = match parse_u64_after(text, "p50") {
+            .Some(v) => v,
+            .None => fail fail_with("could not parse p50 nanoseconds from CLI `bench`"),
+        }
+        let p95 = match parse_u64_after(text, "p95") {
+            .Some(v) => v,
+            .None => fail fail_with("could not parse p95 nanoseconds from CLI `bench`"),
+        }
+        p50s.push(p50)
+        p95s.push(p95)
+        samples.push(BenchSample { p50_ns: p50, p95_ns: p95 })
+    }
+    p50s.sort()
+    p95s.sort()
+    BenchResult {
+        command: "bench"
+        runs: samples.len()
+        p50_ns: percentile_u64(p50s.view_of(), 50u64)
+        p95_ns: percentile_u64(p95s.view_of(), 50u64)
+        samples
+    }
+}
+
+fn measure_incremental(opts: Options, root: str) -> IncrementalCheck needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let work = "${root}/project"
+    std.sys.Fs.make_dir_all(work)?
+    let files: Vec<str> = []
+    let source = "tiny_fixture"
+    if !opts.fixture {
+        let project = opts.project.clone()
+        if project.is_empty() { project = detect_project() }
+        if !project.is_empty() {
+            if !(std.sys.Fs.exists(std.path.join(project, "package.blood")) ?? false) {
+                fail fail_with("project directory has no package.blood")
+            }
+            source = "project_copy"
+            copy_sources(project, "", work, mut files)?
+        }
+    }
+    if source == "tiny_fixture" {
+        files = write_fixture(work)?
+    }
+    let target = choose_edit_target(work, files)?
+    let initial = timed_check(work)?
+    apply_edit(work, target)?
+    let incremental = timed_check(work)?
+    IncrementalCheck {
+        source
+        blood_files: files.len()
+        edit: "append a valid helper function to ${target}"
+        initial_check_ms: initial
+        incremental_check_ms: incremental
+    }
+}
+
+fn run() -> () needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let opts = parse_options()?
+    if opts.help {
+        std.sys.Stdio.write_out(USAGE)?
+        return
+    }
+    let stat = std.sys.Fs.stat(opts.cli)?
+    if stat.kind != .File { fail fail_with("CLI path must be a regular file") }
+    let size_bytes = stat.len
+
+    let tmp = std.test.TempDir.with_prefix("bloodyagent-bench")?
+    defer std.test.TempDir.close_quiet(move tmp)
+    let root = std.test.TempDir.path(tmp)
+    std.sys.Fs.make_dir_all("${root}/home/tmp")?
+    std.sys.Fs.create_dir_mode("${root}/history",448u32)?
+    let env = isolated_env(root)
+
+    let history = measure_history(opts.cli, env, opts.warm, opts.time_runs)?
+    let bench = measure_bench(opts.cli, env, opts.bench_runs)?
+    let incremental = measure_incremental(opts, root)?
+
+    let report = Report {
+        schema: SCHEMA.clone()
+        date: gather_date()
+        machine: gather_machine()
+        os: gather_os()
+        compiler: gather_compiler()
+        repetitions: Repetitions {
+            cold: 1u64
+            warm: opts.warm
+            resources: opts.time_runs
+            bench: opts.bench_runs
+            incremental_checks: 2u64
+        }
+        scope: SCOPE.clone()
+        units: Units {
+            size: "bytes"
+            wall: "milliseconds"
+            cpu: "milliseconds"
+            memory: "bytes"
+            decision: "nanoseconds"
+        }
+        cli: CliInfo { name: opts.cli_name, size_bytes }
+        history_atlas: history
+        controller_bench: bench
+        incremental_check: incremental
+    }
+    std.sys.Stdio.write_out("${std.json.encode_pretty(report)}\n")?
+}
+
+fn safe_error_path(path: str) -> str {
+    if path.starts_with("/") { "<path>" } else { path.clone() }
+}
+
+pub fn main() {
+    provide { std.sys.Host } {
+        try { run()? } catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("benchmark: ${std.sys.IoKind.message(kind)} · ${safe_error_path(path)}")
+                std.sys.Process.exit(1)
+            }
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("benchmark: malformed input")
+                std.sys.Process.exit(1)
+            }
+        }
+    }
+}
+
+test "percentile uses nearest rank" {
+    let values: Vec<u64> = []
+    for i in 1u64..21u64 { values.push(i) }
+    assert percentile_u64(values.view_of(), 50u64) == 10u64
+    assert percentile_u64(values.view_of(), 95u64) == 19u64
+    let one: Vec<u64> = [42u64]
+    assert percentile_u64(one.view_of(), 95u64) == 42u64
+}
+
+test "bench output parses p50 and p95 nanoseconds" {
+    let line = "1000/1000 · Hex JSON to local decision only · p50 1375 ns · p95 1417 ns"
+    assert parse_u64_after(line, "p50") is .Some(1375u64)
+    assert parse_u64_after(line, "p95") is .Some(1417u64)
+    assert parse_u64_after(line, "missing") is .None
+}
+
+test "time -l output parses cpu and rss" {
+    let sample = "        0.16 real         0.11 user         0.04 sys\n              933888  maximum resident set size\n"
+    let parsed = parse_time_output(sample)
+    assert parsed.is_some()
+    if parsed is .Some(p) {
+        assert p.rss_bytes == 933888u64
+        assert p.user_s > 0.10 && p.user_s < 0.12
+        assert p.sys_s > 0.03 && p.sys_s < 0.05
+    }
+    assert parse_time_output("nothing useful\n") is .None
+}
+
+test "base name and isolated environment are path safe" {
+    assert base_name("/Applications/Example.app/Contents/MacOS/bagcore") == "bagcore"
+    let env = isolated_env("/tmp/benchmark-example")
+    assert env.contains("BLOODYAGENT_HOME=/tmp/benchmark-example/history")
+    assert env.contains("HOME=/tmp/benchmark-example/home")
+    assert !env.contains("BLOODYAGENT_API_KEY")
+}

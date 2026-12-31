@@ -20,6 +20,7 @@ parent's job, not `bagdesktop`'s.
 ```
 bagdesktop check
 bagdesktop watch
+bagdesktop frames <absolute-path>
 bagdesktop scroll <signed-int>
 bagdesktop key <named-key>
 bagdesktop click <x> <y>
@@ -124,6 +125,55 @@ Rules and timing:
 
 `watch` does not inject anything and does not change any state on the machine.
 
+### `frames <absolute-path>`
+
+Long-running, opt-in continuous observation helper. It never posts input and
+never requests permission. `bagdesktop frames` requires exactly one argument:
+an absolute file path (starts with `/`, no trailing `/`, no NUL, final
+component not `.` or `..`, at most 1000 UTF-8 bytes). Wrong arity or an invalid
+path prints `bagdesktop: ...` to stderr and exits `2` before touching the
+screen or filesystem.
+
+Before capture and before creating any file it calls
+`CGPreflightScreenCaptureAccess()`. If that is false, it prints
+`bagdesktop: screen recording permission is required for frames` to stderr and
+exits `1`; it never calls `CGRequestScreenCaptureAccess()` or opens settings.
+The preflight is repeated before every capture; if permission disappears
+mid-run it exits `1` without emitting a frame.
+
+It captures the main display (`CGMainDisplayID`, `CGDisplayCreateImage`),
+encodes one fresh JPEG in memory with ImageIO (`public.jpeg`), and atomically
+replaces the one destination file through a sibling `mkstemp` file
+(`<path>.tmp.XXXXXX`, mode `0600`) followed by `rename`. It prints exactly
+
+```
+frame <SEQUENCE>
+```
+
+unbuffered on stdout only after the capture, JPEG encode, write, and rename
+have all succeeded; `SEQUENCE` starts at `1` and increments by one per
+successful replace. A capture/encode miss emits nothing, leaves the previous
+destination untouched, does not advance the sequence, and retries at the next
+cadence slot. `FrameOutcome.Failed` (permission lost, temp/write/rename
+failure) prints `bagdesktop: ...` to stderr and exits `1`.
+
+Cadence is capped at 5 Hz (`FRAME_INTERVAL_NS = 200 ms`, measured start to
+start with `clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)`). The first frame is
+attempted immediately. Waits are sliced into at most 50 ms sleeps so parent
+exit is noticed promptly. If capture takes longer than 200 ms the effective
+rate is lower, never higher. While `getppid()` differs from the startup parent
+(including being reparented at startup), it exits `0` without capturing more.
+A failed or short stdout write, or a broken pipe, stops it immediately. Every
+CoreGraphics/ImageIO/CoreFoundation object is released each frame. The helper
+uses no network, no subprocess, no archive, and retains no old frames: the
+destination is the single latest JPEG and is not fsynced (not crash-durable).
+The destination's existing permission bits are not preserved; new and replaced
+files are always `0600`. The destination's parent directory must already exist
+and should be private (`0700`); the helper does not create or chmod it. A
+rename replaces a destination symlink itself rather than following it.
+
+See `docs/perception.md` for the parent opt-in and reading contract.
+
 ### `scroll <signed-int>`
 
 Targets the visible center of the frontmost normal document window, ignoring
@@ -193,9 +243,10 @@ blood test
 blood build --release -o ../.build/bagdesktop
 ```
 
-The package manifest links `ApplicationServices` and `CoreFoundation` and
-allow-lists every C symbol in `ffi.blood`, including the callback symbol
-`bagdesktop_event_callback`. `main` provides `std.sys.Host`, `Cg`, and `Libc`.
+The package manifest links `ApplicationServices`, `CoreFoundation`,
+`CoreGraphics`, and `ImageIO` and allow-lists every C symbol in `ffi.blood`,
+including the callback symbol `bagdesktop_event_callback`. `main` provides
+`std.sys.Host`, `Cg`, and `Libc`.
 
 ## Source map
 
@@ -205,5 +256,8 @@ allow-lists every C symbol in `ffi.blood`, including the callback symbol
   encoding, normalized-coordinate mapping.
 * `send.blood` - tagged synthetic event construction and posting.
 * `watch.blood` - event tap, run loop, callback, parent-exit watch.
+* `frames.blood` - continuous native main-display JPEG capture, capped cadence,
+  private atomic latest-file replacement, parent/broken-pipe shutdown.
 * `main.blood` - CLI dispatch.
-* `logic_tests.blood` - pure-logic tests (`blood test`).
+* `logic_tests.blood` - pure-logic tests (`blood test`), including frames path,
+  cadence, template, and output-line rules without touching the screen.

@@ -23,25 +23,26 @@ all: build
 	iconutil --convert icns --output $@ .build/bloodyagent.iconset
 
 build: .build/bloodyagent.icns
-	rm -rf $(APP)/Contents/Helpers/Hex.app
+	rm -rf $(APP)/Contents/Helpers/Hex.app $(APP)/Contents/Resources/models
+	rm -f $(BIN)/bagvision
 	mkdir -p $(BIN) $(APP)/Contents/Resources
 	cp .build/bloodyagent.icns $(APP)/Contents/Resources/
 	cp Info.plist $(APP)/Contents/
 	blood build --release -o $(BIN)/bagcore
 	cd ui && blood build --release -o ../$(BIN)/bloodyagent
-	for part in voice desktop vision; do (cd "$$part" && blood build --release -o "../$(BIN)/bag$$part") || exit 1; done
+	for part in voice desktop; do (cd "$$part" && blood build --release -o "../$(BIN)/bag$$part") || exit 1; done
 	$(MAKE) sign
 
 sign:
-	for exe in $(BIN)/bag*; do codesign --force --sign "$(IDENTITY)" "$$exe" || exit 1; done
-	codesign --force --sign "$(IDENTITY)" $(APP)
+	for exe in $(BIN)/bag*; do codesign --force $(SIGN_FLAGS) --sign "$(IDENTITY)" "$$exe" || exit 1; done
+	codesign --force $(SIGN_FLAGS) --sign "$(IDENTITY)" $(APP)
 	codesign --verify --deep --strict $(APP)
 
 check:
-	for part in . voice desktop vision ui; do (cd "$$part" && blood check && blood lint) || exit 1; done
+	for part in . voice desktop ui benchmarks; do (cd "$$part" && blood check && blood lint) || exit 1; done
 
 test:
-	for part in . voice desktop vision ui; do (cd "$$part" && blood test) || exit 1; done
+	for part in . voice desktop ui benchmarks; do (cd "$$part" && blood test) || exit 1; done
 
 bench:
 	blood run --release -- bench
@@ -78,3 +79,44 @@ clean:
 source:
 	mkdir -p site
 	git archive --prefix=bloodyagent/ --format=zip --output=site/bloodyagent-source.zip HEAD -- . ':(exclude)site'
+
+.PHONY: cli install-cli container
+PREFIX ?= $(HOME)/.local
+cli:
+	mkdir -p dist
+	blood build --release --opt z -o dist/bloody
+
+install-cli: cli
+	install -d "$(PREFIX)/bin"
+	@set -eu; dest="$(PREFIX)/bin/bloody"; \
+	if [ -L "$$dest" ] || [ -f "$$dest" ]; then \
+	  if cmp -s dist/bloody "$$dest" && [ ! -L "$$dest" ]; then chmod +x "$$dest"; exit 0; fi; \
+	  backup=$$(mktemp -d "$(PREFIX)/bin/.bloody-backup.XXXXXXXX"); \
+	  mv "$$dest" "$$backup/bloody"; echo "Previous command saved at $$backup/bloody"; \
+	fi; test ! -e "$$dest"; install -m 0755 dist/bloody "$$dest"
+
+container:
+	docker build -t bloodyagent:local .
+
+
+.PHONY: metrics
+metrics: cli
+	cd benchmarks && mkdir -p .build && blood build --release -o .build/bench
+	benchmarks/.build/bench --project "$(CURDIR)" "$(CURDIR)/dist/bloody" >dist/metrics.json
+
+# Distributable Apple Silicon build. Keep the vendor-signed Hex worker intact.
+.PHONY: release
+release: setup bundle cli
+	test "$(IDENTITY)" != "-"
+	mkdir -p $(APP)/Contents/Resources/models
+	for f in "$(SUPPORT)/models/$(MODEL)" "$(HOME)/Library/Application Support/hex/models/$(MODEL)" "$(HOME)/.blood-hex/models/$(MODEL)"; do \
+	  if [ -f "$$f" ]; then cp "$$f" "$(APP)/Contents/Resources/models/$(MODEL)"; break; fi; done
+	echo "$(MODEL_HASH)  $(APP)/Contents/Resources/models/$(MODEL)" | shasum -a 256 -c -
+	cp LICENSE NOTICE $(APP)/Contents/Resources/
+	cp -R licenses $(APP)/Contents/Resources/
+	cp licenses/Parakeet-Notice.txt $(APP)/Contents/Resources/models/Notice.txt
+	$(MAKE) sign SIGN_FLAGS="--options runtime --timestamp"
+	cp dist/bloody dist/bloody-macOS-arm64
+	codesign --force --options runtime --timestamp --sign "$(IDENTITY)" dist/bloody-macOS-arm64
+	codesign --verify --strict dist/bloody-macOS-arm64
+	ditto -c -k --keepParent $(APP) dist/bloodyagent-macOS-arm64.zip

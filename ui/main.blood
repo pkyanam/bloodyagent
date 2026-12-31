@@ -8,7 +8,8 @@ fn events(app: Id, delay:f64) needs { Mac } {
 }
 
 fn run(p:Panel,app:Id) needs { Mac,std.sys.Process,std.sys.Clock } fails { std.sys.IoError } {
-    let dir = std.path.parent(std.sys.Process.self_path()?) ?? "."
+    let exe = std.sys.Process.self_path()?
+    let dir = std.path.parent(exe) ?? "."
     let watch = spawn(dir,"bagdesktop","watch")?
     defer std.sys.IoChild.abort(move watch)
     let keys = Stream {}
@@ -46,6 +47,7 @@ fn run(p:Panel,app:Id) needs { Mac,std.sys.Process,std.sys.Clock } fails { std.s
         if hover { last=now }
         let start = pressed(p.start)
         if pressed(p.close) { return }
+        if pressed(p.chat) { open_chat(exe); last=now }
         if pressed(p.dismiss) { clear_reply(p); idle(p,control,ready,true); last=now }
         for key in keys.read(mut watch) {
             if key=="stop" { return }
@@ -144,6 +146,11 @@ fn run(p:Panel,app:Id) needs { Mac,std.sys.Process,std.sys.Clock } fails { std.s
 
 pub fn main() {
     provide { Mac, std.sys.Host } {
+        let args = std.os.args()
+        if args.len() > 0u64 && args[0] == "chat" {
+            let _ = chat_main()
+            return
+        }
         let pool = Mac.pool()
         let app = Mac.shared(Mac.app_class())
         let _ = Mac.policy(app,1)

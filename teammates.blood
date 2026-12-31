@@ -1,0 +1,209 @@
+namespace bloodyagent
+
+const TEAM_HELP:str = r#"bloody · personal teammates
+  agent list | agent add NAME ROLE | agent use NAME | agent unlink
+  chat NAME MESSAGE | post NAME MESSAGE | history NAME
+  ask codex|grok NAME MESSAGE
+  handoff FROM TO MESSAGE | replay
+  memory set NAME KEY VALUE | memory list NAME | memory forget NAME KEY
+  routine every ID NAME SECONDS PROMPT | routine on ID NAME EVENT PROMPT
+  routine list | routine remove ID | emit EVENT
+  daemon [--once] | pending | approve ID | deny ID
+Use shared for workspace memory. Start a message with @name to redirect.
+Use /computer GOAL in chat to request control on the local Mac.
+  boat help | bench | doctor | live | practice | probe FILE | replay FILE
+"#
+
+fn arg_at(a:Vec<str>,i:u64) -> str { a.get_cloned(i).unwrap_or("") }
+
+fn require_agent(b:Book,name:str) fails {std.sys.IoError} {
+    if !b.agents.contains(name) { fail team_error("Unknown teammate. Use agent list.") }
+}
+
+fn check_text(s:str) fails {std.sys.IoError} {
+    if s.trim().is_empty() || s.len()>4096 || s.contains("\x00") { fail team_error("Expected 1–4096 bytes of text") }
+}
+
+fn Book.message(b:Book,from:str,input:str,queued:bool) -> Entry fails {std.sys.IoError} {
+    require_agent(b,from)?
+    let text=input.trim().clone()
+    let to=from.clone()
+    if text.starts_with("@") {
+        let space=text.find(" ") ?? fail team_error("Add a message after @name")
+        to=text[1..space].clone()
+        require_agent(b,to)?
+        text=text[space+1..].trim().clone()
+    }
+    check_text(text)?
+    let e=event(if queued {"queued"} else {"user"},to,text)
+    if to!=from { e.key=from.clone() }
+    if text.starts_with("/computer ") {
+        e.kind="request"
+        e.text=text[10..].trim().clone()
+        check_text(e.text)?
+    }
+    e
+}
+
+fn Book.change(b:Book,a:Vec<str>,now:u64) -> Entry fails {std.sys.IoError} {
+    let cmd=arg_at(a,0)
+    let op=arg_at(a,1)
+    let name=arg_at(a,2)
+    let key=arg_at(a,3)
+    let n=a.len()
+    if cmd=="agent" && op=="add" && n==4 {
+        if !name_ok(name) || name=="shared" || b.agents.contains(name) { fail team_error("Choose a unique lowercase name of 1–32 characters") }
+        check_text(key)?
+        return event("agent",name,key)
+    }
+    if a==["agent","unlink"] { return event("unlink",b.active,"Voice disconnected") }
+    if cmd=="agent" && op=="use" && n==3 {
+        require_agent(b,name)?
+        return event("select",name,"Selected for voice")
+    }
+    if cmd=="memory" && ((op=="set" && n==5) || (op=="forget" && n==4)) {
+        if name!="shared" { require_agent(b,name)? }
+        if !name_ok(key) { fail team_error("Invalid memory key") }
+        let value=arg_at(a,4)
+        if op=="set" { check_text(value)? }
+        let note=event(if op=="set" {"memory"} else {"forget"},name,value)
+        note.key=key.clone()
+        return move note
+    }
+    if cmd=="chat" && n==3 && name.trim().starts_with("/") {
+        return b.shortcut(op,name.trim(),now)?
+    }
+    if (cmd=="chat" || cmd=="post") && n==3 { return b.message(op,name,cmd=="post")? }
+    if cmd=="handoff" && n==4 {
+        require_agent(b,op)?
+        require_agent(b,name)?
+        check_text(key)?
+        let e=event("queued",name,key)
+        e.key=op.clone()
+        return move e
+    }
+    if cmd=="routine" && name_ok(name) {
+        if op=="remove" && n==3 && b.schedules.contains(name) {
+            let e=event("remove","shared","")
+            e.key=name.clone()
+            return move e
+        }
+        if n==6 && (op=="every" || op=="on") {
+            require_agent(b,key)?
+            check_text(a[5])?
+            let e=event("routine",key,a[5])
+            e.key=name.clone()
+            if op=="every" {
+                e.period=std.num.parse_u64(a[4]) ?? 0
+                if e.period<60 || e.period>31_536_000 { fail team_error("Interval must be 60–31536000 seconds") }
+            } else {
+                if !name_ok(a[4]) { fail team_error("Invalid event name") }
+                e.trigger=a[4].clone()
+            }
+            return move e
+        }
+    }
+    if (cmd=="approve" || cmd=="deny") && n==2 {
+        let id=std.num.parse_u64(op) ?? 0
+        let r=b.open.lookup(id) ?? fail team_error("Request is closed or unknown")
+        if r.kind!="request" || (cmd=="approve" && (now<r.at || now-r.at>300)) { fail team_error("Invalid or expired control request") }
+        let e=event(cmd,r.agent,r.text)
+        e.parent=id
+        return move e
+    }
+    fail team_error("Unknown command or wrong arguments. Use --help.")
+}
+
+fn Book.context(b:Book,agent:str,before:u64) -> str {
+    let role=b.agents.lookup(agent) ?? return ""
+    let out="Teammate @${agent}. Role: ${std.json.encode(role.text)}\n"
+    for k in b.notes.keys_view() {
+        let note=b.notes.lookup(k) ?? continue
+        if note.agent!=agent && note.agent!="shared" { continue }
+        let line="Memory ${k}: ${std.json.encode(note.text)}\n"
+        if out.len()+line.len()<=12000 { out.push(line) }
+    }
+    let i=b.entries.len()
+    let recent:Vec<str>=[]
+    let remaining=12000u64
+    while i>0 && recent.len()<12 {
+        i-=1
+        let e=b.entries[i]
+        if e.id>=before || e.agent!=agent { continue }
+        if !(e.kind=="user" || e.kind=="reply" || e.kind=="queued" || e.kind=="result") { continue }
+        let line="${e.kind}: ${std.json.encode(e.text)}\n"
+        if line.len()>remaining { break }
+        remaining-=line.len()
+        recent.push(move line)
+    }
+    while !recent.is_empty() { out.push(recent.pop() ?? "") }
+    out
+}
+
+fn Book.due(b:Book,now:u64,trigger:str) -> Vec<Entry> {
+    let jobs:Vec<Entry>=[]
+    for key in b.schedules.keys_view() {
+        let rule=b.schedules.lookup(key) ?? continue
+        if trigger.is_empty() {
+            if rule.period==0 || now<rule.at || now-rule.at<rule.period { continue }
+        } else if rule.trigger!=trigger { continue }
+        let job=event("queued",rule.agent,rule.text)
+        job.parent=rule.id
+        job.key=key.clone()
+        jobs.push(move job)
+    }
+    jobs
+}
+
+test "memory is scoped, editable and removable from active prompts" {
+    let b=fresh_book()
+    let a=b.change(["agent","add","ivy","Designer"],0)?
+    a.id=1
+    b.apply(a)?
+    for owner in ["atlas","shared","ivy"] {
+        let e=b.change(["memory","set",owner.clone(),"color","value-${owner}"],0)?
+        e.id=b.entries.len()+1
+        b.apply(e)?
+    }
+    let p=b.context("ivy",99)
+    assert p.contains("value-ivy") && p.contains("value-shared") && !p.contains("value-atlas")
+    let del=b.change(["memory","forget","ivy","color"],0)?
+    del.id=b.entries.len()+1
+    b.apply(del)?
+    assert !b.context("ivy",99).contains("value-ivy")
+    let mention=b.message("atlas","@ivy Check the design",false)?
+    assert mention.agent=="ivy" && mention.key=="atlas" && mention.text=="Check the design"
+}
+
+test "scheduled and event work dispatch independently with no catch-up burst" {
+    let b=fresh_book()
+    let s=b.change(["routine","every","daily","atlas","86400","Summarize"],0)?
+    s.id=1
+    s.at=10
+    b.apply(s)?
+    let r=b.change(["routine","on","build","atlas","passed","Review"],0)?
+    r.id=2
+    b.apply(r)?
+    assert b.due(20,"").is_empty()
+    assert b.due(20,"passed").len()==1
+    let q=b.due(300000,"")
+    assert q.len()==1
+    let j=q[0].clone()
+    j.id=3
+    j.at=300000
+    b.apply(j)?
+    assert b.due(300001,"").is_empty()
+}
+
+test "approval is specific, expires and is never reusable" {
+    let b=fresh_book()
+    let r=b.message("atlas","/computer Find my notes",false)?
+    r.id=1
+    r.at=10
+    b.apply(r)?
+    assert (try {b.change(["approve","1"],311)?}).is_err()
+    let grant=b.change(["approve","1"],22)?
+    grant.id=2
+    b.apply(grant)?
+    assert (try {b.change(["approve","1"],23)?}).is_err()
+}
