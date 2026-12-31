@@ -37,4 +37,4 @@ The following font files are self-hosted under `assets/fonts/` and `demo/fonts/`
 
 ## Tools
 
-- **Bloodshot 0.1.1** — used for editorial QA and contact sheets on the original loop frames (`bloodshot qa`, `bloodshot sheet`, `bloodshot image probe`). Bloodshot is not a runtime dependency of the site.
+- **Bloodshot 0.1.1** — used for editorial QA, contact sheets and pixel probes on the original loop frames (`bloodshot qa`, `bloodshot sheet`, `bloodshot image probe`). Bloodshot is not a runtime dependency of the site.
