@@ -15,6 +15,15 @@ They do not access a microphone, send a message or call a provider. The
 approval demo cancels when you move over the draft and expires after 15
 seconds. Use the Terminal or Coding agent tab to copy build instructions.
 
+The first example replays two decisions from DeepSeek on images of the
+illustrated document. It chose to scroll on the first image and read the
+elevation on the second. The browser animates those steps locally.
+
+`field-notes.html` is a real scrollable test document. Its second page
+generates a fresh sample ID on each load. Ask bloodyagent for both the ID
+and elevation to check that it read the current page. The website cannot
+see the app or grant it permission to capture the display.
+
 ## The loop
 
 The 9-second, 960 × 600, 30 fps loop is authored as a frame-deterministic Canvas 2D film in `demo/film.html`. Three chapters and an end card:
