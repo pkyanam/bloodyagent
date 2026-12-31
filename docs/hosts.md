@@ -1,6 +1,6 @@
 # Host boundaries
 
-`platform.blood` is the only root file that knows about operating-system paths,
+`platform.blood` defines desktop-specific paths,
 commands, permissions and helper transport. `process.blood` and `session.blood`
 consume a typed `Host` instead of embedding macOS assumptions.
 
@@ -8,14 +8,14 @@ consume a typed `Host` instead of embedding macOS assumptions.
 
 | Platform | Backend | Status |
 | --- | --- | --- |
-| macOS | Native helpers + `/usr/sbin/screencapture` + `/bin/cat` | Implemented and unchanged |
-| Linux (X11/Wayland/Omarchy) | None | Explicitly unsupported |
+| macOS | Native helpers + `/usr/sbin/screencapture` + `/bin/cat` | Desktop control and teammates |
+| Linux (X11/Wayland/Omarchy) | Native CLI and daemon | Headless only. Ubuntu and Arch CLI tested. |
 | Windows | None | Explicitly unsupported |
 | iOS | None | Explicitly unsupported |
 | Android | None | Explicitly unsupported |
 | Unknown target | None | Explicitly unsupported |
 
-`Host.supported()` is true only for `.MacOS`. `capabilities_for(platform)`
+The desktop capability check `Host.supported()` is true only for `.MacOS`. `capabilities_for(platform)`
 returns all-false capabilities for every other platform. Setup fails with an
 `IoError` whose path is `unsupported host · <platform> · macOS is the only
 implemented backend`; it never falls back to macOS paths, helper names, or
@@ -31,9 +31,9 @@ commands. `platform.blood` performs no Linux/Windows/mobile detection beyond
 - `Capabilities`: `desktop_actions`, `screen_capture`, `key_watch`,
   `panel_stdin`. Transactions check the capability before invoking anything.
 - `Helper`: `Desktop`, `Voice`, `Vision`; `Host.helper` resolves
-  `dir/bagdesktop`, `dir/bagvoice`, `dir/bagvision` unchanged.
+  `dir/bagdesktop`, `dir/bagvoice`, `dir/bagcore` unchanged.
 - `Host.worker_candidates` / `Host.model_candidates` return discovery order:
-  environment override first, then the exact existing macOS install locations.
+  environment override first, then the bundled speech model and the supported macOS install locations.
   Non-macOS hosts return an empty list. `Host.worker` / `Host.model` pick the
   first existing path.
 - `Host.go_marker` is `support/bloodyagent/opencode-go`. `opencode_go(...)` is
@@ -47,7 +47,7 @@ macOS values are intentionally unchanged: support root
 speech model `parakeet-unified-en-0.6b-Q8_0.gguf`, marker
 `~/Library/Application Support/bloodyagent/opencode-go`, capture
 `/usr/sbin/screencapture -x -m -t jpg <file>`, panel watch `/bin/cat` with
-inherited stdin, and helper binaries `bagdesktop`, `bagvoice`, `bagvision`.
+inherited stdin, and helper binaries `bagdesktop`, `bagvoice`, `bagcore`.
 `session_id` remains `std.sys.Clock.now()` in `session.blood`.
 
 ## Transport contracts
@@ -55,7 +55,7 @@ inherited stdin, and helper binaries `bagdesktop`, `bagvoice`, `bagvision`.
 The controller expects three kinds of host transport. Future backends must
 satisfy these same contracts; no backend is assumed to exist.
 
-1. **Process helpers** (`bagdesktop`, `bagvoice`, `bagvision`): executable files
+1. **Process helpers** (`bagdesktop`, `bagvoice`, `bagcore`): executable files
    beside the controller (or the resolved Hex worker path). Desktop helper
    accepts the existing argv commands and streams newline-delimited events on
    stdout; `watch` sends `ready` then `toggle`, `confirm`, `stop`, `cancel`,

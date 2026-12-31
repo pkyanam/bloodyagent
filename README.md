@@ -6,6 +6,23 @@ Give your Mac a goal by voice. Try “Find the total in this document and tell m
 
 **Early macOS build.** Use it on a non-sensitive desktop. It can send real input to the focused app. A successful input event doesn't establish that the app did what you intended.
 
+## Get the app or CLI
+
+[Download a prebuilt release](https://github.com/pkyanam/bloodyagent/releases). The Apple silicon app includes the official Hex worker and English Parakeet speech model. Move the extracted app to Applications. Open the speech bubble for chat without a microphone. Connect a [model](#free-form-requests) for free-form tasks.
+
+The standalone `bloody` CLI runs teammates and the daemon on macOS and Linux. Download the matching binary, verify its SHA-256 against the release, and install it as `bloody` on your PATH. From a source checkout, `make install-cli` installs to `~/.local/bin` and backs up an existing command. Model calls need curl. The Linux build has no desktop or microphone driver.
+
+```sh
+bloody agent add ivy 'Design reviewer'
+bloody memory set shared project 'Field notes'
+bloody chat ivy 'Suggest a title'
+bloody handoff ivy atlas 'Review the title'
+bloody daemon --once
+bloody history atlas
+```
+
+[Teammates, routines and Docker](docs/teammates.md) · [Boat sign-in and inspection](docs/boat.md) · [Optional continuous perception](docs/perception.md) · [Benchmarks](benchmarks/README.md)
+
 ## Build on Apple silicon
 
 Requires macOS 15 or newer, Xcode Command Line Tools and Blood (tested with 0.0.28). On macOS 26 and newer the panel uses Apple's glass controls.

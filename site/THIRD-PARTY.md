@@ -13,9 +13,13 @@ The following font files are self-hosted under `assets/fonts/` and `demo/fonts/`
 | Bricolage Grotesque | site display and body | © 2022 The Bricolage Grotesque Project Authors | [OFL-Bricolage](assets/licenses/OFL-bricolagegrotesque.txt) |
 | Instrument Serif | site and loop display italic | © 2022 The Instrument Serif Project Authors | [OFL-Instrument Serif](assets/licenses/OFL-instrumentserif.txt) |
 | DM Mono | site and loop labels, code | © 2020 The DM Mono Project Authors | [OFL-DM Mono](assets/licenses/OFL-dmmono.txt) |
-| Anton | silent loop source only (`demo/film.html`) | © 2020 The Anton Project Authors | [OFL-Anton](assets/licenses/OFL-anton.txt) |
+| Anton | wordmark, display type and films | © 2020 The Anton Project Authors | [OFL-Anton](assets/licenses/OFL-anton.txt) |
 
-## The silent loop
+## Product films
+
+Bloodshot rendered `notch.mp4` from the MacBook simulation and `teammates.mp4` from a sequence of local CLI commands. The two chat images show a test workspace in the native app with real model responses. Both films are silent.
+
+## Original loop
 
 `assets/bloodyagent-loop.mp4`, `assets/bloodyagent-loop.webm`, `assets/bloodyagent-loop-poster.webp` and `assets/bloodyagent-loop-poster-sm.webp` are frames from an original 9-second silent loop authored for this site. Its deterministic Canvas 2D source is [demo/film.html](demo/film.html).
 
@@ -27,13 +31,13 @@ The following font files are self-hosted under `assets/fonts/` and `demo/fonts/`
 ## bloodyagent source and dependencies
 
 - **Blood** — the language and compiler used to write the runtime. Separate project by Anomaly at [blood-lang.org](https://blood-lang.org); MIT licensed. Only the site's own fonts and Bloodshot use are covered by this file.
-- **Hex 4 beta** — downloaded separately by `make setup`, not part of bloodyagent's MIT-licensed source. See the [Hex third-party notices](https://github.com/anomalyco/hex/blob/fbcfd2e5fcd4a24a55d00f583ae6073b3be2dc33/THIRD_PARTY_NOTICES.md) for its terms.
-- **Parakeet Unified English 0.6B** — speech recognition model fetched separately by `make setup` from its Hugging Face repository; its own model terms apply.
+- **Hex 4 beta** — downloaded by `make setup` and included as a vendor-signed helper in the macOS release. See the [Hex third-party notices](https://github.com/anomalyco/hex/blob/fbcfd2e5fcd4a24a55d00f583ae6073b3be2dc33/THIRD_PARTY_NOTICES.md) for its terms.
+- **Parakeet Unified English 0.6B** — speech recognition model included in the macOS release. See the [NVIDIA Open Model License](https://github.com/pkyanam/bloodyagent/blob/main/licenses/Parakeet-LICENSE.txt) and accompanying notice.
 - **OpenCode Go** — optional visual provider route. Credentials stay in the user's OpenCode CLI and are governed by the user's agreement with that service.
 
 ## Ideas and papers
 
-- The fast/slow decision pattern is inspired by **SkyCUA** (arXiv:2612.48821), [arxiv.org/abs/2612.48821](https://arxiv.org/abs/2612.48821). No SkyCUA code, model weights, media or other assets are included. The direct command layer is deterministic code in this repository; generic vision providers do not reproduce the paper's trained action heads.
+- The fast/slow decision pattern is inspired by **SkyCUA** (arXiv:2612.48821), [arxiv.org/abs/2612.48821](https://arxiv.org/abs/2612.48821). The Blood port of the client and progress checks is credited in [NOTICE](https://github.com/pkyanam/bloodyagent/blob/main/NOTICE). SkyCUA weights and footage are excluded. The direct command layer is deterministic code in this repository; generic vision providers do not reproduce the paper's trained action heads.
 
 ## Tools
 

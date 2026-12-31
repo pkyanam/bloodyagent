@@ -7,10 +7,11 @@ Blood using macOS CoreGraphics, ImageIO, CoreFoundation, and libc. It does not
 spawn any helper subprocess, open a network connection, archive frames, or add
 a new permission.
 
-The helper is implemented; the controller-side opt-in wiring in root-owned
-files (`platform.blood` / `session.blood`) is deliberately separate. Without
-that wiring, all existing behavior (including one-shot `screencapture`) is
-unchanged. This document is the exact integration contract for that wiring.
+Set `BLOODYAGENT_PERCEPTION=continuous` in the launching environment to opt in.
+The controller starts the helper during live listening with a configured provider
+and Screen Recording permission. The default remains a one-shot capture. Only
+the latest frame is kept locally. A model request may send that frame to
+the configured endpoint.
 
 ## CLI contract
 
@@ -94,75 +95,10 @@ bagdesktop frames <ABSOLUTE_PATH>
   old-frame retention exists. The file is not `fsync`ed (atomic visibility, not
   crash durability), keeping per-frame latency low.
 
-## Controller opt-in integration
+## Controller lifecycle
 
-Only enable this path when the user/controller opts in (for example an
-explicit local setting or environment flag) and the existing permission probe
-reports `screen_capture=1`. Do not enable it automatically for users who have
-not opted in, and do not use it to request permission. If opt-in is off or the
-helper cannot start, keep the existing one-shot capture behavior.
-
-When opted in:
-
-1. **Create one private directory** owned by the session, mode `0700` (for
-   example under the existing temporary/support root), and choose
-   `latest = "<private-dir>/latest.jpg"` as an absolute path matching the path
-   rules above. Keep this directory for the child's lifetime and remove it when
-   the child is gone.
-2. **Spawn once per controller/session**, beside the existing `watch` child:
-
-   ```text
-   argv:      [<dir>/bagdesktop, "frames", latest]
-   stdin:     none/closed
-   stdout:    captured pipe (line reader)
-   stderr:    inherited/captured for diagnostics
-   own_group: true
-   reset_sigpipe: true   # child should die/stop on broken stdout
-   ```
-
-   Do not start a new `frames` process per visual step. There is no handshake:
-   read stdout lines, and treat absence of any line as "no fresh frame yet".
-   Drain stdout even when not executing a visual step so the child is never
-   blocked on its one-line writes.
-3. **On each `frame N` line**, `N` is monotonically increasing. The destination
-   is already atomically replaced with a complete JPEG for that fresh capture
-   (or a newer complete capture if the controller reads slightly later). Open
-   and read the destination (or copy it into the per-request temp file passed
-   to the vision helper) immediately; a concurrent replacement cannot corrupt
-   the open snapshot. Do not read/truncate/rename the destination yourself and
-   do not expect the previous frame to remain available. If the read reports
-   `ENOENT` before any frame has arrived, treat it as no frame and skip the
-   visual capture rather than using stale data.
-4. **Freshness:** `frame N` proves a fresh capture completed after the previous
-   line. If the controller needs one-new-frame-per-decision strictly, wait for
-   a line with `N > last_seen` or accept the latest complete frame; either way
-   do not reuse a frame from an earlier step as new. The destination is always
-   the single latest file; there is no archive to query.
-5. **Stop and interruption:** keep the existing `watch` stream, permission
-   checks, double-Esc/cancel/pause logic, and interruption behavior exactly as
-   they are. `frames` only observes and never posts input, so it can run beside
-   `watch` and existing one-shot `bagdesktop` commands without changing them.
-   On session end, cancel, pause-to-stop, or controller exit, close/abort the
-   `frames` child (kill its process group if needed), reap it, and remove the
-   private directory. If the controller dies, the child notices the parent
-   change within 50 ms (or immediately if already reparented) and exits `0`.
-6. **Failure handling:** if spawn fails or the child exits unexpectedly, record
-   a diagnostic and fall back to the existing one-shot capture only when
-   opt-in and the user's screen-sharing permission allow it; never prompt for
-   Screen Recording from this path and never retry-loop a denied preflight.
-   Keep existing privacy/screen-sharing gates (`screen_allowed`) authoritative
-   before reading the latest file into the vision helper.
-
-## Privacy invariants
-
-* No network, no subprocess, no shell, no archive, no persistent history, no
-  logs of pixel data.
-* Capture is main display only, JPEG only, delivered to the single private
-  latest file. The parent should keep the directory `0700`; the helper forces
-  the file to `0600` and exclusive temp creation.
-* Missing preflight permission fails closed without requesting access or
-  creating/replacing the destination.
-* Existing tests are pure logic (path, cadence, temp template, line format);
-  development and unit tests do not capture the user's screen. Running a real
-  capture requires a parent with Screen Recording already granted and an
-  explicit opt-in.
+The listening session in `session.blood` creates a temporary file and drains
+the helper's frame notifications. Until a frame arrives, the visual path can
+use one-shot capture. Leaving the listening loop aborts the child and removes
+the file. The helper runs at up to five frames per second. This rate measures
+local capture only. It does not describe remote inference or action speed.
