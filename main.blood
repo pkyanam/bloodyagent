@@ -90,8 +90,26 @@ fn cli() needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std
     let mode = args.get_cloned(0).unwrap_or("--help")
     if mode=="--help" || mode=="help" || mode=="-h" { std.sys.Stdio.write_out(TEAM_HELP)?; return }
     if mode=="boat" { boat_cli(args)?; return }
+    if mode=="video" {
+        if args.len()!=3 {
+            log("Usage: bloody video FILE.mp4 'Question' · sends the entire clip to MiMo via OpenCode Go")
+            std.sys.Process.exit(2)
+        }
+        try { bagvision.video_file(args[1],args[2])? } catch {
+            bagvision.Failure {message} => { log("Video unavailable · ${message}"); std.sys.Process.exit(1) }
+            std.sys.IoError {..} => { log("Video unavailable · Check the local MP4, up to 6 MiB."); std.sys.Process.exit(1) }
+        }
+        return
+    }
     if mode=="act" {
         try { bagvision.invoke()? } catch {
+            bagvision.Failure { message } => {
+                if args.get_cloned(7).unwrap_or("").starts_with("mimo-") {
+                    let detail=if message.starts_with("provider returned HTTP") || message.starts_with("Connect OpenCode Go") || message.starts_with("provider connection") {message} else {"Check Go access and the video response format."}
+                    log("Video unavailable · ${detail}")
+                } else { log("Model request failed or returned an unsupported response") }
+                std.sys.Process.exit(1)
+            }
             _ => { log("Model request failed or returned an unsupported response"); std.sys.Process.exit(1) }
         }
         return
@@ -100,7 +118,7 @@ fn cli() needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std
     if mode == "replay" && args.len() == 2 {
         replay(std.sys.Fs.read_text(args[1]) ?? ""); return
     }
-    if mode!="live" && mode!="practice" && mode!="doctor" && mode!="panel-live" && mode!="panel-practice" && mode!="probe" {
+    if mode!="live" && mode!="practice" && mode!="doctor" && mode!="panel-live" && mode!="panel-video" && mode!="panel-practice" && mode!="probe" {
         try { team_cli(args)? } catch {
             std.sys.IoError {path,..} => {
                 emit_row(Row {id:0,kind:"error",agent:"",text:path.clone()})?
@@ -111,6 +129,7 @@ fn cli() needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std
     }
     let cfg = setup()?
     if mode == "live" || mode == "practice" { live(cfg, mode == "practice")?; return }
+    if mode == "panel-video" { cfg.video=true; cfg.vision=true; panel(cfg,false)?; return }
     if mode == "panel-live" || mode == "panel-practice" { panel(cfg, mode == "panel-practice")?; return }
     if mode == "doctor" {
         log("bloodyagent · helpers ${cfg.dir}")

@@ -1,7 +1,7 @@
 namespace panel
 
 const MAIN_HEIGHT:f64 = 133.0
-const PERM_HEIGHT:f64 = 220.0
+const PERM_HEIGHT:f64 = 364.0
 
 fn rect(x:f64,y:f64,w:f64,h:f64) -> Rect { Rect { x,y,w,h } }
 fn ns(s:str) -> Id needs { Mac } {
@@ -153,6 +153,11 @@ struct Panel {
     row_icons:Vec<Id>
     row_marks:Vec<Id>
     row_status:Vec<Id>
+    video:Id
+    video_card:Id
+    video_track:Id
+    video_knob:Id
+    video_state:Id
 }
 
 @derive(Copy)
@@ -255,6 +260,30 @@ fn wave(bars:Vec<Id>, phase:f64, active:bool) needs { Mac } {
     }
 }
 
+fn update_video(p:Panel, enabled:bool) needs { Mac } {
+    if enabled {
+        Mac.background(Mac.layer(p.video_card),Mac.cg(color(1.0,0.16,0.26,0.14)))
+        Mac.border_color(Mac.layer(p.video_card),Mac.cg(color(1.0,0.34,0.42,0.32)))
+        Mac.background(Mac.layer(p.video_track),Mac.cg(color(1.0,0.13,0.25,0.96)))
+        Mac.border_color(Mac.layer(p.video_track),Mac.cg(color(1.0,0.55,0.62,0.42)))
+        Mac.frame(p.video_knob,rect(19.0,3.0,16.0,16.0))
+        Mac.value(p.video_state,ns("On"))
+        Mac.ink(p.video_state,color(1.0,0.76,0.8,0.95))
+        Mac.tip(p.video,ns("Turn off MiMo video"))
+        Mac.a11y(p.video,ns("Turn off MiMo video"))
+    } else {
+        Mac.background(Mac.layer(p.video_card),Mac.cg(color(1.0,0.97,0.97,0.055)))
+        Mac.border_color(Mac.layer(p.video_card),Mac.cg(color(1.0,0.9,0.94,0.11)))
+        Mac.background(Mac.layer(p.video_track),Mac.cg(color(1.0,1.0,1.0,0.16)))
+        Mac.border_color(Mac.layer(p.video_track),Mac.cg(color(1.0,1.0,1.0,0.18)))
+        Mac.frame(p.video_knob,rect(3.0,3.0,16.0,16.0))
+        Mac.value(p.video_state,ns("Off"))
+        Mac.ink(p.video_state,color(1.0,1.0,1.0,0.68))
+        Mac.tip(p.video,ns("Turn on MiMo video"))
+        Mac.a11y(p.video,ns("Turn on MiMo video"))
+    }
+}
+
 fn create_panel() -> Panel needs { Mac } {
     let d = location()
     let bounds = footprint(d,1.0)
@@ -283,9 +312,9 @@ fn create_panel() -> Panel needs { Mac } {
     Mac.wants_layer(permissions,true)
     Mac.add(root,permissions)
     gradient(permissions,rect(-95.0,-100.0,360.0,220.0),color(0.75,0.0,0.1,0.18),color(0.25,0.0,0.02,0.0),true)
-    let _ = label(permissions,rect(18.0,180.0,270.0,24.0),"Permissions",18.0,0.3,1.0,0)
-    let _ = label(permissions,rect(18.0,162.0,368.0,16.0),"Checked without prompting. Screen Recording is optional.",11.0,0.0,0.64,0)
-    let back = button(permissions,rect(318.0,178.0,68.0,28.0),"Back","chevron.left",style)
+    let _ = label(permissions,rect(18.0,324.0,270.0,24.0),"Permissions",18.0,0.3,1.0,0)
+    let _ = label(permissions,rect(18.0,306.0,368.0,16.0),"Checked without prompting. Screen Recording is optional.",11.0,0.0,0.64,0)
+    let back = button(permissions,rect(318.0,322.0,68.0,28.0),"Back","chevron.left",style)
     Mac.set_font(back,Mac.font(Mac.fonts(),12.0,0.26))
     Mac.tip(back,ns("Back to voice control"))
     let rows:Vec<Id> = []
@@ -296,12 +325,35 @@ fn create_panel() -> Panel needs { Mac } {
     let icons: [str] = ["mic.fill","keyboard","accessibility","display"]
     let tips: [str] = ["Open Microphone settings","Open Input Monitoring settings","Open Accessibility settings","Open Screen Recording settings (optional)"]
     for i in 0u64..4u64 {
-        let row = permission_row(permissions,120.0-i.to_f64()*36.0,titles[i],icons[i],tips[i])
+        let row = permission_row(permissions,264.0-i.to_f64()*36.0,titles[i],icons[i],tips[i])
         rows.push(row.hit)
         row_icons.push(row.icon)
         row_marks.push(row.mark)
         row_status.push(row.status)
     }
+    let video_card = view(Mac.view(),rect(16.0,86.0,372.0,54.0))
+    Mac.wants_layer(video_card,true)
+    Mac.radius(Mac.layer(video_card),10.0)
+    Mac.border_width(Mac.layer(video_card),0.7)
+    Mac.add(permissions,video_card)
+    let _ = glyph(video_card,rect(12.0,19.5,15.0,15.0),"video.fill","MiMo video",0.9)
+    let _ = label(video_card,rect(35.0,18.0,190.0,18.0),"MiMo video",13.0,0.22,0.96,0)
+    let video_state = label(video_card,rect(266.0,18.0,48.0,18.0),"Off",11.5,0.1,0.68,1)
+    let video_track = view(Mac.view(),rect(322.0,16.0,38.0,22.0))
+    Mac.wants_layer(video_track,true)
+    Mac.radius(Mac.layer(video_track),11.0)
+    Mac.border_width(Mac.layer(video_track),0.8)
+    Mac.masks(Mac.layer(video_track),true)
+    Mac.add(video_card,video_track)
+    let video_knob = view(Mac.view(),rect(3.0,3.0,16.0,16.0))
+    Mac.wants_layer(video_knob,true)
+    Mac.radius(Mac.layer(video_knob),8.0)
+    Mac.background(Mac.layer(video_knob),Mac.cg(color(1.0,1.0,1.0,0.96)))
+    Mac.add(video_track,video_knob)
+    let video = hit(video_card,rect(0.0,0.0,372.0,54.0),"Turn on MiMo video")
+    let note = label(permissions,rect(18.0,18.0,368.0,52.0),"On visual requests, MiMo gets up to 2 seconds of your main display via OpenCode Go. Off at launch and always off in Practice.",11.0,0.0,0.64,0)
+    Mac.lines(note,3)
+    Mac.wrap(note,0)
     Mac.hidden(permissions,true)
     let mark = view(Mac.picture(),rect(0.0,0.0,15.0,15.0))
     Mac.set_icon(mark,symbol("drop.fill","bloodyagent"))
@@ -363,7 +415,8 @@ fn create_panel() -> Panel needs { Mac } {
     Mac.frame(answer,rect(0.0,0.0,336.0,90.0))
     Mac.document(scroll,answer)
     Mac.hidden(card,true)
-    let p = Panel { window:win,root,body,mark,heading,detail,start,mode,close,help,provider,shortcut,chat,card,answer,caption,scroll,dismiss,bars,permissions,back,rows,row_icons,row_marks,row_status }
+    let p = Panel { window:win,root,body,mark,heading,detail,start,mode,close,help,provider,shortcut,chat,card,answer,caption,scroll,dismiss,bars,permissions,back,rows,row_icons,row_marks,row_status,video,video_card,video_track,video_knob,video_state }
+    update_video(p,false)
     fit(p,d,0.0)
     Mac.front(win)
     p
@@ -385,13 +438,13 @@ test "a display without a camera cutout has a compact top tab" {
 test "permissions body hangs below the notch and the flat top" {
     let notch = anchor(rect(0.0,0.0,1512.0,982.0),36.0,200.0)
     let nr = permissions_rect(notch)
-    assert nr.w==404.0 && nr.h==256.0
+    assert nr.w==404.0 && nr.h==400.0
     assert nr.y+nr.h==982.0 && nr.x+nr.w*0.5==756.0
     assert inside_permissions(notch,Point{x:756.0,y:800.0})
-    assert !inside_permissions(notch,Point{x:756.0,y:700.0})
+    assert !inside_permissions(notch,Point{x:756.0,y:560.0})
     let flat = anchor(rect(0.0,0.0,1920.0,1080.0),0.0,0.0)
     let fr = permissions_rect(flat)
-    assert fr.w==404.0 && fr.h==245.0
+    assert fr.w==404.0 && fr.h==389.0
     assert fr.y+fr.h==1080.0 && fr.x+fr.w*0.5==960.0
     assert inside_permissions(flat,Point{x:960.0,y:850.0})
 }

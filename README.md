@@ -79,6 +79,20 @@ Model replies appear below the notch. You can pause to scroll or select text. Th
 
 Visual tasks use a fresh observation per step, with an eight-step limit. Premium inference is optional. Network time, image processing and time to first output can dominate a short action. Measure end-to-end response on your own provider.
 
+## MiMo video preview
+
+Sign in to OpenCode Go using `~/.opencode/bin/opencode`. In the notch, open the gear, turn on **MiMo video**, then start **Control** with Screen Recording allowed. Try changing tabs and asking “What changed?” The switch resets at launch. Practice never captures your screen.
+
+While listening, bloodyagent samples the main display locally. A visual request sends your task, recent context and up to two seconds of silent video with selected frames to MiMo V2.6 Flash through Go. During startup it can send just the latest frame. Keep sensitive windows out of view. This switch explicitly selects Go for visual requests even with a different default provider. See [capture details](docs/perception.md).
+
+To ask about a file without granting desktop control, run
+
+```sh
+bloody video demo.mp4 "What changed between the first and last frames?"
+```
+
+This sends the entire MP4, including any audio, to MiMo through Go. Use a regular file up to 6 MiB. The command only prints an answer. Both video options use your Go allowance independently of the default provider marker.
+
 ## Optional SkyCUA server
 
 The built-in client ports the [SkyCUA](https://github.com/Accio-org/SkyCUA) desktop request, action and progress checks to Blood. To try an existing inference server, quit bloodyagent and launch it from the shell with the server address.

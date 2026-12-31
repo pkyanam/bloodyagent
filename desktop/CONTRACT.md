@@ -21,6 +21,7 @@ parent's job, not `bagdesktop`'s.
 bagdesktop check
 bagdesktop watch
 bagdesktop frames <absolute-path>
+bagdesktop video-frames <absolute-path>
 bagdesktop scroll <signed-int>
 bagdesktop key <named-key>
 bagdesktop click <x> <y>
@@ -173,6 +174,10 @@ and should be private (`0700`); the helper does not create or chmod it. A
 rename replaces a destination symlink itself rather than following it.
 
 See `docs/perception.md` for the parent opt-in and reading contract.
+
+### `video-frames <absolute-path>`
+
+Uses the same permissions, cadence, atomic JPEG publication and frame notices as `frames`. The longest edge is limited to 1280 pixels, preserving the aspect ratio. The controller handles history and encoding.
 
 ### `scroll <signed-int>`
 

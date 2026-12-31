@@ -102,3 +102,23 @@ the helper's frame notifications. Until a frame arrives, the visual path can
 use one-shot capture. Leaving the listening loop aborts the child and removes
 the file. The helper runs at up to five frames per second. This rate measures
 local capture only. It does not describe remote inference or action speed.
+
+## MiMo video mode
+
+The notch switch selects `panel-video` for the next Control session. This starts
+`bagdesktop video-frames` without requiring the continuous capture environment
+variable. The helper still publishes one latest JPEG. The controller keeps up
+to four earlier samples in memory, spaced at least 350 ms apart, and discards
+history on cancellation or session exit. It requires a fresh frame after input.
+
+For a visual decision, the controller takes samples from the preceding two
+seconds and adds the current frame. It packs them into a silent MJPEG MP4 at
+400 ms per frame. Sample timing is approximate. A temporary request file is
+removed when the decision finishes. An incompatible frame size or insufficient
+history falls back to the current JPEG. Missing fresh capture blocks the request.
+
+The Go request includes the clip and, within the payload budget, ordered JPEGs
+to help preserve brief transitions. Adjacent duplicates are skipped. The last
+frame is the reference for actions. Each decision uses a separate HTTP request.
+There is no continuous remote stream. Interrupts can cancel a pending action
+but cannot recall data already sent.

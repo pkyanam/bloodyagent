@@ -131,7 +131,7 @@ fn write_private_atomic(path: str, path_z: [u8], ptr: u64, len: u64) -> bool nee
 
 /// Capture one fresh main-display image, encode it as JPEG in memory, and
 /// replace the destination atomically. Every handle is released on return.
-fn capture_one_frame(jpeg_uti: u64, path: str, path_z: [u8], parent_pid: i32) -> FrameOutcome needs { Cg, Libc } {
+fn capture_one_frame(jpeg_uti: u64, path: str, path_z: [u8], parent_pid: i32, video:bool) -> FrameOutcome needs { Cg, Libc } {
     if !Cg.preflight_screen_capture_access() {
         return .Failed
     }
@@ -156,7 +156,16 @@ fn capture_one_frame(jpeg_uti: u64, path: str, path_z: [u8], parent_pid: i32) ->
         return .Missed
     }
     defer Cg.cf_release(dest)
-    Cg.image_destination_add_image(dest, image, 0u64)
+    let w=Cg.image_get_width(image)
+    let h=Cg.image_get_height(image)
+    if video && (w>1280 || h>1280) {
+        let scaled=video_image(image,w,h)
+        if scaled==0 { return .Missed }
+        Cg.image_destination_add_image(dest,scaled,0u64)
+        Cg.image_release(scaled)
+    } else {
+        Cg.image_destination_add_image(dest,image,0u64)
+    }
     if !Cg.image_destination_finalize(dest) {
         return .Missed
     }
@@ -185,7 +194,7 @@ fn write_frame_stdout(sequence: u64) -> bool needs { Libc } {
 /// `bagdesktop frames ABSOLUTE_PATH`: requires pre-existing Screen Recording
 /// permission (preflight only, never requests), then streams capped fresh
 /// frames into one atomically replaced private file.
-pub fn run_frames(path: str) -> u8 needs { std.sys.Stdio, Cg, Libc } {
+pub fn run_frames(path: str,video:bool) -> u8 needs { std.sys.Stdio, Cg, Libc } {
     let parent_pid = Libc.getppid()
     if !parent_alive(parent_pid, parent_pid) {
         return 0u8
@@ -227,7 +236,7 @@ pub fn run_frames(path: str) -> u8 needs { std.sys.Stdio, Cg, Libc } {
         }
         last_start_ns = Libc.clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)
         started = true
-        match capture_one_frame(jpeg_uti, path, path_z.view_of(), parent_pid) {
+        match capture_one_frame(jpeg_uti, path, path_z.view_of(), parent_pid, video) {
             FrameOutcome.Wrote => {
                 sequence += 1u64
                 if !write_frame_stdout(sequence) {
@@ -247,4 +256,42 @@ pub fn run_frames(path: str) -> u8 needs { std.sys.Stdio, Cg, Libc } {
         }
     }
     0u8
+}
+
+// Preserve normalized coordinates, including on vertical and Retina displays.
+// The 1280 px limit applies only to local video sampling.
+fn video_image(image:u64,w:u64,h:u64) -> u64 needs { Cg } {
+    let side=if w>h {w} else {h}
+    if side==0 || side>65536 { return 0 }
+    let width=w*1280/side
+    let height=h*1280/side
+    if width==0 || height==0 { return 0 }
+    let rgb=Cg.rgb_space()
+    if rgb==0 { return 0 }
+    defer Cg.cf_release(rgb)
+    // Eight bits per component, RGB plus a skipped alpha component.
+    let ctx=Cg.bitmap(0,width,height,8,width*4,rgb,5)
+    if ctx==0 { return 0 }
+    defer Cg.cf_release(ctx)
+    let rect=CGRect { origin:CGPoint {x:0.0,y:0.0}, size:CGSize {width:width.to_f64(),height:height.to_f64()} }
+    Cg.draw_image(ctx,move rect,image)
+    Cg.bitmap_image(ctx)
+}
+
+test "video downscale uses native pixels without capturing the desktop" {
+    provide { Cg } {
+        let rgb=Cg.rgb_space()
+        assert rgb!=0
+        defer Cg.cf_release(rgb)
+        let ctx=Cg.bitmap(0,2560,1664,8,10240,rgb,5)
+        assert ctx!=0
+        defer Cg.cf_release(ctx)
+        let source=Cg.bitmap_image(ctx)
+        assert source!=0
+        defer Cg.image_release(source)
+        let scaled=video_image(source,2560,1664)
+        assert scaled!=0
+        defer Cg.image_release(scaled)
+        assert Cg.image_get_width(scaled)==1280 && Cg.image_get_height(scaled)==832
+    }
 }

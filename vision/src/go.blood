@@ -24,12 +24,17 @@ fn provider() -> Config needs { std.sys.Env, std.sys.Process, std.sys.Fs } fails
     if std.sys.Env.var("BLOODYAGENT_BASE_URL") is .Some || !(std.sys.Fs.exists("${home}/Library/Application Support/bloodyagent/opencode-go") ?? false) {
         return read_config()?
     }
+    go_config(GO_MODEL)?
+}
+
+fn go_config(model:str) -> Config needs { std.sys.Env, std.sys.Process } fails { Failure } {
+    let home = std.sys.Env.var("HOME") ?? ""
     let command = std.sys.command("${home}/.opencode/bin/opencode")
     command.args = ["auth","export","opencode-go"]
     command.timeout_ns = 4_000_000_000
     let result = std.sys.Process.run_status(command) ?? fail failure("OpenCode CLI unavailable")
     if result.status != (std.sys.Exit.Code { code: 0 }) { fail failure("Cannot read OpenCode Go credential") }
-    parse_config(GO_BASE,GO_MODEL,active_key(result.stdout)?,"chat","","")?
+    parse_config(GO_BASE,model,active_key(result.stdout)?,"chat","","")?
 }
 
 test "only active OpenCode Go key can be selected" {

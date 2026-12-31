@@ -187,17 +187,20 @@ fn primary(p:Panel, title:str, icon:str) needs { Mac } {
     Mac.set_icon(p.start,symbol(icon,title))
 }
 
-fn idle(p:Panel, control:bool, ready:bool, paused:bool) needs { Mac } {
+fn idle(p:Panel, control:bool, ready:bool, paused:bool, video:bool) needs { Mac } {
     Mac.title(p.mode,ns(if control { "Try practice" } else { "Use control" }))
     Mac.set_icon(p.mode,symbol(if control { "shield" } else { "cursorarrow" },"Change mode"))
     Mac.value(p.shortcut,ns(if ready { "⌃ ⌥ Space" } else { "Click to start" }))
     primary(p,if control { if paused { "Resume control" } else { "Start control" } } else { "Start practice" },"mic.fill")
+    let video_on = control && video
     if paused && !Mac.is_hidden(p.card) {
-        Mac.value(p.heading,ns("Paused"))
+        Mac.value(p.heading,ns(if video_on { "Paused · MiMo video" } else { "Paused" }))
         wave(p.bars,0.0,false)
         return
     }
-    status(p,if paused { "Paused" } else if control { "Voice control" } else { "Practice only" },if control { "Try “Find the total on this page.” Your AI provider can receive your words and main display." } else { "See what I’d do without opening apps, controlling your Mac or sharing your screen." })
+    let heading = if paused { if video_on { "Paused · MiMo video" } else { "Paused" } } else if control { if video { "Voice control · MiMo video" } else { "Voice control" } } else { "Practice only" }
+    let detail = if control { if video { if paused { "MiMo video is on. Visual requests send short recent main-display clips to MiMo via OpenCode Go." } else { "On. Visual requests send a short recent main-display clip to MiMo via OpenCode Go." } } else { "Try “Find the total on this page.” Your AI provider can receive your words and main display." } } else { "See what I’d do without opening apps, controlling your Mac or sharing your screen." }
+    status(p,heading,detail)
     wave(p.bars,0.0,false)
 }
 
@@ -254,6 +257,14 @@ fn report(p:Panel, line:str, control:bool, mut review:bool) needs { Mac } {
     } else if line.starts_with("Blocked · ") {
         show_reply(p,"Action blocked",after(line,"Blocked · "))
         Mac.value(p.heading,ns("Action blocked"))
+    } else if line.starts_with("Thinking · MiMo video") {
+        status(p,"Thinking · MiMo video","Sending a short recent main-display clip to MiMo via OpenCode Go.")
+    } else if line.starts_with("Video unavailable · ") {
+        let reason = after(line,"Video unavailable · ")
+        status(p,"Video unavailable",if reason.is_empty() { "MiMo video could not capture the screen. Try again or turn it off in settings." } else { reason })
+    } else if line.starts_with("Video mode · ") {
+        let mode = after(line,"Video mode · ")
+        status(p,"Video mode",if mode.is_empty() { "MiMo video" } else { mode })
     } else if line.starts_with("Thinking without") {
         Mac.value(p.heading,ns("Thinking…"))
     } else if line.starts_with("Thinking") {
@@ -270,10 +281,21 @@ fn report(p:Panel, line:str, control:bool, mut review:bool) needs { Mac } {
     }
 }
 
+priv fn core_mode(control:bool, video:bool) -> str {
+    if !control { return "panel-practice" }
+    if video { return "panel-video" }
+    "panel-live"
+}
+test "MiMo video is opt-in only for control" {
+    assert core_mode(false,true)=="panel-practice"
+    assert core_mode(true,false)=="panel-live"
+    assert core_mode(true,true)=="panel-video"
+}
+
 // The UI owns the hardware monitor. It always drains physical input first.
-fn active(p:Panel, app:Id, dir:str, control:bool, mut watch:std.sys.IoChild, mut keys:Stream)
+fn active(p:Panel, app:Id, dir:str, control:bool, video:bool, mut watch:std.sys.IoChild, mut keys:Stream)
     -> bool needs { Mac, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
-    let core = spawn(dir,"bagcore",if control { "panel-live" } else { "panel-practice" })?
+    let core = spawn(dir,"bagcore",core_mode(control,video))?
     defer std.sys.IoChild.abort(move core)
     let marker=target_ring()
     Mac.released_when_closed(marker,true)
@@ -324,7 +346,7 @@ fn active(p:Panel, app:Id, dir:str, control:bool, mut watch:std.sys.IoChild, mut
         let _ = core.write_all(b"stop\n") ?? ()
         let _ = core.wait_within(100_000_000) ?? .None
     }
-    idle(p,control,!keys.eof,true)
+    idle(p,control,!keys.eof,true,video)
     if failed { status(p,"Speech unavailable","Check microphone access in System Settings and verify your Hex model.") }
     quit
 }

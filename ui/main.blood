@@ -16,12 +16,13 @@ fn run(p:Panel,app:Id) needs { Mac,std.sys.Process,std.sys.Clock } fails { std.s
     let ready = false
     let control = true
     let help = false
+    let video = false
     let expanded = true
     let dock = location()
     let last = std.sys.Clock.now()
     let check = last
     let access = check_access(dir)
-    idle(p,control,ready,false)
+    idle(p,control,ready,false,video)
     hint(p,access)
     animate(p,app,dock,true)
     loop {
@@ -48,7 +49,7 @@ fn run(p:Panel,app:Id) needs { Mac,std.sys.Process,std.sys.Clock } fails { std.s
         let start = pressed(p.start)
         if pressed(p.close) { return }
         if pressed(p.chat) { open_chat(exe); last=now }
-        if pressed(p.dismiss) { clear_reply(p); idle(p,control,ready,true); last=now }
+        if pressed(p.dismiss) { clear_reply(p); idle(p,control,ready,true,video); last=now }
         for key in keys.read(mut watch) {
             if key=="stop" { return }
             if key=="cancel" { clear_reply(p); last=now }
@@ -58,7 +59,7 @@ fn run(p:Panel,app:Id) needs { Mac,std.sys.Process,std.sys.Clock } fails { std.s
         if !expanded && (hover || start) {
             if control {
                 access=check_access(dir)
-                idle(p,control,ready,false)
+                idle(p,control,ready,false,video)
                 hint(p,access)
             }
             animate(p,app,dock,true)
@@ -72,7 +73,7 @@ fn run(p:Panel,app:Id) needs { Mac,std.sys.Process,std.sys.Clock } fails { std.s
                 set_permissions(p,false)
                 fit(p,dock,0.0)
             }
-            idle(p,control,ready,false)
+            idle(p,control,ready,false,video)
             if control { hint(p,access) }
             continue
         }
@@ -87,7 +88,7 @@ fn run(p:Panel,app:Id) needs { Mac,std.sys.Process,std.sys.Clock } fails { std.s
             } else {
                 set_permissions(p,false)
                 access=check_access(dir)
-                idle(p,control,ready,false)
+                idle(p,control,ready,false,video)
                 if control { hint(p,access) }
             }
             fit(p,dock,if expanded {1.0} else {0.0})
@@ -99,9 +100,15 @@ fn run(p:Panel,app:Id) needs { Mac,std.sys.Process,std.sys.Clock } fails { std.s
                 help=false
                 set_permissions(p,false)
                 access=check_access(dir)
-                idle(p,control,ready,false)
+                idle(p,control,ready,false,video)
                 if control { hint(p,access) }
                 fit(p,dock,if expanded {1.0} else {0.0})
+                last=now
+                continue
+            }
+            if pressed(p.video) {
+                video = !video
+                update_video(p,video)
                 last=now
                 continue
             }
@@ -117,14 +124,14 @@ fn run(p:Panel,app:Id) needs { Mac,std.sys.Process,std.sys.Clock } fails { std.s
             if !start { continue }
             help=false
             set_permissions(p,false)
-            idle(p,control,ready,false)
+            idle(p,control,ready,false,video)
             fit(p,dock,if expanded {1.0} else {0.0})
         }
         if pressed(p.mode) {
             clear_reply(p)
             control = !control
             help=false
-            idle(p,control,ready,false)
+            idle(p,control,ready,false,video)
             if control { access=check_access(dir); hint(p,access) }
             continue
         }
@@ -136,8 +143,8 @@ fn run(p:Panel,app:Id) needs { Mac,std.sys.Process,std.sys.Clock } fails { std.s
             settings("ListenEvent")
             continue
         }
-        let quit = try { active(p,app,dir,control,mut watch,mut keys)? } catch {
-            std.sys.IoError { .. } => { idle(p,control,ready,true); status(p,"Couldn’t start","Check your microphone and Hex installation."); false }
+        let quit = try { active(p,app,dir,control,video,mut watch,mut keys)? } catch {
+            std.sys.IoError { .. } => { idle(p,control,ready,true,video); status(p,"Couldn’t start","Check your microphone and Hex installation."); false }
         }
         last=std.sys.Clock.now()
         if quit { return }

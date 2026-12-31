@@ -3,6 +3,7 @@ namespace bloodyagent
 struct Session {
     latest:str = ""
     frame_seen:bool = false
+    recent:RecentVideo = RecentVideo {}
     after_input:i64 = 0
     link:Link = Link {}
     session_id: u64 = 0
@@ -123,6 +124,7 @@ fn pump(mut s: Session, cfg: Setup, mut keys: Lines, mut watch: std.sys.IoChild,
     let cancelled = s.state.cancel_count != cancels
     if s.state.paused { return }
     if cancelled {
+        s.recent=RecentVideo {}
         s.conversation=Conversation {}
         for line in s.speech.poll(mut hex,0)? {
             let e = std.json.decode<VoiceEvent>(line) ?? continue
@@ -149,7 +151,7 @@ fn pump(mut s: Session, cfg: Setup, mut keys: Lines, mut watch: std.sys.IoChild,
         let prior_epoch=s.state.epoch
         let before=s.state.cancel_count
         let outcome = s.state.voice(e,when)
-        if before!=s.state.cancel_count { s.conversation=Conversation {} }
+        if before!=s.state.cancel_count { s.recent=RecentVideo {}; s.conversation=Conversation {} }
         if e.action=="final" && prior_epoch!=s.state.epoch && !s.state.goal.is_empty() && s.state.history.is_empty() && s.state.count==0 {
             s.state.history=s.conversation.context(when)
         }
@@ -198,23 +200,43 @@ fn visual_step(mut s: Session, cfg: Setup, mut keys: Lines, mut watch: std.sys.I
     defer file.remove()
     let share = s.screen_allowed
     if share {
-        try { observe_screen(s,cfg.host,file.path())? } catch { std.sys.IoError { .. } => { share=false } }
+        try { observe_screen(s,cfg.host,file.path(),cfg.video)? } catch { std.sys.IoError { .. } => { share=false } }
     }
     pump(mut s,cfg,mut keys,mut watch,mut mic,mut hex)?
     if s.state.epoch != epoch { return }
+    if cfg.video && !share {
+        log("Video unavailable · No current frame. Check Screen Recording and try again.")
+        s.state.cancel()
+        return
+    }
+    let clip=false
+    let sizes:Vec<u64>=[]
     let stall=if share {
         let frame=std.sys.Fs.read(file.path())?
+        if cfg.video {
+            let ordered=s.recent.sequence(frame.view_of(),std.sys.Clock.wall().ns)
+            let packed=video_mp4(ordered,400u32)
+            if !packed.is_empty() && packed.len()<=bagvision.VIDEO_LIMIT {
+                std.sys.Fs.write(file.path(),packed)?
+                clip=true
+                for item in ordered { sizes.push(item.len()) }
+            }
+        }
         s.state.progress.observe(frame.view_of())
     } else { false }
-    s.link.record("inference",if share {"main display"} else {"text only"},0)?
-    let job = child(cfg.host.helper(.Vision),["act",if share { file.path() } else { "-" },"-","-","${s.session_id}",if stall {"stall"} else {"normal"},"pipe"])?
+    if cfg.video {
+        pump(mut s,cfg,mut keys,mut watch,mut mic,mut hex)?
+        if s.state.paused || s.state.epoch!=epoch { return }
+    }
+    s.link.record("inference",if clip { "MiMo video" } else if share {"main display"} else {"text only"},0)?
+    let job = child(cfg.host.helper(.Vision),["act",if share { file.path() } else { "-" },"-","-","${s.session_id}",if stall {"stall"} else {"normal"},"pipe",if clip {"mimo-video"} else if cfg.video {"mimo-frame"} else {"default"},std.json.encode(sizes)])?
     defer std.sys.IoChild.abort(move job)
     let context=s.link.context.clone()
     context.push(s.state.history)
     let pair:Vec<str> = [s.state.goal.clone(),move context]
     job.write_all(std.json.encode(pair))?
     job.close_stdin()
-    log(if share { "Thinking" } else { "Thinking without screen" })
+    log(if clip { "Thinking · MiMo video" } else if cfg.video { "Video mode · Using the latest frame while the clip fills." } else if share { "Thinking" } else { "Thinking without screen" })
     let output = Lines {}
     loop {
         pump(mut s,cfg,mut keys,mut watch,mut mic,mut hex)?
@@ -280,16 +302,23 @@ fn listen(cfg: Setup, mut keys: Lines, mut watch: std.sys.IoChild, simulate: boo
         screen_allowed: permissions.contains("screen_capture=1")
     }
     join_control(mut s)?
-    if !simulate && s.screen_allowed && cfg.vision && env("BLOODYAGENT_PERCEPTION")=="continuous" {
+    if cfg.video && !simulate {
+        if s.screen_allowed { log("Video mode · MiMo via OpenCode Go") }
+        else { log("Video unavailable · Enable Screen Recording in Settings.") }
+    }
+    if !simulate && s.screen_allowed && cfg.vision && (cfg.video || env("BLOODYAGENT_PERCEPTION")=="continuous") {
         let file=std.fs_ops.TempFile.create("bloodyagent-latest")?
         defer file.remove()
         s.latest=file.path().clone()
-        let stream=child(cfg.host.helper(.Desktop),["frames",s.latest.clone()])?
+        let stream=child(cfg.host.helper(.Desktop),[if cfg.video {"video-frames"} else {"frames"},s.latest.clone()])?
         defer std.sys.IoChild.abort(move stream)
         let frames=Lines {}
         while !s.state.paused {
             for notice in frames.poll(mut stream,0)? {
-                if notice.starts_with("frame ") { s.frame_seen=true }
+                if notice.starts_with("frame ") {
+                    s.frame_seen=true
+                    if cfg.video { s.recent.sample(s.latest) }
+                }
             }
             listen_cycle(mut s,cfg,mut keys,mut watch,mut mic,mut hex)?
         }

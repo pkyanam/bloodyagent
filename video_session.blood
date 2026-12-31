@@ -1,0 +1,59 @@
+namespace bloodyagent
+
+// Short, session-owned visual history. Keep at most four preceding samples.
+// A sample never survives pause, cancellation, or a new listening session.
+struct RecentVideo {
+    frames: Vec<Vec<u8>> = []
+    stamps: Vec<i64> = []
+    next: u64 = 0
+    last: i64 = 0
+}
+
+fn RecentVideo.remember(mut v:RecentVideo,move image:Vec<u8>,stamp:i64) {
+    if image.is_empty() || image.len()>1_200_000 || stamp<=v.last { return }
+    if v.frames.len()<4 {
+        v.frames.push(move image)
+        v.stamps.push(stamp)
+    } else {
+        v.frames[v.next]=move image
+        v.stamps[v.next]=stamp
+    }
+    v.last=stamp
+    v.next=(v.next+1)%4
+}
+
+fn RecentVideo.sample(mut v:RecentVideo,path:str) needs { std.sys.Fs,std.sys.Clock } {
+    let now=std.sys.Clock.wall().ns
+    if now-v.last<350_000_000 { return }
+    let info=std.sys.Fs.stat(path) ?? return
+    if !frame_fresh(info.modified.ns,now,v.last) || info.modified.ns-v.last<350_000_000 { return }
+    let bytes=std.sys.Fs.read_regular_bounded_nofollow(path,1_200_000) ?? return
+    v.remember(bytes.view_of().to_vec(),info.modified.ns)
+}
+
+fn RecentVideo.sequence(v:RecentVideo,current:[u8],stamp:i64) -> Vec<Vec<u8>> {
+    let ordered:Vec<Vec<u8>>=[]
+    let count=v.frames.len()
+    let first=if count==4 { v.next } else {0}
+    let total=current.len()
+    for i in 0u64..count {
+        let index=(first+i)%count
+        let age=stamp-v.stamps[index]
+        if age<100_000_000 || age>2_000_000_000 { continue }
+        total+=v.frames[index].len()
+        if total+4096>bagvision.VIDEO_LIMIT { return [] }
+        ordered.push(v.frames[index].clone())
+    }
+    ordered.push(current.to_vec())
+    ordered
+}
+
+test "video ring keeps order through wrap and ends on the latest observation" {
+    let v=RecentVideo {}
+    for i in 1u64..7u64 { v.remember([i.to_u8()],i.to_i64()*400_000_000) }
+    let fresh:Vec<u8>=[7]
+    assert v.sequence(fresh.view_of(),2_800_000_000)==[[3],[4],[5],[6],[7]]
+    assert v.sequence(fresh.view_of(),2_400_000_000)==[[3],[4],[5],[7]]
+    assert v.sequence(fresh.view_of(),5_000_000_000)==[[7]]
+    assert v.sequence(fresh.view_of(),50)==[[7]]
+}
