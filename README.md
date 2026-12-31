@@ -8,7 +8,9 @@ Give your Mac a goal by voice. Try “Find the total in this document and tell m
 
 ## Get the app or CLI
 
-**Avoid desktop control on Mac 0.2.0. Clicks and scrolling may land in the wrong place.** · [CLI binaries and checksums](https://github.com/pkyanam/bloodyagent/releases/tag/v0.2.0)
+[Download the signed and notarized Mac app 0.2.1](https://github.com/pkyanam/bloodyagent/releases/download/v0.2.1/bloodyagent-macOS-arm64.zip) · [CLI binaries and checksums](https://github.com/pkyanam/bloodyagent/releases/tag/v0.2.0)
+
+**Upgrade from 0.2.0 before using desktop control.** The update corrects scroll and click targeting.
 
 The Apple silicon app includes the official Hex worker and English Parakeet speech model. Move the extracted app to Applications. Open the speech bubble for chat without a microphone. Connect a [model](#free-form-requests) for free-form tasks.
 
