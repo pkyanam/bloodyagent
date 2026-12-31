@@ -1,6 +1,6 @@
 # bloodyagent
 
-Voice control for your Mac, written in [Blood](https://blood-lang.org/). A small panel lives at the top of the display. Ask it to open an app, scroll, or work through a task on screen. Move the mouse or type to take over.
+Give your Mac a goal by voice. Try “Find the total in this document and tell me what it includes.” Hex transcribes on your Mac. A [Blood](https://blood-lang.org/) controller decides what to do locally, asks your model about the screen and shows results at the notch. Speak again to steer, or move the mouse or type to take over.
 
 [Website](https://bloodyagent.com) · [Source](https://github.com/pkyanam/bloodyagent) · [MIT license](LICENSE)
 
@@ -57,6 +57,18 @@ For another provider, set these environment variables and launch `.build/release
 Model replies appear below the notch. You can pause to scroll or select text. The next free-form request can include one previous exchange from the same session for up to 45 seconds. Cancel or pause to clear that context.
 
 Visual tasks use a fresh observation per step, with an eight-step limit. Premium inference is optional. Network time, image processing and time to first output can dominate a short action. Measure end-to-end response on your own provider.
+
+## Optional SkyCUA server
+
+The built-in client ports the [SkyCUA](https://github.com/Accio-org/SkyCUA) desktop request, action and progress checks to Blood. To try an existing inference server, quit bloodyagent and launch it from the shell with the server address.
+
+```sh
+BLOODYAGENT_SKYCUA_URL=http://127.0.0.1:8000 /Applications/bloodyagent.app/Contents/MacOS/bloodyagent
+```
+
+Use HTTPS off the local machine. Set `BLOODYAGENT_SKYCUA_KEY` separately if required. Visual requests go to `/v1/cua/act` with the current JPEG, task, recent actions and conversation context. No older images are attached. Text-only requests still use your regular provider.
+
+The client requests dual routing, flags repeated actions or unchanged frames and requires native verification for completion. It accepts one supported action at a time. Local approvals still apply. The app does not include SkyCUA weights or a training runtime. See [attribution and changes](NOTICE).
 
 ## Development
 

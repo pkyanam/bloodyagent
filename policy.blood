@@ -18,6 +18,7 @@ struct Action {
     y: i64 = 0
     value: str = ""
     reason: str = ""
+    route: str = ""
 }
 
 fn action(kind: str, value: str) -> Action {
@@ -391,12 +392,25 @@ fn Phrase.accept(mut p: Phrase, seq: u64, final_text: bool, text: str) -> Option
     if s.is_empty() || s == p.early { return .None }
     if s == "confirm" { return .Some(action("control", s)) }
     if !p.early.is_empty() {
-        // Revised captions never authorize a second speculative action.
-        if direct(s) is .Some(a) && direct(p.early) is .Some(old) && a == old { return .None }
+        // Only the final caption can correct an early local action.
+        if direct(text) is .Some(a) && direct(p.early) is .Some(old) {
+            if a == old { return .None }
+            if a.kind == old.kind && (a.kind=="open" || a.kind=="scroll") { return .Some(a) }
+        }
         return .Some(Action { kind: "goal", value: text.clone(), reason: "Already performed: ${p.early}" })
     }
     if local_final(text) is .Some(a) { return .Some(move a) }
     .Some(action("goal", text))
+}
+
+test "final local corrections stay local and execute only once" {
+    let p = Phrase {}
+    assert p.accept(1,false,"Open Safari") is .Some
+    assert p.accept(1,false,"Open Notes") is .None
+    assert p.accept(1,true,"Open Notes") is .Some(a) && a == action("open","Notes")
+    assert p.accept(1,true,"Open Notes") is .None
+    assert p.accept(2,false,"Scroll up") is .Some
+    assert p.accept(2,true,"Please scroll down") is .Some(b) && b == action("scroll","down")
 }
 
 test "preview, correction, duplicate final, stale sequence" {

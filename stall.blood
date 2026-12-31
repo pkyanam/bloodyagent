@@ -1,0 +1,254 @@
+namespace bloodyagent
+
+// Focused port of Alibaba SkyCUA's stall / repeated-action detector.
+//
+// Upstream source references:
+//   https://github.com/Accio-org/SkyCUA/blob/41490cd327296e3fdfae4b166487cea679f2cfa6/tools/evaluate_dynamic.py
+//     - equivalent(): single-click plans match within 0.025 normalized
+//       coordinate distance and the same button; other actions match after
+//       dropping raw_args.
+//     - routing(): walks recent accepted "fast" plans newest-first, counts
+//       equivalent neighbours as repeats, and treats an ABAB window of four
+//       plans as at least one repeat. It reports
+//       stall_detected = max(same_frame_count, repeat_action_count) > 0.
+//     - run_episode(): same_frame_count increments when the freshly observed
+//       frame equals the previous frame and the previous turn was accepted on
+//       the fast route; otherwise it resets to zero.
+//   https://github.com/Accio-org/SkyCUA/blob/41490cd327296e3fdfae4b166487cea679f2cfa6/src/skycua/serving/types.py (RoutingState)
+//   https://github.com/Accio-org/SkyCUA/blob/41490cd327296e3fdfae4b166487cea679f2cfa6/src/skycua/serving/policy.py (stall_detected -> "stall")
+//   https://github.com/Accio-org/SkyCUA/blob/41490cd327296e3fdfae4b166487cea679f2cfa6/tests/test_dynamic.py ("single_step_handoff": one
+//     unchanged frame after a fast action is enough to flag a stall).
+//
+// Differences from upstream:
+//   - SkyCUA models a turn as an ActionPlan of several AtomicActions; Blood's
+//     Action is already one action. Each executed action is therefore a
+//     one-action plan, and repeats compare successive executed actions.
+//   - Blood Action has kind, x, y, value and reason only. The free-form reason
+//     (like upstream raw_args) is ignored. There is no button field, so click
+//     equivalence compares kind and position only.
+//   - Blood coordinates use the 0..1000 convention, so upstream's 0.025
+//     normalized tolerance is 25 coordinate units here.
+//   - Frames are compared by BLAKE3 fingerprint plus byte length instead of
+//     retained PNG bytes; image data is never stored.
+//   - The controller resets on native turns. Unlabelled actions from other
+//     providers use the same fast-action loop guard.
+//   - Recent actions are bounded to the newest four, which preserves the
+//     boolean stall decision and the ABAB window while keeping memory fixed.
+
+const STALL_CLICK_TOLERANCE: i64 = 25
+const STALL_RECENT_LIMIT: u64 = 4
+
+struct Progress {
+    // Oldest -> newest, capped at STALL_RECENT_LIMIT. Action values are cloned
+    // only here; frame bytes are never retained.
+    recent: Vec<Action> = Vec.new<Action>()
+    has_frame: bool = false
+    armed: bool = false
+    last_hash: [u8; 32] = [0u8; 32]
+    last_len: u64 = 0
+    unchanged: u64 = 0
+}
+
+fn stall_close(a: i64, b: i64) -> bool {
+    let delta = if a >= b { a - b } else { b - a }
+    delta <= STALL_CLICK_TOLERANCE
+}
+
+fn stall_equivalent(a: Action, b: Action) -> bool {
+    if a.kind != b.kind { return false }
+    if a.kind.ends_with("click") {
+        return stall_close(a.x, b.x) && stall_close(a.y, b.y)
+    }
+    a.x == b.x && a.y == b.y && a.value == b.value
+}
+
+fn stall_repeats(recent: Vec<Action>) -> u64 {
+    let n = recent.len()
+    if n < 2 { return 0 }
+    let repeats: u64 = 0
+    let i = n - 1
+    while i > 0 {
+        if !stall_equivalent(recent[i], recent[i - 1]) { break }
+        repeats += 1
+        i -= 1
+    }
+    if n >= 4 {
+        let r0 = n - 1
+        let r1 = n - 2
+        let r2 = n - 3
+        let r3 = n - 4
+        if stall_equivalent(recent[r0], recent[r2])
+            && stall_equivalent(recent[r1], recent[r3])
+            && repeats < 1 {
+            repeats = 1
+        }
+    }
+    repeats
+}
+
+fn Progress.stalled(p: Progress) -> bool {
+    p.unchanged > 0 || stall_repeats(p.recent) > 0
+}
+
+// A repeated gesture can still be making progress through a long document.
+// Route repeats for review, but block re-dispatch only on identical frames.
+fn Progress.blocked(p: Progress, proposed: Action) -> bool {
+    p.unchanged > 0 && !p.recent.is_empty() && stall_equivalent(p.recent[p.recent.len()-1], proposed)
+}
+
+test "scroll continues across changed pages but cannot loop on one frame" {
+    let p=Progress {}
+    let down=action("scroll","down")
+    assert !p.observe(b"top")
+    p.executed(down)
+    assert !p.observe(b"middle")
+    p.executed(down)
+    assert p.observe(b"bottom") && !p.blocked(down)
+    p.executed(down)
+    assert p.observe(b"bottom") && p.blocked(down)
+    assert !p.blocked(action("scroll","up"))
+}
+
+// Note an action that was actually executed. In upstream this appends a fast
+// history event; here it also arms the next frame comparison.
+fn Progress.executed(mut p: Progress, a: Action) {
+    p.recent.push(a.clone())
+    if p.recent.len() > STALL_RECENT_LIMIT {
+        p.recent.drop_front(p.recent.len() - STALL_RECENT_LIMIT)
+    }
+    p.armed = true
+}
+
+// Observe a frame. The first frame is only a baseline. Later frames captured
+// after executed actions are compared by fingerprint to the previous frame;
+// an unchanged frame extends the same-frame streak and a changed frame clears
+// it. The return value matches upstream stall_detected: true when either the
+// same-frame streak or the recent-action repeat check is positive.
+fn Progress.observe(mut p: Progress, frame: [u8]) -> bool {
+    let digest = std.hash.blake3(frame)
+    let length = frame.len()
+    if !p.has_frame {
+        p.has_frame = true
+        p.last_hash = digest
+        p.last_len = length
+        p.armed = false
+        return false
+    }
+    let same = p.last_len == length && p.last_hash == digest
+    if same {
+        if p.armed { p.unchanged += 1 }
+    } else {
+        p.unchanged = 0
+    }
+    p.last_hash = digest
+    p.last_len = length
+    p.armed = false
+    p.stalled()
+}
+
+fn Progress.reset(mut p: Progress) {
+    p.recent.clear()
+    p.has_frame = false
+    p.armed = false
+    p.last_hash = [0u8; 32]
+    p.last_len = 0
+    p.unchanged = 0
+}
+
+test "stall baseline, unchanged frame after action, and changed frame recovery" {
+    let p = Progress {}
+    assert !p.observe(b"frame-a")
+    assert !p.observe(b"frame-a")
+    p.executed(Action { kind: "click", x: 100, y: 200 })
+    assert p.observe(b"frame-a")
+    assert !p.observe(b"frame-b")
+    p.executed(Action { kind: "click", x: 140, y: 240 })
+    assert !p.observe(b"frame-c")
+    p.executed(Action { kind: "click", x: 500, y: 600 })
+    assert p.observe(b"frame-c")
+}
+
+test "stall ignores frames without an executed action between them" {
+    let p = Progress {}
+    assert !p.observe(b"same")
+    assert !p.observe(b"same")
+    p.executed(Action { kind: "scroll", value: "down" })
+    assert p.observe(b"same")
+    p.reset()
+    assert !p.observe(b"same")
+}
+
+test "stall repeated action triggers even when frames change" {
+    let p = Progress {}
+    assert !p.observe(b"0")
+    p.executed(Action { kind: "click", x: 300, y: 400 })
+    assert !p.observe(b"1")
+    p.executed(Action { kind: "click", x: 310, y: 415 })
+    assert p.observe(b"2")
+    p.executed(Action { kind: "click", x: 500, y: 500 })
+    assert !p.observe(b"3")
+}
+
+test "stall click tolerance is 25 units and reason is ignored" {
+    let p = Progress {}
+    assert !p.observe(b"0")
+    p.executed(Action { kind: "click", x: 100, y: 100, reason: "first" })
+    assert !p.observe(b"1")
+    p.executed(Action { kind: "click", x: 125, y: 75, reason: "other" })
+    assert p.observe(b"2")
+
+    let q = Progress {}
+    assert !q.observe(b"0")
+    q.executed(Action { kind: "click", x: 100, y: 100 })
+    assert !q.observe(b"1")
+    q.executed(Action { kind: "click", x: 126, y: 100 })
+    assert !q.observe(b"2")
+
+    let r = Progress {}
+    assert !r.observe(b"0")
+    r.executed(Action { kind: "click", x: 100, y: 100 })
+    assert !r.observe(b"1")
+    r.executed(Action { kind: "scroll", value: "down", reason: "a" })
+    assert !r.observe(b"2")
+    r.executed(Action { kind: "scroll", value: "down", reason: "b" })
+    assert r.observe(b"3")
+}
+
+test "stall detects ABAB alternating actions only at four recent entries" {
+    let p = Progress {}
+    assert !p.observe(b"0")
+    let a = Action { kind: "key", value: "return" }
+    let b = Action { kind: "type", value: "hello" }
+    p.executed(a)
+    assert !p.observe(b"1")
+    p.executed(b)
+    assert !p.observe(b"2")
+    p.executed(a)
+    assert !p.observe(b"3")
+    p.executed(b)
+    assert p.observe(b"4")
+}
+
+test "stall reset clears frames, streaks, and repeated actions" {
+    let p = Progress {}
+    assert !p.observe(b"x")
+    p.executed(Action { kind: "click", x: 1, y: 2 })
+    assert p.observe(b"x")
+    p.executed(Action { kind: "click", x: 1, y: 2 })
+    assert p.observe(b"y")
+    p.reset()
+    assert !p.observe(b"y")
+    p.executed(Action { kind: "scroll", value: "up" })
+    assert !p.observe(b"z")
+    p.executed(Action { kind: "scroll", value: "down" })
+    assert !p.observe(b"w")
+}
+
+test "stall fingerprints distinguish empty and different frames" {
+    let p = Progress {}
+    assert !p.observe(b"")
+    p.executed(Action { kind: "key", value: "tab" })
+    assert !p.observe(b"\x00")
+    p.executed(Action { kind: "scroll", value: "up" })
+    assert p.observe(b"\x00")
+}

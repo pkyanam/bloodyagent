@@ -35,8 +35,14 @@ fn run(p:Panel,app:Id) needs { Mac,std.sys.Process,std.sys.Clock } fails { std.s
                 dock=next
                 fit(p,dock,if expanded {1.0} else {0.0})
             }
+            if help {
+                let state = read_permissions(dir)
+                update_permissions(p,state)
+                access=missing_permission(state)
+            }
         }
-        let hover = inside(dock,Mac.mouse(Mac.event()),if expanded {1.0} else {0.0})
+        let mouse = Mac.mouse(Mac.event())
+        let hover = if expanded && help { inside_permissions(dock,mouse) } else { inside(dock,mouse,if expanded {1.0} else {0.0}) }
         if hover { last=now }
         let start = pressed(p.start)
         if pressed(p.close) { return }
@@ -59,20 +65,58 @@ fn run(p:Panel,app:Id) needs { Mac,std.sys.Process,std.sys.Clock } fails { std.s
         } else if expanded && Mac.is_hidden(p.card) && !hover && !start && now-last>4_000_000_000 {
             animate(p,app,dock,false)
             expanded=false
-            help=false
+            if help {
+                help=false
+                set_permissions(p,false)
+                fit(p,dock,0.0)
+            }
             idle(p,control,ready,false)
             if control { hint(p,access) }
             continue
         }
         if pressed(p.help) {
             help = !help
-            access=check_access(dir)
-            idle(p,control,ready,false)
             if help {
-                status(p,"Permissions","Enable Input Monitoring for takeover, Accessibility for actions and Screen Recording for visual tasks.")
-                primary(p,if access=="ListenEvent" { "Input Monitoring" } else if access=="Accessibility" { "Accessibility" } else if access=="ScreenCapture" { "Screen Recording" } else { "Microphone" },"gearshape")
-            } else if control { hint(p,access) }
+                clear_reply(p)
+                let state = read_permissions(dir)
+                update_permissions(p,state)
+                access = missing_permission(state)
+                set_permissions(p,true)
+            } else {
+                set_permissions(p,false)
+                access=check_access(dir)
+                idle(p,control,ready,false)
+                if control { hint(p,access) }
+            }
+            fit(p,dock,if expanded {1.0} else {0.0})
+            last=now
             continue
+        }
+        if help {
+            if pressed(p.back) {
+                help=false
+                set_permissions(p,false)
+                access=check_access(dir)
+                idle(p,control,ready,false)
+                if control { hint(p,access) }
+                fit(p,dock,if expanded {1.0} else {0.0})
+                last=now
+                continue
+            }
+            let chosen = 4u64
+            for i in 0u64..4u64 {
+                if pressed(p.rows[i]) { chosen=i }
+            }
+            if chosen<4u64 {
+                settings(permission_key(chosen))
+                last=now
+                continue
+            }
+            if !start { continue }
+            help=false
+            set_permissions(p,false)
+            idle(p,control,ready,false)
+            fit(p,dock,if expanded {1.0} else {0.0})
         }
         if pressed(p.mode) {
             clear_reply(p)
@@ -83,7 +127,6 @@ fn run(p:Panel,app:Id) needs { Mac,std.sys.Process,std.sys.Clock } fails { std.s
             continue
         }
         if !start { continue }
-        if help { settings(if access.is_empty() { "Microphone" } else { access }); help=false; idle(p,control,ready,false); continue }
         access=check_access(dir)
         if control && (!ready || keys.eof || access=="ListenEvent") {
             status(p,"Enable Input Monitoring","Allow bloodyagent, then reopen it. This lets you take over with your mouse or keyboard.")

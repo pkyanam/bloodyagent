@@ -1,6 +1,7 @@
 namespace bloodyagent
 
 struct Controller {
+    progress: Progress = Progress {}
     phrase: Phrase = Phrase {}
     pending: Option<Action> = .None
     deadline: u64 = 0
@@ -78,6 +79,7 @@ fn Controller.clear_work(mut c: Controller) {
     c.pending = .None
     c.clear_batch()
     c.deadline = 0
+    c.progress.reset()
     c.question = ""
     c.goal = ""
     c.history = ""
@@ -93,6 +95,7 @@ fn Controller.interrupt(mut c: Controller) {
     if c.pending is .None && c.question.is_empty() {
         c.goal = ""
         c.history = ""
+        c.progress.reset()
         c.count = 0
     }
     c.epoch += 1
@@ -208,6 +211,7 @@ fn Controller.response(mut c: Controller, epoch: u64, a: Action, now: u64) -> Op
 
 fn Controller.executed(mut c: Controller, a: Action, now: u64) {
     if c.goal.is_empty() { return }
+    if a.route=="native" { c.progress.reset() } else { c.progress.executed(a) }
     c.count += 1
     if c.count >= 8 { c.clear_work(); return }
     c.history.push("\nExecuted ")
@@ -451,4 +455,9 @@ test "a model launch requires approval and refuses paths" {
     assert c.response(0,action("open","Safari"),1) is .None
     assert c.input("confirm",2) is .Some(a) && a.value=="Safari"
     for name in ["-a","../../Example","https://example.org","test\nname",""] { assert !safe_app_name(name) }
+}
+
+test "wire actions without a SkyCUA route remain valid" {
+    let a=std.json.decode<Action>(r#"{"kind":"scroll","value":"down","x":0,"y":0,"reason":"test"}"#)?
+    assert a.route==""
 }

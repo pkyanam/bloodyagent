@@ -2,7 +2,7 @@ namespace bagvision
 
 // Send credentials and the screenshot through an anonymous pipe. Never follow
 // redirects or read a local curlrc that might redirect or log the request.
-fn transport(req: Request) -> str needs { std.sys.Process } fails { std.sys.IoError, Failure } {
+fn transport(req: Request, sky:bool) -> str needs { std.sys.Process } fails { std.sys.IoError, Failure } {
     let cfg = ""
     for h in req.headers {
         cfg.push("header = "); cfg.push(std.json.encode("${h.name}: ${h.value}")); cfg.push("\n")
@@ -23,18 +23,27 @@ fn transport(req: Request) -> str needs { std.sys.Process } fails { std.sys.IoEr
     let split = std.text.rfind(out.stdout,"\n") ?? fail failure("missing HTTP status")
     let code = std.num.parse_u64(out.stdout[split+1..]) ?? fail failure("invalid HTTP status")
     if code < 200 || code >= 300 { fail failure("provider returned HTTP ${code}") }
+    if sky { return out.stdout[0..split].clone() }
     parse_api_response(req.api,code.to_u16(),out.stdout[0..split])?
 }
 
 fn invoke() needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, Failure } {
     let args = std.os.args()
     if args.len() < 3 || args[0] != "act" { fail failure("usage: bagvision act JPEG|- TASK [HISTORY] [SESSION_ID]") }
-    let cfg = provider()?
     let image_path = args[1].clone()
     let task = args[2].clone()
     let history = args.get_cloned(3).unwrap_or("")
     let has_screen = image_path != "-"
     let image: Vec<u8> = if has_screen { std.sys.Fs.read(image_path)? } else { [] }
+    let sky=std.sys.Env.var("BLOODYAGENT_SKYCUA_URL") ?? ""
+    if has_screen && !sky.is_empty() {
+        sky_predict(sky,image.view_of(),task,history,args.get_cloned(4).unwrap_or("standalone"),args.get_cloned(5).unwrap_or("")=="stall")?
+        return
+    }
+    if has_screen && args.get_cloned(5).unwrap_or("")=="stall" {
+        history.push("\nProgress check: the screen was unchanged or actions repeated. Check visible evidence. Change strategy if stuck.")
+    }
+    let cfg=provider()?
     let req = build_act_request(cfg,image_path,image.view_of(),task,history)?
     if cfg.base_url == GO_BASE {
         let sid = std.num.parse_u64(args.get_cloned(4).unwrap_or("0")) ?? 0
@@ -42,7 +51,7 @@ fn invoke() needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, 
         req.headers.push(Header { name: "x-opencode-session", value: "bloodyagent-${sid}" })
     }
     let start = std.sys.Clock.now()
-    let text = transport(req)?
+    let text = transport(req,false)?
     let a = if has_screen { parse_action_object(text.trim())? } else { parse_action_object_no_screen(text.trim())? }
     std.sys.Stdio.eprintln("provider · ${(std.sys.Clock.now()-start)/1_000_000} ms")
     std.sys.Stdio.write_out("${encode_action(a)}\n")?
@@ -51,7 +60,7 @@ fn invoke() needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, 
 pub fn main() {
     provide { std.sys.Host } {
         try { invoke()? } catch {
-            Failure { message } => { std.sys.Stdio.eprintln(redact_key(message,std.sys.Env.var("BLOODYAGENT_API_KEY") ?? "")); std.sys.Process.exit(1) }
+            Failure { message } => { std.sys.Stdio.eprintln(redact_key(redact_key(message,std.sys.Env.var("BLOODYAGENT_API_KEY") ?? ""),std.sys.Env.var("BLOODYAGENT_SKYCUA_KEY") ?? "")); std.sys.Process.exit(1) }
             std.sys.IoError { .. } => { std.sys.Stdio.eprintln("vision I/O failed"); std.sys.Process.exit(1) }
         }
     }

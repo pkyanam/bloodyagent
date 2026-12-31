@@ -92,6 +92,9 @@ fn enact(mut s: Session, cfg: Setup, proposal: Action) needs { std.sys.Stdio, st
     let label = if a.kind=="open" { "Open" } else if a.kind=="scroll" { "Scroll" } else { a.kind.clone() }
     log("${if s.simulate { "preview" } else { "executed" }} · ${label} ${target}")
     log("Dispatch · ${(end-start)/1000} µs")
+    if !s.state.goal.is_empty() && s.state.count>=7 {
+        log("Blocked · Reached the step limit. Check the last action before continuing.")
+    }
     s.state.executed(a,end)
     s.state.hold_batch(std.sys.Clock.now())
 }
@@ -132,7 +135,7 @@ fn pump(mut s: Session, cfg: Setup, mut keys: Lines, mut watch: std.sys.IoChild,
         if e.action=="final" && !s.state.phrase.stale(e.seq) { s.words=e.text.clone() }
         let prior = if s.state.pending is .Some(p) { std.json.encode(p) } else { "" }
         let when=std.sys.Clock.now()
-        if e.action=="start" && !s.state.phrase.stale(e.seq) && !s.state.goal.is_empty() && s.state.count==0 && s.state.pending is .None {
+        if e.action=="start" && !s.state.phrase.stale(e.seq) && !s.state.goal.is_empty() && s.state.question.is_empty() && s.state.pending is .None {
             s.conversation.remember(s.state.goal,"",when)
         }
         let prior_epoch=s.state.epoch
@@ -191,7 +194,11 @@ fn visual_step(mut s: Session, cfg: Setup, mut keys: Lines, mut watch: std.sys.I
     }
     pump(mut s,cfg,mut keys,mut watch,mut mic,mut hex)?
     if s.state.epoch != epoch { return }
-    let job = child(cfg.host.helper(.Vision),["act",if share { file.path() } else { "-" },s.state.goal.clone(),s.state.history.clone(),"${s.session_id}"])?
+    let stall=if share {
+        let frame=std.sys.Fs.read(file.path())?
+        s.state.progress.observe(frame.view_of())
+    } else { false }
+    let job = child(cfg.host.helper(.Vision),["act",if share { file.path() } else { "-" },s.state.goal.clone(),s.state.history.clone(),"${s.session_id}",if stall {"stall"} else {"normal"}])?
     defer std.sys.IoChild.abort(move job)
     log(if share { "Thinking" } else { "Thinking without screen" })
     let output = Lines {}
@@ -209,10 +216,19 @@ fn visual_step(mut s: Session, cfg: Setup, mut keys: Lines, mut watch: std.sys.I
             s.conversation.remember(s.state.goal,a.value,now)
             log("Answer · ${std.json.encode(a.value)}")
         }
-        if a.kind=="done" { log("Done · ${plain_line(if a.value.is_empty() {a.reason} else {a.value})}") }
+        if a.kind=="done" {
+            let result=if a.value.is_empty() {a.reason} else {a.value}
+            s.conversation.remember(s.state.goal,result,now)
+            log("Done · ${plain_line(result)}")
+        }
         if !share && a.kind!="open" && a.kind!="answer" && a.kind!="ask" && a.kind!="done" {
             s.state.cancel()
             log("Blocked · Allow Screen Recording for visual tasks.")
+            return
+        }
+        if share && s.state.progress.blocked(a) {
+            log("Blocked · That action didn’t change the screen. Try a different instruction.")
+            s.state.cancel()
             return
         }
         if s.state.response(epoch,a,now) is .Some(accepted) {

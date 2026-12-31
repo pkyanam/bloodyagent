@@ -1,5 +1,8 @@
 namespace panel
 
+const MAIN_HEIGHT:f64 = 133.0
+const PERM_HEIGHT:f64 = 220.0
+
 fn rect(x:f64,y:f64,w:f64,h:f64) -> Rect { Rect { x,y,w,h } }
 fn ns(s:str) -> Id needs { Mac } {
     provide { std.mem.Arena } {
@@ -9,6 +12,33 @@ fn ns(s:str) -> Id needs { Mac } {
 fn color(r:f64,g:f64,b:f64,a:f64) -> Id needs { Mac } { Mac.rgb(Mac.color(),r,g,b,a) }
 fn symbol(name:str,desc:str) -> Id needs { Mac } { Mac.icon(Mac.images(),ns(name),ns(desc)) }
 fn view(c:Id, r:Rect) -> Id needs { Mac } { Mac.init(Mac.alloc(c),r) }
+fn microphone_ready() -> bool needs { Mac } {
+    provide { std.mem.Arena } {
+        // AVMediaTypeAudio is the CoreMedia four-character code "soun".
+        let media = Mac.nsstr(Mac.string(),std.ffi.CStr.from_str("soun") ?? c"")
+        Mac.capture_status(Mac.capture_device(),media) == 3
+    }
+}
+fn glyph(parent:Id, r:Rect, name:str, desc:str, alpha:f64) -> Id needs { Mac } {
+    let v = view(Mac.picture(),r)
+    Mac.set_icon(v,symbol(name,desc))
+    Mac.icon_color(v,color(1.0,1.0,1.0,alpha))
+    Mac.scaling(v,3)
+    Mac.add(parent,v)
+    v
+}
+fn hit(parent:Id, r:Rect, label:str) -> Id needs { Mac } {
+    let v = view(Mac.button(),r)
+    Mac.button_type(v,1)
+    Mac.bezel(v,2)
+    Mac.bordered(v,false)
+    Mac.enable(v,true)
+    Mac.title(v,ns(""))
+    Mac.tip(v,ns(label))
+    Mac.a11y(v,ns(label))
+    Mac.add(parent,v)
+    v
+}
 fn label(parent:Id, r:Rect, text:str, size:f64, weight:f64, alpha:f64, align:i64) -> Id needs { Mac } {
     let v = Mac.label(Mac.text(),ns(text))
     Mac.frame(v,r)
@@ -72,6 +102,31 @@ fn pressed(v:Id) -> bool needs { Mac } {
     true
 }
 
+@derive(Copy)
+struct PermissionRow {
+    hit:Id
+    icon:Id
+    mark:Id
+    status:Id
+}
+
+fn permission_row(parent:Id, y:f64, title:str, icon_name:str, tip:str) -> PermissionRow needs { Mac } {
+    let row = view(Mac.view(),rect(16.0,y,372.0,30.0))
+    Mac.wants_layer(row,true)
+    Mac.radius(Mac.layer(row),9.0)
+    Mac.background(Mac.layer(row),Mac.cg(color(1.0,0.97,0.97,0.055)))
+    Mac.border_width(Mac.layer(row),0.7)
+    Mac.border_color(Mac.layer(row),Mac.cg(color(1.0,0.9,0.94,0.11)))
+    Mac.add(parent,row)
+    let icon = glyph(row,rect(12.0,7.5,15.0,15.0),icon_name,title,0.9)
+    let _ = label(row,rect(35.0,6.0,180.0,18.0),title,13.0,0.18,0.96,0)
+    let mark = glyph(row,rect(218.0,8.5,13.0,13.0),"checkmark.circle.fill","Status",0.78)
+    let status = label(row,rect(236.0,6.0,116.0,18.0),"Ready",11.5,0.1,0.68,1)
+    let _ = glyph(row,rect(360.0,9.5,8.0,11.0),"chevron.right","Open settings",0.34)
+    let click = hit(row,rect(0.0,0.0,372.0,30.0),tip)
+    PermissionRow { hit:click, icon, mark, status }
+}
+
 struct Panel {
     window:Id
     root:Id
@@ -91,6 +146,12 @@ struct Panel {
     scroll:Id
     dismiss:Id
     bars:Vec<Id>
+    permissions:Id
+    back:Id
+    rows:Vec<Id>
+    row_icons:Vec<Id>
+    row_marks:Vec<Id>
+    row_status:Vec<Id>
 }
 
 @derive(Copy)
@@ -113,38 +174,59 @@ fn anchor(screen:Rect, inset:f64, cutout:f64) -> Dock {
     }
 }
 fn location() -> Dock needs { Mac } {
-    let screen = Mac.main_screen(Mac.screens())
+    let screen = Mac.first_screen(Mac.screen_list(Mac.screens()))
     let bounds = Mac.bounds(screen)
     let top = Mac.safe_area(screen).x
     let w = if top>0.0 { bounds.w-Mac.left_area(screen).w-Mac.right_area(screen).w } else { 0.0 }
     anchor(bounds,top,if w>0.0 && w<312.0 { w } else { 220.0 })
 }
 
-fn footprint(d:Dock, amount:f64) -> Rect {
+fn panel_rect(d:Dock, amount:f64, body:f64) -> Rect {
     let w = d.width+(404.0-d.width)*amount
-    let h = d.cap+133.0*amount
+    let h = d.cap+body*amount
     rect(d.center-w*0.5,d.top-h,w,h)
 }
 
+fn footprint(d:Dock, amount:f64) -> Rect {
+    panel_rect(d,amount,MAIN_HEIGHT)
+}
+
+fn permissions_rect(d:Dock) -> Rect {
+    panel_rect(d,1.0,PERM_HEIGHT)
+}
+
+fn inside_rect(r:Rect, pos:Point) -> bool {
+    pos.x>=r.x && pos.x<=r.x+r.w && pos.y>=r.y-3.0 && pos.y<=r.y+r.h
+}
+
 fn inside(d:Dock, pos:Point, amount:f64) -> bool {
-    let r = footprint(d,amount)
-    pos.x>=r.x && pos.x<=r.x+r.w && pos.y>=r.y-3.0 && pos.y<=d.top
+    inside_rect(footprint(d,amount),pos)
+}
+
+fn inside_permissions(d:Dock, pos:Point) -> bool {
+    inside_rect(permissions_rect(d),pos)
 }
 
 fn fit(p:Panel,d:Dock,amount:f64) needs { Mac } {
-    let r = footprint(d,amount)
+    let open = !Mac.is_hidden(p.permissions)
+    let body_h = if open { PERM_HEIGHT } else { MAIN_HEIGHT }
     let extra = if Mac.is_hidden(p.card) {0.0} else {Mac.bounds(p.card).h+14.0}
-    r.y-=extra
-    r.h+=extra
+    let w = d.width+(404.0-d.width)*amount
+    let h = d.cap+body_h*amount+extra
+    let r = rect(d.center-w*0.5,d.top-h,w,h)
     Mac.resize(p.window,r,false)
     Mac.frame(p.root,rect(0.0,0.0,r.w,r.h))
     Mac.radius(Mac.layer(p.root),11.0+14.0*amount)
     Mac.frame(p.mark,rect(11.0+7.0*amount,r.h-d.cap*0.5-7.5,14.0,15.0))
     Mac.frame(p.provider,rect(37.0,r.h-d.cap*0.5-8.5,150.0,17.0))
     Mac.hidden(p.provider,d.notch || amount<0.88)
-    Mac.frame(p.body,rect((r.w-404.0)*0.5,extra,404.0,133.0))
+    let x = (r.w-404.0)*0.5
+    Mac.frame(p.body,rect(x,extra,404.0,MAIN_HEIGHT))
     Mac.alpha(p.body,amount*amount*amount)
-    Mac.hidden(p.body,amount<0.1)
+    Mac.hidden(p.body,open || amount<0.1)
+    Mac.frame(p.permissions,rect(x,extra,404.0,PERM_HEIGHT))
+    Mac.alpha(p.permissions,amount*amount*amount)
+    Mac.hidden(p.permissions,!open || amount<0.1)
     for i in 0u64..p.bars.len() {
         Mac.frame(p.bars[i],rect(r.w-40.0-7.0*amount+i.to_f64()*4.0,r.h-d.cap*0.5-2.0,2.4,4.0))
     }
@@ -191,10 +273,35 @@ fn create_panel() -> Panel needs { Mac } {
     Mac.background(Mac.layer(root),Mac.cg(color(0.0,0.0,0.0,1.0)))
     Mac.corners(Mac.layer(root),3)
     Mac.masks(Mac.layer(root),true)
-    let body = view(Mac.view(),rect(0.0,0.0,404.0,133.0))
+    let style:i64 = if Mac.class_named(c"NSGlassEffectView") is .Some { 16 } else { 2 }
+    let body = view(Mac.view(),rect(0.0,0.0,404.0,MAIN_HEIGHT))
     Mac.wants_layer(body,true)
     Mac.add(root,body)
     gradient(body,rect(-95.0,-100.0,360.0,200.0),color(0.75,0.0,0.1,0.22),color(0.25,0.0,0.02,0.0),true)
+    let permissions = view(Mac.view(),rect(0.0,0.0,404.0,PERM_HEIGHT))
+    Mac.wants_layer(permissions,true)
+    Mac.add(root,permissions)
+    gradient(permissions,rect(-95.0,-100.0,360.0,220.0),color(0.75,0.0,0.1,0.18),color(0.25,0.0,0.02,0.0),true)
+    let _ = label(permissions,rect(18.0,180.0,270.0,24.0),"Permissions",18.0,0.3,1.0,0)
+    let _ = label(permissions,rect(18.0,162.0,368.0,16.0),"Checked without prompting. Screen Recording is optional.",11.0,0.0,0.64,0)
+    let back = button(permissions,rect(318.0,178.0,68.0,28.0),"Back","chevron.left",style)
+    Mac.set_font(back,Mac.font(Mac.fonts(),12.0,0.26))
+    Mac.tip(back,ns("Back to voice control"))
+    let rows:Vec<Id> = []
+    let row_icons:Vec<Id> = []
+    let row_marks:Vec<Id> = []
+    let row_status:Vec<Id> = []
+    let titles: [str] = ["Microphone","Input Monitoring","Accessibility","Screen Recording"]
+    let icons: [str] = ["mic.fill","keyboard","accessibility","display"]
+    let tips: [str] = ["Open Microphone settings","Open Input Monitoring settings","Open Accessibility settings","Open Screen Recording settings (optional)"]
+    for i in 0u64..4u64 {
+        let row = permission_row(permissions,120.0-i.to_f64()*36.0,titles[i],icons[i],tips[i])
+        rows.push(row.hit)
+        row_icons.push(row.icon)
+        row_marks.push(row.mark)
+        row_status.push(row.status)
+    }
+    Mac.hidden(permissions,true)
     let mark = view(Mac.picture(),rect(0.0,0.0,15.0,15.0))
     Mac.set_icon(mark,symbol("drop.fill","bloodyagent"))
     Mac.icon_color(mark,color(1.0,0.12,0.26,1.0))
@@ -214,14 +321,13 @@ fn create_panel() -> Panel needs { Mac } {
     let detail = label(body,rect(18.0,51.0,368.0,42.0),"",13.0,0.0,0.78,0)
     Mac.lines(detail,3)
     Mac.wrap(detail,0)
-    let style:i64 = if Mac.class_named(c"NSGlassEffectView") is .Some { 16 } else { 2 }
     let mode = button(body,rect(277.0,97.0,109.0,26.0),"Practice","shield",style)
     Mac.tip(mode,ns("Switch between Control and Practice"))
     let start = button(body,rect(17.0,13.0,164.0,34.0),"Start control","mic.fill",style)
     Mac.set_font(start,Mac.font(Mac.fonts(),13.0,0.26))
     let shortcut = label(body,rect(187.0,20.0,124.0,18.0),"⌃ ⌥ Space",12.0,0.12,0.7,1)
     let help = button(body,rect(318.0,15.0,30.0,30.0),"","gearshape",style)
-    Mac.tip(help,ns("Permissions and shortcuts"))
+    Mac.tip(help,ns("Permissions"))
     let close = button(body,rect(356.0,15.0,30.0,30.0),"","xmark",style)
     Mac.tip(close,ns("Quit bloodyagent"))
     let card = view(Mac.view(),rect(14.0,14.0,376.0,140.0))
@@ -253,7 +359,7 @@ fn create_panel() -> Panel needs { Mac } {
     Mac.frame(answer,rect(0.0,0.0,336.0,90.0))
     Mac.document(scroll,answer)
     Mac.hidden(card,true)
-    let p = Panel { window:win,root,body,mark,heading,detail,start,mode,close,help,provider,shortcut,card,answer,caption,scroll,dismiss,bars }
+    let p = Panel { window:win,root,body,mark,heading,detail,start,mode,close,help,provider,shortcut,card,answer,caption,scroll,dismiss,bars,permissions,back,rows,row_icons,row_marks,row_status }
     fit(p,d,0.0)
     Mac.front(win)
     p
@@ -271,6 +377,19 @@ test "a display without a camera cutout has a compact top tab" {
     let r = footprint(d,1.0)
     assert footprint(d,0.0).w == 84.0
     assert r.y+r.h==1080.0 && r.x+r.w*0.5==960.0
+}
+test "permissions body hangs below the notch and the flat top" {
+    let notch = anchor(rect(0.0,0.0,1512.0,982.0),36.0,200.0)
+    let nr = permissions_rect(notch)
+    assert nr.w==404.0 && nr.h==256.0
+    assert nr.y+nr.h==982.0 && nr.x+nr.w*0.5==756.0
+    assert inside_permissions(notch,Point{x:756.0,y:800.0})
+    assert !inside_permissions(notch,Point{x:756.0,y:700.0})
+    let flat = anchor(rect(0.0,0.0,1920.0,1080.0),0.0,0.0)
+    let fr = permissions_rect(flat)
+    assert fr.w==404.0 && fr.h==245.0
+    assert fr.y+fr.h==1080.0 && fr.x+fr.w*0.5==960.0
+    assert inside_permissions(flat,Point{x:960.0,y:850.0})
 }
 
 fn clear_reply(p:Panel) needs { Mac } {

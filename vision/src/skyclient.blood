@@ -1,0 +1,42 @@
+namespace bagvision
+
+// Adapted from Accio-org/SkyCUA examples/predict.py and serving/client.py
+// (Apache-2.0, see NOTICE). The local process owns the session and all input.
+fn sky_request(endpoint:str, credential:str, body:str) -> Request fails { Failure } {
+    let url=trim_trailing_slashes(endpoint)
+    let base=validate_base_url(if url.ends_with("/v1") { url } else { "${url}/v1" })?
+    let headers:Vec<Header>=[Header {name:"Content-Type",value:"application/json"}]
+    if !credential.is_empty() {
+        let token=validate_api_key(credential)?
+        headers.push(Header { name:"Authorization", value:"Bearer ${token}" })
+    }
+    Request {url:"${base}/cua/act",headers,body:body.clone(),api:.Chat}
+}
+
+fn sky_predict(endpoint:str, image:[u8],task:str,history:str,session:str,stalled:bool)
+    needs {std.sys.Process,std.sys.Clock,std.sys.Env,std.sys.Stdio} fails {std.sys.IoError, Failure} {
+    let nonce=std.sys.Clock.now()
+    let id="bloodyagent-${session}-${nonce}"
+    let body=sky_body(image,task,history,session,id,stalled)?
+    let req=sky_request(endpoint,std.sys.Env.var("BLOODYAGENT_SKYCUA_KEY") ?? "",body)?
+    let raw=transport(req,true)?
+    let a=parse_sky_result(raw,id)?
+    let doc=std.json.Doc.parse(raw) ?? fail failure("Malformed SkyCUA result")
+    let route=doc.root().get("route") ?? fail failure("Missing route")
+    let name=sky_required_string(route,"accepted","route")?
+    let output=encode_action(a)
+    let result=output[0..output.len()-1].clone()
+    result.push(",\"route\":")
+    result.push(std.json.encode(name))
+    result.push("}\n")
+    std.sys.Stdio.eprintln("SkyCUA ${name} · ${(std.sys.Clock.now()-nonce)/1_000_000} ms")
+    std.sys.Stdio.write_out(result)?
+}
+
+test "SkyCUA uses its own credentials and endpoint suffix" {
+    let local=sky_request("http://127.0.0.1:8000","","{}")?
+    assert local.url=="http://127.0.0.1:8000/v1/cua/act" && local.headers.len()==1
+    let hosted=sky_request("https://example.org/v1/","dummy","{}")?
+    assert hosted.url=="https://example.org/v1/cua/act" && hosted.headers.len()==2
+    assert (try {sky_request("http://example.org","","{}")?}).is_err()
+}

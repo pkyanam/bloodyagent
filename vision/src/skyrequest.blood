@@ -1,0 +1,605 @@
+namespace bagvision
+
+// SkyCUA v1 JSON request body for /v1/cua/act, desktop skycua_dual mode.
+// Ported from skycua/serving/{types,wire,actions}.py and examples/decide.py.
+
+const MAX_NOTE_BYTES: u64 = 1_000u64
+const MAX_FRAME_PIXELS: u64 = 16_777_216u64
+
+struct JpegDimensions {
+    width: u64
+    height: u64
+}
+
+struct SkyHistoryItem {
+    step: u64
+    route: str
+    kind: str
+    has_point: bool
+    x: u64
+    y: u64
+    value: str
+}
+
+fn jpeg_u16_be(d: [u8], at: u64) -> u64 {
+    (d[at].to_u64() << 8) | d[at + 1].to_u64()
+}
+
+// Parse JPEG frame dimensions from native markers, skipping metadata safely.
+fn jpeg_dimensions(jpeg: [u8]) -> JpegDimensions fails { Failure } {
+    let n = jpeg.len()
+    if n < 2 {
+        fail failure("image file is empty or truncated")
+    }
+    if jpeg[0] != 255 || jpeg[1] != 216 {
+        fail failure("image file is not a JPEG")
+    }
+    let pos: u64 = 2
+    while pos < n {
+        if jpeg[pos] != 255 {
+            fail failure("invalid JPEG marker")
+        }
+        while pos < n && jpeg[pos] == 255 {
+            pos += 1
+        }
+        if pos >= n {
+            fail failure("truncated JPEG marker")
+        }
+        let marker = jpeg[pos]
+        pos += 1
+        if marker == 0 {
+            fail failure("invalid JPEG marker")
+        }
+        if marker == 217 {
+            fail failure("JPEG has no frame dimensions")
+        }
+        if marker == 216 {
+            fail failure("invalid JPEG restart")
+        }
+        if marker == 1 || (marker >= 208 && marker <= 215) {
+            continue
+        }
+        if marker == 218 {
+            fail failure("JPEG scan starts before frame dimensions")
+        }
+        if n - pos < 2 {
+            fail failure("truncated JPEG segment header")
+        }
+        let segment_length = jpeg_u16_be(jpeg, pos)
+        if segment_length < 2 {
+            fail failure("invalid JPEG segment length")
+        }
+        if segment_length > n - pos {
+            fail failure("truncated JPEG segment")
+        }
+        let is_sof = marker >= 192 && marker <= 207
+            && marker != 196 && marker != 200 && marker != 204
+        if is_sof {
+            if segment_length < 8 {
+                fail failure("invalid JPEG frame header")
+            }
+            let payload = pos + 2
+            let precision = jpeg[payload]
+            if precision == 0 {
+                fail failure("invalid JPEG sample precision")
+            }
+            let height = jpeg_u16_be(jpeg, payload + 1)
+            let width = jpeg_u16_be(jpeg, payload + 3)
+            let components = jpeg[payload + 5].to_u64()
+            if components == 0 || segment_length != 8 + 3 * components {
+                fail failure("invalid JPEG frame header")
+            }
+            if width == 0 || height == 0 {
+                fail failure("JPEG frame dimensions must be positive")
+            }
+            if width > MAX_FRAME_PIXELS / height {
+                fail failure("JPEG frame exceeds 16 MP")
+            }
+            return JpegDimensions { width, height }
+        }
+        pos += segment_length
+    }
+    fail failure("JPEG has no frame dimensions")
+}
+
+fn validate_action_fields(root: std.json.DocNode) fails { Failure } {
+    if !root.is_object() {
+        fail failure("history action must be a JSON object")
+    }
+    let fields = root.fields()
+    loop {
+        let field_opt = fields.next(root)
+        if field_opt is .None {
+            break
+        }
+        let .Some(field) = field_opt else {
+            break
+        }
+        let key = field.key_str()
+        if !(key == "kind" || key == "x" || key == "y" || key == "value"
+            || key == "reason" || key == "route") {
+            fail failure("unsupported history action field")
+        }
+    }
+}
+
+fn history_route(root: std.json.DocNode) -> str fails { Failure } {
+    if root.get("route") is .Some(node) {
+        let value = node.as_str() ?? fail failure("history action route must be a string")
+        if value == "fast" || value == "native" {
+            return value.clone()
+        }
+        fail failure("history action route must be fast or native")
+    }
+    "fast"
+}
+
+fn sky_key(raw: str) -> str {
+    if raw == "tab" { return "Tab" }
+    if raw == "escape" { return "Escape" }
+    if raw == "down" { return "ArrowDown" }
+    if raw == "up" { return "ArrowUp" }
+    if raw == "left" { return "ArrowLeft" }
+    if raw == "right" { return "ArrowRight" }
+    if raw == "return" { return "Enter" }
+    ""
+}
+
+fn convert_history_action(text: str, step: u64) -> Option<SkyHistoryItem> fails { Failure } {
+    let doc = try { std.json.Doc.parse(text)? } catch {
+        std.json.Bad { .. } => { fail failure("history action is not valid JSON") }
+    }
+    let root = doc.root()
+    validate_action_fields(root)?
+    let route = history_route(root)?
+    let action = parse_action_object(text)?
+    if action.kind == "click" {
+        return .Some(SkyHistoryItem {
+            step
+            route: route.clone()
+            kind: "click"
+            has_point: true
+            x: action.x
+            y: action.y
+            value: ""
+        })
+    }
+    if action.kind == "scroll" {
+        return .Some(SkyHistoryItem {
+            step
+            route: route.clone()
+            kind: "scroll"
+            has_point: true
+            x: action.x
+            y: action.y
+            value: action.value.clone()
+        })
+    }
+    if action.kind == "type" {
+        return .Some(SkyHistoryItem {
+            step
+            route: route.clone()
+            kind: "type"
+            has_point: false
+            x: 0
+            y: 0
+            value: action.value.clone()
+        })
+    }
+    if action.kind == "key" {
+        let mapped = sky_key(action.value)
+        if mapped.is_empty() {
+            return .None
+        }
+        return .Some(SkyHistoryItem {
+            step
+            route: route.clone()
+            kind: "key"
+            has_point: false
+            x: 0
+            y: 0
+            value: mapped
+        })
+    }
+    // open, answer, ask, done and non-policy keys are not desktop fast history events.
+    .None
+}
+
+fn push_coord(mut out: str, value: u64) {
+    out.push(std.json.encode(value.to_f64() / 1000.0))
+}
+
+fn push_optional_string(mut out: str, text: str, present: bool) {
+    if present {
+        out.push(std.json.encode(text))
+    } else {
+        out.push("null")
+    }
+}
+
+fn push_atomic_action(mut out: str, item: SkyHistoryItem) {
+    out.push("{\"kind\":")
+    out.push(std.json.encode(item.kind))
+    out.push(",\"point\":")
+    if item.has_point {
+        out.push("[")
+        push_coord(mut out, item.x)
+        out.push(",")
+        push_coord(mut out, item.y)
+        out.push("]")
+    } else {
+        out.push("null")
+    }
+    out.push(",\"end_point\":null,\"text\":")
+    push_optional_string(mut out, item.value, item.kind == "type")
+    out.push(",\"key\":")
+    push_optional_string(mut out, item.value, item.kind == "key")
+    out.push(",\"keys\":[],\"direction\":")
+    push_optional_string(mut out, item.value, item.kind == "scroll")
+    out.push(",\"amount\":")
+    if item.kind == "scroll" {
+        out.push("3")
+    } else {
+        out.push("null")
+    }
+    out.push(",\"repeat\":1,\"duration_ms\":null,\"enter\":false,\"clear\":false,\"select\":false,")
+    out.push("\"app\":null,\"url\":null,\"index\":null,\"button\":null,\"raw_args\":{}}")
+}
+
+fn push_history_item(mut out: str, item: SkyHistoryItem) {
+    out.push("{\"step\":")
+    std.text.push_u64(mut out, item.step)
+    out.push(",\"accepted_route\":")
+    out.push(std.json.encode(item.route))
+    out.push(",\"plan\":{\"actions\":[")
+    push_atomic_action(mut out, item)
+    out.push("],\"terminal\":null,\"terminal_message\":\"\",\"raw_text\":null,")
+    out.push("\"coordinate_protocol\":\"normalized_0_1\"},\"feedback\":\"\",")
+    out.push("\"native_response\":null,\"frame_ref\":null}")
+}
+
+pub fn sky_body(
+    jpeg: [u8],
+    task: str,
+    history: str,
+    episode: str,
+    request_id: str,
+    stalled: bool,
+) -> str fails { Failure } {
+    if task.trim().is_empty() {
+        fail failure("task is empty")
+    }
+    let dims = jpeg_dimensions(jpeg)?
+    let items = Vec.new<SkyHistoryItem>()
+    let notes = Vec.new<str>()
+    for raw_line in history.split("\n") {
+        let line = raw_line.trim()
+        if line.is_empty() {
+            continue
+        }
+        if line.starts_with("Executed ") {
+            let payload = line[9..].trim()
+            let converted = convert_history_action(payload, items.len())?
+            if converted is .Some(item) {
+                items.push(move item)
+            }
+        } else {
+            let clean = sanitize_inline(line, MAX_NOTE_BYTES)
+            let trimmed = clean.trim()
+            if !trimmed.is_empty() {
+                notes.push(trimmed.clone())
+            }
+        }
+    }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"task\":")
+    out.push_str(std.json.encode(task))
+    out.push_str(",\"domain\":\"desktop\",\"observation\":{\"width\":")
+    out.push_u64(dims.width)
+    out.push_str(",\"height\":")
+    out.push_u64(dims.height)
+    out.push_str(",\"encoding\":\"jpeg\",\"channels\":3,\"dtype\":\"uint8\",")
+    out.push_str("\"stride\":null,\"pixel_sha256\":null,\"data\":")
+    let encoded = std.enc.base64_str(jpeg, std.enc.Base64.Standard)
+    out.push_str(std.json.encode(encoded))
+    out.push_str("},\"mode\":\"skycua_dual\",\"request_id\":")
+    out.push_str(std.json.encode(request_id))
+    out.push_str(",\"episode_id\":")
+    out.push_str(std.json.encode(episode))
+    out.push_str(",\"step\":")
+    out.push_u64(items.len())
+    out.push_str(",\"history\":[")
+    let first: bool = true
+    for item in items {
+        if !first {
+            out.push_str(",")
+        }
+        first = false
+        let piece = ""
+        push_history_item(mut piece, item)
+        out.push_str(piece)
+    }
+    out.push_str("],\"history_frames\":[],\"context\":{\"slow_plan_handoff\":true,")
+    out.push_str("\"preserve_thinking\":false")
+    if !notes.is_empty() {
+        out.push_str(",\"notes\":[")
+        let first_note: bool = true
+        for note in notes {
+            if !first_note {
+                out.push_str(",")
+            }
+            first_note = false
+            out.push_str(std.json.encode(note))
+        }
+        out.push_str("]")
+    }
+    out.push_str("},\"routing\":{\"escalations_used\":0,\"sticky_remaining\":0,")
+    out.push_str("\"stall_detected\":")
+    out.push_str(if stalled { "true" } else { "false" })
+    out.push_str(",\"stall_count\":0,\"repeat_action_count\":0,\"same_frame_count\":0,")
+    out.push_str("\"verify_before_finish\":true},\"capabilities\":null,")
+    out.push_str("\"profile\":\"default\",\"max_new_tokens\":null,\"version\":1}")
+    out.to_str() ?? ""
+}
+
+// A 4x3 JPEG header fixture with APP0, COM metadata and a complete SOF0 segment.
+priv fn test_jpeg() -> Vec<u8> {
+    [
+        255u8, 216u8,
+        255u8, 224u8, 0u8, 16u8, 74u8, 70u8, 73u8, 70u8, 0u8, 1u8, 1u8, 0u8, 0u8, 1u8, 0u8, 1u8, 0u8, 0u8,
+        255u8, 254u8, 0u8, 6u8, 104u8, 105u8, 33u8, 33u8,
+        255u8, 192u8, 0u8, 17u8, 8u8, 0u8, 3u8, 0u8, 4u8, 3u8, 1u8, 34u8, 0u8, 2u8, 17u8, 1u8, 3u8, 17u8, 1u8,
+        255u8, 218u8, 0u8, 2u8
+    ]
+}
+
+priv fn check_field_count(root: std.json.DocNode) -> u64 {
+    let fields = root.fields()
+    let count: u64 = 0
+    loop {
+        let maybe = fields.next(root)
+        if maybe is .None {
+            break
+        }
+        count += 1
+    }
+    count
+}
+
+priv fn check_at(node: std.json.DocNode, index: u64) -> std.json.DocNode fails { Failure } {
+    node.at(index) ?? fail failure("missing test array element")
+}
+
+priv fn check_node_str(node: std.json.DocNode) -> str fails { Failure } {
+    node.as_str() ?? fail failure("test node is not a string")
+}
+
+priv fn check_node_f64(node: std.json.DocNode) -> f64 fails { Failure } {
+    node.as_f64() ?? fail failure("test node is not a number")
+}
+
+priv fn check_field(root: std.json.DocNode, key: str) -> std.json.DocNode fails { Failure } {
+    root.get(key) ?? fail failure("missing test field")
+}
+
+priv fn check_str(root: std.json.DocNode, key: str) -> str fails { Failure } {
+    let node = check_field(root, key)?
+    node.as_str() ?? fail failure("test field is not a string")
+}
+
+priv fn check_u64(root: std.json.DocNode, key: str) -> u64 fails { Failure } {
+    let node = check_field(root, key)?
+    node.as_u64() ?? fail failure("test field is not an unsigned integer")
+}
+
+priv fn check_bool(root: std.json.DocNode, key: str) -> bool fails { Failure } {
+    let node = check_field(root, key)?
+    node.as_bool() ?? fail failure("test field is not a boolean")
+}
+
+priv fn check_null(root: std.json.DocNode, key: str) fails { Failure } {
+    let node = check_field(root, key)?
+    if !node.is_null() {
+        fail failure("test field is not null")
+    }
+}
+
+priv fn check_absent(root: std.json.DocNode, key: str) fails { Failure } {
+    if root.get(key) is .Some(_) {
+        fail failure("test field is unexpectedly present")
+    }
+}
+
+test "sky_body serializes valid v1 desktop dual request" {
+    let jpeg = test_jpeg()
+    let body = sky_body(jpeg.view_of(), "Open the menu", "", "ep-1", "req-9", true)?
+    let doc = std.json.Doc.parse(body)?
+    let root = doc.root()
+    assert root.is_object()
+    assert check_str(root, "task")? == "Open the menu"
+    assert check_str(root, "domain")? == "desktop"
+    assert check_str(root, "mode")? == "skycua_dual"
+    assert check_str(root, "request_id")? == "req-9"
+    assert check_str(root, "episode_id")? == "ep-1"
+    assert check_u64(root, "step")? == 0
+    assert check_u64(root, "version")? == 1
+    let obs = check_field(root, "observation")?
+    assert check_u64(obs, "width")? == 4
+    assert check_u64(obs, "height")? == 3
+    assert check_str(obs, "encoding")? == "jpeg"
+    assert check_u64(obs, "channels")? == 3
+    assert check_str(obs, "dtype")? == "uint8"
+    check_null(obs, "stride")?
+    check_null(obs, "pixel_sha256")?
+    check_absent(obs, "path")?
+    let data = check_str(obs, "data")?
+    assert std.enc.base64_decode_vec(data, std.enc.Base64.Standard)? == jpeg
+    let context = check_field(root, "context")?
+    assert check_bool(context, "slow_plan_handoff")?
+    assert !check_bool(context, "preserve_thinking")?
+    check_absent(context, "notes")?
+    let routing = check_field(root, "routing")?
+    assert check_bool(routing, "stall_detected")?
+    assert check_bool(routing, "verify_before_finish")?
+    check_absent(routing, "max_slow_steps_per_ep")?
+    check_absent(root, "return_token_ids")?
+    check_null(root, "capabilities")?
+    check_null(root, "max_new_tokens")?
+    let frames = check_field(root, "history_frames")?
+    assert frames.is_array()
+    let elems = frames.elems()
+    assert elems.next(frames) is .None
+}
+
+
+test "sky_body converts supported history and preserves routes" {
+    let jpeg = test_jpeg()
+    let history = "Context line with\tcontrol\nQuestion: \"hi\"\n"
+    history.push("Executed {\"kind\":\"click\",\"x\":250,\"y\":500,\"value\":\"\",\"reason\":\"menu\"}\n")
+    history.push("Executed {\"kind\":\"scroll\",\"x\":500,\"y\":250,\"value\":\"down\",\"reason\":\"page\"}\n")
+    history.push("Executed {\"kind\":\"type\",\"x\":0,\"y\":0,\"value\":\"hello world\",\"reason\":\"field\"}\n")
+    history.push("Executed {\"kind\":\"key\",\"x\":0,\"y\":0,\"value\":\"return\",\"reason\":\"submit\",\"route\":\"native\"}\n")
+    history.push("Executed {\"kind\":\"open\",\"x\":0,\"y\":0,\"value\":\"Safari\",\"reason\":\"app\"}\n")
+    history.push("Executed {\"kind\":\"key\",\"x\":0,\"y\":0,\"value\":\"cmd-l\",\"reason\":\"bar\"}\n")
+    history.push("Trailing   note\twith tab\n")
+    let body = sky_body(jpeg.view_of(), "Task with \"quotes\"", history, "ep\"2", "req\n3", false)?
+    let doc = std.json.Doc.parse(body)?
+    let root = doc.root()
+    assert check_u64(root, "step")? == 4
+    assert check_str(root, "task")? == "Task with \"quotes\""
+    assert check_str(root, "episode_id")? == "ep\"2"
+    assert check_str(root, "request_id")? == "req\n3"
+    let context = check_field(root, "context")?
+    let notes = check_field(context, "notes")?
+    assert notes.is_array()
+    let note_elems = notes.elems()
+    let note0 = note_elems.next(notes) ?? fail failure("missing note 0")
+    assert check_node_str(note0)? == "Context line with control"
+    let note1 = note_elems.next(notes) ?? fail failure("missing note 1")
+    assert check_node_str(note1)? == "Question: \"hi\""
+    let note2 = note_elems.next(notes) ?? fail failure("missing note 2")
+    assert check_node_str(note2)? == "Trailing   note with tab"
+    assert note_elems.next(notes) is .None
+    let routing = check_field(root, "routing")?
+    assert !check_bool(routing, "stall_detected")?
+    let history_node = check_field(root, "history")?
+    assert history_node.is_array()
+    let elems = history_node.elems()
+
+    let item0 = elems.next(history_node) ?? fail failure("missing history 0")
+    assert check_field_count(item0) == 6
+    assert check_u64(item0, "step")? == 0
+    assert check_str(item0, "accepted_route")? == "fast"
+    assert check_str(item0, "feedback")? == ""
+    check_null(item0, "native_response")?
+    check_null(item0, "frame_ref")?
+    let plan0 = check_field(item0, "plan")?
+    assert check_field_count(plan0) == 5
+    check_null(plan0, "terminal")?
+    assert check_str(plan0, "terminal_message")? == ""
+    check_null(plan0, "raw_text")?
+    assert check_str(plan0, "coordinate_protocol")? == "normalized_0_1"
+    let actions0 = check_field(plan0, "actions")?
+    assert actions0.is_array()
+    let action_elems0 = actions0.elems()
+    let action0 = action_elems0.next(actions0) ?? fail failure("missing action 0")
+    assert action_elems0.next(actions0) is .None
+    assert check_field_count(action0) == 18
+    assert check_str(action0, "kind")? == "click"
+    let point0 = check_field(action0, "point")?
+    assert point0.is_array()
+    assert check_node_f64(check_at(point0, 0)?)? == 0.25
+    assert check_node_f64(check_at(point0, 1)?)? == 0.5
+    check_null(action0, "text")?
+    check_null(action0, "key")?
+    assert check_u64(action0, "repeat")? == 1
+    assert !check_bool(action0, "enter")?
+    assert !check_bool(action0, "clear")?
+    assert !check_bool(action0, "select")?
+    check_null(action0, "url")?
+    check_null(action0, "index")?
+    check_null(action0, "button")?
+    check_null(action0, "duration_ms")?
+    check_null(action0, "amount")?
+    check_null(action0, "direction")?
+    check_null(action0, "end_point")?
+    check_null(action0, "app")?
+
+    let item1 = elems.next(history_node) ?? fail failure("missing history 1")
+    assert check_u64(item1, "step")? == 1
+    let plan1 = check_field(item1, "plan")?
+    let actions1 = check_field(plan1, "actions")?
+    let action1 = check_at(actions1, 0)?
+    assert check_str(action1, "kind")? == "scroll"
+    assert check_str(action1, "direction")? == "down"
+    assert check_u64(action1, "amount")? == 3
+    assert check_node_f64(check_at(check_field(action1, "point")?, 0)?)? == 0.5
+
+    let item2 = elems.next(history_node) ?? fail failure("missing history 2")
+    assert check_u64(item2, "step")? == 2
+    let plan2 = check_field(item2, "plan")?
+    let action2 = check_at(check_field(plan2, "actions")?, 0)?
+    assert check_str(action2, "kind")? == "type"
+    assert check_str(action2, "text")? == "hello world"
+    check_null(action2, "point")?
+    check_null(action2, "key")?
+
+    let item3 = elems.next(history_node) ?? fail failure("missing history 3")
+    assert check_u64(item3, "step")? == 3
+    assert check_str(item3, "accepted_route")? == "native"
+    check_null(item3, "native_response")?
+    let plan3 = check_field(item3, "plan")?
+    check_null(plan3, "raw_text")?
+    let action3 = check_at(check_field(plan3, "actions")?, 0)?
+    assert check_str(action3, "kind")? == "key"
+    assert check_str(action3, "key")? == "Enter"
+    check_null(action3, "point")?
+    assert elems.next(history_node) is .None
+}
+
+test "sky_body accepts jpeg metadata and progressive frames" {
+    // APP1 metadata plus SOF2 with one component.
+    let jpeg: Vec<u8> = [
+        255u8, 216u8,
+        255u8, 225u8, 0u8, 8u8, 69u8, 120u8, 105u8, 102u8, 0u8, 0u8,
+        255u8, 194u8, 0u8, 11u8, 8u8, 0u8, 9u8, 0u8, 7u8, 1u8, 1u8, 17u8, 0u8
+    ]
+    let body = sky_body(jpeg.view_of(), "Check metadata", "", "ep", "req", false)?
+    let root = std.json.Doc.parse(body)?.root()
+    let obs = check_field(root, "observation")?
+    assert check_u64(obs, "width")? == 7
+    assert check_u64(obs, "height")? == 9
+}
+
+test "sky_body rejects malformed frames and requests" {
+    let jpeg = test_jpeg()
+    assert (try { sky_body([], "task", "", "ep", "req", false)? }).is_err()
+    assert (try { sky_body([0u8, 0u8], "task", "", "ep", "req", false)? }).is_err()
+    assert (try { sky_body([255u8, 216u8, 255u8, 224u8, 0u8, 16u8, 74u8], "task", "", "ep", "req", false)? }).is_err()
+    assert (try { sky_body([255u8, 216u8, 255u8, 224u8, 0u8, 1u8], "task", "", "ep", "req", false)? }).is_err()
+    assert (try { sky_body([255u8, 216u8, 0u8, 255u8, 192u8], "task", "", "ep", "req", false)? }).is_err()
+    assert (try { sky_body([255u8, 216u8, 255u8, 217u8], "task", "", "ep", "req", false)? }).is_err()
+    assert (try { sky_body([255u8, 216u8, 255u8, 218u8, 0u8, 2u8], "task", "", "ep", "req", false)? }).is_err()
+    let zero_width = test_jpeg()
+    zero_width[35] = 0
+    zero_width[36] = 0
+    assert (try { sky_body(zero_width, "task", "", "ep", "req", false)? }).is_err()
+    let bad_sof_length = test_jpeg()
+    bad_sof_length[31] = 16
+    assert (try { sky_body(bad_sof_length, "task", "", "ep", "req", false)? }).is_err()
+    let too_big = test_jpeg()
+    too_big[33] = 15
+    too_big[34] = 160
+    too_big[35] = 19
+    too_big[36] = 136
+    assert (try { sky_body(too_big, "task", "", "ep", "req", false)? }).is_err()
+    assert (try { sky_body(jpeg.view_of(), " \t", "", "ep", "req", false)? }).is_err()
+    assert (try { sky_body(jpeg.view_of(), "task", "Executed {bad", "ep", "req", false)? }).is_err()
+    assert (try { sky_body(jpeg.view_of(), "task", "Executed {\"kind\":\"click\",\"x\":1,\"y\":2,\"value\":\"\",\"reason\":\"\",\"path\":\"/tmp\"}", "ep", "req", false)? }).is_err()
+    assert (try { sky_body(jpeg.view_of(), "task", "Executed {\"kind\":\"click\",\"x\":1,\"y\":2,\"value\":\"\",\"reason\":\"\",\"route\":\"slow\"}", "ep", "req", false)? }).is_err()
+    assert (try { sky_body(jpeg.view_of(), "task", "Executed {\"kind\":\"click\",\"x\":1,\"y\":2,\"value\":\"\",\"reason\":\"\",\"route\":1}", "ep", "req", false)? }).is_err()
+    assert (try { sky_body(jpeg.view_of(), "task", "Executed {\"kind\":\"click\",\"x\":1001,\"y\":2,\"value\":\"\",\"reason\":\"\"}", "ep", "req", false)? }).is_err()
+    assert (try { sky_body(jpeg.view_of(), "task", "Executed {\"kind\":\"shell\",\"x\":0,\"y\":0,\"value\":\"ls\",\"reason\":\"\"}", "ep", "req", false)? }).is_err()
+    assert (try { sky_body(jpeg.view_of(), "task", "Executed {\"kind\":\"open\",\"x\":0,\"y\":0,\"value\":\"../../Example\",\"reason\":\"\"}", "ep", "req", false)? }).is_err()
+}

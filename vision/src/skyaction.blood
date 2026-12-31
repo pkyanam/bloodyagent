@@ -1,0 +1,645 @@
+namespace bagvision
+
+// Ported from Alibaba SkyCUA at commit 41490cd327296e3fdfae4b166487cea679f2cfa6.
+// Upstream sources: src/skycua/serving/types.py (ActResult, ActionPlan,
+// AtomicAction, action_plan_from_dict, act_result_from_dict),
+// src/skycua/serving/actions.py (fast_plan, native_plan, TERMINALS, ALIASES),
+// src/skycua/serving/wire.py (wire validation/coordinate protocol), and the
+// serving tests (tests/test_serve.py, tests/test_dynamic.py). Coordinates in
+// upstream ActionPlan are normalized [0, 1]; bagvision.Action uses the
+// existing controller's 0..1000 integer frame, so each axis is round(v * 1000).
+// Only JSON data is read. raw_args, raw_text and raw_model_output are never
+// evaluated or executed. Existing action/key/app allowlists are enforced by
+// routing the candidate through parse_action_object below.
+
+struct SkyPoint {
+    x: u64,
+    y: u64,
+}
+
+fn sky_optional_string(root: std.json.DocNode, key: str) -> Option<str> fails { Failure } {
+    if root.get(key) is .Some(node) {
+        if node.is_null() {
+            return .None
+        }
+        if node.as_str() is .Some(v) {
+            return .Some(v)
+        }
+        fail failure("SkyCUA $key must be a string or null")
+    } else {
+        .None
+    }
+}
+
+fn sky_required_string(root: std.json.DocNode, key: str, what: str) -> str fails { Failure } {
+    if root.get(key) is .Some(node) {
+        if node.as_str() is .Some(v) {
+            return v
+        }
+    }
+    fail failure("SkyCUA $what is missing string $key")
+}
+
+fn sky_validate_version(root: std.json.DocNode) fails { Failure } {
+    let node = root.get("version") ?? fail failure("SkyCUA result is missing version")
+    if !node.is_number() {
+        fail failure("SkyCUA result version must be integer 1")
+    }
+    let version = node.as_u64() ?? fail failure("SkyCUA result version must be integer 1")
+    if version != 1 {
+        fail failure("unsupported SkyCUA result version: $version")
+    }
+}
+
+fn sky_validate_id(root: std.json.DocNode, expected: str) fails { Failure } {
+    if expected.is_empty() {
+        fail failure("SkyCUA request_id must be non-empty")
+    }
+    let actual_opt = sky_optional_string(root, "request_id")?
+    let actual = actual_opt ?? fail failure("SkyCUA result is missing request_id")
+    if actual.is_empty() || actual != expected {
+        fail failure("SkyCUA result request_id does not match the request")
+    }
+}
+
+fn sky_validate_route(root: std.json.DocNode) fails { Failure } {
+    let route = root.get("route") ?? fail failure("SkyCUA result is missing route")
+    if !route.is_object() {
+        fail failure("SkyCUA route must be a JSON object")
+    }
+    let accepted = sky_required_string(route, "accepted", "route")?
+    if accepted != "fast" && accepted != "native" {
+        fail failure("SkyCUA route accepted must be fast or native")
+    }
+    if route.get("attempted") is .Some(attempted) {
+        if attempted.is_null() || !attempted.is_array() {
+            fail failure("SkyCUA route attempted must be an array")
+        }
+        if attempted.len() == 0 {
+            fail failure("SkyCUA route attempted cannot be empty")
+        }
+        let elems = attempted.elems()
+        let found = false
+        loop {
+            let maybe = elems.next(attempted)
+            if maybe is .Some(item) {
+                if item.as_str() is .Some(name) {
+                    if name != "fast" && name != "native" {
+                        fail failure("SkyCUA route attempted contains an unsupported route")
+                    }
+                    if name == accepted {
+                        found = true
+                    }
+                } else {
+                    fail failure("SkyCUA route attempted entries must be strings")
+                }
+            } else {
+                break
+            }
+        }
+        if !found {
+            fail failure("SkyCUA route accepted must be in attempted")
+        }
+    }
+    if route.get("fallback") is .Some(fallback) {
+        if !fallback.is_bool() {
+            fail failure("SkyCUA route fallback must be a boolean")
+        }
+    }
+}
+
+fn sky_fail_error_result(root: std.json.DocNode) fails { Failure } {
+    let kind_opt = sky_optional_string(root, "failure_kind")?
+    let message_opt = sky_optional_string(root, "error_message")?
+    let kind_raw = kind_opt ?? ""
+    let message_raw = message_opt ?? ""
+    let kind = sanitize_inline(kind_raw, 64)
+    let message = sanitize_inline(message_raw, MAX_ERROR_DETAIL_BYTES)
+    if !message.is_empty() && !kind.is_empty() {
+        fail failure("SkyCUA result error ($kind): $message")
+    }
+    if !message.is_empty() {
+        fail failure("SkyCUA result error: $message")
+    }
+    if !kind.is_empty() {
+        fail failure("SkyCUA result error ($kind)")
+    }
+    fail failure("SkyCUA result status is error")
+}
+
+fn sky_read_unit(node: std.json.DocNode, what: str) -> f64 fails { Failure } {
+    if !node.is_number() {
+        fail failure("SkyCUA $what coordinate must be a number")
+    }
+    let value = node.as_f64() ?? fail failure("SkyCUA $what coordinate must be a number")
+    if !std.f64.is_finite(value) || value < 0.0 || value > 1.0 {
+        fail failure("SkyCUA $what coordinate must be in normalized 0..1")
+    }
+    value
+}
+
+fn sky_scale_coord(value: f64) -> u64 {
+    let scaled = std.f64.round(value * 1000.0)
+    scaled.to_u64()
+}
+
+fn sky_read_point_node(node: std.json.DocNode, key: str) -> SkyPoint fails { Failure } {
+    if !node.is_array() || node.len() != 2 {
+        fail failure("SkyCUA action $key must be a two-element coordinate pair")
+    }
+    let xn = node.at(0) ?? fail failure("SkyCUA action $key is malformed")
+    let yn = node.at(1) ?? fail failure("SkyCUA action $key is malformed")
+    let x = sky_read_unit(xn, key)?
+    let y = sky_read_unit(yn, key)?
+    SkyPoint { x: sky_scale_coord(x), y: sky_scale_coord(y) }
+}
+
+fn sky_required_point(action: std.json.DocNode, key: str) -> SkyPoint fails { Failure } {
+    let node = action.get(key) ?? fail failure("SkyCUA action is missing $key")
+    if node.is_null() {
+        fail failure("SkyCUA action is missing $key")
+    }
+    sky_read_point_node(node, key)?
+}
+
+fn sky_optional_point(action: std.json.DocNode, key: str) -> Option<SkyPoint> fails { Failure } {
+    if action.get(key) is .Some(node) {
+        if node.is_null() {
+            return .None
+        }
+        return .Some(sky_read_point_node(node, key)?)
+    } else {
+        .None
+    }
+}
+
+fn sky_forbid_nonnull(action: std.json.DocNode, key: str, what: str) fails { Failure } {
+    if action.get(key) is .Some(node) {
+        if !node.is_null() {
+            fail failure("unsupported SkyCUA $what")
+        }
+    }
+}
+
+fn sky_validate_repeat(action: std.json.DocNode) fails { Failure } {
+    if action.get("repeat") is .Some(node) {
+        if node.as_u64() is .Some(value) {
+            if value == 1 {
+                return
+            }
+        }
+        fail failure("repeated SkyCUA actions are not supported")
+    }
+}
+
+fn sky_validate_type_flags(action: std.json.DocNode) fails { Failure } {
+    for key in ["enter", "clear", "select"] {
+        if action.get(key) is .Some(node) {
+            if !node.is_bool() {
+                fail failure("SkyCUA action $key must be a boolean")
+            }
+            let enabled = node.as_bool() ?? false
+            if enabled {
+                fail failure("compound SkyCUA typing flag $key is not supported")
+            }
+        }
+    }
+}
+
+fn sky_reject_keys(action: std.json.DocNode) fails { Failure } {
+    if action.get("keys") is .Some(node) {
+        if node.is_null() {
+            return
+        }
+        if !node.is_array() {
+            fail failure("SkyCUA action keys must be an array")
+        }
+        if node.len() > 0 {
+            fail failure("SkyCUA key combinations are not supported")
+        }
+    }
+}
+
+fn sky_validate_scroll_amount(action: std.json.DocNode) fails { Failure } {
+    if action.get("amount") is .Some(node) {
+        if node.is_null() {
+            return
+        }
+        if !node.is_number() {
+            fail failure("SkyCUA scroll amount must be an integer")
+        }
+        let amount = node.as_u64() ?? fail failure("SkyCUA scroll amount is not supported")
+        if amount != 3 {
+            fail failure("SkyCUA non-default scroll amount is not supported")
+        }
+    }
+}
+
+fn sky_map_key(raw: str) -> str {
+    let key = std.text.ascii_lower_str(raw.trim())
+    if key == "enter" {
+        return "return"
+    }
+    if key == "esc" {
+        return "escape"
+    }
+    if key == "arrowdown" {
+        return "down"
+    }
+    if key == "arrowup" {
+        return "up"
+    }
+    if key == "arrowleft" {
+        return "left"
+    }
+    if key == "arrowright" {
+        return "right"
+    }
+    key
+}
+
+fn sky_candidate(action: Action) -> Action fails { Failure } {
+    parse_action_object(encode_action(action))?
+}
+
+fn sky_parse_atomic(action: std.json.DocNode, raw_text: str) -> Action fails { Failure } {
+    if !action.is_object() {
+        fail failure("SkyCUA action must be a JSON object")
+    }
+    sky_validate_repeat(action)?
+    sky_validate_type_flags(action)?
+    sky_reject_keys(action)?
+    sky_forbid_nonnull(action, "end_point", "compound end_point")?
+    sky_forbid_nonnull(action, "duration_ms", "sustained duration")?
+    sky_forbid_nonnull(action, "button", "non-default mouse button")?
+    sky_forbid_nonnull(action, "url", "URL navigation action")?
+    sky_forbid_nonnull(action, "index", "indexed action")?
+    let kind = sky_required_string(action, "kind", "action")?
+    let trimmed_text = raw_text.trim()
+    let reason = if trimmed_text.is_empty() { "SkyCUA action" } else { trimmed_text.clone() }
+    match kind {
+        "click" => {
+            sky_forbid_nonnull(action, "text", "text on click")?
+            sky_forbid_nonnull(action, "key", "key on click")?
+            sky_forbid_nonnull(action, "direction", "direction on click")?
+            sky_forbid_nonnull(action, "amount", "amount on click")?
+            sky_forbid_nonnull(action, "app", "app on click")?
+            let p = sky_required_point(action, "point")?
+            sky_candidate(Action { kind: "click", x: p.x, y: p.y, value: "", reason })?
+        }
+        "scroll" => {
+            sky_forbid_nonnull(action, "text", "text on scroll")?
+            sky_forbid_nonnull(action, "key", "key on scroll")?
+            sky_forbid_nonnull(action, "app", "app on scroll")?
+            sky_validate_scroll_amount(action)?
+            let direction_node = action.get("direction") ?? fail failure("SkyCUA scroll is missing direction")
+            let direction = direction_node.as_str() ?? fail failure("SkyCUA scroll direction must be a string")
+            let point_opt = sky_optional_point(action, "point")?
+            let (x, y) = match point_opt {
+                .Some(p) => (p.x, p.y),
+                .None => (500u64, 500u64),
+            }
+            sky_candidate(Action {
+                kind: "scroll",
+                x,
+                y,
+                value: direction.clone(),
+                reason,
+            })?
+        }
+        "type" => {
+            sky_forbid_nonnull(action, "point", "point on type")?
+            sky_forbid_nonnull(action, "key", "key on type")?
+            sky_forbid_nonnull(action, "direction", "direction on type")?
+            sky_forbid_nonnull(action, "amount", "amount on type")?
+            sky_forbid_nonnull(action, "app", "app on type")?
+            let text = sky_required_string(action, "text", "action")?
+            sky_candidate(Action { kind: "type", x: 0, y: 0, value: text.clone(), reason })?
+        }
+        "key" => {
+            sky_forbid_nonnull(action, "point", "point on key")?
+            sky_forbid_nonnull(action, "text", "text on key")?
+            sky_forbid_nonnull(action, "direction", "direction on key")?
+            sky_forbid_nonnull(action, "amount", "amount on key")?
+            sky_forbid_nonnull(action, "app", "app on key")?
+            let key_raw = sky_required_string(action, "key", "action")?
+            let key = sky_map_key(key_raw)
+            sky_candidate(Action { kind: "key", x: 0, y: 0, value: key, reason })?
+        }
+        "open_app" => {
+            sky_forbid_nonnull(action, "point", "point on open_app")?
+            sky_forbid_nonnull(action, "text", "text on open_app")?
+            sky_forbid_nonnull(action, "key", "key on open_app")?
+            sky_forbid_nonnull(action, "direction", "direction on open_app")?
+            sky_forbid_nonnull(action, "amount", "amount on open_app")?
+            let app = sky_required_string(action, "app", "action")?
+            sky_candidate(Action { kind: "open", x: 0, y: 0, value: app.clone(), reason })?
+        }
+        _ => {
+            let shown = sanitize_inline(kind, 64)
+            fail failure("unsupported SkyCUA action kind: $shown")
+        }
+    }
+}
+
+fn sky_parse_terminal(terminal: str, message: str, raw_text: str) -> Action fails { Failure } {
+    let msg = message.trim()
+    match terminal {
+        "finished" => {
+            let raw_trimmed = raw_text.trim()
+            let reason = if !msg.is_empty() {
+                msg.clone()
+            } else if !raw_trimmed.is_empty() {
+                raw_trimmed.clone()
+            } else {
+                "finished"
+            }
+            sky_candidate(Action { kind: "done", x: 0, y: 0, value: "", reason })?
+        }
+        "needs_user" => {
+            if msg.is_empty() {
+                fail failure("SkyCUA needs_user terminal requires a non-empty question")
+            }
+            sky_candidate(Action {
+                kind: "ask",
+                x: 0,
+                y: 0,
+                value: msg.clone(),
+                reason: msg.clone(),
+            })?
+        }
+        "infeasible" => {
+            let question = if msg.is_empty() { "The task cannot be completed." } else { msg.clone() }
+            let reason = if msg.is_empty() { "infeasible" } else { msg.clone() }
+            sky_candidate(Action {
+                kind: "ask",
+                x: 0,
+                y: 0,
+                value: question,
+                reason,
+            })?
+        }
+        _ => {
+            let shown = sanitize_inline(terminal, 64)
+            fail failure("unsupported SkyCUA terminal: $shown")
+        }
+    }
+}
+
+fn sky_parse_plan(root: std.json.DocNode) -> Action fails { Failure } {
+    let plan = root.get("plan") ?? fail failure("SkyCUA result is missing plan")
+    if !plan.is_object() {
+        fail failure("SkyCUA plan must be a JSON object")
+    }
+    let protocol = sky_required_string(plan, "coordinate_protocol", "plan")?
+    if protocol != "normalized_0_1" {
+        fail failure("SkyCUA plan coordinate_protocol must be normalized_0_1")
+    }
+    let terminal_opt = sky_optional_string(plan, "terminal")?
+    let message_opt = sky_optional_string(plan, "terminal_message")?
+    let raw_opt = sky_optional_string(plan, "raw_text")?
+    let actions = plan.get("actions") ?? fail failure("SkyCUA plan is missing actions")
+    if !actions.is_array() {
+        fail failure("SkyCUA plan actions must be an array")
+    }
+    let count = actions.len()
+    if count > 1 {
+        fail failure("compound SkyCUA action plans are not supported")
+    }
+    if count == 1 {
+        if terminal_opt is .Some(_) {
+            fail failure("SkyCUA plan mixes actions with a terminal")
+        }
+        let action = actions.at(0) ?? fail failure("SkyCUA plan action is malformed")
+        let raw_text = raw_opt ?? ""
+        sky_parse_atomic(action, raw_text)?
+    } else {
+        let terminal = terminal_opt ?? fail failure("SkyCUA plan has no action or terminal")
+        let message = message_opt ?? ""
+        let raw_text = raw_opt ?? ""
+        sky_parse_terminal(terminal, message, raw_text)?
+    }
+}
+
+pub fn parse_sky_result(raw: str, request_id: str) -> Action fails { Failure } {
+    let doc = try { std.json.Doc.parse(raw)? } catch {
+        std.json.Bad { .. } => { fail failure("SkyCUA result is not valid JSON") }
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        fail failure("SkyCUA result must be a JSON object")
+    }
+    sky_validate_version(root)?
+    sky_validate_id(root, request_id)?
+    let status = sky_required_string(root, "status", "result")?
+    if status != "ok" && status != "error" {
+        fail failure("SkyCUA result status must be ok or error")
+    }
+    sky_validate_route(root)?
+    if status == "error" {
+        sky_fail_error_result(root)?
+    }
+    let a = sky_parse_plan(root)?
+    if a.kind == "done" {
+        let route = root.get("route") ?? fail failure("Missing SkyCUA route")
+        if sky_required_string(route,"accepted","route")? != "native" {
+            fail failure("SkyCUA finished without native verification")
+        }
+    }
+    a
+}
+
+priv fn sky_click_wire(point: str, route_accepted: str, attempted: str, raw_text: str) -> str {
+    let s = r#"{"version":1,"request_id":"req-sky-1","status":"ok","plan":{"actions":[{"kind":"click","point":"#
+    s.push(point)
+    s.push(r#","repeat":1,"raw_args":{"kind":"click","x":0.125,"y":0.25}}],"terminal":null,"terminal_message":"","raw_text":"#)
+    s.push(std.json.encode(raw_text))
+    s.push(r#","coordinate_protocol":"normalized_0_1"},"route":{"attempted":"#)
+    s.push(attempted)
+    s.push(r#","accepted":"#)
+    s.push(std.json.encode(route_accepted))
+    s.push(r#","reason":"fast_default","fallback":false,"entropy":null,"uncertainty":null},"usage":{"input_tokens":12,"prompt_tokens":12,"thinking_tokens":0,"writer_tokens":1,"native_tokens":0,"decode_tokens":1},"timing_ms":{"queue":0.0,"preprocess":1.5,"vision":2.0,"prefill":3.0,"head":0.5,"decode":0.25,"model_total":5.75,"server_total":6.0},"profile_id":"default","failure_kind":null,"error_message":null,"raw_model_output":null,"finish_reason":"completed"}"#)
+    s
+}
+
+priv fn sky_terminal_wire(terminal: str, message: str) -> str {
+    let s = r#"{"version":1,"request_id":"req-sky-1","status":"ok","plan":{"actions":[],"terminal":"#
+    s.push(std.json.encode(terminal))
+    s.push(r#","terminal_message":"#)
+    s.push(std.json.encode(message))
+    s.push(r#","raw_text":null,"coordinate_protocol":"normalized_0_1"},"route":{"attempted":["fast","native"],"accepted":"native","reason":"verify_finish","fallback":true},"usage":{},"timing_ms":{},"profile_id":"default","failure_kind":null,"error_message":null}"#)
+    s
+}
+
+priv fn sky_action_wire(action_json: str) -> str {
+    let s = r#"{"version":1,"request_id":"req-sky-1","status":"ok","plan":{"actions":["#
+    s.push(action_json)
+    s.push(r#"],"terminal":null,"terminal_message":"","raw_text":"Open the menu","coordinate_protocol":"normalized_0_1"},"route":{"attempted":["fast"],"accepted":"fast","reason":"fast_default","fallback":false}}"#)
+    s
+}
+
+test "realistic SkyCUA click result converts normalized units and validates route" {
+    let fast = parse_sky_result(sky_click_wire("[0.125,0.25]","fast","[\"fast\"]","Open the menu"), "req-sky-1")?
+    assert fast.kind == "click" && fast.x == 125 && fast.y == 250
+    assert fast.value == "" && fast.reason == "Open the menu"
+    let native = parse_sky_result(sky_click_wire("[0.5,0.25]","native","[\"fast\",\"native\"]","Open the menu"), "req-sky-1")?
+    assert native.kind == "click" && native.x == 500 && native.y == 250
+    let edges = parse_sky_result(sky_click_wire("[0,1]","fast","[\"fast\",\"native\"]",""), "req-sky-1")?
+    assert edges.x == 0 && edges.y == 1000 && edges.reason == "SkyCUA action"
+    let code_text = "__import__('os').system('echo pwned')"
+    let code = parse_sky_result(sky_click_wire("[0.999,0.001]","fast","[\"fast\"]",code_text), "req-sky-1")?
+    assert code.x == 999 && code.y == 1 && code.reason == code_text
+    let poisoned = sky_action_wire(
+        r#"{"kind":"click","point":[0.5,0.5],"repeat":1,"raw_args":{"kind":"shell","cmd":"rm -rf /"}}"#
+    )
+    let still_click = parse_sky_result(poisoned, "req-sky-1")?
+    assert still_click.kind == "click" && still_click.x == 500 && still_click.y == 500
+}
+
+test "SkyCUA desktop scroll type key open_app map to existing allowlists" {
+    let scroll = parse_sky_result(sky_action_wire(
+        r#"{"kind":"scroll","direction":"down","amount":3,"point":[0.25,0.75],"repeat":1,"raw_args":{"kind":"scroll","direction":"down"}}"#
+    ), "req-sky-1")?
+    assert scroll.kind == "scroll" && scroll.x == 250 && scroll.y == 750 && scroll.value == "down"
+    let scroll_center = parse_sky_result(sky_action_wire(
+        r#"{"kind":"scroll","direction":"down","amount":3,"repeat":1,"raw_args":{"kind":"scroll","direction":"down"}}"#
+    ), "req-sky-1")?
+    assert scroll_center.kind == "scroll" && scroll_center.x == 500 && scroll_center.y == 500 && scroll_center.value == "down"
+    let typing = parse_sky_result(sky_action_wire(
+        r#"{"kind":"type","text":"Hello world","repeat":1,"raw_args":{"kind":"type","text":"Hello world"}}"#
+    ), "req-sky-1")?
+    assert typing.kind == "type" && typing.value == "Hello world" && typing.x == 0 && typing.y == 0
+    for pair in [("Enter", "return"), ("Tab", "tab"), ("Escape", "escape"), ("ArrowDown", "down"), ("ArrowUp", "up"), ("ArrowLeft", "left"), ("ArrowRight", "right")] {
+        let raw = "{\"kind\":\"key\",\"key\":"
+        raw.push(std.json.encode(pair.0))
+        raw.push(r#","repeat":1,"raw_args":{"kind":"key","key":"#)
+        raw.push(std.json.encode(pair.0))
+        raw.push("}}")
+        let a = parse_sky_result(sky_action_wire(raw), "req-sky-1")?
+        assert a.kind == "key" && a.value == pair.1 && a.x == 0 && a.y == 0
+        assert (try { parse_action_object(encode_action(a))? }).is_ok()
+    }
+    let open = parse_sky_result(sky_action_wire(
+        r#"{"kind":"open_app","app":"Google Chrome","repeat":1,"raw_args":{"kind":"open_app","name":"Google Chrome"}}"#
+    ), "req-sky-1")?
+    assert open.kind == "open" && open.value == "Google Chrome"
+}
+
+test "SkyCUA terminals map success failure and ask without executing" {
+    let unchecked=sky_terminal_wire("finished","Unverified").replace(r#""accepted":"native""#,r#""accepted":"fast""#)
+    assert (try { parse_sky_result(unchecked,"req-sky-1")? }).is_err()
+    let done = parse_sky_result(sky_terminal_wire("finished", "Done on screen"), "req-sky-1")?
+    assert done.kind == "done" && done.value == "" && done.x == 0 && done.y == 0 && done.reason == "Done on screen"
+    let done_empty = parse_sky_result(sky_terminal_wire("finished", ""), "req-sky-1")?
+    assert done_empty.kind == "done" && done_empty.value == "" && !done_empty.reason.is_empty()
+    let ask = parse_sky_result(sky_terminal_wire("needs_user", "Which account should I use?"), "req-sky-1")?
+    assert ask.kind == "ask" && ask.value == "Which account should I use?" && ask.x == 0 && ask.y == 0
+    let infeasible = parse_sky_result(sky_terminal_wire("infeasible", "The file does not exist."), "req-sky-1")?
+    assert infeasible.kind == "ask" && infeasible.value == "The file does not exist."
+    let infeasible_default = parse_sky_result(sky_terminal_wire("infeasible", ""), "req-sky-1")?
+    assert infeasible_default.kind == "ask" && !infeasible_default.value.is_empty()
+    for raw in [
+        sky_terminal_wire("grounding_refusal", "not found"),
+        sky_terminal_wire("unknown", "x"),
+        sky_terminal_wire("needs_user", "   "),
+        sky_terminal_wire("finished", "x").replace(r#","terminal":"finished""#,""),
+    ] {
+        assert (try { parse_sky_result(raw, "req-sky-1")? }).is_err()
+    }
+    let mixed = sky_terminal_wire("finished", "done").replace(
+        r#""actions":[]"#,
+        r#""actions":[{"kind":"click","point":[0.5,0.5],"repeat":1}]"#
+    )
+    assert (try { parse_sky_result(mixed, "req-sky-1")? }).is_err()
+}
+
+test "SkyCUA rejects unsupported repeated compound and malformed actions" {
+    let bad_actions = [
+        r#"{"kind":"double_click","point":[0.5,0.5],"repeat":1}"#,
+        r#"{"kind":"right_click","point":[0.5,0.5],"repeat":1}"#,
+        r#"{"kind":"drag","point":[0.1,0.2],"end_point":[0.8,0.9],"repeat":1}"#,
+        r#"{"kind":"hover","point":[0.5,0.5],"repeat":1}"#,
+        r#"{"kind":"wait","repeat":1}"#,
+        r#"{"kind":"navigate_back","repeat":1}"#,
+        r#"{"kind":"hotkey","keys":["Control","a"],"repeat":1}"#,
+        r#"{"kind":"click","point":[0.5,0.5],"repeat":2}"#,
+        r#"{"kind":"click","point":[0.5,0.5],"repeat":0}"#,
+        r#"{"kind":"click","point":[0.5,0.5],"repeat":1.5}"#,
+        r#"{"kind":"click","point":[0.5,0.5],"repeat":1,"end_point":[0.1,0.1]}"#,
+        r#"{"kind":"click","point":[0.5,0.5],"repeat":1,"duration_ms":500}"#,
+        r#"{"kind":"click","point":[0.5,0.5],"repeat":1,"button":"right"}"#,
+        r#"{"kind":"click","point":[0.5,0.5],"repeat":1,"key":"Enter"}"#,
+        r#"{"kind":"click","point":[0.5,0.5],"repeat":1,"text":"hidden"}"#,
+        r#"{"kind":"click","repeat":1}"#,
+        r#"{"kind":"click","point":[1.1,0.5],"repeat":1}"#,
+        r#"{"kind":"click","point":[-0.1,0.5],"repeat":1}"#,
+        r#"{"kind":"click","point":[0.5],"repeat":1}"#,
+        r#"{"kind":"click","point":[0.5,"0.5"],"repeat":1}"#,
+        r#"{"kind":"shell","value":"open -a Calculator","repeat":1}"#,
+        r#"{"kind":"scroll","direction":"left","amount":3,"repeat":1}"#,
+        r#"{"kind":"scroll","direction":"right","amount":3,"repeat":1}"#,
+        r#"{"kind":"scroll","direction":"down","amount":2,"repeat":1}"#,
+        r#"{"kind":"scroll","direction":"down","amount":3,"repeat":1,"point":[0.5,0.5],"text":"x"}"#,
+        r#"{"kind":"type","text":"hello","repeat":1,"enter":true}"#,
+        r#"{"kind":"type","text":"hello","repeat":1,"clear":true}"#,
+        r#"{"kind":"type","text":"hello","repeat":1,"select":true}"#,
+        r#"{"kind":"type","text":"hello","point":[0.5,0.5],"repeat":1}"#,
+        r#"{"kind":"type","text":"","repeat":1}"#,
+        r#"{"kind":"key","key":"cmd-q","repeat":1}"#,
+        r#"{"kind":"key","key":"Enter","keys":["Enter"],"repeat":1}"#,
+        r#"{"kind":"open_app","app":"/Applications/Safari.app","repeat":1}"#,
+        r#"{"kind":"open_app","app":"Safari.app","repeat":1}"#,
+        r#"{"kind":"open_app","app":"Safari --new-window","repeat":1}"#,
+        r#"{"kind":"open_app","app":"Safari; rm -rf /","repeat":1}"#,
+    ]
+    for action in bad_actions {
+        let raw = sky_action_wire(action)
+        assert (try { parse_sky_result(raw, "req-sky-1")? }).is_err()
+    }
+    let compound1 = sky_action_wire(
+        r#"{"kind":"click","point":[0.5,0.5],"repeat":1},{"kind":"click","point":[0.2,0.2],"repeat":1}"#
+    )
+    assert (try { parse_sky_result(compound1, "req-sky-1")? }).is_err()
+    let compound2 = sky_action_wire(
+        r#"{"kind":"click","point":[0.5,0.5],"repeat":1},{"kind":"shell","value":"rm -rf /","repeat":1}"#
+    )
+    assert (try { parse_sky_result(compound2, "req-sky-1")? }).is_err()
+    let empty_plan = sky_action_wire("")
+    assert (try { parse_sky_result(empty_plan, "req-sky-1")? }).is_err()
+}
+
+test "SkyCUA validates version request id status route protocol and error results" {
+    let good = sky_click_wire("[0.125,0.25]","fast","[\"fast\"]","Open the menu")
+    assert (try { parse_sky_result(good, "req-other")? }).is_err()
+    assert (try { parse_sky_result(good, "")? }).is_err()
+    assert (try { parse_sky_result("[]", "req-sky-1")? }).is_err()
+    assert (try { parse_sky_result("{", "req-sky-1")? }).is_err()
+    let bad_version = good.replace(r#""version":1"#, r#""version":2"#)
+    assert (try { parse_sky_result(bad_version, "req-sky-1")? }).is_err()
+    let missing_version = good.replace(r#""version":1,"#, "")
+    assert (try { parse_sky_result(missing_version, "req-sky-1")? }).is_err()
+    let string_version = good.replace(r#""version":1"#, r#""version":"1""#)
+    assert (try { parse_sky_result(string_version, "req-sky-1")? }).is_err()
+    let missing_id = good.replace(r#""request_id":"req-sky-1","#, "")
+    assert (try { parse_sky_result(missing_id, "req-sky-1")? }).is_err()
+    let bad_status = good.replace(r#""status":"ok""#, r#""status":"maybe""#)
+    assert (try { parse_sky_result(bad_status, "req-sky-1")? }).is_err()
+    let bad_route = good.replace(r#""accepted":"fast""#, r#""accepted":"slow""#)
+    assert (try { parse_sky_result(bad_route, "req-sky-1")? }).is_err()
+    let missing_route = good.replace(r#""accepted":"fast""#, r#""accepted":null"#)
+    assert (try { parse_sky_result(missing_route, "req-sky-1")? }).is_err()
+    let accepted_not_attempted = good.replace(r#""attempted":["fast"]"#, r#""attempted":["native"]"#)
+    assert (try { parse_sky_result(accepted_not_attempted, "req-sky-1")? }).is_err()
+    let bad_attempted = good.replace(r#""attempted":["fast"]"#, r#""attempted":["turbo"]"#)
+    assert (try { parse_sky_result(bad_attempted, "req-sky-1")? }).is_err()
+    let bad_protocol = good.replace(r#""coordinate_protocol":"normalized_0_1""#, r#""coordinate_protocol":"pixels""#)
+    assert (try { parse_sky_result(bad_protocol, "req-sky-1")? }).is_err()
+    let missing_protocol = good.replace(r#","coordinate_protocol":"normalized_0_1""#, "")
+    assert (try { parse_sky_result(missing_protocol, "req-sky-1")? }).is_err()
+    let error_result = r#"{"version":1,"request_id":"req-sky-1","status":"error","plan":{"actions":[{"kind":"click","point":[0.5,0.5],"repeat":1}],"terminal":null,"terminal_message":"","raw_text":null,"coordinate_protocol":"normalized_0_1"},"route":{"attempted":["fast"],"accepted":"fast","reason":"model_error","fallback":false},"failure_kind":"model_error","error_message":"generation failed\nwith\nnewlines"}"#
+    assert (try { parse_sky_result(error_result, "req-sky-1")? }).is_err()
+    let failed_action = sky_action_wire(
+        r#"{"kind":"click","point":[0.5,0.5],"repeat":1}"#
+    ).replace(r#""status":"ok""#, r#""status":"error""#)
+    assert (try { parse_sky_result(failed_action, "req-sky-1")? }).is_err()
+}
