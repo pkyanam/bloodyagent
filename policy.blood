@@ -32,39 +32,292 @@ fn normalize(text: str) -> str {
     s
 }
 
-// Only complete, locally defined phrases may execute before the transcript is final.
-fn direct(s: str) -> Option<Action> {
-    if s == "scroll down" || s == "scroll up" {
-        return .Some(action("scroll", if s == "scroll down" { "down" } else { "up" }))
+// Only complete, locally defined reversible phrases may execute before the
+// transcript is final. Natural phrasing still goes through the same safety
+// guards as final speech; sensitive keys, typing and undo stay final-only.
+fn scroll_dir_token(w: str) -> str {
+    if w == "down" || w == "downward" || w == "downwards" { return "down" }
+    if w == "up" || w == "upward" || w == "upwards" { return "up" }
+    ""
+}
+
+fn parse_scroll(words: Vec<str>) -> Option<Action> {
+    if words.is_empty() || words[0] != "scroll" { return .None }
+    let dir = ""
+    let i: u64 = 1
+    while i < words.len() {
+        let w = words[i]
+        let d = scroll_dir_token(w)
+        if !d.is_empty() {
+            if !dir.is_empty() { return .None }
+            dir = d
+        } else if !word_in(w, ["a", "an", "bit", "little", "slightly", "some", "more", "one", "page"]) {
+            return .None
+        }
+        i += 1
     }
-    if s == "switch apps" || s == "switch app" { return .Some(action("key", "cmd-tab")) }
-    for app in ["Safari", "Mail", "Finder", "Notes", "Calendar", "Messages", "Music",
-                "Maps", "Settings", "System Settings", "Calculator", "TextEdit", "Preview",
-                "Terminal", "Google Chrome", "Firefox", "Slack", "Visual Studio Code"] {
-        let name = std.text.lower(app)
-        if s == "open ${name}" || s == "switch to ${name}" || s == "launch ${name}" {
-            return .Some(action("open", if app == "Settings" { "System Settings" } else { app }))
+    if dir.is_empty() { return .None }
+    .Some(action("scroll", dir))
+}
+
+fn parse_switch_apps(words: Vec<str>) -> Option<Action> {
+    if words_match(words, ["switch", "to", "previous", "app"])
+        || words_match(words, ["switch", "to", "the", "previous", "app"])
+        || words_match(words, ["switch", "back", "to", "the", "previous", "app"])
+        || words_match(words, ["switch", "to", "last", "app"]) {
+        return .Some(action("key", "cmd-shift-tab"))
+    }
+    if words_match(words, ["switch", "apps"])
+        || words_match(words, ["switch", "app"])
+        || words_match(words, ["switch", "applications"])
+        || words_match(words, ["switch", "application"])
+        || words_match(words, ["switch", "between", "apps"])
+        || words_match(words, ["switch", "between", "applications"])
+        || words_match(words, ["switch", "to", "next", "app"])
+        || words_match(words, ["app", "switcher"])
+        || words_match(words, ["show", "app", "switcher"])
+        || words_match(words, ["open", "app", "switcher"]) {
+        return .Some(action("key", "cmd-tab"))
+    }
+    .None
+}
+
+fn parse_address_bar(words: Vec<str>) -> Option<Action> {
+    if words_match(words, ["address", "bar"])
+        || words_match(words, ["open", "address", "bar"])
+        || words_match(words, ["focus", "address", "bar"])
+        || words_match(words, ["go", "to", "address", "bar"])
+        || words_match(words, ["select", "address", "bar"])
+        || words_match(words, ["show", "address", "bar"])
+        || words_match(words, ["bring", "up", "address", "bar"]) {
+        return .Some(action("key", "cmd-l"))
+    }
+    .None
+}
+
+fn parse_shortcuts(words: Vec<str>) -> Option<Action> {
+    if words_match(words, ["undo"])
+        || words_match(words, ["undo", "that"])
+        || words_match(words, ["undo", "this"])
+        || words_match(words, ["undo", "last", "action"])
+        || words_match(words, ["undo", "last", "step"]) {
+        return .Some(action("key", "cmd-z"))
+    }
+    if words_match(words, ["redo"])
+        || words_match(words, ["redo", "that"])
+        || words_match(words, ["redo", "this"])
+        || words_match(words, ["redo", "last", "action"]) {
+        return .Some(action("key", "cmd-shift-z"))
+    }
+    if words_match(words, ["copy"])
+        || words_match(words, ["copy", "selection"])
+        || words_match(words, ["copy", "selected", "text"]) {
+        return .Some(action("key", "cmd-c"))
+    }
+    if words_match(words, ["select", "all"])
+        || words_match(words, ["select", "everything"]) {
+        return .Some(action("key", "cmd-a"))
+    }
+    if words_match(words, ["find"])
+        || words_match(words, ["find", "in", "page"])
+        || words_match(words, ["find", "on", "page"]) {
+        return .Some(action("key", "cmd-f"))
+    }
+    if words_match(words, ["go", "back"])
+        || words_match(words, ["go", "back", "a", "page"])
+        || words_match(words, ["navigate", "back"]) {
+        return .Some(action("key", "cmd-leftbracket"))
+    }
+    if words_match(words, ["go", "forward"])
+        || words_match(words, ["go", "forward", "a", "page"])
+        || words_match(words, ["navigate", "forward"]) {
+        return .Some(action("key", "cmd-rightbracket"))
+    }
+    if words_match(words, ["reload"])
+        || words_match(words, ["reload", "page"])
+        || words_match(words, ["refresh"])
+        || words_match(words, ["refresh", "page"]) {
+        return .Some(action("key", "cmd-r"))
+    }
+    if words_match(words, ["scroll", "to", "top"])
+        || words_match(words, ["scroll", "to", "the", "top"])
+        || words_match(words, ["jump", "to", "top"])
+        || words_match(words, ["jump", "to", "the", "top"])
+        || words_match(words, ["go", "to", "top"])
+        || words_match(words, ["go", "to", "the", "top"]) {
+        return .Some(action("key", "cmd-up"))
+    }
+    if words_match(words, ["scroll", "to", "bottom"])
+        || words_match(words, ["scroll", "to", "the", "bottom"])
+        || words_match(words, ["jump", "to", "bottom"])
+        || words_match(words, ["jump", "to", "the", "bottom"])
+        || words_match(words, ["go", "to", "bottom"])
+        || words_match(words, ["go", "to", "the", "bottom"]) {
+        return .Some(action("key", "cmd-down"))
+    }
+    if words_match(words, ["page", "down"]) || words_match(words, ["pagedown"]) {
+        return .Some(action("key", "pagedown"))
+    }
+    if words_match(words, ["page", "up"]) || words_match(words, ["pageup"]) {
+        return .Some(action("key", "pageup"))
+    }
+    .None
+}
+
+fn key_token(w: str) -> str {
+    if w == "enter" || w == "return" { return "return" }
+    if w == "tab" { return "tab" }
+    if w == "escape" || w == "esc" { return "escape" }
+    if w == "up" || w == "uparrow" { return "up" }
+    if w == "down" || w == "downarrow" { return "down" }
+    if w == "left" || w == "leftarrow" { return "left" }
+    if w == "right" || w == "rightarrow" { return "right" }
+    if w == "home" { return "home" }
+    if w == "end" { return "end" }
+    if w == "pageup" { return "pageup" }
+    if w == "pagedown" { return "pagedown" }
+    ""
+}
+
+fn parse_press(words: Vec<str>) -> Option<Action> {
+    if words.len() < 2 { return .None }
+    if words[0] != "press" && words[0] != "hit" && words[0] != "tap" { return .None }
+    let rest = drop_front(words, 1)
+    if !rest.is_empty() && rest[0] == "the" { rest = drop_front(rest, 1) }
+    if rest.len() > 1 && rest[rest.len()-1] == "key" { rest = drop_back(rest, 1) }
+    if rest.is_empty() { return .None }
+    if rest.len() == 1 {
+        let key = key_token(rest[0])
+        if key.is_empty() { return .None }
+        return .Some(action("key", key))
+    }
+    if rest.len() == 2 {
+        if rest[0] == "page" && rest[1] == "down" { return .Some(action("key", "pagedown")) }
+        if rest[0] == "page" && rest[1] == "up" { return .Some(action("key", "pageup")) }
+        if rest[1] == "arrow" {
+            let key = key_token(rest[0])
+            if key.is_empty() { return .None }
+            return .Some(action("key", key))
+        }
+        if rest[0] == "arrow" {
+            let key = key_token(rest[1])
+            if key.is_empty() { return .None }
+            return .Some(action("key", key))
         }
     }
     .None
 }
 
+fn parse_open(words: Vec<str>) -> Option<Action> {
+    if words.is_empty() { return .None }
+    let rest: Vec<str> = []
+    let known_only = false
+    if starts_with_words(words, ["switch", "over", "to"]) {
+        rest = drop_front(words, 3)
+    } else if starts_with_words(words, ["switch", "to"]) {
+        rest = drop_front(words, 2)
+    } else if starts_with_words(words, ["take", "me", "to"]) {
+        rest = drop_front(words, 3)
+        known_only = true
+    } else if starts_with_words(words, ["go", "to"]) {
+        rest = drop_front(words, 2)
+        known_only = true
+    } else if starts_with_words(words, ["bring"]) && words.len() >= 3
+        && words[words.len()-1] == "up" {
+        rest = drop_back(drop_front(words, 1), 1)
+    } else if starts_with_words(words, ["open", "up"])
+        || starts_with_words(words, ["fire", "up"])
+        || starts_with_words(words, ["bring", "up"])
+        || starts_with_words(words, ["pull", "up"])
+        || starts_with_words(words, ["pop", "open"])
+        || starts_with_words(words, ["show", "me"]) {
+        rest = drop_front(words, 2)
+    } else if starts_with_words(words, ["open"])
+        || starts_with_words(words, ["launch"])
+        || starts_with_words(words, ["start"])
+        || starts_with_words(words, ["show"]) {
+        rest = drop_front(words, 1)
+    } else {
+        return .None
+    }
+    if rest.is_empty() { return .None }
+    if rest[0] == "the" { rest = drop_front(rest, 1) }
+    if rest.is_empty() { return .None }
+    if rest.len() > 1 && (rest[rest.len()-1] == "app" || rest[rest.len()-1] == "application"
+        || rest[rest.len()-1] == "browser") {
+        rest = drop_back(rest, 1)
+    }
+    if rest.is_empty() { return .None }
+    let candidate = std.text.join(rest, " ")
+    if known_only {
+        let .Some(app) = known_app(candidate) else { return .None }
+        return .Some(action("open", app))
+    }
+    let .Some(app) = resolve_open_app(candidate) else { return .None }
+    .Some(action("open", app))
+}
+
+fn parse_local_core(words: Vec<str>) -> Option<Action> {
+    if parse_scroll(words) is .Some(a) { return .Some(a) }
+    if parse_switch_apps(words) is .Some(a) { return .Some(a) }
+    if parse_address_bar(words) is .Some(a) { return .Some(a) }
+    if parse_shortcuts(words) is .Some(a) { return .Some(a) }
+    if parse_press(words) is .Some(a) { return .Some(a) }
+    parse_open(words)
+}
+
+struct Prepared {
+    raw: str = ""
+    utterance: Utterance = Utterance {}
+}
+
+fn prepare_speech(text: str) -> Option<Prepared> {
+    let raw = text.trim().clone()
+    if raw.is_empty() { return .None }
+    let words = speech_words(raw)
+    if words.is_empty() { return .None }
+    if speech_negated(words) || speech_uncertain(words) || speech_question_start(words) {
+        return .None
+    }
+    let u = strip_politeness(raw)
+    if !u.ok || u.words.is_empty() { return .None }
+    .Some(Prepared { raw: raw, utterance: move u })
+}
+
+fn type_text(raw: str) -> Option<str> {
+    let low = std.text.lower(raw)
+    let idx = low.find("type") ?? low.len()
+    if idx >= low.len() { return .None }
+    let rest = raw[idx+4..].trim()
+    if rest.is_empty() { return .None }
+    .Some(rest.clone())
+}
+
+fn direct(input: str) -> Option<Action> {
+    let .Some(p) = prepare_speech(input) else { return .None }
+    if p.raw.contains("?") && !p.utterance.request { return .None }
+    let words = p.utterance.words
+    if parse_scroll(words) is .Some(a) { return .Some(a) }
+    if parse_switch_apps(words) is .Some(a) { return .Some(a) }
+    parse_open(words)
+}
+
 fn local_final(text: str) -> Option<Action> {
-    let s = normalize(text)
-    if s.starts_with("type ") && text.trim().len() > 5 {
-        return .Some(action("type", text.trim()[5..].trim()))
+    let raw = text.trim().clone()
+    if raw.is_empty() { return .None }
+    let u = strip_politeness(raw)
+    if u.ok && !u.words.is_empty() && u.words[0] == "type" {
+        if u.words.len() < 2 { return .None }
+        let .Some(value) = type_text(raw) else { return .None }
+        return .Some(action("type", value))
     }
-    if s == "press enter" || s == "press return" { return .Some(action("key", "return")) }
-    if s == "address bar" { return .Some(action("key", "cmd-l")) }
-    if s == "undo" { return .Some(action("key", "cmd-z")) }
-    for key in ["tab","escape","up","down","left","right"] {
-        if s == "press ${key}" { return .Some(action("key", key)) }
-    }
-    direct(s)
+    let .Some(p) = prepare_speech(raw) else { return .None }
+    if p.raw.contains("?") && !p.utterance.request { return .None }
+    parse_local_core(p.utterance.words)
 }
 
 fn permitted(a: Action, remote: bool) -> bool {
-    if a.kind == "open" { return !remote && direct("open ${std.text.lower(a.value)}") is .Some }
+    if a.kind == "open" { return !remote && valid_open_app_value(a.value) }
     if a.kind == "click" { return a.x >= 0 && a.x <= 1000 && a.y >= 0 && a.y <= 1000 }
     if a.kind == "type" {
         if a.value.is_empty() || a.value.len() > 2048 { return false }
@@ -73,7 +326,9 @@ fn permitted(a: Action, remote: bool) -> bool {
     }
     if a.kind == "scroll" { return a.value == "up" || a.value == "down" }
     if a.kind == "key" {
-        for k in ["tab","escape","down","up","left","right","return","cmd-l","cmd-tab","cmd-z"] {
+        for k in ["tab","escape","down","up","left","right","return","cmd-l","cmd-tab","cmd-shift-tab","cmd-z",
+                  "pageup","pagedown","home","end","cmd-up","cmd-down","cmd-shift-z",
+                  "cmd-c","cmd-a","cmd-f","cmd-r","cmd-leftbracket","cmd-rightbracket"] {
             if a.value == k { return true }
         }
     }
@@ -83,7 +338,7 @@ fn permitted(a: Action, remote: bool) -> bool {
 // A coordinate or keystroke alone cannot prove which effect the focused app will give it.
 fn review(a: Action, remote: bool) -> bool {
     if a.kind == "scroll" || a.kind == "open" { return false }
-    remote || a.kind != "key" || a.value == "return" || a.value == "cmd-z"
+    remote || a.kind != "key" || a.value == "return" || a.value == "cmd-z" || a.value == "cmd-shift-z"
 }
 
 struct Phrase {
@@ -129,7 +384,7 @@ fn Phrase.accept(mut p: Phrase, seq: u64, final_text: bool, text: str) -> Option
     }
     if !final_text {
         if !p.early.is_empty() { return .None }
-        let .Some(a) = direct(s) else { return .None }
+        let .Some(a) = direct(text) else { return .None }
         p.early = s.clone()
         return .Some(move a)
     }
@@ -166,4 +421,185 @@ test "sensitive actions cannot run from partial speech" {
     assert !permitted(action("open","Mail"),true)
     assert !permitted(action("key","cmd-q"),true)
     assert !permitted(Action { kind: "click", x: 1001 },true)
+}
+
+test "natural polite open phrases and arbitrary app names resolve canonically" {
+    for text in ["Please open Safari", "Open Safari, please.", "Could you open Safari?",
+                 "Could you please open Safari?", "Would you mind opening Safari?",
+                 "Can you open Safari for me?", "I'd like you to open Safari",
+                 "Open up Safari", "Launch Safari", "Switch to Safari",
+                 "Switch over to the Safari app", "Fire up Safari", "Pull up Safari",
+                 "Bring up Safari", "Show me Safari", "Go ahead and open Safari",
+                 "Take me to Safari", "Go to Safari", "Let's open Safari",
+                 "Open Safari right now", "Please open Safari when you can",
+                 "If you could open Safari", "If you don't mind opening Safari",
+                 "Open Safari if you don't mind", "Open Safari if you could",
+                 "Bring Safari up"] {
+        assert local_final(text) is .Some(a) && a == action("open", "Safari")
+    }
+    assert local_final("Open App Store") is .Some(a) && a == action("open", "App Store")
+    assert local_final("open the Notes app") is .Some(a) && a == action("open", "Notes")
+    assert local_final("Please switch to Visual Studio Code") is .Some(a) && a == action("open", "Visual Studio Code")
+    assert local_final("Launch VS Code") is .Some(a) && a == action("open", "Visual Studio Code")
+    assert local_final("Open Chrome") is .Some(a) && a == action("open", "Google Chrome")
+    assert local_final("open System Settings") is .Some(a) && a == action("open", "System Settings")
+    assert local_final("open Settings") is .Some(a) && a == action("open", "System Settings")
+    assert local_final("open Terminal") is .Some(a) && a == action("open", "Terminal")
+    assert local_final("open Figma") is .Some(a) && a == action("open", "Figma")
+    assert local_final("open Blender") is .Some(a) && a == action("open", "Blender")
+    assert local_final("open Slack") is .Some(a) && a == action("open", "Slack")
+    assert local_final("open Zoom") is .Some(a) && a == action("open", "Zoom")
+    assert local_final("open 1Password") is .Some(a) && a == action("open", "1Password")
+    assert local_final("open iTerm2") is .Some(a) && a == action("open", "iTerm2")
+    assert local_final("open DaVinci Resolve") is .Some(a) && a == action("open", "DaVinci Resolve")
+    assert local_final("open Activity Monitor") is .Some(a) && a == action("open", "Activity Monitor")
+    assert local_final("open Affinity Photo 2") is .Some(a) && a == action("open", "Affinity Photo 2")
+    assert local_final("open Pixelmator Pro") is .Some(a) && a == action("open", "Pixelmator Pro")
+    assert local_final("open Obsidian") is .Some(a) && a == action("open", "Obsidian")
+    assert local_final("open quicktime player") is .Some(a) && a == action("open", "QuickTime Player")
+    assert local_final("open whatsapp") is .Some(a) && a == action("open", "WhatsApp")
+    assert local_final("open microsoft word") is .Some(a) && a == action("open", "Microsoft Word")
+    assert local_final("open Word") is .Some(a) && a == action("open", "Microsoft Word")
+    assert local_final("open Chrome browser") is .Some(a) && a == action("open", "Google Chrome")
+    assert local_final("open System Preferences") is .Some(a) && a == action("open", "System Settings")
+    assert local_final("open iTerm 2") is .Some(a) && a == action("open", "iTerm2")
+    assert local_final("open AirPort Utility") is .Some(a) && a == action("open", "AirPort Utility")
+    assert local_final("open Remote Desktop") is .Some(a) && a == action("open", "Microsoft Remote Desktop")
+    assert direct("Please open Obsidian") is .Some(a) && a == action("open", "Obsidian")
+}
+
+test "broadened reversible commands and polite framing" {
+    assert local_final("Please scroll down") is .Some(a) && a == action("scroll", "down")
+    assert local_final("Could you scroll up a little?") is .Some(a) && a == action("scroll", "up")
+    assert local_final("Scroll down a bit, please.") is .Some(a) && a == action("scroll", "down")
+    assert local_final("scroll downward") is .Some(a) && a == action("scroll", "down")
+    assert local_final("please scroll up right now") is .Some(a) && a == action("scroll", "up")
+    assert local_final("Switch apps") is .Some(a) && a == action("key", "cmd-tab")
+    assert local_final("Please switch between applications") is .Some(a) && a == action("key", "cmd-tab")
+    assert local_final("show app switcher") is .Some(a) && a == action("key", "cmd-tab")
+    assert local_final("switch back to the previous app") is .Some(a) && a == action("key", "cmd-shift-tab")
+    assert local_final("hit enter") is .Some(a) && a == action("key", "return")
+    assert local_final("press the return key") is .Some(a) && a == action("key", "return")
+    assert local_final("press the tab key") is .Some(a) && a == action("key", "tab")
+    assert local_final("hit escape") is .Some(a) && a == action("key", "escape")
+    assert local_final("press the up arrow key") is .Some(a) && a == action("key", "up")
+    assert local_final("press arrow down") is .Some(a) && a == action("key", "down")
+    assert local_final("press page down") is .Some(a) && a == action("key", "pagedown")
+    assert local_final("page up") is .Some(a) && a == action("key", "pageup")
+    assert local_final("press home") is .Some(a) && a == action("key", "home")
+    assert local_final("press end") is .Some(a) && a == action("key", "end")
+    assert local_final("focus address bar") is .Some(a) && a == action("key", "cmd-l")
+    assert local_final("open address bar") is .Some(a) && a == action("key", "cmd-l")
+    assert local_final("please undo") is .Some(a) && a == action("key", "cmd-z")
+    assert local_final("undo that") is .Some(a) && a == action("key", "cmd-z")
+    assert local_final("redo") is .Some(a) && a == action("key", "cmd-shift-z")
+    assert local_final("copy") is .Some(a) && a == action("key", "cmd-c")
+    assert local_final("select all") is .Some(a) && a == action("key", "cmd-a")
+    assert local_final("find in page") is .Some(a) && a == action("key", "cmd-f")
+    assert local_final("go back") is .Some(a) && a == action("key", "cmd-leftbracket")
+    assert local_final("go forward") is .Some(a) && a == action("key", "cmd-rightbracket")
+    assert local_final("refresh page") is .Some(a) && a == action("key", "cmd-r")
+    assert local_final("scroll to top") is .Some(a) && a == action("key", "cmd-up")
+    assert local_final("scroll to bottom") is .Some(a) && a == action("key", "cmd-down")
+    assert local_final("scroll to the top") is .Some(a) && a == action("key", "cmd-up")
+    assert local_final("please type Hello, world!") is .Some(a) && a == action("type", "Hello, world!")
+    assert local_final("type don't stop") is .Some(a) && a == action("type", "don't stop")
+    assert review(action("key", "return"), false)
+    assert review(action("key", "cmd-z"), false)
+    assert review(action("key", "cmd-shift-z"), false)
+    assert review(action("type", "hello"), false)
+    assert !review(action("key", "tab"), false)
+    assert !review(action("key", "cmd-c"), false)
+    assert !review(action("scroll", "down"), false)
+    assert !review(action("open", "Figma"), false)
+}
+
+test "open permissions reject remote, paths, URLs, injection and risky values" {
+    assert permitted(action("open", "Figma"), false)
+    assert permitted(action("open", "DaVinci Resolve"), false)
+    assert !permitted(action("open", "Figma"), true)
+    for bad in ["", "Unknown", "Safari and close Mail", "Safari; rm -rf /",
+                "/Applications/Safari.app", "https://example.com", "../Safari",
+                "-a Safari", "Safari $(whoami)", "Safari\nMail", "open Safari", "the app"] {
+        assert !permitted(action("open", bad), false)
+    }
+    for key in ["pagedown", "pageup", "home", "end", "cmd-up", "cmd-down",
+                "cmd-shift-z", "cmd-c", "cmd-a", "cmd-f", "cmd-r",
+                "cmd-leftbracket", "cmd-rightbracket"] {
+        assert permitted(action("key", key), false)
+    }
+}
+
+test "negation questions references uncertainty and risky speech never fire locally" {
+    for text in [
+        "don't open Safari", "do not open Safari", "please don't open Safari", "never open Safari",
+        "open Safari not Mail", "avoid opening Safari", "no, don't open Safari",
+        "what is open?", "is Safari open?", "how do I open Safari?", "should I open Safari?",
+        "open Safari?", "what does open Safari mean", "did you open Safari", "can I open Safari?",
+        "could I open Safari", "do you know how to open Safari", "can Safari be opened?",
+        "why open Safari", "is Notes open", "what's open on my screen",
+        "open it", "open that", "open the app", "open my browser", "open the same one",
+        "open this file", "switch to it", "launch that", "open something", "open previous app",
+        "open things", "open note", "open message", "open web browser", "open the browser",
+        "maybe open Safari", "I think open Safari", "open Safari perhaps", "um open Safari",
+        "open Safari or Mail", "open Safari or something", "I might open Safari",
+        "open Safari I guess", "open Safari like now",
+        "close Safari", "quit Safari", "delete Safari", "uninstall Safari", "empty the trash",
+        "send this", "buy now", "allow access", "open Safari and close Mail",
+        "open Safari and delete everything", "open Safari then send an email",
+        "open Safari and type hello", "open Safari and press return",
+        "open Safari and switch apps", "open Terminal to run a command",
+        "open Safari to read later", "open Safari in a new window",
+        "open /Applications/Safari.app", "open https://example.com", "open file:///etc/passwd",
+        "open ../Safari", "open -a Safari", "open Safari; rm -rf /", "open Safari $(whoami)",
+        "open Safari `id`", "open Safari && echo hi", "open Unknown", "open 123",
+        "why don't you open Safari", "scroll sideways", "scroll down twice", "press delete",
+        "press space", "click submit", "paste", "save", "cut", "close tab", "go to sleep",
+        "find my phone", "turn off wifi"
+    ] {
+        assert local_final(text).is_none()
+    }
+}
+
+test "controller routes natural local speech and keeps sensitive or ambiguous speech reviewed" {
+    let c = Controller {}
+    let first = c.voice(VoiceEvent { seq: 1, sample: 0, mode: "captions", action: "final",
+                                     text: "Please open Figma", steps: [], asr_us: 0 }, 100)
+    assert first is .Some(a) && a == action("open", "Figma")
+
+    let s = Controller {}
+    let scroll = s.voice(VoiceEvent { seq: 1, sample: 0, mode: "captions", action: "final",
+                                      text: "Could you scroll down?", steps: [], asr_us: 0 }, 100)
+    assert scroll is .Some(a) && a == action("scroll", "down")
+
+    let g = Controller {}
+    assert g.voice(VoiceEvent { seq: 1, sample: 0, mode: "captions", action: "final",
+                                text: "maybe open Safari", steps: [], asr_us: 0 }, 100) is .None
+    assert g.goal == "maybe open Safari"
+
+    let q = Controller {}
+    assert q.voice(VoiceEvent { seq: 1, sample: 0, mode: "captions", action: "final",
+                                text: "open Safari?", steps: [], asr_us: 0 }, 100) is .None
+    assert q.goal == "open Safari?"
+
+    let b = Controller {}
+    let started = b.voice(VoiceEvent { seq: 1, sample: 0, mode: "captions", action: "final",
+                                       text: "Please open Figma, then scroll down please", steps: [], asr_us: 0 }, 110)
+    assert started is .Some(a) && a == action("open", "Figma")
+    assert b.batch_active()
+    assert b.next_batch(110 + 200_000_000) is .Some(n) && n == action("scroll", "down")
+
+    let k = Controller {}
+    assert k.voice(VoiceEvent { seq: 1, sample: 0, mode: "captions", action: "final",
+                                text: "hit enter", steps: [], asr_us: 0 }, 100) is .None
+    assert k.pending is .Some(p) && p == action("key", "return")
+
+    let t = Controller {}
+    assert t.voice(VoiceEvent { seq: 1, sample: 0, mode: "captions", action: "final",
+                                text: "please type hello", steps: [], asr_us: 0 }, 100) is .None
+    assert t.pending is .Some(p) && p == action("type", "hello")
+
+    let early = Phrase {}
+    assert early.accept(3, false, "Please open Figma") is .Some(a) && a == action("open", "Figma")
+    assert early.accept(3, true, "Please open Figma and scroll down") is .Some(a) && a.kind == "goal"
 }

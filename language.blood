@@ -1,0 +1,707 @@
+namespace bloodyagent
+
+// Pure language and application-name helpers for the local fast path. Nothing
+// here touches the filesystem, spawns a process, or evaluates a shell command.
+
+fn speech_words(text: str) -> Vec<str> {
+    let s = std.text.lower(text.trim())
+    s = s.replace(",", " ").replace("\n", " ").replace("\r", " ").replace("\t", " ")
+    while s.ends_with(".") || s.ends_with("!") || s.ends_with("?") || s.ends_with(";") || s.ends_with(":") {
+        s = s[0..s.len()-1].trim()
+    }
+    let words: Vec<str> = []
+    for w in s.split(" ") {
+        if !w.is_empty() { words.push(w.clone()) }
+    }
+    words
+}
+
+fn word_in(w: str, choices: [str]) -> bool {
+    for c in choices {
+        if w == c { return true }
+    }
+    false
+}
+
+fn speech_negated(words: Vec<str>) -> bool {
+    let i: u64 = 0
+    while i < words.len() {
+        let w = words[i]
+        // "if you don't mind opening Safari" is polite framing, not negation.
+        if (w == "don't" || w == "dont") && i >= 2 && words[i-2] == "if"
+            && words[i-1] == "you" && i + 1 < words.len() && words[i+1] == "mind" {
+            i += 1
+            continue
+        }
+        if word_in(w, [
+            "not", "no", "nope", "nah", "never", "without", "neither", "nor",
+            "dont", "don't", "doesnt", "doesn't", "didnt", "didn't",
+            "wont", "won't", "cant", "can't", "cannot", "couldnt", "couldn't",
+            "wouldnt", "wouldn't", "shouldnt", "shouldn't", "isnt", "isn't",
+            "arent", "aren't", "wasnt", "wasn't", "werent", "weren't",
+            "havent", "haven't", "hasnt", "hasn't", "avoid", "skip", "refrain",
+            "stop", "cancel", "instead", "rather"
+        ]) {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn speech_uncertain(words: Vec<str>) -> bool {
+    for w in words {
+        if word_in(w, [
+            "maybe", "perhaps", "possibly", "probably", "probly", "might", "may",
+            "um", "umm", "uh", "uhh", "er", "erm", "hmm", "hm", "guess",
+            "suppose", "supposed", "think", "thought", "believe", "unsure",
+            "uncertain", "unclear", "unknown", "wonder", "wondering", "kinda",
+            "sorta", "somewhat", "whatever", "anyway", "somehow", "possibly"
+        ]) {
+            return true
+        }
+    }
+    false
+}
+
+fn speech_question_start(words: Vec<str>) -> bool {
+    if words.is_empty() { return false }
+    let first = words[0]
+    if word_in(first, [
+        "what", "why", "how", "when", "where", "who", "whom", "whose", "which",
+        "is", "are", "was", "were", "am", "does", "did", "should", "shall",
+        "have", "has", "had", "must"
+    ]) {
+        return true
+    }
+    if first == "do" {
+        // "do you mind opening X" is a polite request; other "do ..." forms are questions.
+        return !(words.len() >= 3 && words[1] == "you" && words[2] == "mind")
+    }
+    if words.len() >= 2 && word_in(first, ["can", "could", "would", "will", "may", "should"]) {
+        if words[1] == "i" || words[1] == "we" {
+            return true
+        }
+    }
+    false
+}
+
+struct Utterance {
+    words: Vec<str> = []
+    request: bool = false
+    ok: bool = false
+}
+
+fn starts_with_words(words: Vec<str>, pattern: [str]) -> bool {
+    if words.len() < pattern.len() { return false }
+    let i: u64 = 0
+    while i < pattern.len() {
+        if words[i] != pattern[i] { return false }
+        i += 1
+    }
+    true
+}
+
+fn ends_with_words(words: Vec<str>, pattern: [str]) -> bool {
+    if words.len() < pattern.len() { return false }
+    let start = words.len() - pattern.len()
+    let i: u64 = 0
+    while i < pattern.len() {
+        if words[start + i] != pattern[i] { return false }
+        i += 1
+    }
+    true
+}
+
+fn words_match(words: Vec<str>, pattern: [str]) -> bool {
+    words.len() == pattern.len() && starts_with_words(words, pattern)
+}
+
+fn drop_front(words: Vec<str>, n: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = n
+    while i < words.len() {
+        out.push(words[i].clone())
+        i += 1
+    }
+    out
+}
+
+fn drop_back(words: Vec<str>, n: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if n >= words.len() { return out }
+    let limit = words.len() - n
+    let i: u64 = 0
+    while i < limit {
+        out.push(words[i].clone())
+        i += 1
+    }
+    out
+}
+
+fn gerund_verb(w: str) -> str {
+    if w == "opening" { return "open" }
+    if w == "launching" { return "launch" }
+    if w == "starting" { return "start" }
+    if w == "scrolling" { return "scroll" }
+    if w == "switching" { return "switch" }
+    if w == "pressing" { return "press" }
+    if w == "hitting" { return "hit" }
+    if w == "tapping" { return "tap" }
+    if w == "typing" { return "type" }
+    if w == "undoing" { return "undo" }
+    if w == "redoing" { return "redo" }
+    if w == "selecting" { return "select" }
+    if w == "finding" { return "find" }
+    if w == "going" { return "go" }
+    if w == "reloading" { return "reload" }
+    if w == "refreshing" { return "refresh" }
+    if w == "copying" { return "copy" }
+    w.clone()
+}
+
+// Remove polite, filler and question-form framing from both ends of an
+// utterance. The remaining words keep their order and are still lowercase.
+fn strip_politeness(raw: str) -> Utterance {
+    let words = speech_words(raw)
+    let request = false
+    let mind = false
+    let changed = true
+    while changed {
+        changed = false
+        if words.is_empty() { break }
+        if ends_with_words(words, ["when", "you", "get", "a", "chance"]) {
+            words = drop_back(words, 5)
+            request = true
+            changed = true
+        } else if ends_with_words(words, ["if", "you", "don't", "mind"])
+            || ends_with_words(words, ["if", "you", "dont", "mind"]) {
+            words = drop_back(words, 4)
+            request = true
+            mind = true
+            changed = true
+        } else if ends_with_words(words, ["if", "you", "can"])
+            || ends_with_words(words, ["if", "you", "could"])
+            || ends_with_words(words, ["when", "you", "can"]) {
+            words = drop_back(words, 3)
+            request = true
+            changed = true
+        } else if ends_with_words(words, ["thank", "you"])
+            || ends_with_words(words, ["for", "me"])
+            || ends_with_words(words, ["for", "us"])
+            || ends_with_words(words, ["right", "now"])
+            || ends_with_words(words, ["if", "possible"]) {
+            words = drop_back(words, 2)
+            request = true
+            changed = true
+        } else if words[words.len()-1] == "please" || words[words.len()-1] == "kindly"
+            || words[words.len()-1] == "thanks" || words[words.len()-1] == "now" {
+            words = drop_back(words, 1)
+            request = true
+            changed = true
+        }
+    }
+    changed = true
+    while changed {
+        changed = false
+        if words.is_empty() { break }
+        if starts_with_words(words, ["go", "ahead", "and"]) {
+            words = drop_front(words, 3)
+            request = true
+            changed = true
+        } else if starts_with_words(words, ["i", "would", "like", "you", "to"])
+            || starts_with_words(words, ["i", "would", "love", "you", "to"])
+            || starts_with_words(words, ["would", "you", "be", "able", "to"]) {
+            words = drop_front(words, 5)
+            request = true
+            changed = true
+        } else if starts_with_words(words, ["i", "would", "like", "to"])
+            || starts_with_words(words, ["i", "would", "love", "to"])
+            || starts_with_words(words, ["i", "want", "you", "to"])
+            || starts_with_words(words, ["i", "need", "you", "to"]) {
+            words = drop_front(words, 4)
+            request = true
+            changed = true
+        } else if starts_with_words(words, ["i'd", "like", "you", "to"])
+            || starts_with_words(words, ["i'd", "like", "to"])
+            || starts_with_words(words, ["i'd", "love", "to"])
+            || starts_with_words(words, ["i", "want", "to"])
+            || starts_with_words(words, ["i", "need", "to"])
+            || starts_with_words(words, ["id", "like", "to"]) {
+            let n: u64 = if starts_with_words(words, ["i'd", "like", "you", "to"]) { 4 } else { 3 }
+            words = drop_front(words, n)
+            request = true
+            changed = true
+        } else if starts_with_words(words, ["if", "you", "don't", "mind"])
+            || starts_with_words(words, ["if", "you", "dont", "mind"]) {
+            words = drop_front(words, 4)
+            request = true
+            mind = true
+            changed = true
+        } else if starts_with_words(words, ["if", "you", "could"])
+            || starts_with_words(words, ["if", "you", "can"]) {
+            words = drop_front(words, 3)
+            request = true
+            changed = true
+        } else if starts_with_words(words, ["would", "you", "mind"]) {
+            words = drop_front(words, 3)
+            request = true
+            mind = true
+            changed = true
+        } else if starts_with_words(words, ["do", "you", "mind"]) {
+            words = drop_front(words, 3)
+            request = true
+            mind = true
+            changed = true
+        } else if starts_with_words(words, ["can", "you"])
+            || starts_with_words(words, ["could", "you"])
+            || starts_with_words(words, ["would", "you"])
+            || starts_with_words(words, ["will", "you"]) {
+            words = drop_front(words, 2)
+            request = true
+            changed = true
+        } else if starts_with_words(words, ["please"])
+            || starts_with_words(words, ["kindly"])
+            || starts_with_words(words, ["just"])
+            || starts_with_words(words, ["simply"])
+            || starts_with_words(words, ["quickly"])
+            || starts_with_words(words, ["let's"])
+            || starts_with_words(words, ["lets"])
+            || starts_with_words(words, ["let", "us"]) {
+            let n: u64 = if starts_with_words(words, ["let", "us"]) { 2 } else { 1 }
+            words = drop_front(words, n)
+            request = true
+            changed = true
+        }
+    }
+    if mind && !words.is_empty() {
+        let converted = gerund_verb(words[0])
+        if converted != words[0] {
+            let next: Vec<str> = [converted]
+            let i: u64 = 1
+            while i < words.len() {
+                next.push(words[i].clone())
+                i += 1
+            }
+            words = next
+        }
+    }
+    Utterance { words: words, request: request, ok: true }
+}
+
+fn is_ascii_letter(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+fn app_token_chars_ok(w: str) -> bool {
+    if w.is_empty() || w.len() > 32 { return false }
+    let first = w.byte(0)
+    if !(is_ascii_letter(first) || is_ascii_digit(first) || first >= 128u8) { return false }
+    let i: u64 = 0
+    while i < w.len() {
+        let b = w.byte(i)
+        if !(is_ascii_letter(b) || is_ascii_digit(b) || b >= 128u8 || b == 39u8 || b == 45u8 || b == 43u8) {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn app_token_has_alpha(w: str) -> bool {
+    let i: u64 = 0
+    while i < w.len() {
+        let b = w.byte(i)
+        if is_ascii_letter(b) || b >= 128u8 { return true }
+        i += 1
+    }
+    false
+}
+
+fn app_word_forbidden(w: str) -> bool {
+    for bad in [
+        // connectors, prepositions, question and reference words
+        "and", "then", "or", "but", "also", "plus", "with", "without", "to", "from",
+        "into", "onto", "for", "of", "in", "on", "at", "by", "about", "after", "before",
+        "the", "a", "an", "some", "any", "another", "other", "different", "this", "that",
+        "these", "those", "it", "its", "it's", "them", "they", "he", "she", "him", "her",
+        "his", "my", "mine", "your", "yours", "our", "ours", "their", "theirs", "we", "i",
+        "you", "me", "us", "one", "same", "previous", "last", "former", "current",
+        "aforementioned", "next", "previous", "other", "thing", "things", "something",
+        "anything", "nothing", "everything", "stuff", "whatever", "window", "windows",
+        "tab", "tabs", "file", "files", "folder", "folders", "document", "documents",
+        "app", "apps", "application", "applications", "program", "programs", "browser",
+        "browsers", "website", "websites", "site", "sites", "page", "pages", "url", "urls",
+        "address", "bar", "desktop", "screen", "computer", "mac", "this", "there", "here",
+        "web", "default", "internet",
+        "what", "why", "how", "when", "where", "who", "which", "whose", "whether", "if",
+        "please", "kindly", "just", "quickly", "simply", "now", "right", "okay", "ok",
+        "is", "are", "was", "were", "be", "been", "being", "am", "do", "does", "did",
+        "can", "could", "would", "should", "will", "shall", "may", "might", "must",
+        "have", "has", "had", "get", "got", "make", "let", "lets", "let's",
+        // negation, uncertainty and vague words
+        "not", "no", "never", "without", "dont", "don't", "cant", "can't", "cannot",
+        "maybe", "perhaps", "possibly", "probably", "umb", "um", "uh", "hmm", "guess",
+        "suppose", "think", "thought", "believe", "unknown", "unsure", "uncertain",
+        "unclear", "wonder", "wondering", "kinda", "sorta", "somewhat", "somehow",
+        "anyway", "like", "around", "roughly", "approximately", "nonexistent", "missing",
+        "fake", "imaginary", "bogus", "whatever", "whatever's", "over", "again",
+        // risky actions and system/security operations
+        "close", "quit", "delete", "remove", "uninstall", "erase", "format", "wipe",
+        "trash", "empty", "send", "submit", "buy", "purchase", "pay", "payment", "order",
+        "checkout", "donate", "tip", "rate", "review", "allow", "grant", "approve",
+        "accept", "reject", "deny", "install", "update", "upgrade", "downgrade",
+        "download", "share", "post", "publish", "print", "save", "rename", "move",
+        "copy", "cut", "paste", "type", "typing", "click", "press", "drag", "drop",
+        "run", "execute", "eval", "shell", "sudo", "rm", "kill", "stop", "cancel",
+        "confirm", "control", "scroll", "scrolling", "switch", "launch", "open", "start",
+        "shut", "shutdown", "restart", "reboot", "sleep", "lock", "logout", "log",
+        "sign", "signin", "signout", "login", "register", "subscribe", "unsubscribe",
+        "enable", "disable", "reset", "clear", "clean", "change", "edit", "write",
+        "create", "set", "turn", "toggle", "increase", "decrease", "volume", "brightness",
+        "mute", "unmute", "call", "text", "email", "message", "messages", "reply",
+        "forward", "archive", "mark", "report", "block", "unblock", "follow", "unfollow",
+        "tweet", "note", "notes", "reminder", "password", "passwords", "secret", "keychain",
+        "bank", "money", "transfer", "permission", "access", "privacy", "security",
+        "system", "settings", "preferences", "terminal", "command", "script", "code",
+        "new", "add", "put", "show", "hide", "exit", "return", "go", "back",
+        "forward", "undo", "redo", "select", "find", "reload", "refresh"
+    ] {
+        if w == bad { return true }
+    }
+    false
+}
+
+// macOS applications and common third-party bundles with their real display
+// names. Lowercasing the display name gives the primary spelling; aliases are
+// handled separately below.
+fn known_app(name: str) -> Option<str> {
+    for app in [
+        "Safari", "Safari Technology Preview", "Mail", "Finder", "Notes", "Calendar",
+        "Messages", "Music", "Maps", "System Settings", "Calculator", "TextEdit",
+        "Preview", "Terminal", "Google Chrome", "Firefox", "Slack", "Visual Studio Code",
+        "App Store", "Activity Monitor", "Archive Utility", "Automator", "Books",
+        "Boot Camp Assistant", "Chess", "Clock", "ColorSync Utility", "Console",
+        "Contacts", "Dictionary", "Digital Color Meter", "Disk Utility", "DVD Player",
+        "FaceTime", "Find My", "Font Book", "Freeform", "GarageBand", "Grapher",
+        "Image Capture", "iPhone Mirroring", "iMovie", "Instruments", "Journal",
+        "Keychain Access", "Keynote", "Migration Assistant", "News", "Numbers", "Pages",
+        "Passwords", "Photo Booth", "Photos", "Podcasts", "Print Center", "QuickTime Player",
+        "Reminders", "Screenshot", "Screen Sharing", "Script Editor", "Shortcuts",
+        "Simulator", "Stickies", "Stocks", "System Information", "TextEdit", "Time Machine",
+        "Tips", "TV", "Utilities", "Voice Memos", "VoiceOver Utility", "Weather",
+        "Wireless Diagnostics", "Xcode", "AirPort Utility", "Apple Configurator",
+        "Bluetooth File Exchange", "Directory Utility", "iTerm2", "Warp", "Ghostty", "Alacritty",
+        "WezTerm", "kitty", "Hyper", "Zed", "Cursor", "Windsurf", "Nova", "BBEdit",
+        "Sublime Text", "Atom", "GitHub Desktop", "Tower", "SourceTree", "Postman",
+        "Insomnia", "Docker", "Docker Desktop", "Blender", "Unity", "Unity Hub", "Godot",
+        "Android Studio", "IntelliJ IDEA", "PyCharm", "WebStorm", "GoLand", "Rider",
+        "DataGrip", "CLion", "PhpStorm", "RubyMine", "Fleet", "Figma", "Sketch",
+        "Notion", "Obsidian", "Craft", "Bear", "Ulysses", "Scrivener", "Linear", "Raycast",
+        "Things 3", "Todoist", "TickTick", "Fantastical", "BusyCal", "GoodNotes",
+        "Notability", "Calibre", "Kindle", "Audacity", "Ableton Live", "FL Studio",
+        "Logic Pro", "Final Cut Pro", "DaVinci Resolve", "HandBrake", "OBS Studio",
+        "Streamlabs", "VLC", "IINA", "Transmission", "uTorrent", "Spotify", "Discord",
+        "Telegram", "WhatsApp", "Signal", "Messenger", "Skype", "Viber", "LINE", "WeChat",
+        "Zoom", "Microsoft Teams", "Microsoft Word", "Microsoft Excel",
+        "Microsoft PowerPoint", "Microsoft Outlook", "Microsoft OneNote",
+        "Microsoft Remote Desktop", "LibreOffice", "Pages", "Arc", "Comet", "Dia",
+        "Brave Browser", "Microsoft Edge", "Opera", "Vivaldi", "Tor Browser",
+        "Zen Browser", "Steam", "Epic Games Launcher", "Minecraft", "Roblox",
+        "Affinity Photo", "Affinity Designer", "Affinity Publisher", "Adobe Photoshop",
+        "Adobe Illustrator", "Adobe Acrobat Reader", "Adobe Lightroom Classic",
+        "Adobe Premiere Pro", "Adobe After Effects", "Bitwarden", "1Password", "LastPass",
+        "NordVPN", "Tailscale", "Dropbox", "Google Drive", "OneDrive", "GIMP",
+        "OpenOffice", "LibreOffice", "Blender", "Visual Studio Code", "Firefox",
+        "Safari", "GarageBand", "iMovie", "WhatsApp", "Spotify", "Notion", "Figma"
+    ] {
+        if std.text.lower(app) == name { return .Some(app.clone()) }
+    }
+    if name == "settings" || name == "preferences" || name == "system preferences" { return .Some("System Settings") }
+    if name == "appstore" || name == "app store" || name == "mac app store" { return .Some("App Store") }
+    if name == "chrome" || name == "google chrome" { return .Some("Google Chrome") }
+    if name == "vscode" || name == "vs code" || name == "visual studio code" { return .Some("Visual Studio Code") }
+    if name == "iterm" || name == "iterm2" || name == "iterm 2" { return .Some("iTerm2") }
+    if name == "text edit" { return .Some("TextEdit") }
+    if name == "quicktime" || name == "quicktime player" { return .Some("QuickTime Player") }
+    if name == "imovie" { return .Some("iMovie") }
+    if name == "iphone mirroring" { return .Some("iPhone Mirroring") }
+    if name == "1password" { return .Some("1Password") }
+    if name == "github" || name == "github desktop" { return .Some("GitHub Desktop") }
+    if name == "obs" || name == "obs studio" { return .Some("OBS Studio") }
+    if name == "davinci resolve" { return .Some("DaVinci Resolve") }
+    if name == "whatsapp" || name == "what's app" { return .Some("WhatsApp") }
+    if name == "powerpoint" || name == "power point" || name == "microsoft powerpoint" { return .Some("Microsoft PowerPoint") }
+    if name == "word" || name == "microsoft word" { return .Some("Microsoft Word") }
+    if name == "excel" || name == "microsoft excel" { return .Some("Microsoft Excel") }
+    if name == "outlook" || name == "microsoft outlook" { return .Some("Microsoft Outlook") }
+    if name == "onenote" || name == "microsoft onenote" { return .Some("Microsoft OneNote") }
+    if name == "teams" || name == "microsoft teams" { return .Some("Microsoft Teams") }
+    if name == "remote desktop" || name == "microsoft remote desktop" { return .Some("Microsoft Remote Desktop") }
+    if name == "libreoffice" { return .Some("LibreOffice") }
+    if name == "garageband" { return .Some("GarageBand") }
+    if name == "imovie" { return .Some("iMovie") }
+    if name == "vlc" { return .Some("VLC") }
+    if name == "iina" { return .Some("IINA") }
+    if name == "gimp" { return .Some("GIMP") }
+    if name == "nordvpn" { return .Some("NordVPN") }
+    if name == "fl studio" { return .Some("FL Studio") }
+    if name == "ableton" || name == "ableton live" { return .Some("Ableton Live") }
+    if name == "logic" || name == "logic pro" { return .Some("Logic Pro") }
+    if name == "final cut" || name == "final cut pro" { return .Some("Final Cut Pro") }
+    if name == "handbrake" { return .Some("HandBrake") }
+    if name == "utorrent" { return .Some("uTorrent") }
+    if name == "intellij" || name == "intellij idea" { return .Some("IntelliJ IDEA") }
+    if name == "pycharm" { return .Some("PyCharm") }
+    if name == "webstorm" { return .Some("WebStorm") }
+    if name == "goland" { return .Some("GoLand") }
+    if name == "clion" { return .Some("CLion") }
+    if name == "phpstorm" { return .Some("PhpStorm") }
+    if name == "rubymine" { return .Some("RubyMine") }
+    if name == "datagrip" { return .Some("DataGrip") }
+    if name == "goodnotes" { return .Some("GoodNotes") }
+    if name == "kitty" { return .Some("kitty") }
+    if name == "wezterm" { return .Some("WezTerm") }
+    if name == "tv" || name == "apple tv" { return .Some("TV") }
+    if name == "apple music" { return .Some("Music") }
+    if name == "brave" || name == "brave browser" { return .Some("Brave Browser") }
+    if name == "edge" || name == "microsoft edge" { return .Some("Microsoft Edge") }
+    if name == "photoshop" || name == "adobe photoshop" { return .Some("Adobe Photoshop") }
+    if name == "illustrator" || name == "adobe illustrator" { return .Some("Adobe Illustrator") }
+    if name == "acrobat" || name == "adobe acrobat" || name == "adobe acrobat reader" { return .Some("Adobe Acrobat Reader") }
+    if name == "lightroom" || name == "adobe lightroom classic" { return .Some("Adobe Lightroom Classic") }
+    if name == "premiere" || name == "adobe premiere pro" { return .Some("Adobe Premiere Pro") }
+    if name == "after effects" || name == "adobe after effects" { return .Some("Adobe After Effects") }
+    if name == "unarchiver" || name == "the unarchiver" { return .Some("The Unarchiver") }
+    if name == "activity monitor" { return .Some("Activity Monitor") }
+    if name == "system information" { return .Some("System Information") }
+    if name == "voice memos" { return .Some("Voice Memos") }
+    if name == "photo booth" { return .Some("Photo Booth") }
+    if name == "image capture" { return .Some("Image Capture") }
+    if name == "time machine" { return .Some("Time Machine") }
+    if name == "migration assistant" { return .Some("Migration Assistant") }
+    if name == "screen sharing" { return .Some("Screen Sharing") }
+    if name == "disk utility" { return .Some("Disk Utility") }
+    if name == "keychain access" { return .Some("Keychain Access") }
+    if name == "font book" { return .Some("Font Book") }
+    if name == "script editor" { return .Some("Script Editor") }
+    if name == "safari technology preview" { return .Some("Safari Technology Preview") }
+    .None
+}
+
+fn title_word(w: str) -> str {
+    if w.is_empty() { return "" }
+    let out: Vec<u8> = []
+    let at_start = true
+    let i: u64 = 0
+    while i < w.len() {
+        let b = w.byte(i)
+        let is_lower = b >= 97u8 && b <= 122u8
+        if at_start && is_lower { out.push(b - 32u8) } else { out.push(b) }
+        if (b >= 65u8 && b <= 90u8) || is_lower || is_ascii_digit(b) || b >= 128u8 {
+            at_start = false
+        }
+        if b == 45u8 { at_start = true }
+        i += 1
+    }
+    std.text.from_utf8(out) ?? w.clone()
+}
+
+fn title_case_app(name: str) -> str {
+    let parts: Vec<str> = []
+    for w in name.split(" ") {
+        if !w.is_empty() { parts.push(title_word(w)) }
+    }
+    std.text.join(parts, " ")
+}
+
+fn app_candidate_ok(name: str) -> bool {
+    if name.is_empty() || name.len() > 64 { return false }
+    let words = name.split(" ")
+    if words.len() == 0 || words.len() > 6 { return false }
+    let alpha = false
+    for w in words {
+        if !app_token_chars_ok(w) || app_word_forbidden(w) { return false }
+        if app_token_has_alpha(w) { alpha = true }
+    }
+    alpha
+}
+
+fn resolve_open_app(candidate: str) -> Option<str> {
+    if candidate.is_empty() { return .None }
+    if known_app(candidate) is .Some(app) { return .Some(app) }
+    if !app_candidate_ok(candidate) { return .None }
+    .Some(title_case_app(candidate))
+}
+
+fn valid_open_app_value(value: str) -> bool {
+    if value.is_empty() || value.len() > 64 { return false }
+    if value != value.trim() { return false }
+    let low = std.text.lower(value)
+    if known_app(low) is .Some { return true }
+    if low.contains("  ") { return false }
+    let words = low.split(" ")
+    if words.len() == 0 || words.len() > 6 { return false }
+    let alpha = false
+    for w in words {
+        if w.is_empty() || !app_token_chars_ok(w) || app_word_forbidden(w) { return false }
+        if app_token_has_alpha(w) { alpha = true }
+    }
+    alpha
+}
+
+// Safe local app discovery helpers. Discovery itself stays in the host layer;
+// these pure functions describe where to look and canonicalize what is found.
+fn app_search_dirs(home: str) -> Vec<str> {
+    let dirs: Vec<str> = ["/Applications", "/Applications/Utilities", "/System/Applications",
+        "/System/Applications/Utilities", "${home}/Applications"]
+    dirs
+}
+
+fn app_bundle_name(path: str) -> Option<str> {
+    let trimmed = path.trim()
+    if trimmed.is_empty() { return .None }
+    let slash: i64 = -1
+    let i: u64 = 0
+    while i < trimmed.len() {
+        if trimmed.byte(i) == 47u8 { slash = i.to_i64() }
+        i += 1
+    }
+    let base = if slash >= 0 { trimmed[(slash.to_u64() + 1)..].clone() } else { trimmed.clone() }
+    if base.is_empty() { return .None }
+    let low = std.text.lower(base)
+    let name = if low.ends_with(".app") && base.len() > 4 { base[0..base.len()-4].clone() } else { base.clone() }
+    if name.is_empty() || name.contains("/") { return .None }
+    if !valid_open_app_value(name) { return .None }
+    .Some(name.clone())
+}
+
+fn compact_app(name: str) -> str {
+    let low = std.text.lower(name)
+    let buf: Vec<u8> = []
+    let i: u64 = 0
+    while i < low.len() {
+        let b = low.byte(i)
+        if is_ascii_letter(b) || is_ascii_digit(b) || b >= 128u8 { buf.push(b) }
+        i += 1
+    }
+    std.text.from_utf8(buf) ?? ""
+}
+
+fn match_installed_app(requested: str, installed: Vec<str>) -> Option<str> {
+    let req_clean = speech_words(requested)
+    if req_clean.is_empty() { return .None }
+    let req = std.text.join(req_clean, " ")
+    let .Some(resolved) = resolve_open_app(req) else { return .None }
+    let want = std.text.lower(resolved)
+    let compact = compact_app(resolved)
+    let exact: Vec<str> = []
+    let loose: Vec<str> = []
+    for path in installed {
+        let .Some(name) = app_bundle_name(path) else { continue }
+        if !loose.contains(name.clone()) { loose.push(name.clone()) }
+        if std.text.lower(name) == want && !exact.contains(name.clone()) {
+            exact.push(name.clone())
+        }
+    }
+    if exact.len() == 1 { return .Some(exact[0].clone()) }
+    let matches: Vec<str> = []
+    for name in loose {
+        if compact_app(name) == compact && !matches.contains(name.clone()) {
+            matches.push(name.clone())
+        }
+    }
+    if matches.len() == 1 { .Some(matches[0].clone()) } else { .None }
+}
+
+test "speech words strip punctuation commas and extra whitespace" {
+    assert speech_words("  Open   Safari, please! ") == ["open", "safari", "please"]
+    assert speech_words("scroll\tdown\nplease?") == ["scroll", "down", "please"]
+    assert speech_words("   ").is_empty()
+}
+
+test "negation uncertainty and question detection" {
+    for phrase in ["don't open Safari", "do not open Safari", "never open Safari", "open Safari without Mail"] {
+        assert speech_negated(speech_words(phrase))
+    }
+    for phrase in ["maybe open Safari", "I think open Safari", "open Safari possibly", "um open Safari"] {
+        assert speech_uncertain(speech_words(phrase))
+    }
+    for phrase in ["what is open", "is Safari open", "how do I open Safari", "should I open Safari", "did you open Safari"] {
+        assert speech_question_start(speech_words(phrase))
+    }
+    assert !speech_question_start(speech_words("could you open Safari"))
+    assert !speech_question_start(speech_words("do you mind opening Safari"))
+    assert speech_question_start(speech_words("do you open Safari"))
+}
+
+test "politeness framing accepts natural requests and keeps imperatives" {
+    let a = strip_politeness("Please open Safari")
+    assert a.ok && a.request && std.text.join(a.words, " ") == "open safari"
+    let b = strip_politeness("Could you please open Notes for me?")
+    assert b.request && std.text.join(b.words, " ") == "open notes"
+    let c = strip_politeness("Would you mind opening Calculator, please?")
+    assert c.request && std.text.join(c.words, " ") == "open calculator"
+    let d = strip_politeness("Open Safari right now")
+    assert d.request && std.text.join(d.words, " ") == "open safari"
+    let e = strip_politeness("I'd like you to switch to the Notes app")
+    assert e.request && std.text.join(e.words, " ") == "switch to the notes app"
+    let ifc = strip_politeness("If you could open Safari")
+    assert ifc.request && std.text.join(ifc.words, " ") == "open safari"
+    let ifd = strip_politeness("If you don't mind opening Safari")
+    assert ifd.request && std.text.join(ifd.words, " ") == "open safari"
+    let f = strip_politeness("Open Safari")
+    assert !f.request && std.text.join(f.words, " ") == "open safari"
+}
+
+test "application names canonicalize safely without a shell" {
+    assert resolve_open_app("safari") == .Some("Safari")
+    assert resolve_open_app("app store") == .Some("App Store")
+    assert resolve_open_app("google chrome") == .Some("Google Chrome")
+    assert resolve_open_app("chrome") == .Some("Google Chrome")
+    assert resolve_open_app("vscode") == .Some("Visual Studio Code")
+    assert resolve_open_app("visual studio code") == .Some("Visual Studio Code")
+    assert resolve_open_app("system settings") == .Some("System Settings")
+    assert resolve_open_app("settings") == .Some("System Settings")
+    assert resolve_open_app("1password") == .Some("1Password")
+    assert resolve_open_app("iterm2") == .Some("iTerm2")
+    assert resolve_open_app("obsidian") == .Some("Obsidian")
+    assert resolve_open_app("linear") == .Some("Linear")
+    assert resolve_open_app("acme studio") == .Some("Acme Studio")
+    assert resolve_open_app("affinity photo 2") == .Some("Affinity Photo 2")
+    assert resolve_open_app("baldur's gate 3") == .Some("Baldur's Gate 3")
+    assert resolve_open_app("123").is_none()
+    assert resolve_open_app("things").is_none()
+    assert valid_open_app_value("Figma")
+    assert valid_open_app_value("DaVinci Resolve")
+    for bad in ["", " ", "Unknown", "Safari and close Mail", "/Applications/Safari.app",
+                "https://example.com", "file:///etc/passwd", "../Safari", "-a Safari",
+                "Safari; rm -rf /", "Safari $(whoami)", "open Safari", "it", "the app",
+                "Safari?", "Safari\nMail", "rm"] {
+        assert !valid_open_app_value(bad)
+        assert resolve_open_app(std.text.lower(bad)).is_none()
+    }
+}
+
+test "pure installed-app matching prefers exact and otherwise unique canonical match" {
+    let installed: Vec<str> = ["/Applications/Safari.app", "/Applications/Figma.app",
+        "/Applications/Visual Studio Code.app", "/Applications/AcmeStudio.app",
+        "/System/Applications/Notes.app"]
+    assert match_installed_app("Safari", installed) == .Some("Safari")
+    assert match_installed_app("safari", installed) == .Some("Safari")
+    assert match_installed_app("vscode", installed) == .Some("Visual Studio Code")
+    assert match_installed_app("acme studio", installed) == .Some("AcmeStudio")
+    assert match_installed_app("notes", installed) == .Some("Notes")
+    assert match_installed_app("Not Installed", installed).is_none()
+    assert match_installed_app("open", installed).is_none()
+    let duplicate: Vec<str> = ["/Applications/Foo.app", "/Users/ada/Applications/Foo.app"]
+    assert match_installed_app("Foo", duplicate) == .Some("Foo")
+    assert app_bundle_name("/Applications/Notes.app") == .Some("Notes")
+    assert app_bundle_name("Bad;Name.app").is_none()
+    assert app_search_dirs("/Users/ada").contains("/Applications")
+    assert app_search_dirs("/Users/ada").contains("/Users/ada/Applications")
+}

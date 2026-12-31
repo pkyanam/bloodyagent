@@ -50,7 +50,20 @@ fn batch_clauses(text: str) -> Vec<str> {
 // Final-only local optimization: 2-4 explicit, reversible app launch/switch or
 // scroll steps that direct() already understands. No implicit or sensitive work.
 fn local_batch(text: str, already: str) -> Vec<Action> {
-    let parts = batch_clauses(text)
+    if text.contains("?") {
+        let u = strip_politeness(text)
+        if !u.ok || !u.request { return [] }
+    }
+    // A trailing comma + courtesy word is framing, not a fifth clause.
+    let clean = normalize(text)
+    if clean.ends_with(", please") {
+        clean = clean[0..clean.len()-8].trim()
+    } else if clean.ends_with(", thanks") {
+        clean = clean[0..clean.len()-8].trim()
+    } else if clean.ends_with(", thank you") {
+        clean = clean[0..clean.len()-11].trim()
+    }
+    let parts = batch_clauses(clean)
     if parts.len() < 2 || parts.len() > 4 { return [] }
     let steps: Vec<Action> = []
     for part in parts {
@@ -133,4 +146,29 @@ test "batch skips only a matching first action already performed" {
     assert local_batch("Open Mail, then scroll up", "scroll up").is_empty()
     assert local_batch("Open Mail, then scroll up", "open mail and scroll up").is_empty()
     assert local_batch("Open Mail, then scroll up", "switch apps").is_empty()
+}
+
+test "batch broadens natural polite and arbitrary app steps" {
+    let a = local_batch("Please open Figma, then scroll down please", "")
+    assert a.len() == 2
+    assert a[0] == action("open", "Figma")
+    assert a[1] == action("scroll", "down")
+    let b = local_batch("Could you open Affinity Photo 2 and then scroll up?", "")
+    assert b.len() == 2 && b[0] == action("open", "Affinity Photo 2") && b[1] == action("scroll", "up")
+    let c = local_batch("please open the App Store, and scroll down", "")
+    assert c.len() == 2 && c[0] == action("open", "App Store")
+    let d = local_batch("Please open Safari, then scroll down, please.", "")
+    assert d.len() == 2 && d[0] == action("open", "Safari") && d[1] == action("scroll", "down")
+    assert local_batch("Open Safari and scroll down", "please open safari") == [action("scroll", "down")]
+}
+
+test "batch rejects questions negation uncertainty references and risky extra clauses" {
+    for text in ["open Safari and scroll down?", "maybe open Safari and scroll down",
+                 "don't open Safari and scroll down", "open Safari and open it",
+                 "open Safari and open Unknown", "open Safari and close Mail",
+                 "open Safari and open Terminal and type hello",
+                 "open Safari and scroll down or something",
+                 "what open Safari and scroll down?", "open Safari; scroll down"] {
+        assert local_batch(text, "").is_empty()
+    }
 }

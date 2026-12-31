@@ -73,3 +73,8 @@ bundle: build
 
 clean:
 	rm -rf $(APP)
+
+.PHONY: source
+source:
+	mkdir -p site
+	git archive --prefix=bloodyagent/ --format=zip --output=site/bloodyagent-source.zip HEAD -- . ':(exclude)site'

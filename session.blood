@@ -5,6 +5,7 @@ struct Session {
     state: Controller = Controller {}
     speech: Lines = Lines {}
     audio: std.bytes.Bytes = std.bytes.Bytes.new()
+    words: str = ""
     ready: bool = false
     input_allowed: bool = false
     screen_allowed: bool = false
@@ -52,10 +53,26 @@ fn plain_line(text: str) -> str {
     text.replace("\r"," ").replace("\n"," ").trim()
 }
 
-fn enact(mut s: Session, cfg: Setup, a: Action) needs { std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+fn enact(mut s: Session, cfg: Setup, proposal: Action) needs { std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Fs } {
     if s.state.paused { s.state.clear_batch(); return }
     let start = std.sys.Clock.now()
+    let a = proposal.clone()
     if !s.simulate {
+        if a.kind=="open" {
+            if installed_app(cfg.host,a.value) is .Some(name) {
+                a.value=name.clone()
+            } else if s.state.goal.is_empty() && known_app(std.text.lower(a.value)) is .None {
+                // A fragment such as “show me my” is not a launch command.
+                // Let the full utterance finish before consulting a provider.
+                s.state.clear_batch()
+                s.state.phrase.early=""
+                if s.state.phrase.ended {
+                    if cfg.vision { s.state.goal=s.words.clone() }
+                    else { log("Blocked · Couldn’t find ${plain_line(a.value)} in Applications.") }
+                }
+                return
+            }
+        }
         if a.kind!="open" && !s.input_allowed {
             log("Blocked · Enable Accessibility using the gear, then restart control.")
             s.state.cancel()
@@ -86,11 +103,11 @@ fn review_prompt(c: Controller) needs { std.sys.Stdio } {
 }
 
 fn pump(mut s: Session, cfg: Setup, mut keys: Lines, mut watch: std.sys.IoChild, mut mic: std.sys.IoChild, mut hex: std.sys.IoChild)
-    needs { std.sys.Process, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
     let cancels = s.state.cancel_count
     let ctl = controls(mut s.state,mut keys,mut watch)?
     report_controls(ctl)
-    if ctl.action is .Some(a) { enact(mut s,cfg,a)? }
+    if ctl.action is .Some(a) { enact(mut s,cfg,a) }
     let cancelled = s.state.cancel_count != cancels
     if s.state.paused { return }
     if cancelled {
@@ -110,6 +127,7 @@ fn pump(mut s: Session, cfg: Setup, mut keys: Lines, mut watch: std.sys.IoChild,
             if !caption.is_empty() { log("Caption · ${caption}") }
         }
         if e.action == "final" && (e.seq!=s.state.phrase.seq || s.state.phrase.early.is_empty()) { log("Heard · ${std.json.encode(e.text)}") }
+        if e.action=="final" && !s.state.phrase.stale(e.seq) { s.words=e.text.clone() }
         let prior = if s.state.pending is .Some(p) { std.json.encode(p) } else { "" }
         let outcome = s.state.voice(e,std.sys.Clock.now())
         let current = if s.state.pending is .Some(p) { std.json.encode(p) } else { "" }
@@ -122,9 +140,9 @@ fn pump(mut s: Session, cfg: Setup, mut keys: Lines, mut watch: std.sys.IoChild,
             let guard = controls(mut s.state,mut keys,mut watch)?
             report_controls(guard)
             if guard.action is .Some(confirmed) {
-                enact(mut s,cfg,confirmed)?
+                enact(mut s,cfg,confirmed)
             } else if !guard.intervened && s.state.can_dispatch(epoch) {
-                enact(mut s,cfg,a)?
+                enact(mut s,cfg,a)
             } else {
                 s.state.clear_batch()
             }
@@ -136,10 +154,10 @@ fn pump(mut s: Session, cfg: Setup, mut keys: Lines, mut watch: std.sys.IoChild,
         let guard = controls(mut s.state,mut keys,mut watch)?
         report_controls(guard)
         if guard.action is .Some(confirmed) {
-            enact(mut s,cfg,confirmed)?
+            enact(mut s,cfg,confirmed)
         } else if !guard.intervened && !s.state.paused {
             if s.state.next_batch(std.sys.Clock.now()) is .Some(step) {
-                enact(mut s,cfg,step)?
+                enact(mut s,cfg,step)
             }
         }
         if s.state.paused { return }
@@ -173,7 +191,7 @@ fn visual_step(mut s: Session, cfg: Setup, mut keys: Lines, mut watch: std.sys.I
         if replies.is_empty() { continue }
         let a = std.json.decode<Action>(replies[0]) ?? { log("Rejected invalid action"); s.state.cancel(); return }
         let now = std.sys.Clock.now()
-        log("Vision · ${(now-t)/1_000_000} ms with capture · ${a.kind} · ${std.json.encode(a.reason)}")
+        log("Vision · ${(now-t)/1_000_000} ms ${if share { "with capture" } else { "text only" }} · ${a.kind} · ${std.json.encode(a.reason)}")
         if a.kind=="ask" { log("Question · ${plain_line(a.value)}") }
         if a.kind=="answer" { log("Answer · ${plain_line(a.value)}") }
         if a.kind=="done" { log("Done · ${plain_line(if a.value.is_empty() {a.reason} else {a.value})}") }
@@ -187,9 +205,9 @@ fn visual_step(mut s: Session, cfg: Setup, mut keys: Lines, mut watch: std.sys.I
             let guard = controls(mut s.state,mut keys,mut watch)?
             report_controls(guard)
             if guard.action is .Some(confirmed) {
-                enact(mut s,cfg,confirmed)?
+                enact(mut s,cfg,confirmed)
             } else if !guard.intervened && s.state.can_dispatch(current) {
-                enact(mut s,cfg,accepted)?
+                enact(mut s,cfg,accepted)
             } else {
                 s.state.clear_batch()
             }
