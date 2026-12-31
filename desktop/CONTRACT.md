@@ -176,6 +176,10 @@ See `docs/perception.md` for the parent opt-in and reading contract.
 
 ### `scroll <signed-int>`
 
+Before posting scroll or click input, the helper reads back each native event
+location and refuses the sequence if the coordinates differ from the target.
+This checks event construction. An app may still ignore a posted event.
+
 Targets the visible center of the frontmost normal document window, ignoring
 floating panels. Reads window geometry and layer only. Sets the location on
 the event itself so the pointer stays where the user left it. One unit is

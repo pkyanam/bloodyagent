@@ -134,7 +134,11 @@ pub fn post_scroll(value: i32) -> ScrollOutcome needs { Cg } {
             return ScrollOutcome.Failed
         }
         tag_event(event)
-        Cg.event_set_location(event, point)
+        Cg.event_set_location(event, move point)
+        if !at_target(event, point) {
+            Cg.cf_release(event)
+            return ScrollOutcome.Failed
+        }
         Cg.event_post(TAP_LOCATION_HID, event)
         Cg.cf_release(event)
         return ScrollOutcome.Posted
@@ -212,19 +216,24 @@ pub fn post_click(x_normalized: i64, y_normalized: i64) -> bool needs { Cg } {
         x: map_coordinate(x_normalized, bounds.origin.x, bounds.size.width),
         y: map_coordinate(y_normalized, bounds.origin.y, bounds.size.height),
     }
-    let moved = Cg.event_create_mouse_event(0u64, EV_MOUSE_MOVED, point, 0u32)
+    let moved = Cg.event_create_mouse_event(0u64, EV_MOUSE_MOVED, move point, 0u32)
     if moved == 0u64 {
         return false
     }
-    let down = Cg.event_create_mouse_event(0u64, EV_LEFT_MOUSE_DOWN, point, 0u32)
+    let down = Cg.event_create_mouse_event(0u64, EV_LEFT_MOUSE_DOWN, move point, 0u32)
     if down == 0u64 {
         Cg.cf_release(moved)
         return false
     }
-    let up = Cg.event_create_mouse_event(0u64, EV_LEFT_MOUSE_UP, point, 0u32)
+    let up = Cg.event_create_mouse_event(0u64, EV_LEFT_MOUSE_UP, move point, 0u32)
     if up == 0u64 {
         Cg.cf_release(moved)
         Cg.cf_release(down)
+        return false
+    }
+    // Validate the whole sequence before moving the pointer or pressing down.
+    if !at_target(moved, point) || !at_target(down, point) || !at_target(up, point) {
+        release_events([moved, down, up])
         return false
     }
     tag_event(moved)
@@ -267,4 +276,27 @@ pub fn post_text(text: str) -> bool needs { Cg } {
         Cg.cf_release(up)
     }
     true
+}
+
+// Read the actual CoreGraphics event, without posting anything to the desktop.
+fn at_target(event: u64, target: CGPoint) -> bool needs { Cg } {
+    let actual = Cg.event_get_location(event)
+    actual.x == target.x && actual.y == target.y
+}
+
+test "CoreGraphics preserves fractional scroll and mouse targets without posting" {
+    provide { Cg } {
+        let target = CGPoint { x: 855.0, y: 553.5 }
+        let wheel = Cg.event_create_scroll_wheel_event2(0u64, SCROLL_UNIT_PIXEL, 1u32, -240i32, 0i32, 0i32)
+        assert wheel != 0u64
+        defer Cg.cf_release(wheel)
+        Cg.event_set_location(wheel, move target)
+        assert at_target(wheel, target)
+        for kind in [EV_MOUSE_MOVED, EV_LEFT_MOUSE_DOWN, EV_LEFT_MOUSE_UP] {
+            let mouse = Cg.event_create_mouse_event(0u64, kind, move target, 0u32)
+            assert mouse != 0u64
+            defer Cg.cf_release(mouse)
+            assert at_target(mouse, target)
+        }
+    }
 }
