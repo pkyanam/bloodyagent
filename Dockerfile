@@ -1,6 +1,6 @@
 FROM debian:trixie-slim AS compiler
 ARG TARGETARCH
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl clang build-essential libstdc++6 zlib1g && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl clang build-essential libssl-dev libstdc++6 zlib1g && rm -rf /var/lib/apt/lists/*
 RUN set -eu; case "$TARGETARCH" in \
     arm64) arch=arm64; sha=657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce ;; \
     amd64) arch=x86_64; sha=6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b ;; \

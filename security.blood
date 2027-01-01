@@ -1,0 +1,475 @@
+namespace bloodyagent
+
+// `bloody security [--json]`: the policy table for this machine from real
+// handshakes with the services the workspace uses, system crypto self-checks
+// and OpenSSH's advertised algorithms. Every row is ready, partly or not ready.
+
+const SECURITY_SSH: str = "/usr/bin/ssh"
+const SECURITY_SSH_VERSION: str = "/usr/bin/ssh"
+
+struct SecurityService {
+    host: str,
+    reachable: bool = false,
+    status: u16 = 0u16,
+    tls_code: u16 = 0u16,
+    cipher_code: u16 = 0u16,
+    protocol: str = "",
+    key_exchange: str = "",
+    remote: str = "",
+    elapsed_ms: u64 = 0u64,
+    error: str = "",
+}
+
+struct SecuritySsh {
+    version: str = "",
+    kex_lines: Vec<str> = [],
+    sig_lines: Vec<str> = [],
+    key_lines: Vec<str> = [],
+    kex_mlkem: bool = false,
+    sig_mldsa: bool = false,
+    key_mldsa: bool = false,
+}
+
+struct SecurityRow {
+    purpose: str,
+    algorithm: str,
+    readiness: Readiness,
+    detail: str,
+}
+
+fn security_hosts() -> Vec<str> {
+    let list: Vec<str> = []
+    list.push("opencode.ai")
+    list.push("boat.dev")
+    list.push("api.monid.ai")
+    list.push("mcp.monid.ai")
+    list.push("openrouter.ai")
+    list.push("api.openai.com")
+    list.push("api.anthropic.com")
+    list
+}
+
+fn security_run(program: str, args: Vec<str>) -> (bool, str, str) needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    cmd.timeout_ns = 5_000_000_000u64
+    match try { std.sys.Process.run_status(cmd)? } {
+        .Ok(out) => {
+            if out.status == (std.sys.Exit.Code { code: 0 }) {
+                (true, out.stdout, out.stderr)
+            } else {
+                (false, out.stdout, out.stderr)
+            }
+        }
+        .Err(_) => (false, "", ""),
+    }
+}
+
+fn security_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.lines() {
+        let t = line.trim()
+        if !t.is_empty() {
+            out.push(t.clone())
+        }
+    }
+    out
+}
+
+fn security_list_has(lines: Vec<str>, needle: str) -> bool {
+    for line in lines {
+        if line == needle {
+            return true
+        }
+    }
+    false
+}
+
+fn security_read_ssh() -> SecuritySsh needs { std.sys.Process } {
+    let ver = security_run(SECURITY_SSH_VERSION, ["-V"])
+    let version = if !ver.1.trim().is_empty() { ver.1.trim().clone() } else { ver.2.trim().clone() }
+    let kex = security_run(SECURITY_SSH, ["-Q", "kex"])
+    let sig = security_run(SECURITY_SSH, ["-Q", "sig"])
+    let key = security_run(SECURITY_SSH, ["-Q", "key"])
+    let kex_lines = security_lines(kex.1)
+    let sig_lines = security_lines(sig.1)
+    let key_lines = security_lines(key.1)
+    let kex_mlkem = security_list_has(kex_lines, "mlkem768x25519-sha256")
+    let has_sig = false
+    for line in sig_lines {
+        if line.starts_with("ssh-mldsa44-ed25519") {
+            has_sig = true
+        }
+    }
+    let has_key = false
+    for line in key_lines {
+        if line.starts_with("ssh-mldsa44-ed25519") {
+            has_key = true
+        }
+    }
+    SecuritySsh {
+        version,
+        kex_lines,
+        sig_lines,
+        key_lines,
+        kex_mlkem,
+        sig_mldsa: has_sig,
+        key_mldsa: has_key,
+    }
+}
+
+fn security_probe_hosts() -> Vec<SecurityService> needs { NetworkNative, std.sys.Fs, std.sys.Process } {
+    let out: Vec<SecurityService> = []
+    for host in security_hosts() {
+        let item = SecurityService { host: host.clone() }
+        let url = "https://${host}/"
+        try {
+            let resp = network_probe(url)?
+            item.reachable = true
+            item.status = resp.status
+            item.tls_code = resp.tls_version
+            item.cipher_code = resp.tls_cipher
+            item.protocol = resp.protocol.clone()
+            item.key_exchange = resp.key_exchange.clone()
+            item.remote = resp.remote.clone()
+            item.elapsed_ms = resp.elapsed_ms
+        } catch {
+            NetworkFailure { message, .. } => { item.error = message.clone() }
+            std.sys.IoError { path, .. } => { item.error = "io: ${path}" }
+        }
+        out.push(move item)
+    }
+    out
+}
+
+fn security_crypto_self_check() -> str needs { CryptoNative } {
+    let h256 = sha256(b"abc") ?? return "SHA-256 self-test failed"
+    let h384 = sha384(b"abc") ?? return "SHA-384 self-test failed"
+    let h512 = sha512(b"abc") ?? return "SHA-512 self-test failed"
+    if h256.len() != 32u64 || h384.len() != 48u64 || h512.len() != 64u64 {
+        return "SHA-2 self-test returned a wrong length"
+    }
+    let m256 = hmac_sha256(b"key", b"data") ?? return "HMAC-SHA-256 self-test failed"
+    let m384 = hmac_sha384(b"key", b"data") ?? return "HMAC-SHA-384 self-test failed"
+    let m512 = hmac_sha512(b"key", b"data") ?? return "HMAC-SHA-512 self-test failed"
+    if m256.len() != 32u64 || m384.len() != 48u64 || m512.len() != 64u64 {
+        return "HMAC self-test returned a wrong length"
+    }
+    let k256 = hkdf_sha256(b"salt", b"ikm", b"info", 32u64) ?? return "HKDF-SHA-256 self-test failed"
+    let k384 = hkdf_sha384(b"salt", b"ikm", b"info", 48u64) ?? return "HKDF-SHA-384 self-test failed"
+    let k512 = hkdf_sha512(b"salt", b"ikm", b"info", 64u64) ?? return "HKDF-SHA-512 self-test failed"
+    if k256.len() != 32u64 || k384.len() != 48u64 || k512.len() != 64u64 {
+        return "HKDF self-test returned a wrong length"
+    }
+    let key: [u8; 32] = [0u8; 32]
+    let nonce: [u8; 12] = [0u8; 12]
+    let sealed = aes256_gcm_seal(key, nonce, b"aad", b"plain") ?? return "AES-256-GCM seal self-test failed"
+    let opened = aes256_gcm_open(key, nonce, b"aad", sealed.clone()) ?? return "AES-256-GCM open self-test failed"
+    if !constant_time_eq(opened, b"plain") {
+        return "AES-256-GCM round trip failed"
+    }
+    ""
+}
+
+fn security_random_self_check() -> str needs { CryptoNative } {
+    let r = random_bytes(16u64) ?? return "OS random self-test failed"
+    if r.len() != 16u64 {
+        return "OS random self-test returned a wrong length"
+    }
+    ""
+}
+
+fn security_rows(services: Vec<SecurityService>, ssh: SecuritySsh, crypto_error: str, random_error: str) -> Vec<SecurityRow> needs { CryptoNative } {
+    let crypto_ok = crypto_error.is_empty()
+    let random_ok = random_error.is_empty()
+    let rows: Vec<SecurityRow> = []
+    let reachable: u64 = 0u64
+    let tls13: u64 = 0u64
+    let allowed_cipher: u64 = 0u64
+    let failed_hosts: Vec<str> = []
+    for s in services {
+        if s.reachable {
+            reachable += 1u64
+            if s.tls_code >= NET_TLS_1_3 {
+                tls13 += 1u64
+            }
+            if cipher_within_policy(s.cipher_code) {
+                allowed_cipher += 1u64
+            }
+        } else if !failed_hosts.contains(s.host) {
+            failed_hosts.push(s.host.clone())
+        }
+    }
+    let total = services.len()
+    let mac = std.os.target() is .MacOs
+    let linux = std.os.target() is .Linux
+
+    let transport_ready: Readiness = if reachable == total && tls13 == total && allowed_cipher == total {
+        if mac { Readiness.Partly } else if linux { Readiness.Ready } else { Readiness.Partly }
+    } else if reachable == 0u64 {
+        Readiness.NotReady
+    } else {
+        Readiness.Partly
+    }
+    let transport_detail = if reachable == total && tls13 == total && allowed_cipher == total {
+        if mac {
+            "${reachable}/${total} services answered with TLS 1.3 and AES-256-GCM/ChaCha20-Poly1305; macOS does not expose the key-exchange group per connection (X25519MLKEM768 verified by test; strict mode refuses)"
+        } else {
+            "${reachable}/${total} services answered with TLS 1.3 and an allowed cipher; curl/OpenSSL group list is enforced"
+        }
+    } else if reachable == total && tls13 == total {
+        if mac {
+            "${reachable}/${total} services answered with TLS 1.3; ${allowed_cipher}/${total} used AES-256-GCM/ChaCha20-Poly1305 (the rest used AES-128-GCM); macOS does not expose the key-exchange group per connection (X25519MLKEM768 verified by test; strict mode refuses)"
+        } else {
+            "${reachable}/${total} services answered with TLS 1.3; ${allowed_cipher}/${total} used an allowed cipher"
+        }
+    } else if reachable == 0u64 {
+        "no service handshake succeeded"
+    } else {
+        "${reachable}/${total} services answered (${tls13} TLS 1.3, ${allowed_cipher} allowed cipher); unreachable: ${std.text.join(failed_hosts, ", ")}"
+    }
+    rows.push(SecurityRow {
+        purpose: "Key exchange",
+        algorithm: "${KEX_MLKEM1024} / ${KEX_HYBRID} never classical alone",
+        readiness: transport_ready,
+        detail: transport_detail.clone(),
+    })
+    rows.push(SecurityRow {
+        purpose: "Models, Boat, MCP and Monid",
+        algorithm: if mac { "NSURLSession system TLS" } else { "curl + OpenSSL 3.5+ with PQ group list" },
+        readiness: transport_ready,
+        detail: transport_detail,
+    })
+    let pq_kex_count: u64 = 0u64
+    let classical_kex_count: u64 = 0u64
+    for line in ssh.kex_lines {
+        if kex_within_policy(line) {
+            pq_kex_count += 1u64
+        } else if kex_is_classical(line) {
+            classical_kex_count += 1u64
+        }
+    }
+    let pq_sig_count: u64 = 0u64
+    for line in ssh.sig_lines {
+        if sig_is_post_quantum(line) {
+            pq_sig_count += 1u64
+        }
+    }
+    let node_ready: Readiness = if ssh.kex_mlkem && ssh.sig_mldsa && ssh.key_mldsa { Readiness.Ready } else if ssh.kex_mlkem { Readiness.Partly } else { Readiness.NotReady }
+    let node_detail = if ssh.kex_mlkem {
+        if ssh.sig_mldsa {
+            "OpenSSH offers ${pq_kex_count} post-quantum kex (${classical_kex_count} classical alternatives) and ${pq_sig_count} post-quantum signatures including ssh-mldsa44-ed25519 device keys; use mlkem768x25519-sha256 for bloody node"
+        } else {
+            "OpenSSH offers mlkem768x25519-sha256; device signatures not available (sign-in not yet ready)"
+        }
+    } else {
+        "OpenSSH lacks mlkem768x25519-sha256"
+    }
+    rows.push(SecurityRow {
+        purpose: "bloody node (OpenSSH)",
+        algorithm: "${KEX_SSH}; device keys ${SIG_SSH}",
+        readiness: node_ready,
+        detail: node_detail,
+    })
+    rows.push(SecurityRow {
+        purpose: "Signatures where we choose",
+        algorithm: "${SIG_MLDSA87} or ${SIG_MLDSA65}; ${SIG_MLDSA44} + ${SIG_ED25519} on OpenSSH",
+        readiness: if ssh.sig_mldsa { Readiness.Partly } else { Readiness.NotReady },
+        detail: if ssh.sig_mldsa {
+            "OpenSSH carries ML-DSA-44 + Ed25519; macOS 26 Security.framework exposes no documented ML-DSA C interface without Swift; web certificates stay classical"
+        } else {
+            "OpenSSH does not offer ML-DSA; sign-in not yet ready"
+        },
+    })
+    rows.push(SecurityRow {
+        purpose: "Long-lived release signatures",
+        algorithm: "${SIG_LONG_TERM} and ${SIG_LONG_TERM_BACKUP} second kind",
+        readiness: if ssh.sig_mldsa { Readiness.Partly } else { Readiness.NotReady },
+        detail: if ssh.sig_mldsa {
+            "ssh-keygen -Y sign/verify with ssh-mldsa44-ed25519 works; SLH-DSA is not offered by this OpenSSH"
+        } else {
+            "this OpenSSH cannot sign with ML-DSA"
+        },
+    })
+    rows.push(SecurityRow {
+        purpose: "Encryption",
+        algorithm: "${AEAD_AES256_GCM}; ${AEAD_TLS_CHACHA20} inside system TLS",
+        readiness: if crypto_ok && allowed_cipher > 0u64 { Readiness.Ready } else if crypto_ok { Readiness.Partly } else { Readiness.NotReady },
+        detail: if crypto_ok {
+            "${crypto_backend()} ${crypto_backend_version()}; AES-256-GCM self-test passed; handshakes used allowed ciphers ${allowed_cipher}/${total}"
+        } else {
+            "system AES-256-GCM self-test failed: ${crypto_error}"
+        },
+    })
+    rows.push(SecurityRow {
+        purpose: "Hashing and key derivation",
+        algorithm: "${HASH_SHA384} / ${HASH_SHA512}, ${KDF_HKDF}; SHA-256 only where a standard demands it",
+        readiness: if crypto_ok { Readiness.Ready } else { Readiness.NotReady },
+        detail: if crypto_ok { "SHA-256/384/512, HMAC, HKDF and constant-time compare available from ${crypto_backend()}" } else { "system crypto self-test failed: ${crypto_error}" },
+    })
+    rows.push(SecurityRow {
+        purpose: "Random numbers",
+        algorithm: RANDOM_OS,
+        readiness: if random_ok { Readiness.Ready } else { Readiness.NotReady },
+        detail: if random_ok { "OS random source returned 16 bytes on this machine" } else { "OS random source failed: ${random_error}" },
+    })
+    rows.push(SecurityRow {
+        purpose: "Over Tailscale",
+        algorithm: "WireGuard X25519; OpenSSH layer inside",
+        readiness: if node_ready == Readiness.Ready { Readiness.Ready } else { Readiness.Partly },
+        detail: "Tailscale is the route, not the lock; the OpenSSH mlkem768x25519-sha256 layer is what protects it",
+    })
+    rows.push(SecurityRow {
+        purpose: "App to core",
+        algorithm: "local socket, owner only",
+        readiness: Readiness.Ready,
+        detail: "no network transport, so no key exchange",
+    })
+    rows.push(SecurityRow {
+        purpose: "Secrets at rest",
+        algorithm: "Keychain on macOS; AES-256-GCM system crypto",
+        readiness: if crypto_ok { Readiness.Partly } else { Readiness.NotReady },
+        detail: "AES-256-GCM from system crypto is available; secret storage wiring is not part of this transport change",
+    })
+    rows.push(SecurityRow {
+        purpose: "Downloads",
+        algorithm: "SHA-256 manifest signed with ${SIG_SSH}",
+        readiness: if ssh.sig_mldsa && ssh.key_mldsa { Readiness.Ready } else { Readiness.Partly },
+        detail: if ssh.sig_mldsa && ssh.key_mldsa {
+            "make sign-manifest + bloody verify FILE; ssh-keygen -Y verify with ML-DSA-44 + Ed25519 works (no real release key created)"
+        } else {
+            "OpenSSH ML-DSA signing unavailable; fall back to Apple signature and checksum"
+        },
+    })
+    rows
+}
+
+fn security_json(services: Vec<SecurityService>, ssh: SecuritySsh, rows: Vec<SecurityRow>, crypto_error: str, random_error: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(4096u64)
+    b.push_str("{\"algorithm_policy\":")
+    b.push_str(std.json.encode(ALGORITHM_POLICY_TAG))
+    b.push_str(",\"algorithm_version\":${ALGORITHM_VERSION}")
+    b.push_str(",\"policy_date\":")
+    b.push_str(std.json.encode(ALGORITHM_POLICY_DATE))
+    b.push_str(",\"transport_tag\":")
+    b.push_str(std.json.encode(version_tag("network")))
+    let platform = if std.os.target() is .MacOs { "macOS" } else if std.os.target() is .Linux { "Linux" } else { "unknown" }
+    b.push_str(",\"platform\":")
+    b.push_str(std.json.encode(platform))
+    b.push_str(",\"services\":[")
+    let first = true
+    for s in services {
+        if !first { b.push_byte(44u8) }
+        first = false
+        b.push_str("{\"host\":")
+        b.push_str(std.json.encode(s.host))
+        b.push_str(",\"reachable\":${s.reachable}")
+        b.push_str(",\"status\":${s.status}")
+        b.push_str(",\"tls_code\":${s.tls_code}")
+        b.push_str(",\"tls\":")
+        b.push_str(std.json.encode(tls_version_name(s.tls_code)))
+        b.push_str(",\"cipher_code\":${s.cipher_code}")
+        b.push_str(",\"cipher\":")
+        b.push_str(std.json.encode(tls_cipher_name(s.cipher_code)))
+        b.push_str(",\"protocol\":")
+        b.push_str(std.json.encode(s.protocol))
+        b.push_str(",\"key_exchange\":")
+        b.push_str(std.json.encode(s.key_exchange))
+        b.push_str(",\"remote\":")
+        b.push_str(std.json.encode(s.remote))
+        b.push_str(",\"elapsed_ms\":${s.elapsed_ms}")
+        b.push_str(",\"error\":")
+        b.push_str(std.json.encode(s.error))
+        b.push_byte(125u8)
+    }
+    b.push_str("],\"openssh\":{\"version\":")
+    b.push_str(std.json.encode(ssh.version))
+    b.push_str(",\"kex_mlkem768x25519\":${ssh.kex_mlkem}")
+    b.push_str(",\"sig_mldsa44_ed25519\":${ssh.sig_mldsa}")
+    b.push_str(",\"key_mldsa44_ed25519\":${ssh.key_mldsa}")
+    b.push_str("},\"crypto\":{\"backend\":")
+    b.push_str(std.json.encode(crypto_backend()))
+    b.push_str(",\"self_check\":${crypto_error.is_empty()}")
+    b.push_str(",\"self_check_error\":")
+    b.push_str(std.json.encode(crypto_error))
+    b.push_str(",\"random_self_check\":${random_error.is_empty()}")
+    b.push_str("},\"rows\":[")
+    let first_row = true
+    for r in rows {
+        if !first_row { b.push_byte(44u8) }
+        first_row = false
+        b.push_str("{\"purpose\":")
+        b.push_str(std.json.encode(r.purpose))
+        b.push_str(",\"algorithm\":")
+        b.push_str(std.json.encode(r.algorithm))
+        b.push_str(",\"readiness\":")
+        b.push_str(std.json.encode(readiness_word(r.readiness)))
+        b.push_str(",\"detail\":")
+        b.push_str(std.json.encode(r.detail))
+        b.push_byte(125u8)
+    }
+    b.push_str("]}")
+    b.to_str() ?? "{}"
+}
+
+fn security_print_human(services: Vec<SecurityService>, ssh: SecuritySsh, rows: Vec<SecurityRow>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("bloody security · ${algorithm_version_line()} · ${version_tag("network")}\n")?
+    std.sys.Stdio.write_out("  Transport handshakes (${services.len()} services the workspace uses)\n")?
+    for s in services {
+        if s.reachable {
+            let mark = if s.tls_code >= NET_TLS_1_3 && cipher_within_policy(s.cipher_code) { "ready" } else { "partly ready" }
+            std.sys.Stdio.write_out("  ${s.host} · ${mark} · ${tls_version_name(s.tls_code)} · ${tls_cipher_name(s.cipher_code)} · ${s.protocol} · key exchange: ${s.key_exchange} · ${s.elapsed_ms} ms\n")?
+        } else {
+            std.sys.Stdio.write_out("  ${s.host} · not ready · ${s.error}\n")?
+        }
+    }
+    std.sys.Stdio.write_out("  OpenSSH: ${ssh.version}\n")?
+    let kex_mark = if ssh.kex_mlkem { "ready" } else { "not ready" }
+    let sig_mark = if ssh.sig_mldsa { "ready" } else { "not ready" }
+    let key_mark = if ssh.key_mldsa { "ready" } else { "not ready" }
+    std.sys.Stdio.write_out("    kex mlkem768x25519-sha256 · ${kex_mark}\n")?
+    std.sys.Stdio.write_out("    sig ${SIG_SSH} · ${sig_mark}\n")?
+    std.sys.Stdio.write_out("    key ${SIG_SSH} · ${key_mark}\n")?
+    std.sys.Stdio.write_out("  Policy and machine\n")?
+    for r in rows {
+        std.sys.Stdio.write_out("  ${r.purpose} · ${readiness_word(r.readiness)} · ${r.algorithm}\n    ${r.detail}\n")?
+    }
+}
+
+pub fn security_command(args: Vec<str>) -> u8
+    needs { CryptoNative, NetworkNative, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    let json = false
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--json" {
+            json = true
+        } else {
+            std.sys.Stdio.eprintln("usage: bloody security [--json]")
+            return 2u8
+        }
+        i += 1u64
+    }
+    let services = security_probe_hosts()
+    let ssh = security_read_ssh()
+    let crypto_error = security_crypto_self_check()
+    let random_error = security_random_self_check()
+    let rows = security_rows(services, ssh, crypto_error, random_error)
+    if json {
+        std.sys.Stdio.write_out("${security_json(services, ssh, rows, crypto_error, random_error)}\n")?
+    } else {
+        security_print_human(services, ssh, rows)?
+    }
+    0u8
+}
+
+test "security readiness words and JSON escaping" {
+    assert readiness_word(.Ready) == "ready"
+    assert readiness_word(.Partly) == "partly ready"
+    assert readiness_word(.NotReady) == "not ready"
+    let q = std.json.encode("a\"b")
+    assert q == "\"a\\\"b\""
+}

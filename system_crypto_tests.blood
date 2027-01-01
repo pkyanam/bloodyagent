@@ -1,0 +1,49 @@
+namespace bloodyagent
+
+test "system crypto matches published SHA HMAC HKDF AES-GCM and random vectors" {
+    provide { CryptoNative } {
+        let abc = b"abc"
+        assert std.enc.hex_str(sha256(abc)?) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        assert std.enc.hex_str(sha384(abc)?) == "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7"
+        assert std.enc.hex_str(sha512(abc)?) == "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
+        assert std.enc.hex_str(sha256([])?) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+        let key = b"Jefe"
+        let data = b"what do ya want for nothing?"
+        assert std.enc.hex_str(hmac_sha256(key, data)?) == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        assert std.enc.hex_str(hmac_sha384(key, data)?) == "af45d2e376484031617f78d2b58a6b1b9c7ef464f5a01b47e42ec3736322445e8e2240ca5e69e2c78b3239ecfab21649"
+        assert std.enc.hex_str(hmac_sha512(key, data)?) == "164b7a7bfcf819e2e395fbe73b56e0a387bd64222e831fd610270cd7ea2505549758bf75c05a994a6d034f65f8f0e6fdcaeab1a34d4a6b4b636e070a38bce737"
+
+        let ikm = std.enc.hex_decode_vec("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b")?
+        let salt = std.enc.hex_decode_vec("000102030405060708090a0b0c")?
+        let info = std.enc.hex_decode_vec("f0f1f2f3f4f5f6f7f8f9")?
+        assert std.enc.hex_str(hkdf_sha256(salt, ikm, info, 42u64)?) == "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
+        assert std.enc.hex_str(hkdf_sha384(salt, ikm, info, 42u64)?) == "9b5097a86038b805309076a44b3a9f38063e25b516dcbf369f394cfab43685f748b6457763e4f0204fc5"
+        assert std.enc.hex_str(hkdf_sha512(salt, ikm, info, 42u64)?) == "832390086cda71fb47625bb5ceb168e4c8e26a1a16ed34d9fc7fe92c1481579338da362cb8d9f925d7cb"
+
+        let aes_key = std.enc.hex_decode_vec("0000000000000000000000000000000000000000000000000000000000000000")?
+        let nonce = std.enc.hex_decode_vec("000000000000000000000000")?
+        let plain = std.enc.hex_decode_vec("00000000000000000000000000000000")?
+        let sealed = aes256_gcm_seal(aes_key, nonce, [], plain)?
+        assert std.enc.hex_str(sealed[0..16]) == "cea7403d4d606b6e074ec5d3baf39d18"
+        assert std.enc.hex_str(sealed[16..32]) == "d0d1c8a799996bf0265b98b5d48ab919"
+        let opened = aes256_gcm_open(aes_key, nonce, [], sealed)?
+        assert opened == plain
+        let tampered = sealed.clone()
+        tampered[0] = tampered[0] ^ 1u8
+        assert (try { aes256_gcm_open(aes_key, nonce, [], tampered)? }).is_err()
+        let aad = b"header"
+        let sealed_aad = aes256_gcm_seal(aes_key, nonce, aad, plain)?
+        assert aes256_gcm_open(aes_key, nonce, aad, sealed_aad)? == plain
+        assert (try { aes256_gcm_open(aes_key, nonce, b"other", sealed_aad)? }).is_err()
+
+        let r1 = random_bytes(32u64)?
+        let r2 = random_bytes(32u64)?
+        assert r1.len() == 32u64 && r1 != r2
+        assert constant_time_eq(r1, r1)
+        assert !constant_time_eq(r1, r2)
+        assert constant_time_eq([], [])
+        assert !constant_time_eq(b"a", b"ab")
+        assert crypto_backend().contains("macOS") || crypto_backend().contains("OpenSSL")
+    }
+}

@@ -171,7 +171,7 @@ fn boat_api_get_ok(
     auth: BoatAuth,
     org: str,
     what: str,
-) -> BoatResponse needs { std.sys.Process } fails { BoatFailure } {
+) -> BoatResponse needs { NetworkNative, std.sys.Process, std.sys.Fs } fails { BoatFailure } {
     let resp = try { boat_api_get(api_base, path, auth.token, org)? } catch {
         BoatFailure { message } => fail boat_failure(boat_redact_secret(message, auth.token))
     }
@@ -390,7 +390,7 @@ fn boat_parse_list_args(args: Vec<str>) -> BoatListOptions fails { BoatFailure }
     BoatListOptions { all, filter: effective }
 }
 
-fn boat_fetch_sandboxes(api_base: str, auth: BoatAuth, org: str) -> Vec<BoatSandbox> needs { std.sys.Process } fails { BoatFailure } {
+fn boat_fetch_sandboxes(api_base: str, auth: BoatAuth, org: str) -> Vec<BoatSandbox> needs { NetworkNative, std.sys.Process, std.sys.Fs } fails { BoatFailure } {
     let result = Vec.new<BoatSandbox>()
     let cursor = ""
     let pages: u64 = 0
@@ -502,7 +502,7 @@ fn boat_cmd_list(
     org: str,
     json: bool,
     args: Vec<str>,
-) needs { std.sys.Process, std.sys.Stdio } fails { BoatFailure } {
+) needs { NetworkNative, std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { BoatFailure } {
     let options = boat_parse_list_args(args)?
     let all_sandboxes = boat_fetch_sandboxes(api_base, auth, org)?
     let shown = Vec.new<BoatSandbox>()
@@ -523,7 +523,7 @@ fn boat_cmd_info(
     auth: BoatAuth,
     json: bool,
     args: Vec<str>,
-) needs { std.sys.Process, std.sys.Stdio } fails { BoatFailure } {
+) needs { NetworkNative, std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { BoatFailure } {
     if args.len() != 1 {
         fail boat_failure("usage: boat info <bx_...>")
     }
@@ -573,7 +573,7 @@ fn boat_cmd_proxy(
     org: str,
     json: bool,
     args: Vec<str>,
-) needs { std.sys.Process, std.sys.Stdio } fails { BoatFailure } {
+) needs { NetworkNative, std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { BoatFailure } {
     if !args.is_empty() {
         fail boat_failure("usage: boat proxy [--json] (see also: boat ai proxy)")
     }
@@ -643,7 +643,7 @@ fn boat_cmd_status(
     api_base: str,
     auth: Option<BoatAuth>,
     json: bool,
-) needs { std.sys.Process, std.sys.Stdio } fails { BoatFailure } {
+) needs { NetworkNative, std.sys.Process, std.sys.Fs, std.sys.Stdio } fails { BoatFailure } {
     match auth {
         .None => {
             if json {
@@ -863,7 +863,7 @@ fn boat_cmd_login(
     api_base: str,
     json: bool,
     args: Vec<str>,
-) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { BoatFailure } {
+) needs { NetworkNative, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { BoatFailure } {
     let options = boat_parse_login_args(args)?
     if options.key_stdin {
         let token = boat_read_key_stdin()?
@@ -921,13 +921,13 @@ fn boat_print_help() needs { std.sys.Stdio } fails { BoatFailure } {
     boat_println("")?
     boat_println("Environment: BOAT_API_KEY (preferred), BOAT_API_URL, BOAT_ORG")?
     boat_println("No sandbox create/start/stop/resume/fork/exec/delete and no proxy update commands exist here.")?
-    boat_println("Secrets are sent only through curl stdin config and are never printed.")?
+    boat_println("Secrets are sent only through the system network stack and are never printed.")?
 }
 
 fn boat_dispatch(
     globals: BoatGlobals,
     rest: Vec<str>,
-) needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { BoatFailure } {
+) needs { NetworkNative, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { BoatFailure } {
     if rest.is_empty() {
         boat_print_help()?
         return
@@ -1005,7 +1005,7 @@ fn boat_dispatch(
     fail boat_failure("unknown boat command: ${boat_sanitize_inline(command, 80)} (run boat help)")
 }
 
-pub fn boat_cli(args: Vec<str>) needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+pub fn boat_cli(args: Vec<str>) needs { NetworkNative, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
     if args.is_empty() || args[0] != "boat" {
         fail std.sys.IoError {
             kind: .Other { code: 1 },

@@ -1,0 +1,169 @@
+namespace bloodyagent
+
+// One place for algorithm names, versions and policy wording. Everything
+// stored or sent records `ALGORITHM_VERSION` (see docs/design/cryptography.md).
+// No cryptography is implemented here.
+
+pub const ALGORITHM_VERSION: u64 = 1u64
+pub const ALGORITHM_POLICY_DATE: str = "2026-12-31"
+pub const ALGORITHM_POLICY_TAG: str = "bloody.alg.v1"
+
+pub const KEX_MLKEM1024: str = "ML-KEM-1024"
+pub const KEX_MLKEM768: str = "ML-KEM-768"
+pub const KEX_HYBRID: str = "X25519MLKEM768"
+pub const KEX_HYBRID_OPENSSL: str = "X25519MLKEM768"
+pub const KEX_HYBRID_IANA: u16 = 0x11ecu16
+pub const KEX_CLASSICAL: str = "X25519"
+pub const KEX_CLASSICAL_P256: str = "P-256"
+pub const KEX_CLASSICAL_P384: str = "P-384"
+
+pub const SIG_MLDSA87: str = "ML-DSA-87"
+pub const SIG_MLDSA65: str = "ML-DSA-65"
+pub const SIG_MLDSA44: str = "ML-DSA-44"
+pub const SIG_ED25519: str = "Ed25519"
+pub const SIG_LONG_TERM: str = "ML-DSA"
+pub const SIG_LONG_TERM_BACKUP: str = "SLH-DSA"
+pub const SIG_SSH: str = "ssh-mldsa44-ed25519@openssh.com"
+pub const SIG_SSH_NAME: str = "ssh-mldsa44-ed25519"
+pub const SIG_SSH_KEY_TYPE: str = "mldsa44-ed25519"
+pub const KEX_SSH: str = "mlkem768x25519-sha256"
+
+pub const AEAD_AES256_GCM: str = "AES-256-GCM"
+pub const AEAD_TLS_CHACHA20: str = "ChaCha20-Poly1305"
+pub const HASH_SHA384: str = "SHA-384"
+pub const HASH_SHA512: str = "SHA-512"
+pub const HASH_SHA256: str = "SHA-256"
+pub const HASH_STANDARD_ONLY: str = "SHA-256 (standard requirement only, e.g. PKCE)"
+pub const KDF_HKDF: str = "HKDF"
+pub const RANDOM_OS: str = "operating-system CSPRNG"
+
+pub const OPENSSL_MIN_LINUX: str = "3.5.0"
+pub const TLS_MIN_VERSION: u16 = 0x0304u16
+pub const TLS_12_VERSION: u16 = 0x0303u16
+
+@derive(Copy, Eq)
+pub enum Readiness {
+    Ready,
+    Partly,
+    NotReady,
+}
+
+pub struct PolicyRow {
+    pub purpose: str,
+    pub algorithm: str,
+    pub readiness: Readiness,
+    pub detail: str,
+}
+
+pub fn readiness_word(r: Readiness) -> str {
+    match r {
+        .Ready => "ready",
+        .Partly => "partly ready",
+        .NotReady => "not ready",
+    }
+}
+
+pub fn algorithm_version_line() -> str {
+    "Algorithm policy v${ALGORITHM_VERSION} · ${ALGORITHM_POLICY_DATE} · ${ALGORITHM_POLICY_TAG}"
+}
+
+pub fn version_tag(purpose: str) -> str {
+    "${purpose}:v${ALGORITHM_VERSION}"
+}
+
+// Classify a group name from OpenSSL, OpenSSH, GnuTLS or IANA spellings.
+pub fn kex_is_post_quantum(name: str) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    lower.contains("mlkem") || lower.contains("ml-kem") || lower.contains("kyber")
+        || lower.contains("sntrup") || lower.contains("mceliece") || lower.contains("frodo")
+}
+
+pub fn kex_is_classical(name: str) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    if kex_is_post_quantum(lower) {
+        return false
+    }
+    lower.contains("x25519") || lower.contains("p256") || lower.contains("p384")
+        || lower.contains("secp") || lower.contains("curve25519") || lower.contains("dh")
+        || lower.contains("ffdhe")
+}
+
+pub fn kex_within_policy(name: str) -> bool {
+    if name.is_empty() {
+        return false
+    }
+    kex_is_post_quantum(name)
+}
+
+pub fn sig_is_post_quantum(name: str) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    lower.contains("mldsa") || lower.contains("ml-dsa") || lower.contains("slhdsa")
+        || lower.contains("slh-dsa") || lower.contains("dilithium") || lower.contains("sphincs")
+}
+
+pub fn tls_version_name(v: u16) -> str {
+    match v {
+        0x0304u16 => "TLS 1.3",
+        0x0303u16 => "TLS 1.2",
+        0x0302u16 => "TLS 1.1",
+        0x0301u16 => "TLS 1.0",
+        0u16 => "plain HTTP",
+        _ => "TLS 0x${hex_u16(v)}",
+    }
+}
+
+pub fn tls_cipher_name(c: u16) -> str {
+    match c {
+        0x1301u16 => "TLS_AES_128_GCM_SHA256",
+        0x1302u16 => "TLS_AES_256_GCM_SHA384",
+        0x1303u16 => "TLS_CHACHA20_POLY1305_SHA256",
+        0xc02cu16 => "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384",
+        0xc030u16 => "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
+        0xcca9u16 => "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256",
+        0xcca8u16 => "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256",
+        0u16 => "none",
+        _ => "cipher 0x${hex_u16(c)}",
+    }
+}
+
+// AES-256-GCM and ChaCha20-Poly1305 are both allowed inside system TLS.
+pub fn cipher_within_policy(c: u16) -> bool {
+    match c {
+        0x1302u16 | 0x1303u16 | 0xc02cu16 | 0xc030u16 | 0xcca9u16 | 0xcca8u16 => true,
+        _ => false,
+    }
+}
+
+fn hex_digit(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+fn hex_u16(v: u16) -> str {
+    let b = std.bytes.Bytes.with_capacity(4u64)
+    b.push_byte(hex_digit(((v >> 12) & 15).to_u8()))
+    b.push_byte(hex_digit(((v >> 8) & 15).to_u8()))
+    b.push_byte(hex_digit(((v >> 4) & 15).to_u8()))
+    b.push_byte(hex_digit((v & 15).to_u8()))
+    b.to_str() ?? ""
+}
+
+test "algorithm policy names are versioned and post-quantum exchanges pass" {
+    assert ALGORITHM_VERSION == 1u64
+    assert version_tag("kex") == "kex:v1"
+    assert algorithm_version_line().contains("v1")
+    assert kex_is_post_quantum("X25519MLKEM768")
+    assert kex_is_post_quantum("mlkem768x25519-sha256")
+    assert kex_within_policy("X25519MLKEM768")
+    assert !kex_within_policy("X25519")
+    assert !kex_within_policy("prime256v1")
+    assert kex_is_classical("X25519")
+    assert !kex_is_classical("X25519MLKEM768")
+    assert sig_is_post_quantum("ssh-mldsa44-ed25519@openssh.com")
+    assert !sig_is_post_quantum("ssh-ed25519")
+    assert tls_version_name(0x0304u16) == "TLS 1.3"
+    assert tls_version_name(0x0303u16) == "TLS 1.2"
+    assert tls_cipher_name(0x1302u16) == "TLS_AES_256_GCM_SHA384"
+    assert cipher_within_policy(0x1302u16)
+    assert !cipher_within_policy(0x1301u16)
+    assert readiness_word(.Partly) == "partly ready"
+}

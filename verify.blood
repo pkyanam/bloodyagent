@@ -1,0 +1,330 @@
+namespace bloodyagent
+
+// Release manifest verification: an OpenSSH ML-DSA-44 + Ed25519 signature
+// (ssh-keygen -Y verify) over a manifest, then SHA-256 checksums for every
+// file named in a checksum-style manifest. The release key is not created by
+// this build; see docs/network.md for storage and rotation.
+
+const VERIFY_NAMESPACE: str = "bloodyagent-release"
+const VERIFY_DEFAULT_SIGNER: str = "release@bloodyagent"
+const VERIFY_KEYGEN: str = "/usr/bin/ssh-keygen"
+
+fn verify_out(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${s}\n")?
+}
+
+fn verify_err(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.eprintln("verify: ${s}")
+}
+
+fn verify_is_hex64(s: str) -> bool {
+    if s.len() != 64u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if !((b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+fn verify_safe_relative(name: str) -> bool {
+    if name.is_empty() || name.starts_with("/") || name.starts_with("\\") || name.contains("..") {
+        return false
+    }
+    true
+}
+
+fn verify_manifest_line(line: str) -> Option<(str, str)> {
+    let text = line.trim()
+    if text.is_empty() || text.starts_with("#") {
+        return .None
+    }
+    let n = text.len()
+    let sp: u64 = 0u64
+    while sp < n {
+        let b = text.byte(sp)
+        if b == 32u8 || b == 9u8 {
+            break
+        }
+        sp += 1u64
+    }
+    if sp >= n {
+        return .None
+    }
+    let hash = text[0..sp].clone()
+    if !verify_is_hex64(hash) {
+        return .None
+    }
+    let rest = text[sp..].trim()
+    if rest.starts_with("*") {
+        rest = rest[1..].trim()
+    }
+    if rest.is_empty() {
+        return .None
+    }
+    .Some((hash, rest.clone()))
+}
+
+fn verify_manifest_has_checksums(text: str) -> bool {
+    for line in text.lines() {
+        if verify_manifest_line(line) is .Some {
+            return true
+        }
+    }
+    false
+}
+
+fn verify_sha256_file(path: str) -> Option<str> needs { CryptoNative, std.sys.Fs } {
+    let data = std.sys.Fs.read(path) ?? return Option.None
+    let digest = sha256(data.view_of()) ?? return Option.None
+    Option.Some(std.enc.hex_str(digest))
+}
+
+fn verify_signature(file: str, signature: str, signers: str, signer: str, data: [u8]) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    let cmd = std.sys.command(VERIFY_KEYGEN)
+    for arg in ["-Y", "verify", "-f", signers.clone(), "-I", signer.clone(), "-n", VERIFY_NAMESPACE, "-s", signature.clone()] {
+        std.sys.arg(mut cmd, arg)
+    }
+    let pipe = match try { std.sys.spawn_stdin(cmd)? } {
+        .Ok(v) => v,
+        .Err(_) => { verify_err("could not start ssh-keygen") ?? (); return false }
+    }
+    match try { pipe.write_all(data)? } {
+        .Ok(_) => {}
+        .Err(_) => {
+            pipe.abort()
+            verify_err("could not pass the manifest to ssh-keygen") ?? ()
+            return false
+        }
+    }
+    pipe.close_stdin()
+    let out = match try { pipe.close()? } {
+        .Ok(v) => v,
+        .Err(_) => { verify_err("ssh-keygen verification failed to run") ?? (); return false }
+    }
+    if out.status != (std.sys.Exit.Code { code: 0 }) {
+        let detail = out.stderr.trim()
+        if !detail.is_empty() {
+            verify_err("signature check failed: ${detail}") ?? ()
+        } else {
+            verify_err("signature check failed for ${file}") ?? ()
+        }
+        return false
+    }
+    true
+}
+
+fn verify_file_with(file: str, signature: str, signers: str, signer: str) -> u8
+    needs { CryptoNative, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    if !(std.sys.Fs.exists(file) ?? false) {
+        verify_err("file not found: ${file}")?
+        return 1u8
+    }
+    if !(std.sys.Fs.exists(signature) ?? false) {
+        verify_err("signature not found: ${signature}")?
+        return 1u8
+    }
+    if !(std.sys.Fs.exists(signers) ?? false) {
+        verify_err("allowed signers file not found: ${signers}")?
+        return 1u8
+    }
+    let data = match try { std.sys.Fs.read(file)? } {
+        .Ok(v) => v,
+        .Err(_) => { verify_err("cannot read ${file}")?; return 1u8 }
+    }
+    if !verify_signature(file, signature, signers, signer, data.view_of()) {
+        return 1u8
+    }
+    let text = std.text.from_utf8(data) ?? ""
+    if !verify_manifest_has_checksums(text) {
+        verify_out("verify: OK ${file} · signature by ${signer} · no checksum list")?
+        return 0u8
+    }
+    let dir = std.path.parent(file) ?? "."
+    let checked: u64 = 0u64
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            continue
+        }
+        match verify_manifest_line(line) {
+            .Some((expected, name)) => {
+                if !verify_safe_relative(name) {
+                    verify_err("manifest names an unsafe path: ${name}")?
+                    return 1u8
+                }
+                let target = if dir == "." { name.clone() } else { "${dir}/${name}" }
+                match verify_sha256_file(target) {
+                    .Some(actual) => {
+                        if actual != std.text.ascii_lower_str(expected) {
+                            verify_err("checksum mismatch for ${name}")?
+                            return 1u8
+                        }
+                        checked += 1u64
+                    }
+                    .None => {
+                        verify_err("cannot read or hash ${name}")?
+                        return 1u8
+                    }
+                }
+            }
+            .None => {
+                verify_err("manifest line is not '<sha256>  <file>': ${trimmed}")?
+                return 1u8
+            }
+        }
+    }
+    verify_out("verify: OK ${file} · signature by ${signer} · ${checked} checksums")?
+    0u8
+}
+
+fn verify_parse_args(args: Vec<str>) -> Option<(str, str, str, str, bool)> needs { std.sys.Env } {
+    let file = ""
+    let signature = ""
+    let signers = ""
+    let signer = ""
+    let json = false
+    let _ = json
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--signature" && i + 1u64 < args.len() {
+            signature = args[i + 1u64].clone()
+            i += 2u64
+            continue
+        }
+        if a == "--allowed-signers" && i + 1u64 < args.len() {
+            signers = args[i + 1u64].clone()
+            i += 2u64
+            continue
+        }
+        if a == "--signer" && i + 1u64 < args.len() {
+            signer = args[i + 1u64].clone()
+            i += 2u64
+            continue
+        }
+        if a.starts_with("-") {
+            return Option.None
+        }
+        if !file.is_empty() {
+            return Option.None
+        }
+        file = a
+        i += 1u64
+    }
+    if file.is_empty() {
+        return Option.None
+    }
+    let env_signature = std.sys.Env.var("BLOOD_AGENT_SIGNATURE") ?? ""
+    let env_signers = std.sys.Env.var("BLOOD_AGENT_ALLOWED_SIGNERS") ?? ""
+    let env_signer = std.sys.Env.var("BLOOD_AGENT_SIGNER") ?? ""
+    let home = std.sys.Env.var("HOME") ?? "."
+    if signature.is_empty() {
+        signature = if !env_signature.is_empty() { env_signature } else { "${file}.sig" }
+    }
+    if signers.is_empty() {
+        signers = if !env_signers.is_empty() { env_signers } else { "${home}/.config/bloodyagent/allowed_signers" }
+    }
+    if signer.is_empty() {
+        signer = if !env_signer.is_empty() { env_signer } else { VERIFY_DEFAULT_SIGNER }
+    }
+    Option.Some((file, signature, signers, signer, false))
+}
+
+pub fn verify_command(args: Vec<str>) -> u8
+    needs { CryptoNative, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    let parsed = verify_parse_args(args)
+    if parsed is .None {
+        verify_err("usage: bloody verify FILE [--signature FILE.sig] [--allowed-signers FILE] [--signer IDENTITY]")?
+        return 2u8
+    }
+    if parsed is .Some(opt) {
+        let (file, signature, signers, signer, _ignored) = opt
+        let code = verify_file_with(file, signature, signers, signer)?
+        return code
+    }
+    2u8
+}
+
+test "verify manifest line parser and path safety" {
+    let line = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  dist/bloody"
+    assert verify_manifest_line(line) is .Some
+    if verify_manifest_line(line) is .Some(pair) {
+        let (hash, name) = pair
+        assert verify_is_hex64(hash)
+        assert name == "dist/bloody"
+    }
+    assert verify_manifest_line("not a checksum") is .None
+    assert verify_manifest_has_checksums(line)
+    assert !verify_manifest_has_checksums("just prose\nmore prose")
+    assert verify_safe_relative("a/b.zip")
+    assert !verify_safe_relative("../escape")
+    assert !verify_safe_relative("/etc/passwd")
+}
+
+priv fn verify_test_ssh() -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/ssh")
+    std.sys.arg(mut cmd, "-Q")
+    std.sys.arg(mut cmd, "sig")
+    let out = std.sys.Process.run_status(cmd) ?? return false
+    out.stdout.contains("ssh-mldsa44-ed25519")
+}
+
+test "verify signs and checks a manifest with ssh-mldsa44-ed25519 end to end" {
+    provide { std.sys.Host, CryptoNative } {
+        if !verify_test_ssh() {
+            return
+        }
+        let tmp = std.r#test.TempDir.with_prefix("bloodyverify")?
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+        let dir = tmp.path().clone()
+        let key = "${dir}/release_key"
+        let pub = "${dir}/release_key.pub"
+        let artifact = "${dir}/artifact.bin"
+        let manifest = "${dir}/MANIFEST"
+        let signers = "${dir}/allowed_signers"
+        std.sys.Fs.write(artifact, std.bytes.of_str("release artifact contents"))?
+        let digest = std.enc.hex_str(sha256(std.bytes.of_str("release artifact contents"))?)
+        std.sys.Fs.write(manifest, std.bytes.of_str("${digest}  artifact.bin\n"))?
+        let cmd = std.sys.command("/usr/bin/ssh-keygen")
+        for a in ["-q", "-t", "mldsa44-ed25519", "-N", "", "-C", "release@bloodyagent", "-f", key.clone()] {
+            std.sys.arg(mut cmd, a)
+        }
+        let made = std.sys.Process.run_status(cmd)?
+        if made.status != (std.sys.Exit.Code { code: 0 }) {
+            return
+        }
+        let pub_text = std.sys.Fs.read_text(pub)?
+        let parts = pub_text.trim().split(" ")
+        if parts.len() < 2u64 {
+            assert false
+        }
+        std.sys.Fs.write(signers, std.bytes.of_str("release@bloodyagent namespaces=\"bloodyagent-release\" ${parts[0]} ${parts[1]}\n"))?
+        let sign_cmd = std.sys.command("/usr/bin/ssh-keygen")
+        for a in ["-Y", "sign", "-f", key.clone(), "-n", "bloodyagent-release", manifest.clone()] {
+            std.sys.arg(mut sign_cmd, a)
+        }
+        let signed = std.sys.Process.run_status(sign_cmd)?
+        if signed.status != (std.sys.Exit.Code { code: 0 }) {
+            assert false
+        }
+        let ok = verify_file_with(manifest.clone(), "${manifest}.sig", signers.clone(), "release@bloodyagent")?
+        assert ok == 0u8
+        // Tampered artifact fails the SHA-256 checksum.
+        std.sys.Fs.write(artifact.clone(), std.bytes.of_str("tampered"))?
+        let bad = verify_file_with(manifest.clone(), "${manifest}.sig", signers.clone(), "release@bloodyagent")?
+        assert bad == 1u8
+        // Restoring the artifact and tampering the signed manifest fails the signature.
+        std.sys.Fs.write(artifact, std.bytes.of_str("release artifact contents"))?
+        std.sys.Fs.write(manifest.clone(), std.bytes.of_str("${digest}  artifact.bin \n"))?
+        let bad_sig = verify_file_with(manifest, "${manifest}.sig", signers, "release@bloodyagent")?
+        assert bad_sig == 1u8
+    }
+}

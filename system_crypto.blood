@@ -1,0 +1,543 @@
+namespace bloodyagent
+
+// System cryptography only. macOS uses CommonCrypto (digests, HMAC, AES-GCM)
+// and Security.framework (random); Linux uses libcrypto. HKDF is built from
+// the system HMAC. No cryptography is implemented in Blood and std.crypto is
+// never used for protection. See docs/design/cryptography.md and docs/network.md.
+
+@derive(Copy, Eq)
+pub enum CryptoError {
+    Unavailable,
+    BadKeySize,
+    BadNonceSize,
+    BadTagSize,
+    TooLarge,
+    AuthFailed,
+    RandomFailed,
+    Backend { code: i64 },
+}
+
+extern service CryptoNative {
+    // macOS: CommonCrypto and Security.framework.
+    @target(os: "macos")
+    fn mac_sha256(@ptr data: [u8], len: u32, @ptr mut md: [u8]) -> u64 = "CC_SHA256";
+    @target(os: "macos")
+    fn mac_sha384(@ptr data: [u8], len: u32, @ptr mut md: [u8]) -> u64 = "CC_SHA384";
+    @target(os: "macos")
+    fn mac_sha512(@ptr data: [u8], len: u32, @ptr mut md: [u8]) -> u64 = "CC_SHA512";
+    @target(os: "macos")
+    fn mac_hmac(
+        algorithm: u32,
+        @ptr key: [u8],
+        key_len: u64,
+        @ptr data: [u8],
+        data_len: u64,
+        @ptr mut mac: [u8],
+    ) = "CCHmac";
+    @target(os: "macos")
+    fn mac_gcm_seal(
+        algorithm: u32,
+        @ptr key: [u8],
+        key_len: u64,
+        @ptr iv: [u8],
+        iv_len: u64,
+        @ptr aad: [u8],
+        aad_len: u64,
+        @ptr input: [u8],
+        input_len: u64,
+        @ptr mut output: [u8],
+        @ptr mut tag: [u8],
+        tag_len: u64,
+    ) -> i32 = "CCCryptorGCMOneshotEncrypt";
+    @target(os: "macos")
+    fn mac_gcm_open(
+        algorithm: u32,
+        @ptr key: [u8],
+        key_len: u64,
+        @ptr iv: [u8],
+        iv_len: u64,
+        @ptr aad: [u8],
+        aad_len: u64,
+        @ptr input: [u8],
+        input_len: u64,
+        @ptr mut output: [u8],
+        @ptr tag: [u8],
+        tag_len: u64,
+    ) -> i32 = "CCCryptorGCMOneshotDecrypt";
+    @target(os: "macos")
+    fn mac_random(rnd: u64, count: u64, @ptr mut bytes: [u8]) -> i32 = "SecRandomCopyBytes";
+    @target(os: "macos")
+    fn mac_timingsafe_bcmp(@ptr a: [u8], @ptr b: [u8], len: u64) -> i32 = "timingsafe_bcmp";
+
+    // Linux: libcrypto (OpenSSL 3.5+ for network policy; these primitives exist
+    // in older libcrypto too and are reported with the runtime version).
+    @target(os: "linux")
+    fn lin_sha256(@ptr data: [u8], len: u64, @ptr mut md: [u8]) -> u64 = "SHA256";
+    @target(os: "linux")
+    fn lin_sha384(@ptr data: [u8], len: u64, @ptr mut md: [u8]) -> u64 = "SHA384";
+    @target(os: "linux")
+    fn lin_sha512(@ptr data: [u8], len: u64, @ptr mut md: [u8]) -> u64 = "SHA512";
+    @target(os: "linux")
+    fn lin_sha256_md() -> u64 = "EVP_sha256";
+    @target(os: "linux")
+    fn lin_sha384_md() -> u64 = "EVP_sha384";
+    @target(os: "linux")
+    fn lin_sha512_md() -> u64 = "EVP_sha512";
+    @target(os: "linux")
+    fn lin_hmac(
+        md: u64,
+        @ptr key: [u8],
+        key_len: i32,
+        @ptr data: [u8],
+        data_len: u64,
+        @ptr mut out: [u8],
+        mut out_len: u32,
+    ) -> u64 = "HMAC";
+    @target(os: "linux")
+    fn lin_random(@ptr mut bytes: [u8], count: i32) -> i32 = "RAND_bytes";
+    @target(os: "linux")
+    fn lin_ctx_new() -> u64 = "EVP_CIPHER_CTX_new";
+    @target(os: "linux")
+    fn lin_ctx_free(ctx: u64) = "EVP_CIPHER_CTX_free";
+    @target(os: "linux")
+    fn lin_aes256_gcm() -> u64 = "EVP_aes_256_gcm";
+    @target(os: "linux")
+    fn lin_encrypt_init(ctx: u64, cipher: u64, @ptr key: [u8], @ptr iv: [u8]) -> i32 = "EVP_EncryptInit_ex";
+    @target(os: "linux")
+    fn lin_decrypt_init(ctx: u64, cipher: u64, @ptr key: [u8], @ptr iv: [u8]) -> i32 = "EVP_DecryptInit_ex";
+    @target(os: "linux")
+    fn lin_encrypt_update(
+        ctx: u64,
+        @ptr mut out: [u8],
+        mut out_len: i32,
+        @ptr input: [u8],
+        input_len: i32,
+    ) -> i32 = "EVP_EncryptUpdate";
+    @target(os: "linux")
+    fn lin_decrypt_update(
+        ctx: u64,
+        @ptr mut out: [u8],
+        mut out_len: i32,
+        @ptr input: [u8],
+        input_len: i32,
+    ) -> i32 = "EVP_DecryptUpdate";
+    @target(os: "linux")
+    fn lin_encrypt_aad(
+        ctx: u64,
+        out_null: u64,
+        mut out_len: i32,
+        @ptr input: [u8],
+        input_len: i32,
+    ) -> i32 = "EVP_EncryptUpdate";
+    @target(os: "linux")
+    fn lin_decrypt_aad(
+        ctx: u64,
+        out_null: u64,
+        mut out_len: i32,
+        @ptr input: [u8],
+        input_len: i32,
+    ) -> i32 = "EVP_DecryptUpdate";
+    @target(os: "linux")
+    fn lin_encrypt_final(ctx: u64, @ptr mut out: [u8], mut out_len: i32) -> i32 = "EVP_EncryptFinal_ex";
+    @target(os: "linux")
+    fn lin_decrypt_final(ctx: u64, @ptr mut out: [u8], mut out_len: i32) -> i32 = "EVP_DecryptFinal_ex";
+    @target(os: "linux")
+    fn lin_get_tag(ctx: u64, command: i32, length: i32, @ptr mut tag: [u8]) -> i32 = "EVP_CIPHER_CTX_ctrl";
+    @target(os: "linux")
+    fn lin_set_tag(ctx: u64, command: i32, length: i32, @ptr tag: [u8]) -> i32 = "EVP_CIPHER_CTX_ctrl";
+    @target(os: "linux")
+    fn lin_crypto_memcmp(@ptr a: [u8], @ptr b: [u8], len: u64) -> i32 = "CRYPTO_memcmp";
+    @target(os: "linux")
+    fn lin_openssl_version() -> std.ffi.CStr = "OpenSSL_version";
+    @target(os: "linux")
+    fn lin_openssl_version_num() -> u64 = "OpenSSL_version_num";
+}
+
+const GCM_NONCE_BYTES: u64 = 12u64
+const GCM_TAG_BYTES: u64 = 16u64
+
+// kCCHmacAlgSHA256/384/512 and kCCAlgorithmAES (0) / CommonCrypto GCM only
+// supports AES. The digest enum used by CCHKDF (not needed; HKDF is built
+// from the documented CCHmac API below).
+const HMAC_SHA256: u32 = 2u32;
+const HMAC_SHA384: u32 = 3u32;
+const HMAC_SHA512: u32 = 4u32;
+const CC_AES: u32 = 0u32;
+const EVP_CTRL_GCM_GET_TAG: i32 = 0x10i32;
+const EVP_CTRL_GCM_SET_TAG: i32 = 0x11i32;
+
+fn hash_with(data: [u8], which: u16) -> Vec<u8> needs { CryptoNative } fails { CryptoError } {
+    let size: u64 = if which == 256u16 { 32u64 } else if which == 384u16 { 48u64 } else { 64u64 }
+    let out = std.bytes.Bytes.zeroed(size)
+    let out_slice = out.slice_mut(0u64, size)
+    let empty: [u8; 1] = [0u8; 1]
+    let src = if data.is_empty() { empty[0..0] } else { data }
+    if std.os.target() is .MacOs {
+        if data.len() > 4_294_967_295u64 {
+            fail .TooLarge
+        }
+        if which == 256u16 {
+            let _ = CryptoNative.mac_sha256(src, data.len().to_u32(), mut out_slice)
+        } else if which == 384u16 {
+            let _ = CryptoNative.mac_sha384(src, data.len().to_u32(), mut out_slice)
+        } else {
+            let _ = CryptoNative.mac_sha512(src, data.len().to_u32(), mut out_slice)
+        }
+    } else if std.os.target() is .Linux {
+        if which == 256u16 {
+            let _ = CryptoNative.lin_sha256(src, data.len(), mut out_slice)
+        } else if which == 384u16 {
+            let _ = CryptoNative.lin_sha384(src, data.len(), mut out_slice)
+        } else {
+            let _ = CryptoNative.lin_sha512(src, data.len(), mut out_slice)
+        }
+    } else {
+        fail .Unavailable
+    }
+    out.into_vec()
+}
+
+pub fn sha256(data: [u8]) -> Vec<u8> needs { CryptoNative } fails { CryptoError } {
+    hash_with(data, 256u16)?
+}
+
+pub fn sha384(data: [u8]) -> Vec<u8> needs { CryptoNative } fails { CryptoError } {
+    hash_with(data, 384u16)?
+}
+
+pub fn sha512(data: [u8]) -> Vec<u8> needs { CryptoNative } fails { CryptoError } {
+    hash_with(data, 512u16)?
+}
+
+fn hmac_with(key: [u8], data: [u8], which: u16) -> Vec<u8> needs { CryptoNative } fails { CryptoError } {
+    let size: u64 = if which == 256u16 { 32u64 } else if which == 384u16 { 48u64 } else { 64u64 }
+    let out = std.bytes.Bytes.zeroed(size)
+    let out_slice = out.slice_mut(0u64, size)
+    let empty: [u8; 1] = [0u8; 1]
+    let k = if key.is_empty() { empty[0..0] } else { key }
+    let d = if data.is_empty() { empty[0..0] } else { data }
+    if std.os.target() is .MacOs {
+        let alg = if which == 256u16 { HMAC_SHA256 } else if which == 384u16 { HMAC_SHA384 } else { HMAC_SHA512 }
+        CryptoNative.mac_hmac(alg, k, key.len(), d, data.len(), mut out_slice)
+    } else if std.os.target() is .Linux {
+        if key.len() > 2_147_483_647u64 || data.len() > 2_147_483_647u64 {
+            fail .TooLarge
+        }
+        let md = if which == 256u16 {
+            CryptoNative.lin_sha256_md()
+        } else if which == 384u16 {
+            CryptoNative.lin_sha384_md()
+        } else {
+            CryptoNative.lin_sha512_md()
+        }
+        let out_len: u32 = 0u32
+        let _ = CryptoNative.lin_hmac(md, k, key.len().to_i32(), d, data.len(), mut out_slice, mut out_len)
+    } else {
+        fail .Unavailable
+    }
+    out.into_vec()
+}
+
+pub fn hmac_sha256(key: [u8], data: [u8]) -> Vec<u8> needs { CryptoNative } fails { CryptoError } {
+    hmac_with(key, data, 256u16)?
+}
+
+pub fn hmac_sha384(key: [u8], data: [u8]) -> Vec<u8> needs { CryptoNative } fails { CryptoError } {
+    hmac_with(key, data, 384u16)?
+}
+
+pub fn hmac_sha512(key: [u8], data: [u8]) -> Vec<u8> needs { CryptoNative } fails { CryptoError } {
+    hmac_with(key, data, 512u16)?
+}
+
+fn hkdf_with(salt: [u8], ikm: [u8], info: [u8], out_len: u64, which: u16) -> Vec<u8>
+    needs { CryptoNative } fails { CryptoError } {
+    let hash_len: u64 = if which == 256u16 { 32u64 } else if which == 384u16 { 48u64 } else { 64u64 }
+    if out_len > 255u64 * hash_len {
+        fail .TooLarge
+    }
+    // RFC 5869: absent salt is HashLen zero bytes.
+    let real_salt = if salt.is_empty() {
+        let zeros = std.bytes.Bytes.zeroed(hash_len)
+        zeros.into_vec()
+    } else {
+        salt.to_vec()
+    }
+    let prk = hmac_with(real_salt, ikm, which)?
+    if out_len == 0u64 {
+        return Vec.new<u8>()
+    }
+    let out = std.bytes.Bytes.with_capacity(out_len)
+    let block = std.bytes.Bytes.with_capacity(hash_len + info.len() + 1u64)
+    let counter: u64 = 1u64
+    let remaining = out_len
+    let last: Vec<u8> = Vec.new<u8>()
+    while remaining > 0u64 {
+        block.clear()
+        if counter > 1u64 {
+            block.push_bytes(last)
+        }
+        block.push_bytes(info)
+        block.push_byte(counter.to_u8())
+        let t = hmac_with(prk, block.view_of(), which)?
+        let take = if remaining < hash_len { remaining } else { hash_len }
+        out.push_bytes(t[0..take])
+        last = t
+        remaining -= take
+        counter += 1u64
+    }
+    out.into_vec()
+}
+
+pub fn hkdf_sha256(salt: [u8], ikm: [u8], info: [u8], out_len: u64) -> Vec<u8>
+    needs { CryptoNative } fails { CryptoError } {
+    hkdf_with(salt, ikm, info, out_len, 256u16)?
+}
+
+pub fn hkdf_sha384(salt: [u8], ikm: [u8], info: [u8], out_len: u64) -> Vec<u8>
+    needs { CryptoNative } fails { CryptoError } {
+    hkdf_with(salt, ikm, info, out_len, 384u16)?
+}
+
+pub fn hkdf_sha512(salt: [u8], ikm: [u8], info: [u8], out_len: u64) -> Vec<u8>
+    needs { CryptoNative } fails { CryptoError } {
+    hkdf_with(salt, ikm, info, out_len, 512u16)?
+}
+
+fn check_gcm_args(key: [u8], nonce: [u8]) fails { CryptoError } {
+    if key.len() != 32u64 {
+        fail .BadKeySize
+    }
+    if nonce.len() != GCM_NONCE_BYTES {
+        fail .BadNonceSize
+    }
+}
+
+pub fn aes256_gcm_seal(key: [u8], nonce: [u8], aad: [u8], plaintext: [u8]) -> Vec<u8>
+    needs { CryptoNative } fails { CryptoError } {
+    check_gcm_args(key, nonce)?
+    let empty: [u8; 1] = [0u8; 1]
+    let k = if key.is_empty() { empty[0..0] } else { key }
+    let iv = if nonce.is_empty() { empty[0..0] } else { nonce }
+    let a = if aad.is_empty() { empty[0..0] } else { aad }
+    let p = if plaintext.is_empty() { empty[0..0] } else { plaintext }
+    let result = std.bytes.Bytes.with_capacity(plaintext.len() + GCM_TAG_BYTES)
+    if std.os.target() is .MacOs {
+        let ct = std.bytes.Bytes.zeroed(plaintext.len())
+        let tag = std.bytes.Bytes.zeroed(GCM_TAG_BYTES)
+        let ct_slice = ct.slice_mut(0u64, plaintext.len())
+        let tag_slice = tag.slice_mut(0u64, GCM_TAG_BYTES)
+        let rc = CryptoNative.mac_gcm_seal(
+            CC_AES, k, key.len(), iv, nonce.len(), a, aad.len(), p, plaintext.len(),
+            mut ct_slice, mut tag_slice, GCM_TAG_BYTES,
+        )
+        if rc != 0i32 {
+            fail .Backend { code: rc.to_i64() }
+        }
+        result.push_bytes(ct.view_of())
+        result.push_bytes(tag.view_of())
+    } else if std.os.target() is .Linux {
+        if plaintext.len() > 2_147_483_647u64 || aad.len() > 2_147_483_647u64 {
+            fail .TooLarge
+        }
+        let ctx = CryptoNative.lin_ctx_new()
+        if ctx == 0u64 {
+            fail .Unavailable
+        }
+        defer CryptoNative.lin_ctx_free(ctx)
+        if CryptoNative.lin_encrypt_init(ctx, CryptoNative.lin_aes256_gcm(), k, iv) != 1i32 {
+            fail .Backend { code: 1i64 }
+        }
+        if !aad.is_empty() {
+            let aad_len: i32 = 0i32
+            if CryptoNative.lin_encrypt_aad(ctx, 0u64, mut aad_len, a, aad.len().to_i32()) != 1i32 {
+                fail .Backend { code: 2i64 }
+            }
+        }
+        let ct = std.bytes.Bytes.zeroed(plaintext.len() + 16u64)
+        if !plaintext.is_empty() {
+            let ct_slice = ct.slice_mut(0u64, plaintext.len() + 16u64)
+            let n: i32 = 0i32
+            if CryptoNative.lin_encrypt_update(ctx, mut ct_slice, mut n, p, plaintext.len().to_i32()) != 1i32 {
+                fail .Backend { code: 3i64 }
+            }
+        }
+        let scratch = std.bytes.Bytes.zeroed(32u64)
+        let scratch_slice = scratch.slice_mut(0u64, 32u64)
+        let tail: i32 = 0i32
+        if CryptoNative.lin_encrypt_final(ctx, mut scratch_slice, mut tail) != 1i32 {
+            fail .Backend { code: 4i64 }
+        }
+        let tag = std.bytes.Bytes.zeroed(GCM_TAG_BYTES)
+        let tag_slice = tag.slice_mut(0u64, GCM_TAG_BYTES)
+        if CryptoNative.lin_get_tag(ctx, EVP_CTRL_GCM_GET_TAG, GCM_TAG_BYTES.to_i32(), mut tag_slice) != 1i32 {
+            fail .Backend { code: 5i64 }
+        }
+        result.push_bytes(ct.view_range(0u64, plaintext.len()))
+        result.push_bytes(tag.view_of())
+    } else {
+        fail .Unavailable
+    }
+    result.into_vec()
+}
+
+pub fn aes256_gcm_open(key: [u8], nonce: [u8], aad: [u8], sealed: [u8]) -> Vec<u8>
+    needs { CryptoNative } fails { CryptoError } {
+    check_gcm_args(key, nonce)?
+    if sealed.len() < GCM_TAG_BYTES {
+        fail .BadTagSize
+    }
+    let body_len = sealed.len() - GCM_TAG_BYTES
+    let ciphertext = sealed[0..body_len]
+    let tag_in = sealed[body_len..sealed.len()]
+    let empty: [u8; 1] = [0u8; 1]
+    let k = if key.is_empty() { empty[0..0] } else { key }
+    let iv = if nonce.is_empty() { empty[0..0] } else { nonce }
+    let a = if aad.is_empty() { empty[0..0] } else { aad }
+    let c = if ciphertext.is_empty() { empty[0..0] } else { ciphertext }
+    let tag_bytes = if tag_in.is_empty() { empty[0..0] } else { tag_in }
+    let out = std.bytes.Bytes.zeroed(body_len)
+    if std.os.target() is .MacOs {
+        let pt = out.slice_mut(0u64, body_len)
+        let rc = CryptoNative.mac_gcm_open(
+            CC_AES, k, key.len(), iv, nonce.len(), a, aad.len(), c, body_len,
+            mut pt, tag_bytes, GCM_TAG_BYTES,
+        )
+        if rc != 0i32 {
+            out.zeroize()
+            fail .AuthFailed
+        }
+    } else if std.os.target() is .Linux {
+        if body_len > 2_147_483_647u64 || aad.len() > 2_147_483_647u64 {
+            fail .TooLarge
+        }
+        let ctx = CryptoNative.lin_ctx_new()
+        if ctx == 0u64 {
+            fail .Unavailable
+        }
+        defer CryptoNative.lin_ctx_free(ctx)
+        if CryptoNative.lin_decrypt_init(ctx, CryptoNative.lin_aes256_gcm(), k, iv) != 1i32 {
+            fail .Backend { code: 1i64 }
+        }
+        if !aad.is_empty() {
+            let aad_len: i32 = 0i32
+            if CryptoNative.lin_decrypt_aad(ctx, 0u64, mut aad_len, a, aad.len().to_i32()) != 1i32 {
+                fail .Backend { code: 2i64 }
+            }
+        }
+        if body_len > 0u64 {
+            let pt = out.slice_mut(0u64, body_len)
+            let n: i32 = 0i32
+            if CryptoNative.lin_decrypt_update(ctx, mut pt, mut n, c, body_len.to_i32()) != 1i32 {
+                out.zeroize()
+                fail .AuthFailed
+            }
+        }
+        if CryptoNative.lin_set_tag(ctx, EVP_CTRL_GCM_SET_TAG, GCM_TAG_BYTES.to_i32(), tag_bytes) != 1i32 {
+            out.zeroize()
+            fail .AuthFailed
+        }
+        let scratch = std.bytes.Bytes.zeroed(32u64)
+        let scratch_slice = scratch.slice_mut(0u64, 32u64)
+        let tail: i32 = 0i32
+        if CryptoNative.lin_decrypt_final(ctx, mut scratch_slice, mut tail) != 1i32 {
+            out.zeroize()
+            fail .AuthFailed
+        }
+    } else {
+        fail .Unavailable
+    }
+    out.into_vec()
+}
+
+pub fn random_bytes(n: u64) -> Vec<u8> needs { CryptoNative } fails { CryptoError } {
+    if n > 2_147_483_647u64 {
+        fail .TooLarge
+    }
+    let out = std.bytes.Bytes.zeroed(n)
+    if n == 0u64 {
+        return out.into_vec()
+    }
+    let bytes = out.slice_mut(0u64, n)
+    if std.os.target() is .MacOs {
+        let rc = CryptoNative.mac_random(0u64, n, mut bytes)
+        if rc != 0i32 {
+            fail .RandomFailed
+        }
+    } else if std.os.target() is .Linux {
+        let rc = CryptoNative.lin_random(mut bytes, n.to_i32())
+        if rc != 1i32 {
+            fail .RandomFailed
+        }
+    } else {
+        fail .Unavailable
+    }
+    out.into_vec()
+}
+
+pub fn constant_time_eq(a: [u8], b: [u8]) -> bool needs { CryptoNative } {
+    if a.len() != b.len() {
+        return false
+    }
+    if a.len() == 0u64 {
+        return true
+    }
+    let empty: [u8; 1] = [0u8; 1]
+    let aa = if a.is_empty() { empty[0..0] } else { a }
+    let bb = if b.is_empty() { empty[0..0] } else { b }
+    if std.os.target() is .MacOs {
+        CryptoNative.mac_timingsafe_bcmp(aa, bb, a.len()) == 0i32
+    } else if std.os.target() is .Linux {
+        CryptoNative.lin_crypto_memcmp(aa, bb, a.len()) == 0i32
+    } else {
+        false
+    }
+}
+
+pub fn crypto_backend() -> str {
+    if std.os.target() is .MacOs {
+        "CommonCrypto + Security (macOS system)"
+    } else if std.os.target() is .Linux {
+        "OpenSSL libcrypto"
+    } else {
+        "unavailable"
+    }
+}
+
+pub fn crypto_backend_version() -> str needs { CryptoNative } {
+    if std.os.target() is .MacOs {
+        "macOS system libraries"
+    } else if std.os.target() is .Linux {
+        let s = CryptoNative.lin_openssl_version().to_str() ?? "unknown"
+        s
+    } else {
+        "unavailable"
+    }
+}
+
+pub fn openssl_version_number() -> u64 needs { CryptoNative } {
+    if std.os.target() is .Linux {
+        CryptoNative.lin_openssl_version_num()
+    } else {
+        0u64
+    }
+}
+
+pub fn openssl_at_least_3_5() -> bool needs { CryptoNative } {
+    let n = openssl_version_number()
+    if n == 0u64 {
+        return std.os.target() is .MacOs
+    }
+    // OpenSSL 3.x/4.x: 0xMNN00PPS for 3.x; 4.x 0xMNN00PPS as well.
+    let major = (n >> 28) & 0xFFu64
+    let minor = (n >> 20) & 0xFFu64
+    major > 3u64 || (major == 3u64 && minor >= 5u64)
+}
+
+test "hash HMAC HKDF and constant-time comparison contract" {
+    // Pure expected sizes; values are cross-checked against system vectors in
+    // the provided test block when the native crypto service is available.
+    assert GCM_NONCE_BYTES == 12u64
+    assert GCM_TAG_BYTES == 16u64
+    assert crypto_backend().contains("macOS") || crypto_backend().contains("OpenSSL")
+}

@@ -11,7 +11,10 @@ HEX_HASH := 4b2f10ec1889980efdcc751d1ce757d49f6ae8c78fc1b8d95b8c6e267f242ad7
 MODEL := parakeet-unified-en-0.6b-Q8_0.gguf
 MODEL_HASH := 4b50b6dd862bf6e346929aaf4f5eaacec003bfa3f56462d6c874b41ef2f38795
 IDENTITY ?= -
-.PHONY: all build check test bench setup hex speech bundle sign clean
+SIGN_KEY ?= $(HOME)/.ssh/bloodyagent_release_mldsa44
+SIGN_NAMESPACE ?= bloodyagent-release
+SIGN_MANIFEST ?= dist/MANIFEST
+.PHONY: all build check test bench setup hex speech bundle sign sign-manifest clean
 all: build
 
 .build/bloodyagent.icns: artwork/bloodyagent.svg
@@ -71,6 +74,21 @@ bundle: build
 	mkdir -p $(APP)/Contents/Helpers
 	ditto "$(HEX_APP)" $(APP)/Contents/Helpers/Hex.app
 	$(MAKE) sign
+
+# Sign a release manifest with the owner's ssh-mldsa44-ed25519 key. No key is
+# created here. Create the key off this Mac (or at least outside the repo),
+# keep the private key offline/0600, and publish only the .pub line in
+# allowed_signers. See docs/network.md for rotation.
+sign-manifest:
+	@test -f "$(SIGN_KEY)" || (echo "sign-manifest: no release key at $(SIGN_KEY); see docs/network.md" >&2; exit 1)
+	@ssh-keygen -l -f "$(SIGN_KEY)" 2>/dev/null | grep -q "MLDSA44-ED25519" || (echo "sign-manifest: $(SIGN_KEY) is not an ssh-mldsa44-ed25519 key" >&2; exit 1)
+	@mkdir -p "$(dir $(SIGN_MANIFEST))"
+	@if [ ! -f "$(SIGN_MANIFEST)" ]; then \
+	  dir="$$(cd "$(dir $(SIGN_MANIFEST))" && pwd)"; base="$$(basename "$(SIGN_MANIFEST)")"; \
+	  (cd "$$dir" && find . -maxdepth 1 -type f ! -name "$$base" ! -name "*.sig" -print | sed 's|^\./||' | LC_ALL=C sort | while IFS= read -r f; do shasum -a 256 "$$f"; done) > "$(SIGN_MANIFEST)"; \
+	fi
+	ssh-keygen -Y sign -f "$(SIGN_KEY)" -n "$(SIGN_NAMESPACE)" "$(SIGN_MANIFEST)"
+	@echo "Signed $(SIGN_MANIFEST) -> $(SIGN_MANIFEST).sig (namespace $(SIGN_NAMESPACE))"
 
 clean:
 	rm -rf $(APP)
