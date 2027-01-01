@@ -21,7 +21,7 @@ Status: design for the next release. See also [computers](computers.md) and [too
    bagdesktop · bagvoice · Hex     helpers with Mac permissions, started only when needed
 ```
 
-- **Cryptography comes from the operating system.** Blood's own `std.crypto` and TLS are marked unaudited and not for production by their authors, so we do not use them for anything that protects a person.
+- **Cryptography comes from the operating system.** Blood's own `std.crypto` and TLS are marked unaudited and not for production by their authors, so we do not use them for anything that protects a person. Algorithms and dates: [cryptography](cryptography.md).
 - **One file, four roles:** `bloody <command>`, `bloody core`, `bloody node`, `bloody mcp serve`. The app carries the same file inside it. The command in `~/.local/bin` is a link to that copy when the app is installed, so versions cannot drift. On Linux it is the download.
 - **The core is the only writer.** It owns the journal, runs turns, holds connections and timers. Everything else asks it. This ends duplicate work, file locks between processes, and polling.
 - **It starts by itself** when the app or a command needs it, and stops when nothing is open, running or scheduled. Keeping it running after the app closes, or after a restart, is a setting that is off until chosen.
