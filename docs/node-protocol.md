@@ -1,132 +1,170 @@
-# Node protocol v1
+# Node protocol v1 (OpenSSH transport)
 
 Status: implemented by `bloody node` and `bloody computer add-node`. This is the
 contract between a **node** (a Mac or Linux machine running `bloody node run`)
 and a **workspace** (the app or CLI acting for the owner). The design goals are
-in [docs/design/computers.md](design/computers.md).
+in [docs/design/computers.md](design/computers.md) and the cryptography rules
+in [docs/design/cryptography.md](design/cryptography.md).
 
-Everything here is versioned. `version` is `1`; a peer that sees another
-version closes the connection with `unsupported_version`. Unknown message
-types and unknown fields are errors, never ignored.
+The whole protocol runs inside OpenSSH. We ship no encryption, key exchange or
+signature scheme of our own. `version` is `1`; a peer that sees another version
+closes the connection or answers `unsupported_version`. Unknown message types
+and unknown fields are errors, never ignored.
 
-## 1. Transport
+## 1. Transport: our own OpenSSH
 
-The node is the TCP server; the workspace is the TCP client. One connection
-carries one handshake and then one logical session. All integers on the wire
-are big-endian.
+`bloody node run` starts **our own user-mode `/usr/sbin/sshd`** as the normal
+logged-in user (never root, never the system sshd, never Remote Login). The
+node owns:
 
-| mode | listens on | who may connect | second factor |
-| --- | --- | --- | --- |
-| `loopback` (default) | `127.0.0.1:<port>` | local user or an SSH tunnel the owner opened | SSH login / local account |
-| `serve` | `127.0.0.1:<port>` | tailscaled forwarding a Tailscale Serve TCP port | Tailscale identity from PROXY v2 |
-| `tailnet` | one explicit tailnet address of this machine | tailnet peers only | Tailscale identity from source IP |
+| what | where |
+| --- | --- |
+| host key | `<node home>/ssh/ssh_host_<type>_key` |
+| sshd config, log, pid | `<node home>/ssh/sshd_config`, `sshd.log`, `sshd.pid` |
+| registered device keys | `<node home>/ssh/authorized_keys` |
+| pairing window flag | `<node home>/ssh/pairing.open` |
+| daemon socket | `/tmp/bloody-node-<sha256(home)[0..12]>/n.sock` (dir `0700`) |
 
-Rules enforced before the listener opens and while it runs:
+The workspace owns `<ws home>/ssh/id_bloody` (its device key),
+`<ws home>/ssh/known_hosts` (pinned node host key) and `<ws home>/ssh/ssh.log`.
+Nothing is read from or written to `~/.ssh`; the workspace runs
+`/usr/bin/ssh -F /dev/null` with our own files, `IdentityAgent=none`,
+`IdentitiesOnly=yes`, no TTY, no forwarding, no ControlMaster, and
+`GlobalKnownHostsFile=/dev/null`.
 
-- `0.0.0.0`, `::`, link-local, LAN, carrier-grade or public addresses are
-  **refused**. `tailnet` accepts only an address reported for this machine by
-  `tailscale status --json` inside `100.64.0.0/10` or `fd7a:115c:a1e0::/48`.
-- `serve` and `tailnet` shell out read-only to `tailscale serve status --json`
-  and `tailscale funnel status --json`. The node refuses to serve when Funnel
-  is enabled for its port (`AllowFunnel["<host>:<port>"] == true`, or a funnel
-  status entry names the port). In `serve` mode the serve status must show a
-  `TCP` forwarder on the chosen public port pointing at this node's loopback
-  port, and no HTTPS/Funnel handler on it.
-- The node never runs `tailscale up`, `serve`, `funnel`, `reset` or any other
-  mutating Tailscale command. The owner turns Serve on (see section 9).
-- With `serve`, every connection must begin with a HAProxy **PROXY protocol
-  v2** header (`--proxy-protocol=2`). The node takes the source address from
-  that header, requires a tailnet address, and resolves it with
-  `tailscale whois --json <ip>`. A connection without the header is dropped.
-- `tailnet` takes the peer address from `accept()` and resolves it the same
-  way. Loopback and non-tailnet sources are dropped.
-- `whois` must return a node (`Node`), a user (`User`) and the same user ID as
-  the node owner (`tailscale status --json` `.Self.UserID`). The peer node's
-  `StableID` and the user's login are kept with the device: a paired device
-  that later connects from another tailnet node or another login is refused
-  with `identity_mismatch`, even with the right device key. The tailnet check
-  is a second factor; it never replaces pairing or the device key.
-- `loopback` mode adds no tailnet check: its boundary is the loopback
-  interface, the SSH tunnel or the local machine account. Pairing still needs
-  the one-time code and local device approval.
+| mode | listens on | boundary |
+| --- | --- | --- |
+| `loopback` (default) | `127.0.0.1:<port>` | loopback interface + local account + device key |
+| `tailnet` | `127.0.0.1` and one explicit tailnet address of this machine | tailnet address + owner identity (`tailscale whois`) + device key |
 
-`bloody node run --mode loopback|serve|tailnet --port N --bind 127.0.0.1`
-selects the mode. Defaults: `loopback`, port `48765`.
+`0.0.0.0`, `::`, LAN, link-local and public addresses are refused. `tailnet`
+requires `--bind <ip>` that `tailscale status --json` reports for this machine
+in `100.64.0.0/10` or `fd7a:115c:a1e0::/48`, refuses when Funnel is enabled for
+the port (`tailscale serve status --json` / `funnel status --json`), and never
+runs a mutating Tailscale command. There is no `serve`/PROXY-protocol mode
+any more; that code and its tests were removed. Tailscale WireGuard is only a
+route, never the protection of the protocol.
 
-## 2. Framing and cryptography
+### 1.1 sshd configuration
 
-### 2.1 Records
+The generated config (checked with `sshd -t` before start) sets:
+
+- `KexAlgorithms mlkem768x25519-sha256` (only)
+- `Ciphers aes256-gcm@openssh.com,chacha20-poly1305@openssh.com` (only)
+- `MACs hmac-sha2-512-etm@openssh.com` or `…256-etm…` (inert: neither allowed
+  cipher uses a MAC)
+- `HostKeyAlgorithms` and `PubkeyAcceptedAlgorithms` set to one type: the
+  ML-DSA+Ed25519 hybrid when offered, otherwise `ssh-ed25519`
+- `PubkeyAuthentication yes`, password, keyboard-interactive and PAM off,
+  `AuthenticationMethods publickey`
+- `PermitTTY no`, `PermitUserEnvironment no`, `PermitUserRC no`,
+  `DisableForwarding yes`, `PermitOpen none`, `PermitListen none`,
+  `PermitTunnel no`, `AllowAgentForwarding no`, `X11Forwarding no`,
+  `Compression no`, `ExposeAuthInfo yes`
+- `AllowUsers` is not needed because any login reaches only the forced command
+- one `ForceCommand <cli> node bridge --home <home> --mode <mode>`
+
+**Authorization.** `AuthorizedKeysFile none`; keys come only from
+`AuthorizedKeysCommand`. OpenSSH refuses a user-owned command binary, so the
+config uses `/bin/sh -c '<inline script>' sh %t %k` (the `/bin/sh` is
+root-owned; the script lives only in our config). The script prints the lines
+of `<home>/ssh/authorized_keys` (every paired device that is not revoked, each
+with `restrict`) and, while `<home>/ssh/pairing.open` exists and the presented
+key type is `ssh-ed25519` or `ssh-mldsa44-ed25519*`, one `restrict <key>
+bloody-pairing` line. `pairing.open` is created by `bloody node pair` and
+removed when the code is consumed, expires, or reaches five wrong attempts (the
+daemon also sweeps it). A registered device can always reach the bridge; the
+forced command serves it the normal protocol, where unknown or pending devices
+get `SessionReady.state = pending_device`.
+
+**Bridge.** Every SSH session runs `bloody node bridge`. It connects to the
+daemon's Unix socket (same user, `0700` directory), reads `SSH_USER_AUTH`
+(written by sshd because of `ExposeAuthInfo yes`) to get the public key sshd
+authenticated, computes its device ID (SHA-256 of the key blob), and sends one
+preamble line `BLOODY-BRIDGE 1 <mode> <cip> <cport> <sip> <sport> <peer_id_hex>`.
+The daemon refuses a missing key, a mode mismatch, and in `tailnet` mode a
+non-tailnet peer or a peer whose `tailscale whois --json <ip>` is not the node
+owner. It then pumps stdin/stdout of the forced command to/from the socket; the
+protocol records are identical on both sides.
+
+## 2. Cryptography
+
+### 2.1 What OpenSSH provides
+
+- **Key exchange:** `mlkem768x25519-sha256` only — a hybrid of ML-KEM-768 and
+  X25519 hashed with SHA-256. A classical-only client is refused at the KEX
+  step (tested with `ssh -o KexAlgorithms=curve25519-sha256`). Both sides
+  require the same single algorithm, so no downgrade is selectable.
+- **Bulk encryption and integrity:** only `aes256-gcm@openssh.com` (AES-256-GCM)
+  and `chacha20-poly1305@openssh.com` (ChaCha20-Poly1305), both AEAD; there is
+  no non-AEAD cipher and no separate MAC to strip or downgrade.
+- **Signatures:** host and device keys are `ssh-mldsa44-ed25519@openssh.com`
+  (ML-DSA-44 + Ed25519 hybrid) when `ssh -Q sig` and `ssh -Q key` list it. When
+  they do not, the process is **not silently called post-quantum**: keys fall
+  back to Ed25519, and `node run`, `node status`, `computer add-node` and
+  `computer list` all state “sign-in is NOT YET READY for post-quantum
+  policy”. This Mac's OpenSSH 10.3p1 has ML-KEM KEX but no ML-DSA signature,
+  so this is the current state. The ML-DSA path is implemented (`ssh_algos`,
+  `ensure_node_host_key`, `ws_ssh_ensure_key`, `authorized_keys` pattern) but
+  has not been exercised on a machine that offers it.
+
+No custom handshake exists any more: the earlier X25519/Ed25519/ChaCha20
+handshake, its proof and its sealed records were deleted. Blood's `std.crypto`
+is not used anywhere in node code (owner correction: unaudited); code that
+needs a hash calls the operating system's SHA-256 through `node_os_crypto.blood`
+— CommonCrypto `CC_SHA256` on macOS, OpenSSL `libcrypto` `SHA256` on Linux
+(loaded with `dlopen`), with `timingsafe_bcmp`/`CRYPTO_memcmp` for constant-time
+comparison. OS hashing is used only for device IDs (SHA-256 of the public key
+blob), the stored pairing-code hash and the pairing phrase; it protects no
+channel.
+
+### 2.2 Pairing code and pairing phrase
+
+1. `bloody node pair` makes 8 Crockford base32 symbols (40 bits), prints it
+   once, stores only `SHA256("bloody-node/1 pair-code" || code)` in
+   `pairing.json` with a 10 minute expiry and an attempt counter, and opens the
+   SSH pairing window.
+2. The workspace sends `PairRequest` inside an SSH session authenticated with
+   its own key (accepted during the window). The code travels only inside
+   SSH. It authenticates **only this first key exchange**: the first successful
+   `PairRequest` with the right code consumes it.
+3. The node requires that `PairRequest.client_pub` is the exact key sshd
+   authenticated on that connection, registers the device as `pending`, checks
+   the code against the hash in constant time, refuses expired codes and
+   deletes the code after five wrong attempts.
+4. Both sides derive the same **pairing phrase**: 8 hex characters
+   `XXXX-XXXX` from
+   `SHA256("bloody-node/1 phrase" || SHA256(client_key_blob) || SHA256(host_key_blob))`.
+   The workspace prints it after `add-node`; the node logs it and shows it in
+   `bloody node pending`. A person compares the two screens. A mismatch means
+   the connection was intercepted or the code went to another machine; the
+   device is not approved.
+5. **Host key pinning.** The workspace's first `ssh` uses
+   `StrictHostKeyChecking=accept-new`, then (after the session closes and ssh
+   has written `known_hosts`) it requires that the key SSH verified equals the
+   `node_host_pub` the node reported and the node ID/phrase match. If not, it
+   refuses and deletes its `known_hosts` entry. Later connections use
+   `StrictHostKeyChecking=yes` against that pin; a changed node host key is a
+   hard failure.
+
+The phrase is a human verification code, not an authenticator: entering it
+grants nothing. Its strength is 32 displayed bits, enough to catch a
+substituted key when compared by the owner, not to resist online guessing by
+itself — the 40-bit code, single use, 10 minute window and 5-attempt limit are
+what gate the pairing window. During the window any allowed-type key can
+complete SSH authentication and reach the forced command; without the code it
+can only obtain a failed `PairResult`.
+
+## 3. Records and application layer
 
 ```
-record = "BND1" | kind u8 | len u32 | payload[len]
+record = "BND1" | kind u8 (=1) | len u32 | payload[len]
+payload = type u8 | app_seq u64 | body
 ```
 
-`len` is at most `1_048_576 + 65536` bytes (a frame or read chunk plus tags).
-A larger record, a bad magic, or a short read is a protocol error and the
-connection closes. `kind` is `0` for handshake records (payload at most 4096
-bytes) and `1` for sealed records.
-
-### 2.2 Device keys
-
-Each side makes an Ed25519 key on the device the first time it needs one
-(`std.crypto.ed25519_keygen`, the system random source) and keeps the 32-byte
-seed in a `0600` file inside a `0700` directory. The public key is the device
-ID: 64 lowercase hex characters. The workspace pins the node's device ID on
-first pairing; the node stores the workspace's device ID in its registry.
-Nothing is shared between devices beforehand.
-
-### 2.3 Handshake
-
-`ClientHello` (payload type `0x01`):
-
-```
-u16 version = 1 | [32] client_pub | [32] client_nonce | [32] client_eph |
-str client_name (u16 len + UTF-8, <= 64 bytes) | [64] sig
-```
-
-`client_nonce` and `client_eph` are fresh random values for every connection.
-`sig` is Ed25519 over `"bloody-node/1 client-hello" || body before sig`.
-
-`ServerHello` (payload type `0x02`):
-
-```
-u16 version = 1 | [32] server_pub | [32] server_nonce | [32] server_eph |
-str server_name | [64] sig
-```
-
-`sig` is Ed25519 over `"bloody-node/1 server-hello" || SHA256(client_hello
-body) || body before sig`. The client requires `server_pub` to equal the
-pinned node ID, except in the pairing flow where it checks the pairing proof
-in section 5. The server looks up `client_pub` in its registry after the
-handshake; an unknown key can only pair.
-
-Both sides then derive:
-
-```
-transcript = SHA256(client_hello body) || SHA256(server_hello body)
-shared     = X25519(own eph private, peer eph public)        (all-zero fails)
-prk        = HKDF-SHA256-Extract(salt = client_nonce || server_nonce, ikm = shared)
-okm        = HKDF-SHA256-Expand(prk, "bloody-node/1 keys" || client_pub || server_pub || transcript, 64)
-c2s_key    = okm[0..32]     s2c_key = okm[32..64]
-session_id = HKDF-SHA256-Expand(prk, "bloody-node/1 session" || transcript, 16)
-```
-
-Every later record is one ChaCha20-Poly1305 sealed message under the
-direction's key:
-
-```
-nonce = 0x00000000 || u64_be(wire_seq)          wire_seq starts at 1, +1 per record
-aad   = session_id[16] || dir u8 (0 c2s, 1 s2c) || u64_be(wire_seq)
-plain = u8 type || u64 app_seq || body
-```
-
-The receiver requires `wire_seq` to equal its next expected value and the tag
-to verify. A duplicated, reordered, skipped or altered record closes the
-connection; it is never processed. Fresh ephemeral keys and nonces give
-forward secrecy and make records from an old connection useless on a new one.
-The handshake has a 10 second deadline.
-
-## 3. Application layer
+`len` is at most `1_114_112` bytes. A bad magic, a kind other than 1, an
+oversized or truncated record is a protocol error and the connection closes.
+SSH already authenticates and encrypts every byte; records add no cryptography.
 
 `app_seq` is 0 for out-of-band messages (`PairRequest`, `PairResult`,
 `SessionOpen`, `SessionReady`, `Ping`, `Pong`). Otherwise it is the client's
@@ -145,16 +183,27 @@ what it can really do here: Linux headless offers `exec|files`; macOS adds
 `screen` and `input` when the native helpers are usable. A workspace may ask
 for a subset in `SessionOpen`.
 
-### 3.2 Policy levels
+### 3.2 Policy levels and the node's Full-access switch
 
 Levels are ordered and combined with `min` (strictest wins):
 `Off=0 < Watch=1 < Ask=2 < Rules=3 < Full=4`.
 
 The node has a local `policy.json` whose `default` (default `ask`) and per
-capability levels set the ceiling. `SessionOpen.workspace_policy` carries four
-levels chosen by the workspace; they can only lower the ceiling. A capability
-that is not in `granted_caps` (section 5) is `Off`. The effective levels are
-returned in `SessionReady`.
+capability levels set the ceiling, plus `allowFullAccess` (default `false`),
+changed only on the node itself with `bloody node policy full-access on|off`.
+`SessionOpen.workspace_policy` carries four levels chosen by the workspace; they
+can only lower the ceiling unless the node's switch allows otherwise:
+
+- `allowFullAccess` **off**: every capability uses `min(node level, workspace
+  level)`. A workspace asking for Full gets only the node's level.
+- `allowFullAccess` **on** and the workspace has `Full` for that capability:
+  the effective level is `Full`; nothing prompts on the node for it.
+- `allowFullAccess` **on** and the workspace has anything lower: `min()` still
+  applies. The switch never raises a workspace's own level.
+
+In all cases a capability that is not in `granted_caps` (section 5) or not
+requested is `Off`. Effective levels are returned in `SessionReady`. Input
+still needs a live fenced lease, and local human takeover still applies.
 
 | level | screen | files | exec | input |
 | --- | --- | --- | --- | --- |
@@ -179,12 +228,13 @@ Encoded with `u8 type | fields`; `str` is `u32 len + UTF-8` (max 4096 unless
 noted), `bytes` is `u32 len + bytes`. Results carry the request's `req`.
 
 Out-of-band: `Ping{nonce u64}` `0x10` -> `Pong{nonce}` `0x11`;
-`PairRequest{code, device_name, requested_caps u32}` `0x12` ->
-`PairResult{status u8, detail, node_pub [32], proof [32]}` `0x13`;
-`SessionOpen{resume_token, have_sseq u64, workspace_name, requested_caps u32,
-workspace_policy [4]u8}` `0x14` -> `SessionReady{state u8, resumed bool,
-resume_token, node_name, granted_caps u32, offered_caps u32, approval_needed
-u32, effective [4]u8, last_req u64, fencing u64, lease_active bool}` `0x15`.
+`PairRequest{version u16, code str, client_pub str, device_name str,
+requested_caps u32}` `0x12` -> `PairResult{status u8, detail str, node_host_pub
+str, node_id str, phrase str}` `0x13`; `SessionOpen{version u16, resume_token,
+have_sseq u64, workspace_name, requested_caps u32, workspace_policy [4]u8}`
+`0x14` -> `SessionReady{state u8, resumed bool, resume_token, node_name,
+granted_caps u32, offered_caps u32, approval_needed u32, effective [4]u8,
+last_req u64, fencing u64, lease_active bool}` `0x15`.
 
 `SessionReady.state`: `0 ready`, `1 needs_pair`, `2 pending_device`,
 `3 pending_caps`, `4 revoked`. In states 1-4 only `Ping`, `PairRequest` (state
@@ -242,7 +292,6 @@ lease_expired`, `10 unsupported`, `11 approval_denied`, `12 approval_timeout`,
 | item | limit |
 | --- | --- |
 | record | 1,114,112 bytes |
-| handshake record | 4096 bytes |
 | argv | 64 items, 4096 bytes each, 32768 total |
 | exec cwd | 1024 bytes |
 | exec timeout | 1..600000 ms (default 120000) |
@@ -256,58 +305,63 @@ lease_expired`, `10 unsupported`, `11 approval_denied`, `12 approval_timeout`,
 | type text / key | 4096 / 64 bytes |
 | unknown text fields | 4096 bytes |
 
-The server writes records synchronously. A slow reader fills the socket
-buffer, the write blocks, and the node stops reading the child's pipe or
-capturing frames: memory stays bounded and the child stalls. Each request is
-answered before the next is read, except that while an exec runs the node
-also reads `ExecCancel` and `Ping`, and while watching it reads `WatchStop`
-and input. `ExecOutput` is only produced when it can be sent or buffered in
-the outbox; the outbox holds at most 8 MiB per session, after which an exec is
-paused (not read) rather than buffered without bound.
+The server writes records synchronously. A slow reader fills the SSH channel
+and socket buffers, the write blocks, and the node stops reading the child's
+pipe or capturing frames: memory stays bounded and the child stalls. Each
+request is answered before the next is read, except that while an exec runs
+the node also reads `ExecCancel` and `Ping`, and while watching it reads
+`WatchStop` and input. `ExecOutput` is only produced when it can be sent or
+buffered in the outbox; the outbox holds at most 8 MiB per session, after
+which an exec is paused (not read) rather than buffered without bound.
 
 ## 5. Pairing, device approval, capability approval, revoke
 
-1. On the node, the owner runs `bloody node pair`. It writes
-   `pairing.json` with `SHA256(normalized code)`, `expires_at = now + 600`,
-   `attempts = 0` and prints the code once (`XXXX-XXXX`, 8 Crockford base32
-   symbols = 40 bits). A new code replaces the old one.
-2. The workspace runs `bloody computer add-node --addr <host:port> --code
-   <code> --name <name> [--capabilities exec,files,...] [--node-id <id>]`.
-   It generates its device key, connects, handshakes, and sends `PairRequest`
-   inside the sealed channel. The code is never sent in clear.
-3. The node normalizes the code (upper case, drop `-` and spaces), compares
-   `SHA256` with `ct_eq`/constant-time MAC check, requires `now <= expires_at`
-   and `attempts < 5`. Wrong or expired code: `PairResult.status = 1
-   (bad_code)` or `2 (expired)`; a wrong attempt increments `attempts`, five
-   wrong attempts delete the code. Success consumes the code (deleted), stores
-   the device as `pending` with `granted_caps = 0`, its tailnet identity when
-   known, and returns `status = 0 (pending_device)` plus
-   `proof = HMAC-SHA256(code, "bloody-node/1 pair-ok" || session_id ||
-   node_pub || client_pub)`. The workspace verifies the proof, pins
-   `node_pub` (must equal `--node-id` when given) and saves its own
-   `device.key`.
-4. Device approval happens only on the node: `bloody node approve <device>`
-   moves `pending` to `approved` with no capabilities. `bloody node approve
-   <device> --caps exec,files` records the capability approval. Both are
-   local CLI actions on `devices.json`; the running node reloads the file, so
-   the next `SessionOpen` (or a reconnect) sees the new state. A pending
-   device gets `SessionReady.state = pending_device`.
-5. A device approved for `exec,files` that meets a node offering
+1. On the node, the owner runs `bloody node pair`. It writes `pairing.json`
+   with `SHA256(normalized code)`, `expires_at = now + 600`, `attempts = 0`,
+   opens `ssh/pairing.open` and prints the code once (`XXXX-XXXX`, 8 Crockford
+   base32 symbols = 40 bits). A new code replaces the old one.
+2. The workspace runs `bloody computer add-node --name <name> --addr <host>
+   --port <port> --user <user> --code <code> [--caps exec,files,...]
+   [--policy ...|--full-access]`. It creates `<ws>/ssh/id_bloody` if needed,
+   runs `ssh` with accept-new on first contact, and sends `PairRequest` with
+   its public key line.
+3. The node checks expiry, attempt count and the constant-time code hash
+   (wrong: `bad_code`; expired: `expired`; five wrong attempts delete the
+   code), consumes the code, closes the pairing window, registers the device
+   as `pending` with `granted_caps = 0` and its tailnet identity in tailnet
+   mode, adds its key to `authorized_keys`, and returns `pending_device` with
+   the node host public key, node ID and phrase. Nothing is approved yet.
+4. The workspace closes SSH politely, verifies `known_hosts` against the
+   reported host key, computes the phrase locally from the two key blobs, and
+   saves the computer entry with the pin. Bad key/ID/phrase: pairing refused
+   and the pin removed.
+5. Device approval happens only on the node: `bloody node pending` shows the
+   phrase and device ID; `bloody node approve <device>` moves `pending` to
+   `approved` (no capabilities); `bloody node approve <device> --caps
+   exec,files` records the capability approval. Both are local CLI edits of
+   `devices.json`; the running node reloads the file and rewrites
+   `authorized_keys`, so the next session sees the change. A pending device
+   gets `SessionReady.state = pending_device`.
+6. A device approved for `exec,files` that meets a node offering
    `exec,files,screen,input` gets `pending_caps`: `granted_caps = exec|files`,
    `approval_needed = screen|input`. The extra capabilities stay `Off` until
-   the owner runs `bloody node approve <device> --caps exec,files,screen,input`
-   (or `--caps all`). Nothing is ever auto-granted because the node grew.
-6. `bloody node revoke <device>` marks it revoked. On the next check
-   (every request, every `SessionOpen`, every resume) the node answers
-   `SessionReady.state = revoked` or `Error{code: not_approved}` and closes
-   the session; running execs are killed.
+   the owner runs `bloody node approve <device> --caps
+   exec,files,screen,input` (or `--caps all`). Nothing is ever auto-granted
+   because the node grew.
+7. `bloody node revoke <device>` marks it revoked, clears capabilities, removes
+   its key from `authorized_keys` and the next check (every request, every
+   `SessionOpen`, every resume) answers `SessionReady.state = revoked` or
+   `Error{code: not_approved}` and closes the session; running execs are
+   killed. Its next SSH login is refused by sshd itself.
 
-Device IDs are the 64-hex public keys; every command also accepts an
-unambiguous prefix of at least 8 hex characters.
+Device IDs are 64-hex SHA-256 of the SSH public key blob; every command also
+accepts an unambiguous prefix of at least 8 hex characters. `bloody node deny`
+revokes a pending request.
 
 ## 6. Sessions and resume
 
-A logical session survives one dropped TCP connection.
+A logical session survives one dropped SSH connection (a new SSH connection
+authenticated with the same device key resumes it).
 
 - `SessionOpen` with an empty `resume_token` starts a new logical session.
   The server generates a 16-byte random token (hex), `last_req = 0`,
@@ -319,13 +373,13 @@ A logical session survives one dropped TCP connection.
   finished execs keyed by `req_id` with their output log. Frames from a live
   watch are not stored in the outbox and a watch ends when the connection
   drops; the workspace re-subscribes.
-- A second connection with a `SessionOpen{resume_token}` from the same device
+- A second connection with `SessionOpen{resume_token}` from the same device
   ID gets `SessionReady{resumed:true, last_req = expected_req - 1}`, then the
   server replays every outbox record with `sseq > have_sseq` in order, then
-  continues with new records. Records are never re-encrypted with old keys:
-  replay uses the new connection's keys.
-- The workspace discards replayed **unsolicited** `WatchFrame`s (none are in
-  the outbox) and applies everything else in `sseq` order. Any request with
+  continues with new records. Replay is protected by the new SSH connection's
+  keys, not the old ones.
+- The workspace discards replayed unsolicited `WatchFrame`s (none are in the
+  outbox) and applies everything else in `sseq` order. Any request with
   `req <= last_req` was already executed; the workspace does not resend it
   and the server would ignore a duplicate (answering nothing new). Only
   requests with `req > last_req` are sent, with their original numbers. A
@@ -370,35 +424,49 @@ A logical session survives one dropped TCP connection.
 
 `bloody computer add-node` pairs and stores a computer entry under the
 workspace home (`BLOODYAGENT_HOME` or the app data directory) in
-`computers.json`: name, node device ID, node address, transport mode, pinned
-node ID, workspace device key path and the workspace policy for that node.
-`bloody computer list` prints them. The workspace asks the node for no more
-than its own policy level; the node enforces the minimum.
+`computers.json` and the node link in `node_links.json`: name, node host public
+key and ID, address, port, user, workspace policy for that node and whether
+sign-in is post-quantum (`pq_signin`). Its device key is `<ws>/ssh/id_bloody`
+and the node's pinned host key is in `<ws>/ssh/known_hosts`. `bloody computer
+list` prints them with the workspace policy and “sign-in not yet ready” when
+Ed25519 was used. `bloody computer ping` opens a session over SSH and reports
+the node's ready state and RTT. The workspace asks the node for no more than
+its own policy level; the node enforces the minimum (or Full when both sides
+allow it as described above).
 
 ## 9. Operator setup
 
 ```sh
 # On the node (normal user, never sudo):
-bloody node run                         # loopback 127.0.0.1:48765
+bloody node run                         # loopback, 127.0.0.1:48765, our own sshd
 bloody node pair                        # prints a code, valid 10 minutes
-# after the workspace runs `bloody computer add-node --addr 127.0.0.1:48765 --code ...`:
-bloody node approve <device>            # device approval
+# On the workspace:
+bloody computer add-node --name studio --addr 127.0.0.1 --port 48765 \
+    --user <node login> --code <code>   # prints the PAIRING PHRASE
+# Compare the workspace phrase with `bloody node pending` on the node, then:
 bloody node approve <device> --caps exec,files,screen,input
+bloody computer ping studio
 ```
 
-Tailscale Serve (owner runs this once; the node never does):
+Tailnet direct binding (owner has Tailscale up; the node never changes it):
+`bloody node run --mode tailnet --bind <this-node-tailnet-ip> --port 48765`
+and the workspace uses that address. Without Tailscale, loopback is enough on
+one machine; for another machine the owner can carry loopback through their
+own SSH tunnel (`ssh -N -L 48765:127.0.0.1:48765 <node>`), in which case the
+node still requires SSH pairing, the pinned host key and device approval.
+
+Local full-access switch (off by default, changed only on the node):
 
 ```sh
-tailscale serve --bg --proxy-protocol=2 --tcp=48765 tcp://127.0.0.1:48765
-bloody node run --mode serve --port 48765
+bloody node policy show
+bloody node policy full-access on     # Full only when the workspace also has Full
+bloody node policy full-access off    # node levels apply again
 ```
 
-The workspace then uses `--addr <node-magicdns-name>:48765`. The node checks
-`tailscale serve status --json` shows that forwarder and that Funnel is off.
-For direct tailnet binding: `bloody node run --mode tailnet --bind
-<this-node-tailnet-ip> --port 48765` (the same port must not have Funnel on).
-Without Tailscale, use an SSH tunnel to loopback: `ssh -L
-48765:127.0.0.1:48765 <node>` and `bloody node run --mode loopback`.
+`bloody node policy` also has `set`, `allow-exec`, `allow-write`, `reset`;
+`bloody node status`, `pending`, `approve`, `deny`, `revoke`, `stop` are local
+CLI commands. `bloody node` never modifies firewall, Remote Login, the system
+sshd, `~/.ssh`, `~/.local/bin` or Tailscale settings.
 
 Test-only environment overrides (never used in normal operation):
 `BLOODYAGENT_NODE_HOME` relocates the node store and `BLOODYAGENT_HOME`
@@ -407,10 +475,16 @@ relocates the workspace store; `BLOODYAGENT_NODE_TAILSCALE` names a fake
 directory of recorded JPEGs; `BLOODYAGENT_NODE_TEST_INPUT` appends recorded
 input to a file instead of posting it; `BLOODYAGENT_NODE_TEST_NO_TAKEOVER`
 disables the local human-takeover watcher; `BLOODYAGENT_NODE_TEST_WATCH`
-names a file the node appends takeover/stop events to.
+names a file the node appends takeover/stop events to. `BLOODYAGENT_NODE_BENCH=1`
+(with `BLOODYAGENT_CLI` pointing at a built `bloody`) runs the loopback
+benchmark test: real SSH pairing and session, three synthetic frames cycling at
+15 fps for five seconds, printing achieved fps, capture-to-receipt delay,
+inter-frame gap, ping RTT and CPU time of the node process tree and ssh client.
 
 ## 10. Out of scope for v1
 
 Audio, clipboard, multiple screens per node, file transfer larger than one
-request via streaming upload, Windows nodes, remote wake, and any Tailscale
-configuration change by the node itself.
+request via streaming upload, Windows nodes, remote wake, H.264/H.265 video
+encoding (frames are JPEG), and any Tailscale or system configuration change by
+the node itself. Linux screen capture and input are not implemented (Linux
+nodes offer `exec|files`).

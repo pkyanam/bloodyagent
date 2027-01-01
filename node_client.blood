@@ -16,45 +16,12 @@ struct NodeClient {
     node_name: str = ""
 }
 
-struct PairOutcome {
-    ok: bool = false
-    status: u8 = 0u8
-    detail: str = ""
-    node_pub: [u8; 32] = [0u8; 32]
-    proof_ok: bool = false
-}
-
-fn client_connect(fd: std.os.Fd, key: DeviceKey, expected_server: Option<[u8; 32]>, name: str) -> Option<HelloResult> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    let inbox = std.bytes.Bytes.new()
-    client_handshake(fd, mut inbox, key, expected_server, name)
-}
-
-fn client_pair(fd: std.os.Fd, mut h: HelloResult, code: str, requested_caps: u32) -> PairOutcome needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
-    let req = PairRequest { code: code.clone(), device_name: "workspace".clone(), requested_caps }
-    if !h.channel.send(fd, MSG_PAIR_REQUEST, 0u64, encode_pair_request(req).view_of()) {
-        return PairOutcome { detail: "connection lost while sending pairing request".clone() }
-    }
-    let got = h.channel.recv(fd, NODE_HANDSHAKE_TIMEOUT_MS.to_i64())
-    if got.status != .Record {
-        return PairOutcome { detail: "no pairing response from the node".clone() }
-    }
-    let .Some(m) = got.msg else { return PairOutcome { detail: "bad pairing response".clone() } }
-    if m.msg_type != MSG_PAIR_RESULT { return PairOutcome { detail: "unexpected reply to pairing".clone() } }
-    let res = decode_pair_result(m.body.view_of()) ?? return PairOutcome { detail: "malformed pairing result".clone() }
-    let norm = pairing_code_normalize(code) ?? ""
-    let want = pairing_proof(norm, h.keys.session_id, res.node_pub, h.keys.client_pub)
-    let proof_ok = code_hash_equal(want, res.proof)
-    let ok = res.status == PAIR_PENDING_DEVICE && proof_ok
-    let detail = if res.status == PAIR_PENDING_DEVICE && !proof_ok { "node could not prove it knows the pairing code".clone() } else { res.detail.clone() }
-    PairOutcome { ok, status: res.status, detail, node_pub: res.node_pub, proof_ok }
-}
-
 fn encode_session_open_msg(m: SessionOpen) -> Vec<u8> { encode_session_open(m) }
 
 // Sends SessionOpen and waits for SessionReady. On resume, the caller then
 // reads replayed records with `NodeClient.poll` until the server runs dry.
 fn client_open(fd: std.os.Fd, mut c: NodeClient, resume_token: str, have_sseq: u64, workspace_name: str, requested_caps: u32, workspace_policy: [u8; 4]) -> Option<SessionReady> needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
-    let open = SessionOpen { resume_token: resume_token.clone(), have_sseq, workspace_name: workspace_name.clone(), requested_caps, workspace_policy }
+    let open = SessionOpen { version: NODE_PROTOCOL_VERSION, resume_token: resume_token.clone(), have_sseq, workspace_name: workspace_name.clone(), requested_caps, workspace_policy }
     if !c.channel.send(fd, MSG_SESSION_OPEN, 0u64, encode_session_open(open).view_of()) { return .None }
     let deadline = std.sys.Clock.now() + NODE_HANDSHAKE_TIMEOUT_MS * 1_000_000u64
     while std.sys.Clock.now() < deadline {
@@ -72,8 +39,10 @@ fn client_open(fd: std.os.Fd, mut c: NodeClient, resume_token: str, have_sseq: u
             c.last_sseq = have_sseq
         } else {
             c.last_sseq = 0u64
-            c.next_req = 1u64
         }
+        // Whether resumed or fresh, the next request number follows the last
+        // request the server actually processed.
+        c.next_req = ready.last_req + 1u64
         return .Some(ready)
     }
     .None
@@ -99,7 +68,6 @@ fn NodeClient.poll(mut c: NodeClient, fd: std.os.Fd, timeout_ms: i64) -> SealedR
         return SealedRead { status: .Record, msg: .Some(m) }
     }
     if m.app_seq != c.last_sseq + 1u64 {
-        c.channel.ready = false
         return SealedRead { status: .Protocol }
     }
     c.last_sseq = m.app_seq
@@ -179,9 +147,9 @@ fn client_file_read(fd: std.os.Fd, mut c: NodeClient, path: str, offset: u64, ma
     (req, ok)
 }
 
-fn client_file_write(fd: std.os.Fd, mut c: NodeClient, path: str, mode: u8, data: Vec<u8>) -> (u64, bool) needs { std.sys.Net } {
+fn client_file_write(fd: std.os.Fd, mut c: NodeClient, path: str, mode: u8, data: Vec<u8>) -> (u64, bool) needs { std.sys.Net, std.Unsafe, bloodyagent.NodeCryptoDyn } {
     let req = c.begin_request()
-    let hash = std.crypto.sha256(data.view_of())
+    let hash = os_sha256(data.view_of())
     let msg = FileWrite { req, path: path.clone(), mode, data: data.clone(), sha256: hash }
     let ok = c.send(fd, MSG_FILE_WRITE, req, encode_file_write(msg).view_of())
     (req, ok)

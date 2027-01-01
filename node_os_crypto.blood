@@ -1,0 +1,91 @@
+namespace bloodyagent
+
+// OS-only SHA-256 and constant-time comparison, used for device IDs,
+// pairing-code hashes, file hashes and the pairing phrase. No cryptographic
+// protocol is built here: transport authentication and encryption are provided
+// by OpenSSH (see docs/node-protocol.md); Blood's std.crypto is not used.
+//   macOS: CommonCrypto in libSystem (CC_SHA256, timingsafe_bcmp) via dlsym.
+//   Linux: OpenSSL libcrypto (SHA256, CRYPTO_memcmp) via dlopen/dlsym.
+
+const OS_CRYPTO_MAC_RTLD_DEFAULT: u64 = 0xFFFF_FFFF_FFFF_FFFEu64
+const OS_CRYPTO_RTLD_LAZY: i32 = 1i32
+
+extern service NodeCryptoDyn {
+    fn dlopen(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
+    fn dlsym(handle: u64, symbol: std.ffi.CStr) -> u64 = "dlsym"
+    fn dlclose(handle: u64) -> i32 = "dlclose"
+
+    @indirect fn cc_sha256(fp: u64, @ptr data: [u8], len: u32, @ptr mut out: [u8]) -> u64
+    @indirect fn cc_bcmp(fp: u64, @ptr a: [u8], @ptr b: [u8], len: u64) -> i32
+    @indirect fn ossl_sha256(fp: u64, @ptr data: [u8], len: u64, @ptr mut out: [u8]) -> u64
+    @indirect fn ossl_memcmp(fp: u64, @ptr a: [u8], @ptr b: [u8], len: u64) -> i32
+}
+
+fn os_crypto_linux_open() -> u64 needs { NodeCryptoDyn, std.Unsafe } {
+    let h1 = NodeCryptoDyn.dlopen(std.ffi.cstr_static("libcrypto.so.3"), OS_CRYPTO_RTLD_LAZY)
+    if h1 != 0u64 { return h1 }
+    let h2 = NodeCryptoDyn.dlopen(std.ffi.cstr_static("libcrypto.so.1.1"), OS_CRYPTO_RTLD_LAZY)
+    if h2 != 0u64 { return h2 }
+    NodeCryptoDyn.dlopen(std.ffi.cstr_static("libcrypto.so"), OS_CRYPTO_RTLD_LAZY)
+}
+
+fn os_crypto_available() -> bool needs { NodeCryptoDyn, std.Unsafe } {
+    if std.os.macos() {
+        return NodeCryptoDyn.dlsym(OS_CRYPTO_MAC_RTLD_DEFAULT, std.ffi.cstr_static("CC_SHA256")) != 0u64 && NodeCryptoDyn.dlsym(OS_CRYPTO_MAC_RTLD_DEFAULT, std.ffi.cstr_static("timingsafe_bcmp")) != 0u64
+    }
+    let h = os_crypto_linux_open()
+    if h == 0u64 { return false }
+    let ok = NodeCryptoDyn.dlsym(h, std.ffi.cstr_static("SHA256")) != 0u64 && NodeCryptoDyn.dlsym(h, std.ffi.cstr_static("CRYPTO_memcmp")) != 0u64
+    let _ = NodeCryptoDyn.dlclose(h)
+    ok
+}
+
+// SHA-256 from the OS library.
+fn os_sha256(data: [u8]) -> [u8; 32] needs { NodeCryptoDyn, std.Unsafe } {
+    let out = [0u8; 32]
+    let dummy = [0u8; 1]
+    let d: [u8] = if data.is_empty() { dummy[0..1] } else { data }
+    let n = data.len()
+    if std.os.macos() {
+        let fp = NodeCryptoDyn.dlsym(OS_CRYPTO_MAC_RTLD_DEFAULT, std.ffi.cstr_static("CC_SHA256"))
+        let _ = NodeCryptoDyn.cc_sha256(fp, d, n.to_u32(), mut out)
+        return out
+    }
+    let h = os_crypto_linux_open()
+    let fp = NodeCryptoDyn.dlsym(h, std.ffi.cstr_static("SHA256"))
+    let _ = NodeCryptoDyn.ossl_sha256(fp, d, n, mut out)
+    let _ = NodeCryptoDyn.dlclose(h)
+    out
+}
+
+// Constant-time equality from the OS library; false for different lengths.
+fn os_ct_equal(a: [u8], b: [u8]) -> bool needs { NodeCryptoDyn, std.Unsafe } {
+    if a.len() != b.len() { return false }
+    if a.is_empty() { return true }
+    if std.os.macos() {
+        let fp = NodeCryptoDyn.dlsym(OS_CRYPTO_MAC_RTLD_DEFAULT, std.ffi.cstr_static("timingsafe_bcmp"))
+        return NodeCryptoDyn.cc_bcmp(fp, a, b, a.len()) == 0i32
+    }
+    let h = os_crypto_linux_open()
+    let fp = NodeCryptoDyn.dlsym(h, std.ffi.cstr_static("CRYPTO_memcmp"))
+    let same = NodeCryptoDyn.ossl_memcmp(fp, a, b, a.len()) == 0i32
+    let _ = NodeCryptoDyn.dlclose(h)
+    same
+}
+
+test "OS SHA-256 and constant-time compare match published vectors" {
+    provide { std.Unsafe, NodeCryptoDyn } {
+        assert os_crypto_available()
+        // FIPS 180-4 test vectors.
+        assert std.enc.hex_str(os_sha256(std.bytes.of_str("abc").view_of())) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        assert std.enc.hex_str(os_sha256(std.bytes.of_str("").view_of())) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        assert std.enc.hex_str(os_sha256(std.bytes.of_str("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq").view_of())) == "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        let a = os_sha256([1u8, 2u8])
+        let b = os_sha256([1u8, 2u8])
+        let c = os_sha256([1u8, 3u8])
+        assert os_ct_equal(a, b)
+        assert !os_ct_equal(a, c)
+        assert !os_ct_equal(a, a[0..31])
+        assert os_ct_equal([], [])
+    }
+}

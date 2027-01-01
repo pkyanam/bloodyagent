@@ -21,6 +21,7 @@ struct NodePolicyJson {
     files: str = ""
     screen: str = ""
     input: str = ""
+    allowFullAccess: bool = false
     roots: Vec<str> = []
     rules: Vec<NodeRuleJson> = []
 }
@@ -38,6 +39,11 @@ struct NodePolicy {
     files_level: u8 = LEVEL_ASK
     screen_level: u8 = LEVEL_ASK
     input_level: u8 = LEVEL_ASK
+    // Local "allow full access" switch: off by default, changed only on the
+    // node itself (bloody node policy full-access on|off). When on and the
+    // workspace has Full access, nothing prompts here; when off, the local
+    // levels above still apply.
+    allow_full_access: bool = false
     roots: Vec<str> = Vec.new<str>()
     rules: Vec<NodeRule> = Vec.new<NodeRule>()
 }
@@ -106,7 +112,7 @@ fn node_policy_parse(text: str, default_root: str) -> Option<NodePolicy> {
             }
         }
     }
-    .Some(NodePolicy { exec_level, files_level, screen_level, input_level, roots, rules })
+    .Some(NodePolicy { exec_level, files_level, screen_level, input_level, allow_full_access: json.allowFullAccess, roots, rules })
 }
 
 fn safe_default_policy(default_root: str) -> NodePolicy {
@@ -115,7 +121,7 @@ fn safe_default_policy(default_root: str) -> NodePolicy {
     if !n.is_empty() { roots.push(n) }
     NodePolicy {
         exec_level: LEVEL_ASK, files_level: LEVEL_ASK, screen_level: LEVEL_ASK, input_level: LEVEL_ASK,
-        roots, rules: Vec.new<NodeRule>(),
+        allow_full_access: false, roots, rules: Vec.new<NodeRule>(),
     }
 }
 
@@ -139,7 +145,7 @@ fn policy_required_text(p: NodePolicy) -> str {
         version: 1u32, default: "ask".clone(),
         exec: level_name(p.exec_level).clone(), files: level_name(p.files_level).clone(),
         screen: level_name(p.screen_level).clone(), input: level_name(p.input_level).clone(),
-        roots: p.roots.clone(), rules: [],
+        allowFullAccess: p.allow_full_access, roots: p.roots.clone(), rules: [],
     }
     for r in p.rules {
         if r.cap == "exec" {
@@ -153,14 +159,26 @@ fn policy_required_text(p: NodePolicy) -> str {
     std.json.encode(j)
 }
 
-// Strictest wins: workspace levels and requested/granted capabilities can only
-// lower the node's local levels.
+// Strictest wins, with one node-local exception: when this node's own
+// "allow full access" switch is on and the workspace has Full access for a
+// capability, that capability runs at Full with no prompts (still capped by
+// what the device was granted and requested). When the switch is off, the
+// node's local level applies through min(). A capability that was not granted
+// or not requested is always Off.
 fn effective_levels(node: NodePolicy, granted_caps: u32, requested_caps: u32, workspace_policy: [u8; 4]) -> [u8; 4] {
     let allowed = granted_caps & requested_caps
-    let exec_level = if allowed & CAP_EXEC != 0u32 { strictest(node.exec_level, workspace_policy[0]) } else { LEVEL_OFF }
-    let files_level = if allowed & CAP_FILES != 0u32 { strictest(node.files_level, workspace_policy[1]) } else { LEVEL_OFF }
-    let screen_level = if allowed & CAP_SCREEN != 0u32 { strictest(node.screen_level, workspace_policy[2]) } else { LEVEL_OFF }
-    let input_level = if allowed & CAP_INPUT != 0u32 { strictest(node.input_level, workspace_policy[3]) } else { LEVEL_OFF }
+    let exec_level = if allowed & CAP_EXEC != 0u32 {
+        if node.allow_full_access && workspace_policy[0] == LEVEL_FULL { LEVEL_FULL } else { strictest(node.exec_level, workspace_policy[0]) }
+    } else { LEVEL_OFF }
+    let files_level = if allowed & CAP_FILES != 0u32 {
+        if node.allow_full_access && workspace_policy[1] == LEVEL_FULL { LEVEL_FULL } else { strictest(node.files_level, workspace_policy[1]) }
+    } else { LEVEL_OFF }
+    let screen_level = if allowed & CAP_SCREEN != 0u32 {
+        if node.allow_full_access && workspace_policy[2] == LEVEL_FULL { LEVEL_FULL } else { strictest(node.screen_level, workspace_policy[2]) }
+    } else { LEVEL_OFF }
+    let input_level = if allowed & CAP_INPUT != 0u32 {
+        if node.allow_full_access && workspace_policy[3] == LEVEL_FULL { LEVEL_FULL } else { strictest(node.input_level, workspace_policy[3]) }
+    } else { LEVEL_OFF }
     [exec_level, files_level, screen_level, input_level]
 }
 
@@ -297,6 +315,7 @@ fn join_root(root: str, rel: str) -> str {
 fn policy_describe(p: NodePolicy) -> str {
     let out = std.bytes.Bytes.new()
     out.push_str("exec=${level_name(p.exec_level)} files=${level_name(p.files_level)} screen=${level_name(p.screen_level)} input=${level_name(p.input_level)}\n")
+    out.push_str("allow-full-access ${if p.allow_full_access { "on" } else { "off" }}\n")
     for r in p.roots { out.push_str("root ${r}\n") }
     for r in p.rules {
         if r.cap == "exec" {
@@ -358,6 +377,7 @@ test "policy json parses, clamps and ignores unsafe rules" {
 }
 
 test "policy decisions follow levels and exact rules" {
+    provide { std.Unsafe, NodeCryptoDyn } {
     let roots: Vec<str> = ["/work".clone()]
     let git = NodeRule { cap: "exec".clone(), program: "/usr/bin/git".clone(), args: ["status"].to_vec() }
     let write = NodeRule { cap: "file_write".clone(), path: "/work/out.txt".clone(), sha256: "".clone() }
@@ -381,7 +401,7 @@ test "policy decisions follow levels and exact rules" {
     assert decide_screen(LEVEL_OFF) == Decision.Deny
     assert decide_read(LEVEL_WATCH) == Decision.Allow
     assert decide_read(LEVEL_OFF) == Decision.Deny
-    let hash = std.crypto.sha256([1u8, 2u8])
+    let hash = os_sha256([1u8, 2u8])
     assert decide_file_write(levels, p, "/work/out.txt", hash) == Decision.Allow
     assert decide_file_write(levels, p, "/work/other.txt", hash) == Decision.Ask
     assert decide_file_write(levels_watch, p, "/work/out.txt", hash) == Decision.Deny
@@ -389,11 +409,12 @@ test "policy decisions follow levels and exact rules" {
     let hashed = NodeRule { cap: "file_write".clone(), path: "/work/h.txt".clone(), sha256: hex32(hash).clone() }
     let p2 = NodePolicy { exec_level: LEVEL_RULES, files_level: LEVEL_RULES, screen_level: LEVEL_WATCH, input_level: LEVEL_WATCH, roots: ["/work".clone()].to_vec(), rules: [hashed].to_vec() }
     assert decide_file_write(levels, p2, "/work/h.txt", hash) == Decision.Allow
-    assert decide_file_write(levels, p2, "/work/h.txt", std.crypto.sha256([9u8])) == Decision.Ask
+    assert decide_file_write(levels, p2, "/work/h.txt", os_sha256([9u8])) == Decision.Ask
     assert decide_input([LEVEL_OFF, LEVEL_OFF, LEVEL_OFF, LEVEL_OFF]) == Decision.Deny
     assert decide_input([LEVEL_FULL, LEVEL_FULL, LEVEL_FULL, LEVEL_WATCH]) == Decision.Deny
     assert decide_input([LEVEL_ASK, LEVEL_ASK, LEVEL_ASK, LEVEL_ASK]) == Decision.Ask
     assert decide_input([LEVEL_RULES, LEVEL_RULES, LEVEL_RULES, LEVEL_RULES]) == Decision.Allow
+}
 }
 
 test "path normalization and root confinement" {
@@ -409,4 +430,48 @@ test "path normalization and root confinement" {
     assert !path_in_root("/work2/a", "/work")
     assert path_in_root("/anything", "/")
     assert join_root("/work", "a/b") == "/work/a/b"
+}
+
+test "full access: node switch off keeps local levels, on plus workspace full gives no prompts" {
+    provide { std.Unsafe, NodeCryptoDyn } {
+    let roots: Vec<str> = ["/work".clone()]
+    let full_ws = workspace_policy_full()
+    let ask_ws = [LEVEL_ASK, LEVEL_ASK, LEVEL_ASK, LEVEL_ASK]
+    // Switch off (default) + workspace full: the node's own Ask still applies.
+    let off = NodePolicy { exec_level: LEVEL_ASK, files_level: LEVEL_ASK, screen_level: LEVEL_ASK, input_level: LEVEL_ASK, allow_full_access: false, roots: roots.clone(), rules: [] }
+    assert effective_levels(off, CAP_ALL, CAP_ALL, full_ws) == [LEVEL_ASK, LEVEL_ASK, LEVEL_ASK, LEVEL_ASK]
+    // Switch on + workspace full: nothing prompts, every granted capability is Full.
+    let on = NodePolicy { exec_level: LEVEL_ASK, files_level: LEVEL_ASK, screen_level: LEVEL_ASK, input_level: LEVEL_ASK, allow_full_access: true, roots: roots.clone(), rules: [] }
+    assert effective_levels(on, CAP_ALL, CAP_ALL, full_ws) == [LEVEL_FULL, LEVEL_FULL, LEVEL_FULL, LEVEL_FULL]
+    // Switch on + workspace NOT full: the node's own level still applies (strictest of both).
+    assert effective_levels(on, CAP_ALL, CAP_ALL, ask_ws) == [LEVEL_ASK, LEVEL_ASK, LEVEL_ASK, LEVEL_ASK]
+    let watch_ws = [LEVEL_WATCH, LEVEL_ASK, LEVEL_OFF, LEVEL_WATCH]
+    assert effective_levels(on, CAP_ALL, CAP_ALL, watch_ws) == [LEVEL_WATCH, LEVEL_ASK, LEVEL_OFF, LEVEL_WATCH]
+    // A per-capability Full in the workspace policy combines with the switch per capability.
+    let mixed_ws = [LEVEL_WATCH, LEVEL_FULL, LEVEL_OFF, LEVEL_FULL]
+    assert effective_levels(on, CAP_ALL, CAP_ALL, mixed_ws) == [LEVEL_WATCH, LEVEL_FULL, LEVEL_OFF, LEVEL_FULL]
+    // Grants still cap full access: an ungranted capability stays Off.
+    assert effective_levels(on, CAP_EXEC | CAP_FILES, CAP_ALL, full_ws) == [LEVEL_FULL, LEVEL_FULL, LEVEL_OFF, LEVEL_OFF]
+    assert effective_levels(on, CAP_ALL, CAP_EXEC | CAP_INPUT, full_ws) == [LEVEL_FULL, LEVEL_OFF, LEVEL_OFF, LEVEL_FULL]
+    // Even a Full node level stays Off without the capability.
+    let off_none = effective_levels(off, CAP_EXEC, CAP_ALL, full_ws)
+    assert off_none == [LEVEL_ASK, LEVEL_OFF, LEVEL_OFF, LEVEL_OFF]
+    // Decisions: Full effective level allows exec/write/input without asking.
+    let levels = effective_levels(on, CAP_ALL, CAP_ALL, full_ws)
+    assert decide_exec(levels, on, ["/bin/sh".clone(), "-c".clone(), "echo hi".clone()]) == Decision.Allow
+    assert decide_input(levels) == Decision.Allow
+    assert decide_file_write(levels, on, "/work/x", os_sha256([1u8])) == Decision.Allow
+    let levels_off = effective_levels(off, CAP_ALL, CAP_ALL, full_ws)
+    assert decide_exec(levels_off, off, ["/bin/sh".clone(), "-c".clone(), "echo hi".clone()]) == Decision.Ask
+    assert decide_input(levels_off) == Decision.Ask
+    // The JSON file carries and parses the switch; default is off.
+    let on_json = r#"{"version":1,"default":"ask","allowFullAccess":true,"roots":["/work"]}"#
+    let parsed = node_policy_parse(on_json, "/work").unwrap_or(safe_default_policy("/work"))
+    assert parsed.allow_full_access
+    assert !safe_default_policy("/work").allow_full_access
+    let written = policy_required_text(on)
+    let back = node_policy_parse(written, "/work").unwrap_or(safe_default_policy("/work"))
+    assert back.allow_full_access && back.exec_level == LEVEL_ASK
+
+}
 }

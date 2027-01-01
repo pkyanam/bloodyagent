@@ -49,8 +49,9 @@ struct SessionState {
 struct NodeRuntime {
     home: str = ""
     user_home: str = ""
-    key: DeviceKey = DeviceKey { seed: [0u8; 32], public: [0u8; 32] }
-    device_id: str = ""
+    node_host_pub: str = ""
+    node_id: str = ""
+    user: str = ""
     name: str = "node"
     mode: str = "loopback"
     public_port: u16 = 0u16
@@ -196,6 +197,12 @@ fn status_refresh(mut rt: NodeRuntime) needs { std.sys.Fs, std.sys.Random, std.s
 
 fn periodic_local(mut rt: NodeRuntime, now_ms: u64) needs { std.sys.Fs, std.sys.Process, NodeOs, std.sys.Net, std.sys.Stdio, std.sys.Random, std.sys.Clock } {
     if stop_check(rt.home) { rt.stop_now = true }
+    // Expired or consumed pairing codes close the SSH pairing window.
+    if pairing_load(rt.home) is .Some(pf) {
+        if now_ms > pf.expires_ms { pairing_clear(rt.home) }
+    } else {
+        if exists_opt(pairing_open_path(rt.home)) { remove_quiet(pairing_open_path(rt.home)) }
+    }
     let lines = rt.watcher.poll()
     for line in lines {
         if line == "pause" {
@@ -417,36 +424,54 @@ fn pump_run(fd: std.os.Fd, mut ch: Channel, mut rt: NodeRuntime, idx: u64, ri: u
     }
     let buf = std.bytes.Bytes.with_capacity(NODE_EXEC_CHUNK)
     let eof = false
-    let n = try { c.read_stdout_within(mut buf, read_timeout_ns)? } catch {
-        std.sys.IoError { kind, .. } => {
-            if kind != .TimedOut { eof = true }
-            0u64
-        }
-    }
-    // Store new bytes up to the output limit.
-    if n > 0u64 {
-        let have = rt.sessions[idx].runs[ri].output.len()
-        let limit = rt.sessions[idx].runs[ri].max_output
-        let room = if have >= limit { 0u64 } else { limit - have }
-        let take = std.num.min(room, n)
-        if take > 0u64 {
-            let fresh = buf.view_of()[0u64..take].to_vec()
-            rt.sessions[idx].runs[ri].output.push_bytes(fresh.view_of())
-        }
-        if take < n {
-            rt.sessions[idx].runs[ri].truncated = true
-            if !rt.sessions[idx].runs[ri].kill_sent {
-                rt.sessions[idx].runs[ri].kill_sent = true
-                let pid = rt.sessions[idx].runs[ri].pid
-                let _ = kill_process_group(pid)
-                let _ = try { std.sys.Process.kill(pid.to_u64(), std.sys.SIGKILL)?; true } catch { _ => false }
+    let exit_now: Option<std.sys.Exit> = .None
+    let reading = true
+    let first = true
+    while reading {
+        buf.clear()
+        let wait_ns = if first { read_timeout_ns } else { 0u64 }
+        first = false
+        let n = try { c.read_stdout_within(mut buf, wait_ns)? } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind != .TimedOut { eof = true }
+                0u64
             }
         }
-    }
-    // Exit detection (before emitting so the last output and exit go in order).
-    let exit_now: Option<std.sys.Exit> = try { c.wait_within(0u64)? } catch { _ => .None }
-    if exit_now is .None && (eof || rt.sessions[idx].runs[ri].kill_sent) {
-        exit_now = try { c.wait_within(50_000_000u64)? } catch { _ => .None }
+        if n > 0u64 {
+            let have = rt.sessions[idx].runs[ri].output.len()
+            let limit = rt.sessions[idx].runs[ri].max_output
+            let room = if have >= limit { 0u64 } else { limit - have }
+            let take = std.num.min(room, n)
+            if take > 0u64 {
+                let fresh = buf.view_of()[0u64..take].to_vec()
+                rt.sessions[idx].runs[ri].output.push_bytes(fresh.view_of())
+            }
+            if take < n {
+                rt.sessions[idx].runs[ri].truncated = true
+                if !rt.sessions[idx].runs[ri].kill_sent {
+                    rt.sessions[idx].runs[ri].kill_sent = true
+                    let pid = rt.sessions[idx].runs[ri].pid
+                    let _ = kill_process_group(pid)
+                    let _ = try { std.sys.Process.kill(pid.to_u64(), std.sys.SIGKILL)?; true } catch { _ => false }
+                }
+            }
+        }
+        // Check for exit before deciding whether more buffered pipe data exists.
+        if exit_now is .None {
+            exit_now = try { c.wait_within(0u64)? } catch { _ => .None }
+        }
+        if n == 0u64 {
+            if exit_now is .None && (eof || rt.sessions[idx].runs[ri].kill_sent) {
+                exit_now = try { c.wait_within(50_000_000u64)? } catch { _ => .None }
+            }
+            reading = false
+        } else if exit_now is .Some {
+            // Child exited: drain whatever is still buffered in the pipe.
+            continue
+        } else {
+            // Still running: one read per pump call keeps cancel and socket responsive.
+            reading = false
+        }
     }
     let ended = exit_now is .Some || eof
     // Emit any un-emitted output as ExecOutput records; each record is added
@@ -590,7 +615,7 @@ fn handle_exec_cancel(fd: std.os.Fd, mut ch: Channel, mut rt: NodeRuntime, idx: 
 
 // ---------- files ----------
 
-fn handle_file_request(fd: std.os.Fd, mut ch: Channel, mut rt: NodeRuntime, idx: u64, req: u64, msg_type: u8, body: [u8]) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Poll, std.sys.Clock, NodeOs, std.sys.Stdio, std.sys.Random } {
+fn handle_file_request(fd: std.os.Fd, mut ch: Channel, mut rt: NodeRuntime, idx: u64, req: u64, msg_type: u8, body: [u8]) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Poll, std.sys.Clock, NodeOs, std.sys.Stdio, std.sys.Random, std.Unsafe, bloodyagent.NodeCryptoDyn } {
     let policy = node_policy_load(rt.home, rt.user_home)
     let levels = rt.sessions[idx].effective
     if msg_type == MSG_FILE_LIST || msg_type == MSG_FILE_READ {
@@ -733,7 +758,7 @@ fn watch_begin(mut rt: NodeRuntime, fps: u8, quality: u8) -> FrameSource needs {
 
 // ---------- request dispatch ----------
 
-fn dispatch_request(fd: std.os.Fd, mut ch: Channel, mut rt: NodeRuntime, idx: u64, msg: SealedMessage) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Poll, std.sys.Clock, NodeOs, std.sys.Stdio, std.sys.Random } {
+fn dispatch_request(fd: std.os.Fd, mut ch: Channel, mut rt: NodeRuntime, idx: u64, msg: SealedMessage) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Poll, std.sys.Clock, NodeOs, std.sys.Stdio, std.sys.Random, std.Unsafe, bloodyagent.NodeCryptoDyn } {
     let req = msg.app_seq
     let msg_type = msg.msg_type
     let body = msg.body
@@ -764,7 +789,7 @@ fn refresh_session(mut rt: NodeRuntime, idx: u64) -> bool needs { std.sys.Fs } {
 
 // Handles a numbered request already validated for ordering. Returns false
 // when the connection should close.
-fn handle_request(fd: std.os.Fd, mut ch: Channel, mut rt: NodeRuntime, idx: u64, m: SealedMessage) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Poll, std.sys.Clock, NodeOs, std.sys.Stdio, std.sys.Random } {
+fn handle_request(fd: std.os.Fd, mut ch: Channel, mut rt: NodeRuntime, idx: u64, m: SealedMessage) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Poll, std.sys.Clock, NodeOs, std.sys.Stdio, std.sys.Random, std.Unsafe, bloodyagent.NodeCryptoDyn } {
     let req = m.app_seq
     if req == 0u64 || req != rt.sessions[idx].last_req + 1u64 {
         // Gap or out-of-order request: the transport is fine but ordering is
@@ -803,7 +828,7 @@ fn send_session_ready(fd: std.os.Fd, mut ch: Channel, rt: NodeRuntime, idx: u64,
     ch.send(fd, MSG_SESSION_READY, 0u64, encode_session_ready(ready).view_of())
 }
 
-// Opens (or resumes) a logical session for the handshaken device.
+// Opens (or resumes) a logical session for the SSH-authenticated device.
 fn open_session(fd: std.os.Fd, mut ch: Channel, mut rt: NodeRuntime, peer_id: str, open: SessionOpen) -> OpenOutcome needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, NodeOs, std.sys.Random } {
     let now = now_ms_fn()
     let dev_opt = device_by_id(rt.home, peer_id)
@@ -908,33 +933,47 @@ fn open_session(fd: std.os.Fd, mut ch: Channel, mut rt: NodeRuntime, peer_id: st
     OpenOutcome { ok: true, idx, state: SESSION_READY }
 }
 
-// Pairing: validates the one-time code, registers a pending device, proves
-// knowledge of the code and sends the result. The caller closes the socket.
-fn handle_pair(fd: std.os.Fd, mut ch: Channel, mut rt: NodeRuntime, peer_id: str, peer_pub: [u8; 32], body: [u8]) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock } {
-    let .Some(m) = decode_pair_request(body) else {
-        let res = PairResult { status: PAIR_BAD_CODE, detail: "malformed pairing request".clone(), node_pub: rt.key.public, proof: [0u8; 32] }
-        return ch.send(fd, MSG_PAIR_RESULT, 0u64, encode_pair_result(res).view_of())
-    }
+// Pairing: the workspace's SSH connection was allowed by the pairing window
+// in the node's AuthorizedKeysCommand. The code authenticates this first key
+// exchange; the node records the workspace's OpenSSH public key (the exact
+// key sshd authenticated for this session, `peer_id`) and answers with its
+// own host public key and a short phrase both screens show for comparison.
+fn handle_pair_request(fd: std.os.Fd, mut ch: Channel, mut rt: NodeRuntime, peer_id: str, body: [u8]) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, NodeCryptoDyn, std.Unsafe, std.sys.Stdio } {
     let now = now_ms_fn()
+    let .Some(m) = decode_pair_request(body) else {
+        let bad = PairResult { status: PAIR_BAD_CODE, detail: "malformed pairing request".clone(), node_host_pub: rt.node_host_pub.clone(), node_id: rt.node_id.clone(), phrase: "".clone() }
+        return ch.send(fd, MSG_PAIR_RESULT, 0u64, encode_pair_result(bad).view_of())
+    }
+    let kind = ssh_pubkey_type(m.client_pub.clone())
+    let id_opt = ssh_pubkey_id(m.client_pub.clone())
+    if !ssh_pubkey_type_allowed(kind) || id_opt is .None || (id_opt ?? "") != peer_id || peer_id.is_empty() {
+        // The public key in the request must be the exact key sshd authenticated.
+        let bad = PairResult { status: PAIR_BAD_CODE, detail: "pairing key does not match the SSH key of this connection".clone(), node_host_pub: rt.node_host_pub.clone(), node_id: rt.node_id.clone(), phrase: "".clone() }
+        return ch.send(fd, MSG_PAIR_RESULT, 0u64, encode_pair_result(bad).view_of())
+    }
+    let norm_opt = pairing_code_normalize(m.code.clone())
     let status = pairing_consume(rt.home, m.code.clone(), now)
-    if status == PAIR_PENDING_DEVICE {
-        let norm = pairing_code_normalize(m.code) ?? ""
-        let proof = pairing_proof(norm, ch.open_state.session_id, rt.key.public, peer_pub)
-        // session_id lives in the keys; open_state carries the same id.
-        let sid = ch.open_state.session_id
-        let proof2 = pairing_proof(norm, sid, rt.key.public, peer_pub)
-        let _ = proof
+    if status == PAIR_PENDING_DEVICE && norm_opt is .Some {
+        let phrase = pairing_phrase(m.client_pub.clone(), rt.node_host_pub.clone())
         let ident = rt.peer_identity
-        let reg = device_register_pair(rt.home, peer_id.clone(), m.device_name.clone(), m.requested_caps, ident.stable_id.clone(), ident.login.clone(), now)
+        let reg = device_register_pair(rt.home, peer_id.clone(), m.client_pub.clone(), phrase.clone(), m.device_name.clone(), m.requested_caps, ident.stable_id.clone(), ident.login.clone(), now)
         if reg is .None {
-            let res = PairResult { status: PAIR_UNSUPPORTED, detail: "could not save device request".clone(), node_pub: rt.key.public, proof: [0u8; 32] }
+            let res = PairResult { status: PAIR_UNSUPPORTED, detail: "could not save the device request".clone(), node_host_pub: rt.node_host_pub.clone(), node_id: rt.node_id.clone(), phrase: "".clone() }
             return ch.send(fd, MSG_PAIR_RESULT, 0u64, encode_pair_result(res).view_of())
         }
-        let res = PairResult { status: PAIR_PENDING_DEVICE, detail: "device registered; approve it locally on the node".clone(), node_pub: rt.key.public, proof: proof2 }
+        let _ = ssh_sync_authorized_keys(rt.home.clone())
+        let res = PairResult { status: PAIR_PENDING_DEVICE, detail: "device registered; compare the phrase, then approve it locally on the node".clone(), node_host_pub: rt.node_host_pub.clone(), node_id: rt.node_id.clone(), phrase: phrase.clone() }
+        rt_log("pairing request from ${m.device_name} (${device_id_short(peer_id.clone())}) wanting ${cap_names(m.requested_caps)}")
+        rt_log("  compare this phrase on the workspace screen: ${phrase}")
+        rt_log("  then approve: bloody node approve ${device_id_short(peer_id.clone())} --caps ${cap_names(m.requested_caps)}")
         return ch.send(fd, MSG_PAIR_RESULT, 0u64, encode_pair_result(res).view_of())
     }
-    let detail = if status == PAIR_EXPIRED { "pairing code expired" } else if status == PAIR_TOO_MANY { "too many wrong attempts; create a new code" } else { "pairing code is wrong or was already used" }
-    let res = PairResult { status, detail: detail.clone(), node_pub: rt.key.public, proof: [0u8; 32] }
+    let detail = if status == PAIR_EXPIRED { "pairing code expired" }
+        else if status == PAIR_TOO_MANY { "too many wrong attempts; create a new code" }
+        else if status == PAIR_PENDING_DEVICE { "that is not a valid pairing code" }
+        else { "pairing code is wrong or was already used" }
+    let out_status = if status == PAIR_PENDING_DEVICE { PAIR_BAD_CODE } else { status }
+    let res = PairResult { status: out_status, detail: detail.clone(), node_host_pub: rt.node_host_pub.clone(), node_id: rt.node_id.clone(), phrase: "".clone() }
     ch.send(fd, MSG_PAIR_RESULT, 0u64, encode_pair_result(res).view_of())
 }
 
@@ -944,7 +983,7 @@ fn handle_pair(fd: std.os.Fd, mut ch: Channel, mut rt: NodeRuntime, peer_id: str
 // frames, sent as out-of-band WatchFrame records (sseq 0, never replayed).
 // Control requests (ping, watch stop, input, leases, exec cancel) are handled
 // while waiting, so input and cancellation keep working during a watch.
-fn handle_watch(fd: std.os.Fd, mut ch: Channel, mut rt: NodeRuntime, idx: u64, req: u64, body: [u8]) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Poll, std.sys.Clock, NodeOs, std.sys.Stdio, std.sys.Random } {
+fn handle_watch(fd: std.os.Fd, mut ch: Channel, mut rt: NodeRuntime, idx: u64, req: u64, body: [u8]) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Poll, std.sys.Clock, NodeOs, std.sys.Stdio, std.sys.Random, std.Unsafe, bloodyagent.NodeCryptoDyn } {
     let .Some((rq, fps_req, quality)) = decode_watch_start(body) else {
         return rt_error(fd, mut ch, mut rt, idx, req, NODE_E_BAD_REQUEST, "malformed watch request")
     }
@@ -1027,84 +1066,12 @@ fn handle_watch(fd: std.os.Fd, mut ch: Channel, mut rt: NodeRuntime, idx: u64, r
 
 // ---------- connection loop ----------
 
-// Reads the PROXY v2 header for serve mode, or gets the peer address for
-// tailnet mode. Returns "" when the transport gate fails.
-fn transport_peer(fd: std.os.Fd, mut inbox: std.bytes.Bytes, rt: NodeRuntime) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.os.Libc } {
-    if rt.mode == "serve" {
-        let deadline = std.sys.Clock.now() + 5_000_000_000u64
-        while inbox.len() < 16u64 {
-            if std.sys.Clock.now() >= deadline { return "".clone() }
-            let n = fill_inbox(fd, mut inbox, 250i64)
-            if n <= 0i32 { return "".clone() }
-        }
-        let head = inbox.view_of()
-        for i in 0u64..12u64 {
-            if head[i] != TS_PROXY_SIG[i] { return "".clone() }
-        }
-        let addr_len = (head[14].to_u64() << 8) | head[15].to_u64()
-        if addr_len > TS_PROXY_MAX_LEN { return "".clone() }
-        let total = 16u64 + addr_len
-        while inbox.len() < total {
-            if std.sys.Clock.now() >= deadline { return "".clone() }
-            let n = fill_inbox(fd, mut inbox, 250i64)
-            if n <= 0i32 { return "".clone() }
-        }
-        let header = inbox.view_of()[0u64..total].to_vec()
-        let parsed = parse_proxy_v2(header.view_of())
-        if parsed is .None { return "".clone() }
-        let (peer, used) = parsed ?? (ProxyPeer {}, 0u64)
-        inbox.consume(used)
-        return peer.src_ip
-    }
-    if rt.mode == "tailnet" {
-        let .Some(sa) = peer_socket_addr(fd) else { return "".clone() }
-        return sa.ip().text()
-    }
-    "".clone()
-}
-
-fn peer_socket_addr(fd: std.os.Fd) -> Option<std.sys.SocketAddr> needs { std.os.Libc } {
-    let addr = std.os.SockAddrIn { len: 0u8, family: 0u8, port: 0u16, addr: 0u32, zero: [0u8; 120] }
-    let len = std.os.SockLen { len: 128u32 }
-    let raw = fd.borrow().raw_fd()
-    let ok = try { std.os.Libc.getpeername(raw, mut addr, mut len)?; true } catch { _ => false }
-    if !ok { return .None }
-    let sa = try { std.os.sockaddr_decode(addr, len.len)? } catch { _ => return .None }
-    .Some(sa)
-}
-
-fn serve_connection(fd: std.os.Fd, mut rt: NodeRuntime) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Poll, std.sys.Clock, NodeOs, std.sys.Stdio, std.sys.Random, std.os.Libc } {
-    let inbox = std.bytes.Bytes.new()
-    // Transport gate: PROXY v2 for serve, peer address for tailnet.
-    let peer_ip = transport_peer(fd, mut inbox, rt)
-    rt.peer_identity = PeerIdentity {}
-    if rt.mode != "loopback" {
-        if peer_ip.is_empty() {
-            rt_log("refused connection: missing or invalid PROXY protocol v2 header")
-            return false
-        }
-        if !is_tailnet_ip(peer_ip) {
-            rt_log("refused connection from ${peer_ip}: not a tailnet address")
-            return false
-        }
-        let .Some(ident) = whois_peer(rt.ts_bin.clone(), peer_ip.clone()) else {
-            rt_log("refused connection from ${peer_ip}: tailscale whois found no peer")
-            return false
-        }
-        if !identity_is_owner(ident, rt.owner) {
-            rt_log("refused connection from ${peer_ip}: tailnet user ${ident.login} is not the node owner")
-            return false
-        }
-        rt.peer_identity = ident
-    }
-    let .Some(hello) = server_handshake(fd, mut inbox, rt.key, rt.name.clone()) else {
-        rt_log("handshake failed")
-        return false
-    }
-    let peer_pub = hello.peer_pub
-    let peer_id = hex_of(peer_pub)
-    let ch = hello.channel
-    // Phase 1: wait for SessionOpen (or PairRequest / Ping).
+fn serve_connection(fd: std.os.Fd, mut rt: NodeRuntime, peer_id: str, incoming: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Poll, std.sys.Clock, NodeOs, std.sys.Stdio, std.sys.Random, std.Unsafe, bloodyagent.NodeCryptoDyn } {
+    let ch = channel_new()
+    ch.inbox = incoming.clone()
+    // Phase 1: wait for SessionOpen, PairRequest or Ping. The connection has
+    // already been authenticated by OpenSSH (or by the same-user bridge
+    // socket in tests); peer_id is the key sshd authenticated.
     let outcome = OpenOutcome {}
     let done = false
     let deadline = std.sys.Clock.now() + 30_000_000_000u64
@@ -1120,7 +1087,7 @@ fn serve_connection(fd: std.os.Fd, mut rt: NodeRuntime) -> bool needs { std.sys.
             continue
         }
         if m.msg_type == MSG_PAIR_REQUEST && m.app_seq == 0u64 {
-            let _ = handle_pair(fd, mut ch, mut rt, peer_id.clone(), peer_pub, m.body.view_of())
+            let _ = handle_pair_request(fd, mut ch, mut rt, peer_id.clone(), m.body.view_of())
             return true
         }
         if m.msg_type == MSG_SESSION_OPEN && m.app_seq == 0u64 {
@@ -1137,27 +1104,6 @@ fn serve_connection(fd: std.os.Fd, mut rt: NodeRuntime) -> bool needs { std.sys.
     // Non-ready states only accept Ping; the client reconnects after local
     // approval, revocation is final for this connection.
     if outcome.state != SESSION_READY {
-        if outcome.state == SESSION_NEEDS_PAIR {
-            // Allow pairing on the same connection too.
-            let d2 = std.sys.Clock.now() + 30_000_000_000u64
-            while std.sys.Clock.now() < d2 {
-                periodic_local(mut rt, now_ms_fn())
-                if rt.stop_now { return false }
-                let r = ch.recv(fd, 100i64)
-                if r.status == .Timeout { continue }
-                if r.status != .Record { return false }
-                let .Some(m) = r.msg else { return false }
-                if m.msg_type == MSG_PING && m.app_seq == 0u64 {
-                    if !handle_ping(fd, mut ch, m) { return false }
-                    continue
-                }
-                if m.msg_type == MSG_PAIR_REQUEST && m.app_seq == 0u64 {
-                    let _ = handle_pair(fd, mut ch, mut rt, peer_id.clone(), peer_pub, m.body.view_of())
-                    return true
-                }
-                return false
-            }
-        }
         let st2 = std.sys.Clock.now() + 5_000_000_000u64
         while std.sys.Clock.now() < st2 {
             let r = ch.recv(fd, 100i64)
@@ -1214,6 +1160,9 @@ fn serve_connection(fd: std.os.Fd, mut rt: NodeRuntime) -> bool needs { std.sys.
             alive = false
             break
         }
+        // Duplicate of an already processed request (for example after a
+        // resume race): never run it twice, answer nothing new.
+        if m.app_seq <= rt.sessions[idx].last_req { continue }
         if m.msg_type == MSG_WATCH_START {
             if m.app_seq != rt.sessions[idx].last_req + 1u64 { alive = false; break }
             rt.sessions[idx].last_req = m.app_seq

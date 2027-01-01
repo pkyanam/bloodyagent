@@ -1,8 +1,10 @@
 namespace bloodyagent
 
-// Framed, timed socket I/O for the node protocol: length-prefixed records
-// ("BND1"), the handshake, and sealed-message channels. See
-// docs/node-protocol.md sections 2 and 3.
+// Framed messages for the node protocol. Every connection is already
+// authenticated and encrypted by OpenSSH (workspace to node) or is the
+// same-user Unix socket the SSH bridge talks to; nothing here adds or invents
+// cryptography. Record: "BND1" | kind u8 (1 = message) | len u32 | payload,
+// payload = u8 type | u64 app_seq | body. See docs/node-protocol.md.
 
 @derive(Copy, Eq)
 enum ReadStatus { Record, Timeout, Closed, Protocol }
@@ -18,26 +20,25 @@ struct SealedRead {
     msg: Option<SealedMessage> = .None
 }
 
+struct SealedMessage {
+    msg_type: u8 = 0u8
+    app_seq: u64 = 0u64
+    body: Vec<u8> = Vec.new<u8>()
+}
+
 struct Channel {
     inbox: std.bytes.Bytes = std.bytes.Bytes.new()
-    send_state: SealState = SealState {}
-    open_state: SealState = SealState {}
-    ready: bool = false
 }
 
-struct HelloResult {
-    keys: SessionKeys = SessionKeys {}
-    peer_pub: [u8; 32] = [0u8; 32]
-    peer_name: str = ""
-    channel: Channel = Channel {}
-}
-
-fn channel_client(keys: SessionKeys) -> Channel {
-    Channel { inbox: std.bytes.Bytes.new(), send_state: client_seal_state(keys), open_state: client_open_state(keys), ready: true }
-}
-
-fn channel_server(keys: SessionKeys) -> Channel {
-    Channel { inbox: std.bytes.Bytes.new(), send_state: server_seal_state(keys), open_state: server_open_state(keys), ready: true }
+struct BridgePeer {
+    mode: str = ""
+    client_ip: str = ""
+    client_port: u16 = 0u16
+    server_ip: str = ""
+    server_port: u16 = 0u16
+    // Device ID (hex SHA-256 of the SSH public key sshd authenticated for this
+    // session, read from SSH_USER_AUTH by our bridge). Never typed by a peer.
+    peer_id: str = ""
 }
 
 // Blocks until `fd` is readable or writable, or the timeout expires. Returns
@@ -77,25 +78,18 @@ fn be_u32(data: [u8], at: u64) -> u32 {
 }
 
 // Reads one whole record. A partial record stays buffered so a timeout never
-// loses bytes. Handshake records are capped at 4096 bytes.
+// loses bytes.
 fn read_record(fd: std.os.Fd, mut inbox: std.bytes.Bytes, timeout_ms: i64) -> RawRecord needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let deadline_ns = std.sys.Clock.now() + (if timeout_ms < 0 { 0u64 } else { timeout_ms.to_u64() * 1_000_000u64 })
     let timed = timeout_ms >= 0
-    let remaining = 0i64
-    let i: u64 = 0u64
     while true {
         if inbox.len() >= NODE_RECORD_HEADER {
             let head = inbox.view_of()
             if !bay_magic_ok(head) { return RawRecord { status: .Protocol } }
             let kind = head[4]
-            if kind != NODE_RECORD_HANDSHAKE && kind != NODE_RECORD_SEALED {
-                return RawRecord { status: .Protocol }
-            }
+            if kind != NODE_RECORD_MESSAGE { return RawRecord { status: .Protocol } }
             let len = be_u32(head, 5u64).to_u64()
-            if len > NODE_MAX_RECORD + 1u64 { return RawRecord { status: .Protocol } }
-            if kind == NODE_RECORD_HANDSHAKE && len > NODE_MAX_HANDSHAKE + 1u64 {
-                return RawRecord { status: .Protocol }
-            }
+            if len > NODE_MAX_RECORD { return RawRecord { status: .Protocol } }
             let total = NODE_RECORD_HEADER + len
             if inbox.len() >= total {
                 let payload = inbox.view_of()[NODE_RECORD_HEADER..total].to_vec()
@@ -114,7 +108,6 @@ fn read_record(fd: std.os.Fd, mut inbox: std.bytes.Bytes, timeout_ms: i64) -> Ra
         let n = fill_inbox(fd, mut inbox, wait_ms)
         if n == 0i32 { return RawRecord { status: .Closed } }
         if n < 0i32 && !timed { return RawRecord { status: .Timeout } }
-        i += 1u64
     }
     RawRecord { status: .Protocol }
 }
@@ -139,84 +132,99 @@ fn write_raw_record(fd: std.os.Fd, kind: u8, payload: [u8]) -> bool needs { std.
     try { std.sys.Net.send(fd, rec)?; true } catch { _ => false }
 }
 
-// ---------- handshake ----------
+// ---------- channel ----------
 
-fn client_handshake(fd: std.os.Fd, mut inbox: std.bytes.Bytes, key: DeviceKey, expected_server: Option<[u8; 32]>, name: str) -> Option<HelloResult> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    let eph_priv = rand32() ?? return .None
-    let eph_pub = std.crypto.x25519_public(eph_priv)
-    let nonce = rand32() ?? return .None
-    let hello = client_hello_build(key, nonce, eph_pub, name)
-    if !write_raw_record(fd, NODE_RECORD_HANDSHAKE, hello.view_of()) { return .None }
-    let rec = read_record(fd, mut inbox, NODE_HANDSHAKE_TIMEOUT_MS.to_i64())
-    if rec.status != .Record || rec.kind != NODE_RECORD_HANDSHAKE { return .None }
-    if rec.payload.len() < 1u64 || rec.payload[0] != MSG_SERVER_HELLO { return .None }
-    let sh = server_hello_parse(rec.payload.view_of()) ?? return .None
-    if sh.version != NODE_PROTOCOL_VERSION { return .None }
-    if !server_hello_verify(sh, hello.view_of()) { return .None }
-    if expected_server is .Some(want) {
-        if sh.server_pub != want { return .None }
-    }
-    let shared = x25519_shared_key(eph_priv, sh.server_eph) ?? return .None
-    let keys = derive_session_keys(hello.view_of(), rec.payload.view_of(), shared) ?? return .None
-    let ch = channel_client(keys)
-    ch.inbox = inbox.clone()
-    let peer_pub = keys.server_pub
-    .Some(HelloResult { keys, peer_pub, peer_name: sh.server_name.clone(), channel: ch })
+fn channel_new() -> Channel {
+    Channel { inbox: std.bytes.Bytes.new() }
 }
-
-fn server_handshake(fd: std.os.Fd, mut inbox: std.bytes.Bytes, key: DeviceKey, name: str) -> Option<HelloResult> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    let rec = read_record(fd, mut inbox, NODE_HANDSHAKE_TIMEOUT_MS.to_i64())
-    if rec.status != .Record || rec.kind != NODE_RECORD_HANDSHAKE { return .None }
-    if rec.payload.len() < 1u64 || rec.payload[0] != MSG_CLIENT_HELLO { return .None }
-    let ch_hello = client_hello_parse(rec.payload.view_of()) ?? return .None
-    if ch_hello.version != NODE_PROTOCOL_VERSION { return .None }
-    if !client_hello_verify(ch_hello) { return .None }
-    let eph_priv = rand32() ?? return .None
-    let eph_pub = std.crypto.x25519_public(eph_priv)
-    let nonce = rand32() ?? return .None
-    let hello = server_hello_build(key, nonce, eph_pub, name, rec.payload.view_of())
-    if !write_raw_record(fd, NODE_RECORD_HANDSHAKE, hello.view_of()) { return .None }
-    let shared = x25519_shared_key(eph_priv, ch_hello.client_eph) ?? return .None
-    let keys = derive_session_keys(rec.payload.view_of(), hello.view_of(), shared) ?? return .None
-    let ch = channel_server(keys)
-    ch.inbox = inbox.clone()
-    let peer_pub = keys.client_pub
-    .Some(HelloResult { keys, peer_pub, peer_name: ch_hello.client_name.clone(), channel: ch })
-}
-
-// ---------- sealed channel ----------
 
 fn Channel.send(mut ch: Channel, fd: std.os.Fd, msg_type: u8, app_seq: u64, body: [u8]) -> bool needs { std.sys.Net } {
-    if !ch.ready { return false }
-    let .Some(payload) = seal_payload(mut ch.send_state, msg_type, app_seq, body) else { return false }
-    if !write_raw_record(fd, NODE_RECORD_SEALED, payload.view_of()) {
-        ch.ready = false
-        return false
-    }
-    true
+    let payload = std.bytes.Bytes.with_capacity(9u64 + body.len())
+    payload.push_byte(msg_type)
+    payload.push_u64_be(app_seq)
+    payload.push_bytes(body)
+    write_raw_record(fd, NODE_RECORD_MESSAGE, payload.view_of())
 }
 
-// Reads the next sealed message. A timeout leaves partial bytes buffered and
-// changes no cryptographic state. Anything malformed, altered, duplicated or
-// reordered returns Protocol and permanently breaks the channel.
+// Reads the next message. A timeout leaves partial bytes buffered. A bad
+// frame closes the channel for the caller.
 fn Channel.recv(mut ch: Channel, fd: std.os.Fd, timeout_ms: i64) -> SealedRead needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    if !ch.ready { return SealedRead { status: .Closed } }
     let rec = read_record(fd, mut ch.inbox, timeout_ms)
     if rec.status != .Record { return SealedRead { status: rec.status } }
-    if rec.kind != NODE_RECORD_SEALED {
-        ch.ready = false
-        return SealedRead { status: .Protocol }
-    }
-    let msg = open_payload(mut ch.open_state, rec.payload.view_of()) ?? {
-        ch.ready = false
-        return SealedRead { status: .Protocol }
-    }
-    SealedRead { status: .Record, msg: .Some(msg) }
+    if rec.payload.len() < 9u64 { return SealedRead { status: .Protocol } }
+    let msg_type = rec.payload[0]
+    let app_seq = u64_of(rec.payload.view_of(), 1u64)
+    let body = rec.payload[9u64..rec.payload.len()].to_vec()
+    SealedRead { status: .Record, msg: .Some(SealedMessage { msg_type, app_seq, body }) }
 }
 
 fn connect_tcp(addr: str, timeout_ms: i64) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Process } {
     let sa = try { std.sys.SocketAddr.parse(addr)? } catch { _ => return .None }
-    let ts: Option<std.os.Timespec> = if timeout_ms < 0 { .None } else { .Some(std.os.Timespec { sec: 5i64, nsec: 0i64 }) }
+    let ts: Option<std.os.Timespec> = if timeout_ms < 0 { .None } else { .Some(std.os.Timespec { sec: 2i64, nsec: 0i64 }) }
     let fd = try { std.sys.Net.connect(sa, ts)? } catch { _ => return .None }
     .Some(fd)
+}
+
+// ---------- Unix socket helpers and bridge preamble ----------
+
+// Short private socket path: Unix socket paths are limited to ~104 bytes, so
+// the daemon socket lives in a per-node folder under TMPDIR (mode 0700) named
+// from a hash of the node home, never inside the long node folder itself.
+fn node_sock_dir(home: str) -> str needs { NodeCryptoDyn, std.Unsafe, std.sys.Env } {
+    let h = os_sha256(std.bytes.of_str(home))
+    let tag = std.enc.hex_str(h)
+    // /tmp is short and always present; sshd's forced command has no TMPDIR.
+    "/tmp/bloody-node-${tag[0..12]}"
+}
+
+fn node_sock_path(home: str) -> str needs { NodeCryptoDyn, std.Unsafe, std.sys.Env } {
+    "${node_sock_dir(home)}/n.sock"
+}
+
+fn connect_unix(path: str) -> Option<std.os.Fd> needs { std.sys.Unix } {
+    try {
+        let fd = std.sys.Unix.connect(path)?
+        .Some(fd)
+    } catch {
+        _ => .None
+    }
+}
+
+fn bridge_preamble_line(mode: str, connection: str, peer_id: str) -> str {
+    let fields = connection.trim().split(" ")
+    let ip = if fields.len() > 0u64 { fields[0].clone() } else { "127.0.0.1".clone() }
+    let port = if fields.len() > 1u64 { fields[1].clone() } else { "0".clone() }
+    let sip = if fields.len() > 2u64 { fields[2].clone() } else { "127.0.0.1".clone() }
+    let sport = if fields.len() > 3u64 { fields[3].clone() } else { "0".clone() }
+    let pid = if peer_id.is_empty() { "-".clone() } else { peer_id.clone() }
+    "BLOODY-BRIDGE 1 ${mode} ${ip} ${port} ${sip} ${sport} ${pid}\n"
+}
+
+// Reads the bridge preamble line (sent by our own bridge before any protocol
+// bytes, so this is transport metadata, not something a remote peer types).
+fn read_bridge_preamble(fd: std.os.Fd, mut inbox: std.bytes.Bytes, timeout_ms: i64) -> Option<BridgePeer> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + timeout_ms.to_u64() * 1_000_000u64
+    while std.sys.Clock.now() < deadline {
+        let data = inbox.view_of()
+        let nl: u64 = data.len()
+        let i: u64 = 0u64
+        while i < data.len() {
+            if data[i] == 10u8 { nl = i; break }
+            i += 1u64
+        }
+        if nl < data.len() && nl <= 512u64 {
+            let line = std.text.from_utf8_slice(data[0u64..nl]) ?? return .None
+            inbox.consume(nl + 1u64)
+            let f = line.trim().split(" ")
+            if f.len() != 8u64 || f[0] != "BLOODY-BRIDGE" || f[1] != "1" { return .None }
+            let cp = std.num.parse_u64(f[4]) ?? 0u64
+            let sp = std.num.parse_u64(f[6]) ?? 0u64
+            let pid = if f[7] == "-" { "".clone() } else { f[7].clone() }
+            return .Some(BridgePeer { mode: f[2].clone(), client_ip: f[3].clone(), client_port: cp.to_u16(), server_ip: f[5].clone(), server_port: sp.to_u16(), peer_id: pid })
+        }
+        if inbox.len() > 512u64 { return .None }
+        let n = fill_inbox(fd, mut inbox, 200i64)
+        if n == 0i32 { return .None }
+    }
+    .None
 }

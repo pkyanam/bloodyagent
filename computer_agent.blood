@@ -516,7 +516,7 @@ fn comp_format_outcome(outcome: CompRunOutcome) -> (str, str) {
 
 // ---- Tool execution ----
 
-fn comp_tool_run_command(ref: ProviderRef, home: str, agent: str, req: CompToolRequest, deadline_ns: u64, turn_start_ns: u64) -> CompCallResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+fn comp_tool_run_command(ref: ProviderRef, home: str, agent: str, req: CompToolRequest, deadline_ns: u64, turn_start_ns: u64) -> CompCallResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Net } {
     let now_ms = comp_now_ms()
     let now_ns = std.sys.Clock.now()
     let mut_remaining_ms = if deadline_ns > now_ns { (deadline_ns - now_ns) / 1_000_000u64 } else { 0u64 }
@@ -543,7 +543,7 @@ fn comp_tool_run_command(ref: ProviderRef, home: str, agent: str, req: CompToolR
     }
 }
 
-fn comp_tool_read_file(ref: ProviderRef, req: CompToolRequest) -> CompCallResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+fn comp_tool_read_file(ref: ProviderRef, req: CompToolRequest) -> CompCallResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Net } {
     let res = try { comp_provider_read_file(ref, req.path.clone(), "utf8".clone())? }
     match res {
         .Ok(read) => {
@@ -559,7 +559,7 @@ fn comp_tool_read_file(ref: ProviderRef, req: CompToolRequest) -> CompCallResult
     }
 }
 
-fn comp_tool_write_file(ref: ProviderRef, agent: str, req: CompToolRequest) -> CompCallResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+fn comp_tool_write_file(ref: ProviderRef, agent: str, req: CompToolRequest) -> CompCallResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Net, std.Unsafe, bloodyagent.NodeCryptoDyn } {
     // Make sure the bot's own folder exists for relative writes.
     if req.path.starts_with(comp_bot_workdir(agent)) {
         let parent = std.path.parent(req.path) ?? ""
@@ -585,7 +585,7 @@ fn comp_tool_write_file(ref: ProviderRef, agent: str, req: CompToolRequest) -> C
     }
 }
 
-fn comp_tool_list_files(ref: ProviderRef, req: CompToolRequest) -> CompCallResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+fn comp_tool_list_files(ref: ProviderRef, req: CompToolRequest) -> CompCallResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Net } {
     let res = try { comp_provider_list_files(ref, req.path.clone())? }
     match res {
         .Ok(list) => {
@@ -668,7 +668,7 @@ fn computer_agent_handles(home: str, agent: str) -> bool needs { std.sys.Fs } {
 
 // Runs the teammate turn for a bot with an assigned computer. Falls back to a
 // plain text reply when the computer is stopped, unavailable or Off.
-pub fn computer_agent_turn(home: str, turn: Turn) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { bagvision.Failure, std.sys.IoError } {
+pub fn computer_agent_turn(home: str, turn: Turn) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Net, std.Unsafe, bloodyagent.NodeCryptoDyn } fails { bagvision.Failure, std.sys.IoError } {
     let agent = turn.agent.clone()
     let direct = turn.direct
     let reg = try { comp_registry_load(home)? } catch { CompFailure { message, .. } => fail comp_io_error("computer: ${message}") }

@@ -42,15 +42,23 @@ fn decode_ping(body: [u8]) -> Option<PingMsg> {
 
 // ---------- pairing ----------
 
+// PairRequest/PairResult travel over an SSH connection that was allowed only
+// because a pairing window is open (or the key is already registered). The
+// code authenticates the first exchange of SSH keys; both sides then show the
+// same short phrase for a person to compare.
 struct PairRequest {
+    version: u16 = 1u16
     code: str = ""
+    client_pub: str = ""
     device_name: str = ""
     requested_caps: u32 = 0u32
 }
 
 fn encode_pair_request(m: PairRequest) -> Vec<u8> {
     let b = wb()
+    b.push_u16_be(m.version)
     push_text(mut b, m.code)
+    push_text(mut b, m.client_pub)
     push_text(mut b, m.device_name)
     b.push_u32_be(m.requested_caps)
     b.into_vec()
@@ -58,26 +66,30 @@ fn encode_pair_request(m: PairRequest) -> Vec<u8> {
 
 fn decode_pair_request(body: [u8]) -> Option<PairRequest> {
     let r = std.bytes.Reader.new(body)
+    let version = r.u16_be() ?? return .None
     let code = rd_str(mut r, 128u64) ?? return .None
+    let client_pub = rd_str(mut r, 4096u64) ?? return .None
     let device_name = rd_str(mut r, NODE_MAX_NAME) ?? return .None
     let requested_caps = r.u32_be() ?? return .None
-    if !r.is_empty() || !cap_mask_valid(requested_caps) { return .None }
-    .Some(PairRequest { code, device_name, requested_caps })
+    if !r.is_empty() || !cap_mask_valid(requested_caps) || version != NODE_PROTOCOL_VERSION { return .None }
+    .Some(PairRequest { version, code, client_pub, device_name, requested_caps })
 }
 
 struct PairResult {
     status: u8 = 0u8
     detail: str = ""
-    node_pub: [u8; 32] = [0u8; 32]
-    proof: [u8; 32] = [0u8; 32]
+    node_host_pub: str = ""
+    node_id: str = ""
+    phrase: str = ""
 }
 
 fn encode_pair_result(m: PairResult) -> Vec<u8> {
     let b = wb()
     b.push_byte(m.status)
     push_text(mut b, m.detail)
-    b.push_bytes(m.node_pub)
-    b.push_bytes(m.proof)
+    push_text(mut b, m.node_host_pub)
+    push_text(mut b, m.node_id)
+    push_text(mut b, m.phrase)
     b.into_vec()
 }
 
@@ -85,15 +97,17 @@ fn decode_pair_result(body: [u8]) -> Option<PairResult> {
     let r = std.bytes.Reader.new(body)
     let status = r.u8() ?? return .None
     let detail = rd_str(mut r, 512u64) ?? return .None
-    let node_pub = rd_fixed32(mut r) ?? return .None
-    let proof = rd_fixed32(mut r) ?? return .None
+    let node_host_pub = rd_str(mut r, 4096u64) ?? return .None
+    let node_id = rd_str(mut r, 64u64) ?? return .None
+    let phrase = rd_str(mut r, 32u64) ?? return .None
     if !r.is_empty() { return .None }
-    .Some(PairResult { status, detail, node_pub, proof })
+    .Some(PairResult { status, detail, node_host_pub, node_id, phrase })
 }
 
 // ---------- session ----------
 
 struct SessionOpen {
+    version: u16 = 1u16
     resume_token: str = ""
     have_sseq: u64 = 0u64
     workspace_name: str = ""
@@ -103,6 +117,7 @@ struct SessionOpen {
 
 fn encode_session_open(m: SessionOpen) -> Vec<u8> {
     let b = wb()
+    b.push_u16_be(m.version)
     push_text(mut b, m.resume_token)
     b.push_u64_be(m.have_sseq)
     push_text(mut b, m.workspace_name)
@@ -113,13 +128,15 @@ fn encode_session_open(m: SessionOpen) -> Vec<u8> {
 
 fn decode_session_open(body: [u8]) -> Option<SessionOpen> {
     let r = std.bytes.Reader.new(body)
+    let version = r.u16_be() ?? return .None
+    if version != NODE_PROTOCOL_VERSION { return .None }
     let resume_token = rd_str(mut r, 128u64) ?? return .None
     let have_sseq = r.u64_be() ?? return .None
     let workspace_name = rd_str(mut r, NODE_MAX_NAME) ?? return .None
     let requested_caps = r.u32_be() ?? return .None
     let workspace_policy = rd_policy4(mut r) ?? return .None
     if !r.is_empty() || !cap_mask_valid(requested_caps) { return .None }
-    .Some(SessionOpen { resume_token, have_sseq, workspace_name, requested_caps, workspace_policy })
+    .Some(SessionOpen { version, resume_token, have_sseq, workspace_name, requested_caps, workspace_policy })
 }
 
 struct SessionReady {
