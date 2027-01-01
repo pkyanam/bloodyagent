@@ -14,7 +14,8 @@ priv enum Msg {
     SendDraft
     Press { entry: u64, x: f32, y: f32, clicks: u32, more: bool }
     Drag { entry: u64, x: f32, y: f32 }
-    Lift
+    Lift { entry: u64, x: f32, y: f32 }
+    LetGo
     SelectAll { entry: u64 }
     Copy
 }
@@ -77,6 +78,9 @@ priv struct State {
     pick: Option<Pick> = .None
     aim: Vec<Aim>
     selecting: bool = false
+    /// Where the press that began the selection was.
+    press_x: f32 = 0.0
+    press_y: f32 = 0.0
     clip: str = ""
     doc: ui.SharedDocument
     pane: ui.authority.Owner
@@ -248,9 +252,16 @@ priv fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg>
                 s.jump = true
             }
         }
-        .Press { entry, x, y, clicks, more } => { s.selecting = true; s.aim.push(.Press { entry, x, y, clicks, more }) }
+        .Press { entry, x, y, clicks, more } => { s.selecting = true; s.press_x = x; s.press_y = y; s.aim.push(.Press { entry, x, y, clicks, more }) }
         .Drag { entry, x, y } => if s.selecting { s.aim.push(.Drag { entry, x, y }) }
-        .Lift => { s.selecting = false }
+        .Lift { entry, x, y } => {
+            // The last moves may never arrive, so the release itself ends the selection. A click
+            // that did not travel keeps the word or line it chose.
+            let far = std.f32.abs(x - s.press_x) > 2.0 || std.f32.abs(y - s.press_y) > 2.0
+            if s.selecting && far { s.aim.push(.Drag { entry, x, y }) }
+            s.selecting = false
+        }
+        .LetGo => { s.selecting = false }
         .SelectAll { entry } => s.aim.push(.All { entry })
         .Copy => { s.clip = s.picked_text() }
     }
