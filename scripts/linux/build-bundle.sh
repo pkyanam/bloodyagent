@@ -9,20 +9,37 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$ROOT"
 
 WGPU_PREFIX="${WGPU_PREFIX:-$HOME/.local/wgpu-native}"
-ARCH="$(uname -m)"
-case "$ARCH" in x86_64|amd64) ARCH=x86_64 ;; aarch64|arm64) ARCH=arm64 ;; *) echo "unsupported machine $ARCH" >&2; exit 1 ;; esac
+HOST_ARCH="$(uname -m)"
+case "$HOST_ARCH" in x86_64|amd64) HOST_ARCH=x86_64 ;; aarch64|arm64) HOST_ARCH=arm64 ;; *) echo "unsupported machine $HOST_ARCH" >&2; exit 1 ;; esac
+TARGET_ARCH="$HOST_ARCH"
 OUT="${OUT:-$ROOT/.build/linux}"
-NAME="bloodyagent-linux-$ARCH"
 PROFILE=--release
 while [ $# -gt 0 ]; do
   case "$1" in
     --out) OUT="$2"; shift 2 ;;
     --debug) PROFILE=; shift ;;
+    --target) TARGET_ARCH="$2"; shift 2 ;;
+    --target=*) TARGET_ARCH="${1#*=}"; shift ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
+case "$TARGET_ARCH" in aarch64|arm64) TARGET_ARCH=arm64 ;; x86_64|amd64) TARGET_ARCH=x86_64 ;; esac
+TARGET_FLAG=""
+if [ "$TARGET_ARCH" != "$HOST_ARCH" ]; then
+  case "$TARGET_ARCH" in
+    arm64)
+      # Cross build: scripts/linux/setup-arm64-cross.sh prepares this prefix
+      # (arm64 headers + wgpu-native aarch64 + a clang wrapper).
+      CROSS_PREFIX="${CROSS_PREFIX:-$HOME/.local/arm64-toolchain}"
+      WGPU_PREFIX="$CROSS_PREFIX"
+      TARGET_FLAG="--target linux-arm64"
+      ;;
+    *) echo "build-bundle: no cross setup for $HOST_ARCH -> $TARGET_ARCH" >&2; exit 1 ;;
+  esac
+fi
+NAME="bloodyagent-linux-$TARGET_ARCH"
 
-if [ -z "${BLOOD_CC:-}" ]; then
+if [ "$TARGET_ARCH" != "$HOST_ARCH" ] || [ -z "${BLOOD_CC:-}" ]; then
   if [ -x "$WGPU_PREFIX/bin/wgpu-clang" ]; then
     export BLOOD_CC="$WGPU_PREFIX/bin/wgpu-clang"
   else
@@ -43,16 +60,16 @@ mkdir -p "$STAGE/libexec" "$STAGE/lib" "$STAGE/etc" "$STAGE/share/fonts" \
 export BLOOD_JOBS="${BLOOD_JOBS:-2}"
 
 echo "[bundle] window app (panel.main)"
-(cd ui && blood build $PROFILE -o "$STAGE/libexec/bloodyagent")
+(cd ui && blood build $PROFILE $TARGET_FLAG -o "$STAGE/libexec/bloodyagent")
 
 echo "[bundle] headless CLI (bloodyagent.main -> libexec/bloody)"
-blood build $PROFILE --opt z -o "$STAGE/libexec/bloody"
+blood build $PROFILE --opt z $TARGET_FLAG -o "$STAGE/libexec/bloody"
 ln -s bloody "$STAGE/libexec/bagcore"   # the window looks for bagcore beside itself
 ln -s libexec/bloody "$STAGE/bloody"
 
 if [ -f secureform/linux/package.blood ]; then
   echo "[bundle] secure form window"
-  (cd secureform/linux && blood build $PROFILE -o "$STAGE/libexec/secureform")
+  (cd secureform/linux && blood build $PROFILE $TARGET_FLAG -o "$STAGE/libexec/secureform")
 fi
 
 cp -L "$WGPU_PREFIX/lib/libwgpu_native.so" "$STAGE/lib/"   # real file, not a symlink

@@ -55,9 +55,14 @@ bench:
 # window with bundled wgpu-native and fonts. Needs Blood 0.0.30, clang 19+, the
 # pkg/ui Linux packages and wgpu-native v29; scripts/linux/vm-provision.sh sets
 # those up and scripts/linux/ci.sh drives the whole Boat VM check.
-.PHONY: linux linux-check linux-ci
+.PHONY: linux linux-arm64 linux-check linux-ci
+# `make linux` builds the host architecture; `make linux TARGET=arm64` (or
+# `make linux-arm64`) cross-builds the ARM64 bundle after setup-arm64-cross.sh.
 linux:
-	bash scripts/linux/build-bundle.sh
+	bash scripts/linux/build-bundle.sh $(if $(TARGET),--target $(TARGET),)
+
+linux-arm64:
+	bash scripts/linux/build-bundle.sh --target arm64
 
 linux-check:
 	(cd ui && blood check && blood lint && blood test)
