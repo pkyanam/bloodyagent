@@ -1,0 +1,732 @@
+namespace bloodyagent
+
+// Full access ("Full access · no prompts") state and the one effective-level
+// function every source calls. Off by default. State lives in
+// <team home>/access.json (mode 0600): one record for the workspace and one
+// per bot. Only the direct local `bloody access` CLI writes this file; no
+// chat text, model, tool, routine or handoff can reach these setters.
+//
+// Turning it on never removes limits, takeover or the journal: limits stop
+// work instead of asking, a person can always take control or Stop everything,
+// and every action done under full access is journaled with fullAccess true.
+// Work whose origin is Outside (a posted message or page from outside) stays
+// at the normal level unless the person ticked "include work started by
+// others" on the active record.
+
+const ACCESS_FILE: str = "access.json"
+const ACCESS_RUN_FILE: str = "run-id"
+const ACCESS_HOUR_S: u64 = 3600u64
+const ACCESS_DEFAULT_DAILY: str = "1.00"
+const ACCESS_DEFAULT_STEPS: u64 = 8u64
+const ACCESS_DEFAULT_TURN_S: u64 = 120u64
+const ACCESS_DEFAULT_OUTPUT: u64 = 49_152u64
+const ACCESS_DEFAULT_CAP: u64 = 3u64
+
+struct AccessLimits {
+    daily: str = "",
+    computers: str = "",
+    steps: str = "",
+    turn_seconds: str = "",
+    output_bytes: str = "",
+    call_dollars: str = "",
+}
+
+struct AccessGrant {
+    full: bool = false,
+    until: str = "off",
+    expires_at: u64 = 0u64,
+    run_id: str = "",
+    include_others: bool = false,
+    limits: AccessLimits = AccessLimits {},
+}
+
+struct AccessState {
+    version: u64 = 1u64,
+    workspace: AccessGrant = AccessGrant {},
+    bots: Map<str, AccessGrant> = Map.new<str, AccessGrant>(),
+}
+
+struct AccessEffective {
+    full: bool = false,
+    source: str = "",
+    until: str = "off",
+    expires_at: u64 = 0u64,
+    include_others: bool = false,
+    daily_none: bool = false,
+    daily_micros: u64 = 0u64,
+    computers_none: bool = false,
+    computers_cap: u64 = 0u64,
+    steps_none: bool = false,
+    steps: u64 = 0u64,
+    seconds_none: bool = false,
+    turn_seconds: u64 = 0u64,
+    output_none: bool = false,
+    output_bytes: u64 = 0u64,
+    call_none: bool = true,
+    call_micros: u64 = 0u64,
+    reason: str = "",
+}
+
+struct AccessLevel {
+    level: Perm,
+    full: bool = false,
+    source: str = "",
+    reason: str = "",
+    limits: AccessEffective = AccessEffective {},
+}
+
+struct AccessFullInfo {
+    active: bool = false,
+    source: str = "",
+    include_others: bool = false,
+    until: str = "off",
+    expires_at: u64 = 0u64,
+    reason: str = "",
+}
+
+fn access_origin_valid(origin: str) -> bool {
+    origin == "person" || origin == "routine" || origin == "outside" || origin == "handoff"
+}
+
+// Unknown or empty origins are treated as Outside (most restrictive for full
+// access) so an unlabeled caller can never inherit full access by accident.
+fn access_origin_normalize(origin: str) -> str {
+    if origin == "person" || origin == "routine" || origin == "handoff" {
+        origin.clone()
+    } else {
+        "outside".clone()
+    }
+}
+
+fn access_path(home: str) -> str {
+    std.path.join(home, ACCESS_FILE)
+}
+
+fn access_run_path(home: str) -> str {
+    std.path.join(home, ACCESS_RUN_FILE)
+}
+
+fn access_default() -> AccessState {
+    AccessState {}
+}
+
+// The run id of the running app or daemon. BLOODYAGENT_RUN_ID wins; otherwise
+// <team home>/run-id, written by `bloody daemon` for its lifetime. Empty when
+// neither is present, which makes "until quit" records inactive.
+fn access_current_run_id(home: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var_non_empty("BLOODYAGENT_RUN_ID") is .Some(value) {
+        return value.trim().clone()
+    }
+    let text = try { comp_read_text(access_run_path(home))? } catch { CompFailure { .. } => .None }
+    if text is .Some(raw) {
+        return raw.trim().clone()
+    }
+    "".clone()
+}
+
+fn access_run_id_write(home: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let id = comp_new_key("run")
+    let saved = try { comp_write_private(access_run_path(home), "${id}\n")? }
+    match saved {
+        .Ok(_) => id
+        .Err(_) => "".clone(),
+    }
+}
+
+fn access_run_id_clear(home: str) needs { std.sys.Fs } {
+    try { comp_remove_if_exists(access_run_path(home))? } catch { CompFailure { .. } => {} }
+}
+
+// ---- encoding ----
+
+fn access_encode_limits(l: AccessLimits) -> str {
+    "{\"dailyDollars\":${std.json.encode(l.daily)},\"computers\":${std.json.encode(l.computers)},\"steps\":${std.json.encode(l.steps)},\"turnSeconds\":${std.json.encode(l.turn_seconds)},\"outputBytes\":${std.json.encode(l.output_bytes)},\"callDollars\":${std.json.encode(l.call_dollars)}}"
+}
+
+fn access_encode_grant(g: AccessGrant) -> str {
+    "{\"full\":${comp_bool_text(g.full)},\"until\":${std.json.encode(g.until)},\"expiresAt\":${g.expires_at},\"runId\":${std.json.encode(g.run_id)},\"includeOthers\":${comp_bool_text(g.include_others)},\"limits\":${access_encode_limits(g.limits)}}"
+}
+
+fn access_json(state: AccessState) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"version\":1,\"workspace\":")
+    b.push_str(access_encode_grant(state.workspace))
+    b.push_str(",\"bots\":{")
+    let i: u64 = 0u64
+    for bot in state.bots.keys_view() {
+        if i > 0u64 {
+            b.push_byte(44)
+        }
+        b.push_str(std.json.encode(bot))
+        b.push_byte(58)
+        b.push_str(access_encode_grant(state.bots.get(bot) ?? AccessGrant {}))
+        i += 1u64
+    }
+    b.push_str("}}\n")
+    b.to_str() ?? ""
+}
+
+fn access_decode_limits(node: std.json.DocNode) -> AccessLimits fails { CompFailure } {
+    let l = AccessLimits {}
+    if !node.is_object() {
+        fail comp_fail("access.json limits must be an object", 0, "invalid_access")
+    }
+    l.daily = comp_doc_str(node, "dailyDollars") ?? ""
+    l.computers = comp_doc_str(node, "computers") ?? ""
+    l.steps = comp_doc_str(node, "steps") ?? ""
+    l.turn_seconds = comp_doc_str(node, "turnSeconds") ?? ""
+    l.output_bytes = comp_doc_str(node, "outputBytes") ?? ""
+    l.call_dollars = comp_doc_str(node, "callDollars") ?? ""
+    l
+}
+
+fn access_decode_grant(node: std.json.DocNode) -> AccessGrant fails { CompFailure } {
+    if !node.is_object() {
+        fail comp_fail("access.json grant must be an object", 0, "invalid_access")
+    }
+    let g = AccessGrant {}
+    g.full = comp_doc_bool(node, "full", false)
+    g.until = comp_doc_str(node, "until") ?? "off"
+    if !(g.until == "hour" || g.until == "quit" || g.until == "off") {
+        fail comp_fail("access.json has an invalid duration", 0, "invalid_access")
+    }
+    g.expires_at = comp_doc_u64(node, "expiresAt") ?? 0u64
+    g.run_id = comp_doc_str(node, "runId") ?? ""
+    g.include_others = comp_doc_bool(node, "includeOthers", false)
+    if node.get("limits") is .Some(v) {
+        g.limits = access_decode_limits(v)?
+    }
+    if comp_has_control(g.run_id) {
+        fail comp_fail("access.json run id is invalid", 0, "invalid_access")
+    }
+    if g.full && g.until == "hour" && g.expires_at == 0u64 {
+        fail comp_fail("access.json hour grant is missing expiresAt", 0, "invalid_access")
+    }
+    g
+}
+
+fn access_decode(text: str) -> AccessState fails { CompFailure } {
+    let doc = try { std.json.Doc.parse(text)? } catch {
+        std.json.Bad { .. } => fail comp_fail("access.json is not valid JSON", 0, "invalid_access")
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        fail comp_fail("access.json must be a JSON object", 0, "invalid_access")
+    }
+    let state = AccessState {}
+    if root.get("workspace") is .Some(v) {
+        state.workspace = access_decode_grant(v)?
+    }
+    if root.get("bots") is .Some(v) {
+        if !v.is_object() {
+            fail comp_fail("access.json bots must be an object", 0, "invalid_access")
+        }
+        let fields = v.fields()
+        loop {
+            let next = fields.next(v)
+            if next is .Some(field) {
+                let bot = field.key_str()
+                if !name_ok(bot) || bot == "shared" {
+                    fail comp_fail("access.json has an invalid bot name", 0, "invalid_access")
+                }
+                state.bots.insert(bot, access_decode_grant(field.value)?)
+            } else {
+                break
+            }
+        }
+    }
+    state
+}
+
+fn access_load(home: str) -> AccessState needs { std.sys.Fs } fails { CompFailure } {
+    let text = comp_read_text(access_path(home))?
+    if text is .None {
+        return access_default()
+    }
+    access_decode(text ?? "")?
+}
+
+fn access_save(home: str, state: AccessState) needs { std.sys.Fs } fails { CompFailure } {
+    comp_write_private(access_path(home), access_json(state))?
+}
+
+// ---- activity, limits and the one effective-level function ----
+
+fn access_grant_active(g: AccessGrant, now: u64, run_id: str) -> bool {
+    if !g.full {
+        return false
+    }
+    if g.until == "off" {
+        return true
+    }
+    if g.until == "hour" {
+        return now < g.expires_at
+    }
+    if g.until == "quit" {
+        return !run_id.is_empty() && g.run_id == run_id
+    }
+    false
+}
+
+fn access_grant_remaining(g: AccessGrant, now: u64, run_id: str) -> u64 {
+    if !access_grant_active(g, now, run_id) {
+        return 0u64
+    }
+    if g.until == "hour" {
+        if g.expires_at > now { g.expires_at - now } else { 0u64 }
+    } else if g.until == "quit" {
+        if !run_id.is_empty() && g.run_id == run_id { 1u64 } else { 0u64 }
+    } else {
+        0u64
+    }
+}
+
+// Whether full access applies to this bot right now, for this origin.
+fn access_full_info(state: AccessState, bot: str, origin: str, now: u64, run_id: str) -> AccessFullInfo {
+    let ws = state.workspace.clone()
+    let bot_grant = state.bots.lookup(bot.clone()) ?? AccessGrant {}
+    let ws_on = access_grant_active(ws.clone(), now, run_id.clone())
+    let bot_on = access_grant_active(bot_grant.clone(), now, run_id.clone())
+    let info = AccessFullInfo {}
+    if !ws_on && !bot_on {
+        return info
+    }
+    let norm_origin = access_origin_normalize(origin.clone())
+    let include = (ws_on && ws.include_others) || (bot_on && bot_grant.include_others)
+    if norm_origin == "outside" && !include {
+        info.reason = "full access does not cover work started from outside unless 'include work started by others' is on".clone()
+        return info
+    }
+    info.active = true
+    info.include_others = include
+    if bot_on {
+        info.source = "bot".clone()
+        info.until = bot_grant.until.clone()
+        info.expires_at = if bot_grant.until == "hour" { bot_grant.expires_at } else { 0u64 }
+    }
+    if ws_on {
+        info.source = if bot_on { "workspace+bot".clone() } else { "workspace".clone() }
+        if !bot_on || ws.expires_at > info.expires_at {
+            info.until = ws.until.clone()
+            info.expires_at = if ws.until == "hour" { ws.expires_at } else { 0u64 }
+        }
+    }
+    info
+}
+
+fn access_effective_simple(state: AccessState, bot: str, origin: str, now: u64, run_id: str) -> AccessFullInfo {
+    access_full_info(state, bot, origin, now, run_id)
+}
+
+fn access_limit_from_text(raw: str, fallback_micros: bool) -> Option<Option<u64>> {
+    // Returns None when unset/inherit, Some(None) for an explicit "none",
+    // Some(Some(v)) for an explicit value.
+    let text = std.text.ascii_lower_str(raw.trim())
+    if text.is_empty() {
+        return .None
+    }
+    if text == "off" || text == "none" || text == "unlimited" {
+        return .Some(.None)
+    }
+    if fallback_micros {
+        if comp_parse_micros(text) is .Some(m) {
+            return .Some(.Some(m))
+        }
+        return .None
+    }
+    let n = std.num.parse_u64(text) ?? return .None
+    .Some(.Some(n))
+}
+
+// Effective limits for a bot: workspace limits, overridden per field by the
+// bot's own limits, falling back to the workspace registry defaults and the
+// built-in defaults (8 steps, 120 s, 48 KiB, no per-call price cap).
+fn access_limits_effective(state: AccessState, reg: ComputerRegistry, bot: str) -> AccessEffective {
+    let out = AccessEffective {}
+    let ws = state.workspace.limits.clone()
+    let bot_l = (state.bots.lookup(bot) ?? AccessGrant {}).limits
+    // daily dollars
+    let daily = if !bot_l.daily.is_empty() { bot_l.daily.clone() } else { ws.daily.clone() }
+    if daily.is_empty() {
+        let from_reg = std.text.ascii_lower_str(reg.daily_dollars.trim())
+        if from_reg == "off" || from_reg.is_empty() {
+            out.daily_none = true
+        } else {
+            out.daily_micros = comp_parse_micros(from_reg) ?? 1_000_000u64
+        }
+    } else {
+        match access_limit_from_text(daily, true) {
+            .Some(.Some(m)) => { out.daily_micros = m }
+            .Some(.None) => { out.daily_none = true }
+            .None => { out.daily_none = true }
+        }
+    }
+    // computers cap
+    let cap = if !bot_l.computers.is_empty() { bot_l.computers.clone() } else { ws.computers.clone() }
+    if cap.is_empty() {
+        out.computers_cap = reg.cap
+    } else {
+        match access_limit_from_text(cap, false) {
+            .Some(.Some(n)) => { out.computers_cap = n }
+            .Some(.None) => { out.computers_none = true }
+            .None => { out.computers_none = true }
+        }
+    }
+    // steps per turn
+    let steps = if !bot_l.steps.is_empty() { bot_l.steps.clone() } else { ws.steps.clone() }
+    if steps.is_empty() {
+        out.steps = ACCESS_DEFAULT_STEPS
+    } else {
+        match access_limit_from_text(steps, false) {
+            .Some(.Some(n)) => { out.steps = n }
+            .Some(.None) => { out.steps_none = true }
+            .None => { out.steps_none = true }
+        }
+    }
+    // turn seconds
+    let seconds = if !bot_l.turn_seconds.is_empty() { bot_l.turn_seconds.clone() } else { ws.turn_seconds.clone() }
+    if seconds.is_empty() {
+        out.turn_seconds = ACCESS_DEFAULT_TURN_S
+    } else {
+        match access_limit_from_text(seconds, false) {
+            .Some(.Some(n)) => { out.turn_seconds = n }
+            .Some(.None) => { out.seconds_none = true }
+            .None => { out.seconds_none = true }
+        }
+    }
+    // output bytes per turn
+    let output = if !bot_l.output_bytes.is_empty() { bot_l.output_bytes.clone() } else { ws.output_bytes.clone() }
+    if output.is_empty() {
+        out.output_bytes = ACCESS_DEFAULT_OUTPUT
+    } else {
+        match access_limit_from_text(output, false) {
+            .Some(.Some(n)) => { out.output_bytes = n }
+            .Some(.None) => { out.output_none = true }
+            .None => { out.output_none = true }
+        }
+    }
+    // per-call price cap (Monid and other priced tools); default none.
+    let call = if !bot_l.call_dollars.is_empty() { bot_l.call_dollars.clone() } else { ws.call_dollars.clone() }
+    if call.is_empty() {
+        out.call_none = true
+    } else {
+        match access_limit_from_text(call, true) {
+            .Some(.Some(m)) => { out.call_none = false; out.call_micros = m }
+            .Some(.None) => { out.call_none = true }
+            .None => { out.call_none = true }
+        }
+    }
+    out
+}
+
+// THE function every source calls to learn the effective level for one action.
+// `normal_level` is what the existing rules say (strictest of workspace policy,
+// bot grant for that computer/source, tool level, node policy). Off stays Off:
+// full access never reaches something the bot was not granted. Otherwise, when
+// full access is active for this bot and origin and the provider allows it,
+// the effective level is Full; everything else is unchanged. Limits are
+// returned with it so sources stop at limits instead of asking.
+fn access_effective(
+    state: AccessState,
+    reg: ComputerRegistry,
+    bot: str,
+    origin: str,
+    normal_level: Perm,
+    provider_allows_full: bool,
+    now: u64,
+    run_id: str,
+) -> AccessLevel {
+    let limits = access_limits_effective(state.clone(), reg, bot.clone())
+    let out = AccessLevel { level: normal_level, full: false, source: "".clone(), reason: "".clone(), limits: limits.clone() }
+    if normal_level == .Off {
+        out.reason = "not granted (off)".clone()
+        return out
+    }
+    let info = access_full_info(state, bot, origin, now, run_id)
+    if !info.active {
+        if !info.reason.is_empty() {
+            out.reason = info.reason.clone()
+        }
+        return out
+    }
+    if !provider_allows_full {
+        out.reason = "full access is not allowed by this computer's own policy".clone()
+        return out
+    }
+    out.level = .Full
+    out.full = true
+    out.source = info.source.clone()
+    out.reason = "full access (${info.source})".clone()
+    out
+}
+
+// Whether a named capability is allowed under full access. These are actions
+// that normally stay with a person; with full access, a bot that has the
+// computer/source granted may do them within limits. Turning full access on or
+// off, changing limits or policy, pairing a device and reaching an ungranted
+// source are never allowed here.
+fn access_action_allowed(state: AccessState, reg: ComputerRegistry, bot: str, origin: str, action: str, now: u64, run_id: str) -> bool {
+    if action == "enable_full_access" || action == "disable_full_access" || action == "change_limits" || action == "change_policy" || action == "pair_device" || action == "set_access" {
+        return false
+    }
+    let info = access_full_info(state.clone(), bot.clone(), origin, now, run_id)
+    if !info.active {
+        return false
+    }
+    let limits = access_limits_effective(state, reg.clone(), bot.clone())
+    if action == "create_computer" || action == "add_computer" {
+        if limits.computers_none {
+            return true
+        }
+        return reg.computers.len() < limits.computers_cap
+    }
+    if action == "open_port" || action == "resize_computer" || action == "delete_computer" || action == "snapshot" || action == "restart_computer" || action == "stop_computer" {
+        return true
+    }
+    if action == "spend" {
+        // The caller checks the concrete amount against limits.daily_*; a
+        // spend action is never blanket-allowed without that check.
+        return false
+    }
+    false
+}
+
+// Per-call price check for priced tools (Monid): "" when allowed, otherwise
+// the reason to stop instead of asking.
+fn access_call_price_reason(limits: AccessEffective, price_micros: Option<u64>) -> str {
+    if limits.call_none {
+        return ""
+    }
+    match price_micros {
+        .Some(price) => {
+            if price > limits.call_micros {
+                "call price ${comp_micros_display(price)} is above the per-call limit ${comp_micros_display(limits.call_micros)}".clone()
+            } else {
+                "".clone()
+            }
+        }
+        .None => "the price of this call is unknown and a per-call price limit is set; not running it".clone(),
+    }
+}
+
+// ---- state changes (called only by the direct local access CLI) ----
+
+fn access_scope_ok(scope: str, bot: str) -> bool fails { CompFailure } {
+    if scope == "workspace" {
+        return true
+    }
+    if scope == "bot" {
+        if !name_ok(bot) || bot == "shared" {
+            fail comp_fail("invalid bot name", 0, "usage")
+        }
+        return true
+    }
+    fail comp_fail("scope must be bot or workspace", 0, "usage")
+}
+
+fn access_turn_on(state: AccessState, scope: str, bot: str, until: str, run_id: str, include_others: bool, now: u64) -> AccessState fails { CompFailure } {
+    let scoped = access_scope_ok(scope.clone(), bot.clone())?
+    if !(until == "hour" || until == "quit" || until == "off") {
+        fail comp_fail("--until must be 1h, quit or off", 0, "usage")
+    }
+    if until == "quit" && run_id.is_empty() {
+        fail comp_fail("until quit needs the running app or daemon (no run id is active); use --until 1h or --until off", 0, "usage")
+    }
+    let out = state.clone()
+    let grant = if scope == "workspace" {
+        state.workspace.clone()
+    } else {
+        state.bots.lookup(bot.clone()) ?? AccessGrant {}
+    }
+    grant.full = true
+    grant.until = until.clone()
+    grant.expires_at = if until == "hour" { now + ACCESS_HOUR_S } else { 0u64 }
+    grant.run_id = if until == "quit" { run_id.clone() } else { "".clone() }
+    grant.include_others = include_others
+    if scope == "workspace" {
+        out.workspace = grant
+    } else {
+        out.bots.insert(bot.clone(), grant.clone())
+    }
+    out
+}
+
+fn access_turn_off(state: AccessState, scope: str, bot: str) -> AccessState fails { CompFailure } {
+    let scoped = access_scope_ok(scope.clone(), bot.clone())?
+    let out = state.clone()
+    if scope == "workspace" {
+        let grant = state.workspace.clone()
+        grant.full = false
+        grant.until = "off".clone()
+        grant.expires_at = 0u64
+        grant.run_id = "".clone()
+        out.workspace = grant
+    } else {
+        let grant = state.bots.lookup(bot.clone()) ?? AccessGrant {}
+        grant.full = false
+        grant.until = "off".clone()
+        grant.expires_at = 0u64
+        grant.run_id = "".clone()
+        out.bots.insert(bot.clone(), grant.clone())
+    }
+    out
+}
+
+// field: daily|computers|steps|turnSeconds|outputBytes|callDollars
+// value: "inherit" clears the override, "off"/"none" sets the limit to none,
+// anything else must be a valid number.
+fn access_set_limit(state: AccessState, scope: str, bot: str, field: str, value: str) -> AccessState fails { CompFailure } {
+    let scoped = access_scope_ok(scope.clone(), bot.clone())?
+    let raw = value.trim()
+    let lower = std.text.ascii_lower_str(raw.clone())
+    let stored = if lower == "inherit" || lower == "default" {
+        "".clone()
+    } else if lower == "off" || lower == "none" || lower == "unlimited" || lower == "null" {
+        "off".clone()
+    } else if field == "daily" || field == "callDollars" {
+        let m = comp_parse_micros(raw.clone()) ?? fail comp_fail("${field} must be a dollar amount like 2.50, off, or inherit", 0, "usage")
+        if m > 1_000_000_000u64 {
+            fail comp_fail("${field} is too large", 0, "usage")
+        }
+        comp_micros_decimal(m)
+    } else {
+        let n = std.num.parse_u64(raw.clone()) ?? fail comp_fail("${field} must be a whole number, off, or inherit", 0, "usage")
+        if n == 0u64 || n > 1_000_000_000u64 {
+            fail comp_fail("${field} must be greater than zero", 0, "usage")
+        }
+        "${n}"
+    }
+    let out = state.clone()
+    let grant = if scope == "workspace" {
+        state.workspace.clone()
+    } else {
+        state.bots.lookup(bot.clone()) ?? AccessGrant {}
+    }
+    if field == "daily" {
+        grant.limits.daily = stored.clone()
+    } else if field == "computers" {
+        grant.limits.computers = stored.clone()
+    } else if field == "steps" {
+        grant.limits.steps = stored.clone()
+    } else if field == "turnSeconds" {
+        grant.limits.turn_seconds = stored.clone()
+    } else if field == "outputBytes" {
+        grant.limits.output_bytes = stored.clone()
+    } else if field == "callDollars" {
+        grant.limits.call_dollars = stored.clone()
+    } else {
+        fail comp_fail("unknown limit: ${boat_sanitize_inline(field, 40)} (daily, computers, steps, turnSeconds, outputBytes, callDollars)", 0, "usage")
+    }
+    if scope == "workspace" {
+        out.workspace = grant
+    } else {
+        out.bots.insert(bot.clone(), grant.clone())
+    }
+    out
+}
+
+fn access_limit_text(set: str, effective: str) -> str {
+    if !set.is_empty() {
+        if set == "off" { "none (explicit)".clone() } else { "${set} (explicit)".clone() }
+    } else {
+        effective.clone()
+    }
+}
+
+test "access: off by default, grants activate for person, routine and handoff but not outside" {
+    let state = access_default()
+    let reg = comp_registry_default()
+    assert !state.workspace.full && state.bots.is_empty()
+    let off = access_effective(state.clone(), reg.clone(), "ivy".clone(), "person".clone(), .Ask, true, 100u64, "run-1".clone())
+    assert !off.full && off.level == .Ask
+    let on = access_turn_on(state.clone(), "bot".clone(), "ivy".clone(), "hour".clone(), "".clone(), false, 1_000u64)?
+    let yes = access_effective(on.clone(), reg.clone(), "ivy".clone(), "person".clone(), .Ask, true, 1_500u64, "".clone())
+    assert yes.full && yes.level == .Full && yes.source == "bot" && yes.limits.steps == 8u64
+    // Routine and handoff work are covered; outside work stays at the normal level.
+    assert access_effective(on.clone(), reg.clone(), "ivy".clone(), "routine".clone(), .Ask, true, 1_500u64, "".clone()).full
+    assert access_effective(on.clone(), reg.clone(), "ivy".clone(), "handoff".clone(), .Ask, true, 1_500u64, "".clone()).full
+    let outside = access_effective(on.clone(), reg.clone(), "ivy".clone(), "outside".clone(), .Ask, true, 1_500u64, "".clone())
+    assert !outside.full && outside.level == .Ask
+    assert !outside.reason.is_empty()
+    // Unknown origins are treated as outside.
+    assert !access_effective(on.clone(), reg.clone(), "ivy".clone(), "mystery".clone(), .Ask, true, 1_500u64, "".clone()).full
+    // Another bot is unaffected.
+    assert !access_effective(on.clone(), reg.clone(), "atlas".clone(), "person".clone(), .Ask, true, 1_500u64, "".clone()).full
+    // Off is never promoted: full access never reaches an ungranted source.
+    let denied = access_effective(on.clone(), reg.clone(), "ivy".clone(), "person".clone(), .Off, true, 1_500u64, "".clone())
+    assert !denied.full && denied.level == .Off
+    // A provider that does not allow full access (a node's own file) keeps the normal level.
+    let capped = access_effective(on.clone(), reg.clone(), "ivy".clone(), "person".clone(), .Ask, false, 1_500u64, "".clone())
+    assert !capped.full && capped.level == .Ask
+    // Expiry after one hour.
+    let expired = access_effective(on.clone(), reg.clone(), "ivy".clone(), "person".clone(), .Ask, true, 1_000u64 + ACCESS_HOUR_S, "".clone())
+    assert !expired.full && expired.level == .Ask
+    // include-others lets outside work use full access too.
+    let others = access_turn_on(on.clone(), "bot".clone(), "ivy".clone(), "off".clone(), "".clone(), true, 2_000u64)?
+    let outside_ok = access_effective(others, reg, "ivy".clone(), "outside".clone(), .Ask, true, 2_500u64, "".clone())
+    assert outside_ok.full && outside_ok.level == .Full
+}
+
+test "access: workspace grant covers every bot, until quit follows the run id, off is immediate" {
+    let state = access_default()
+    let reg = comp_registry_default()
+    let ws = access_turn_on(state.clone(), "workspace".clone(), "".clone(), "quit".clone(), "run-A".clone(), false, 10u64)?
+    let reg_ok = access_effective(ws.clone(), reg.clone(), "atlas".clone(), "person".clone(), .Ask, true, 20u64, "run-A".clone())
+    assert reg_ok.full && reg_ok.level == .Full && reg_ok.source == "workspace"
+    let other_run = access_effective(ws.clone(), reg.clone(), "atlas".clone(), "person".clone(), .Ask, true, 20u64, "run-B".clone())
+    assert !other_run.full
+    let no_run = access_effective(ws.clone(), reg.clone(), "atlas".clone(), "person".clone(), .Ask, true, 20u64, "".clone())
+    assert !no_run.full
+    // Turning it off takes effect for the very next evaluation.
+    let off = access_turn_off(ws.clone(), "workspace".clone(), "".clone())?
+    assert !access_effective(off.clone(), reg.clone(), "atlas".clone(), "person".clone(), .Ask, true, 20u64, "run-A".clone()).full
+    // until quit cannot be turned on without a run id.
+    assert (try { access_turn_on(state.clone(), "bot".clone(), "ivy".clone(), "quit".clone(), "".clone(), false, 1u64)? }).is_err()
+    assert (try { access_turn_on(state, "bot".clone(), "ivy".clone(), "forever".clone(), "".clone(), false, 1u64)? }).is_err()
+    // JSON round trip.
+    let back = access_decode(access_json(ws))?
+    assert back.workspace.full && back.workspace.until == "quit" && back.workspace.run_id == "run-A"
+}
+
+test "access: limits stop instead of asking, can be set and set to none, and actions obey exceptions" {
+    let state = access_default()
+    let reg = comp_registry_default()
+    let limits = access_limits_effective(state.clone(), reg.clone(), "ivy".clone())
+    assert limits.daily_micros == 1_000_000u64 && !limits.daily_none
+    assert limits.computers_cap == 3u64 && limits.steps == 8u64 && limits.turn_seconds == 120u64 && limits.output_bytes == 49_152u64 && limits.call_none
+    let s1 = access_set_limit(state.clone(), "workspace".clone(), "".clone(), "steps".clone(), "3".clone())?
+    assert access_limits_effective(s1.clone(), reg.clone(), "ivy".clone()).steps == 3u64
+    let s2 = access_set_limit(s1.clone(), "bot".clone(), "ivy".clone(), "steps".clone(), "off".clone())?
+    let ivy_lim = access_limits_effective(s2.clone(), reg.clone(), "ivy".clone())
+    assert ivy_lim.steps_none
+    assert access_limits_effective(s2.clone(), reg.clone(), "atlas".clone()).steps == 3u64
+    let s3 = access_set_limit(s2.clone(), "bot".clone(), "ivy".clone(), "steps".clone(), "inherit".clone())?
+    assert access_limits_effective(s3.clone(), reg.clone(), "ivy".clone()).steps == 3u64
+    let s4 = access_set_limit(s3.clone(), "workspace".clone(), "".clone(), "callDollars".clone(), "0.25".clone())?
+    let lim4 = access_limits_effective(s4.clone(), reg.clone(), "ivy".clone())
+    assert !lim4.call_none && lim4.call_micros == 250_000u64
+    assert access_call_price_reason(lim4.clone(), .Some(100_000u64)).is_empty()
+    assert !access_call_price_reason(lim4.clone(), .Some(300_000u64)).is_empty()
+    assert !access_call_price_reason(lim4.clone(), .None).is_empty()
+    assert (try { access_set_limit(state.clone(), "workspace".clone(), "".clone(), "steps".clone(), "many".clone())? }).is_err()
+    // Full access can add a computer within limits and open ports; it cannot
+    // enable itself, raise limits, change policy or pair a device.
+    let on = access_turn_on(s4.clone(), "workspace".clone(), "".clone(), "off".clone(), "".clone(), false, 100u64)?
+    assert access_action_allowed(on.clone(), reg.clone(), "ivy".clone(), "person".clone(), "open_port".clone(), 101u64, "".clone())
+    let room = comp_registry_default()
+    assert access_action_allowed(on.clone(), room.clone(), "ivy".clone(), "person".clone(), "create_computer".clone(), 101u64, "".clone())
+    let full3 = comp_registry_default()
+    full3.computers.push(ComputerEntry { id: "a".clone(), kind: "boat".clone(), name: "A".clone() })
+    full3.computers.push(ComputerEntry { id: "b".clone(), kind: "boat".clone(), name: "B".clone() })
+    full3.computers.push(ComputerEntry { id: "c".clone(), kind: "boat".clone(), name: "C".clone() })
+    assert !access_action_allowed(on.clone(), full3.clone(), "ivy".clone(), "person".clone(), "create_computer".clone(), 101u64, "".clone())
+    let roomy = access_set_limit(on.clone(), "workspace".clone(), "".clone(), "computers".clone(), "off".clone())?
+    assert access_action_allowed(roomy, full3, "ivy".clone(), "person".clone(), "create_computer".clone(), 101u64, "".clone())
+    for forbidden in ["enable_full_access", "disable_full_access", "change_limits", "change_policy", "pair_device", "set_access", "spend", "unknown_action"] {
+        assert !access_action_allowed(on.clone(), room.clone(), "ivy".clone(), "person".clone(), forbidden.clone(), 101u64, "".clone())
+    }
+    // Outside work gets no full-access-only actions without include-others.
+    assert !access_action_allowed(on.clone(), room.clone(), "ivy".clone(), "outside".clone(), "open_port".clone(), 101u64, "".clone())
+    // Off state: nothing allowed.
+    assert !access_action_allowed(state, room, "ivy".clone(), "person".clone(), "open_port".clone(), 101u64, "".clone())
+}

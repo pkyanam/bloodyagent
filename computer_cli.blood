@@ -5,6 +5,8 @@ namespace bloodyagent
 // network live in computer_files_cli.blood. Every command accepts --json,
 // --api-url URL, --org ORG and --computer ID (defaults to the shared default).
 
+const COMP_CLI_OUTPUT_MAX: u64 = 1_048_576u64
+
 struct CompGlobals {
     json: bool = false,
     api_url: str = "",
@@ -551,4 +553,2029 @@ fn comp_cmd_setup(g: CompGlobals, args: Vec<str>) needs { std.sys.Process, std.s
 
 fn comp_spend_fields(spend: SpendStatus) -> str {
     "\"spend\":${comp_spend_json(spend)}"
+}
+
+fn comp_guard_spend(home: str, reg: ComputerRegistry, g: CompGlobals, add_micros: u64) -> SpendStatus needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CompFailure } {
+    let spend = comp_spend_status(home.clone(), reg, g.api_url.clone(), g.org.clone(), 0u64)
+    let reason = comp_budget_reason(spend.clone(), add_micros)
+    if !reason.is_empty() {
+        fail comp_fail(reason, 0, "spend_limit")
+    }
+    spend
+}
+
+fn comp_record_state(ctx: CompCtx, sbx: str, state: str) needs { std.sys.Fs, std.sys.Clock } {
+    let rec = try { comp_state_record(ctx.dir.clone(), comp_workspace_label(ctx.home.clone(), ctx.id.clone()), sbx, state)? }
+    match rec {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+// ---- start ----
+
+fn comp_cmd_start(g: CompGlobals, args: Vec<str>) needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, CompFailure } {
+    let fresh = false
+    for a in args {
+        if a == "--fresh" {
+            fresh = true
+        } else if a != "--json" {
+            fail comp_fail("usage: bloody computer start [--fresh] [--computer ID]", 0, "usage")
+        }
+    }
+    let ctx = comp_ctx(g.clone(), true)?
+    comp_require_boat(ctx.clone())?
+    let sbx = comp_ctx_sbx(ctx.clone())?
+    let cfg = comp_boat_cfg_for(ctx.clone())?
+    let price = comp_price(cfg.type_name.clone(), cfg.ttl_seconds)?
+    let spend = comp_guard_spend(ctx.home.clone(), ctx.reg.clone(), g.clone(), comp_worst_case_micros(cfg.type_name.clone(), cfg.ttl_seconds))?
+    let c = comp_ctx_client(ctx.clone())?
+    let current = comp_get_sandbox(c.clone(), sbx.clone())?
+    let price_fields = "\"price\":${comp_price_json(price.clone())},\"spend\":${comp_spend_json(spend.clone())}"
+    if current.state == "ready" || current.state == "idle" || current.state == "running" {
+        comp_emit(g.json, "start", "\"computerId\":${std.json.encode(ctx.id)},\"resumed\":false,\"alreadyRunning\":true,\"sandbox\":${comp_sandbox_json(current.clone())},${price_fields}", "Computer ${ctx.id} is already running · ${current.id} (${current.state}).")?
+        return
+    }
+    let body = if fresh {
+        "{\"ttlSeconds\":${comp_ttl_json(cfg.ttl_seconds)},\"freshMachine\":true}"
+    } else {
+        "{\"ttlSeconds\":${comp_ttl_json(cfg.ttl_seconds)}}"
+    }
+    let action = comp_resume_sandbox(c.clone(), sbx.clone(), body)?
+    comp_record_state(ctx.clone(), sbx.clone(), action.status.clone())
+    let sb = comp_wait_running(c, sbx.clone(), 180000u64, 1500u64)?
+    comp_record_state(ctx.clone(), sbx.clone(), sb.state.clone())
+    let note = "Resumed ${sbx}. Auto-stop: ${comp_cfg_ttl_text(cfg.ttl_seconds)}. Spent today ${comp_micros_display(spend.dollars_micros)} of ${if spend.has_limit { comp_micros_display(spend.limit_micros) } else { "no limit".clone() }}."
+    comp_emit(g.json, "start", "\"computerId\":${std.json.encode(ctx.id)},\"resumed\":true,\"alreadyRunning\":false,\"sandbox\":${comp_sandbox_json(sb.clone())},\"state\":${std.json.encode(sb.state.clone())},${price_fields}", "Computer ${ctx.id} resumed · ${sbx} · ${sb.state}\n${note}")?
+}
+
+// ---- stop ----
+
+fn comp_cmd_stop(g: CompGlobals, args: Vec<str>) needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, CompFailure } {
+    let force = false
+    let exact = false
+    let wait = false
+    for a in args {
+        if a == "--force" {
+            force = true
+        } else if a == "--exact" {
+            exact = true
+        } else if a == "--wait" {
+            wait = true
+        } else if a != "--json" {
+            fail comp_fail("usage: bloody computer stop [--force] [--exact] [--wait] [--computer ID]", 0, "usage")
+        }
+    }
+    let ctx = comp_ctx(g.clone(), true)?
+    comp_require_boat(ctx.clone())?
+    let sbx = comp_ctx_sbx(ctx.clone())?
+    let cfg = comp_boat_cfg_for(ctx.clone())?
+    let c = comp_ctx_client(ctx.clone())?
+    let current = comp_get_sandbox(c.clone(), sbx.clone())?
+    if current.state == "archived" {
+        comp_emit(g.json, "stop", "\"computerId\":${std.json.encode(ctx.id)},\"stopped\":false,\"alreadyStopped\":true,\"sandbox\":${comp_sandbox_json(current.clone())}", "Computer ${ctx.id} is already stopped · ${sbx}.")?
+        return
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_byte(123)
+    let first = true
+    if cfg.require_disk_retention {
+        b.push_str("\"requireDiskRetention\":true")
+        first = false
+    }
+    if force {
+        if !first {
+            b.push_byte(44)
+        }
+        b.push_str("\"force\":true")
+        first = false
+    }
+    if exact {
+        if !first {
+            b.push_byte(44)
+        }
+        b.push_str("\"exact\":true")
+        first = false
+    }
+    b.push_byte(125)
+    let action = comp_stop_sandbox(c.clone(), sbx.clone(), b.to_str() ?? "{}")?
+    comp_record_state(ctx.clone(), sbx.clone(), action.status.clone())
+    let mut_sb = current.clone()
+    if wait {
+        let stopped = comp_wait_stopped(c, sbx.clone(), 180000u64, 1500u64)?
+        mut_sb = stopped.clone()
+    }
+    let state_text = if wait { mut_sb.state.clone() } else { action.status.clone() }
+    let text = if wait {
+        "Computer ${ctx.id} stopped · ${sbx} · ${mut_sb.state}. Disk kept as a snapshot; resume with bloody computer start."
+    } else {
+        "Stop requested for ${ctx.id} · ${sbx} · ${action.status}. Add --wait to wait for archived, or check bloody computer status.".clone()
+    }
+    comp_emit(g.json, "stop", "\"computerId\":${std.json.encode(ctx.id)},\"stopped\":true,\"alreadyStopped\":false,\"status\":${std.json.encode(state_text.clone())},\"sandbox\":${comp_sandbox_json(mut_sb.clone())}", text)?
+}
+
+// ---- delete ----
+
+fn comp_cmd_delete(g: CompGlobals, args: Vec<str>) needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, CompFailure } {
+    let confirm = false
+    for a in args {
+        if a == "--confirm" || a == "--yes" {
+            confirm = true
+        } else if a != "--json" {
+            fail comp_fail("usage: bloody computer delete --confirm [--computer ID]", 0, "usage")
+        }
+    }
+    let ctx = comp_ctx(g.clone(), true)?
+    comp_require_boat(ctx.clone())?
+    let sbx = comp_boat_state_id(ctx.clone())?
+    if !confirm {
+        let fields = "\"confirmed\":false,\"deleted\":false,\"computer\":${comp_entry_json(ctx.entry.clone(), ctx.id == ctx.reg.shared)},\"sandboxId\":${comp_opt_str_json(sbx.clone())},\"message\":\"Nothing was deleted. Re-run with --confirm to delete this computer and all of its data.\""
+        comp_emit(g.json, "delete", fields, "Nothing deleted. Re-run with: bloody computer delete --confirm --computer ${ctx.id}")?
+        return
+    }
+    let result = if sbx.is_empty() {
+        CompDeleteResult { operation: .None, gone: true, already_gone: true, operation_polls: 0u64, sandbox_id: "".clone() }
+    } else {
+        let c = comp_ctx_client(ctx.clone())?
+        comp_delete_confirmed(c, ctx.dir.clone(), comp_workspace_label(ctx.home.clone(), ctx.id.clone()), sbx.clone(), 60000u64, 1000u64)?
+    }
+    // Remove the computer from the registry; assignments fall back to shared.
+    let reg = comp_registry_load(ctx.home.clone())?
+    let kept: Vec<ComputerEntry> = []
+    for entry in reg.computers {
+        if entry.id != ctx.id {
+            kept.push(entry.clone())
+        }
+    }
+    let mut_shared = reg.shared.clone()
+    if mut_shared == ctx.id {
+        mut_shared = if kept.is_empty() { "".clone() } else { kept[0].id.clone() }
+    }
+    let assign = Map.new<str, str>()
+    for bot in reg.assign.keys_view() {
+        let target = reg.assign.get(bot) ?? ""
+        if target != ctx.id {
+            assign.insert(bot.clone(), target)
+        }
+    }
+    let grants = Map.new<str, str>()
+    for key in reg.grants.keys_view() {
+        let suffix = "/${ctx.id}".clone()
+        if !key.ends_with(suffix.clone()) {
+            grants.insert(key.clone(), reg.grants.get(key) ?? "off".clone())
+        }
+    }
+    let rules: Vec<ExactRule> = []
+    for rule in reg.rules {
+        if rule.computer != ctx.id {
+            rules.push(rule.clone())
+        }
+    }
+    let updated = ComputerRegistry { version: 1u64, cap: reg.cap, shared: mut_shared.clone(), policy: reg.policy.clone(), daily_dollars: reg.daily_dollars.clone(), computers: kept.clone(), assign, grants, rules }
+    comp_registry_save(ctx.home.clone(), updated.clone())?
+    let op_json = match result.operation {
+        .Some(op) => comp_deletion_json(op)
+        .None => "null".clone(),
+    }
+    let text = if result.already_gone {
+        "Computer ${ctx.id} was already gone. Removed it from the workspace registry."
+    } else {
+        "Deleted computer ${ctx.id} · sandbox ${sbx} · deletion operation completed · confirmed gone (GET returns 404).${if mut_shared != reg.shared { " Shared default is now ${mut_shared}." } else { "" }}"
+    }
+    comp_emit(g.json, "delete", "\"deleted\":true,\"computerId\":${std.json.encode(ctx.id)},\"sandboxId\":${comp_opt_str_json(sbx.clone())},\"gone\":true,\"alreadyGone\":${comp_bool_text(result.already_gone)},\"operation\":${op_json},\"operationPolls\":${result.operation_polls},\"shared\":${comp_opt_str_json(mut_shared.clone())}", text)?
+}
+
+// ---- fork / restore / resize (Boat lifecycle, user only) ----
+
+fn comp_cmd_fork(g: CompGlobals, args: Vec<str>) needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, CompFailure } {
+    let confirm = false
+    let name = ""
+    let type_override = ""
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--confirm" || a == "--yes" {
+            confirm = true
+            i += 1u64
+        } else if a == "--json" {
+            i += 1u64
+        } else if a == "--name" && i + 1u64 < args.len() {
+            name = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--type" && i + 1u64 < args.len() {
+            type_override = args[i + 1u64].clone()
+            i += 2u64
+        } else {
+            fail comp_fail("usage: bloody computer fork [--name NAME] [--type TYPE] --confirm [--computer ID]", 0, "usage")
+        }
+    }
+    let ctx = comp_ctx(g.clone(), true)?
+    comp_require_boat(ctx.clone())?
+    let sbx = comp_ctx_sbx(ctx.clone())?
+    let cfg = comp_boat_cfg_for(ctx.clone())?
+    let fork_type = if type_override.is_empty() { cfg.type_name.clone() } else { type_override.clone() }
+    if name.len() > 120u64 || comp_has_control(name) {
+        fail comp_fail("fork name must be at most 120 characters without control characters", 0, "usage")
+    }
+    let price = comp_price(fork_type.clone(), cfg.ttl_seconds)?
+    let worst = comp_worst_case_micros(fork_type.clone(), cfg.ttl_seconds)
+    let spend = comp_spend_status(ctx.home.clone(), ctx.reg.clone(), g.api_url.clone(), g.org.clone(), 0u64)
+    let budget = comp_budget_reason(spend.clone(), worst)
+    let price_fields = "\"price\":${comp_price_json(price.clone())},\"spend\":${comp_spend_json(spend.clone())}"
+    if !confirm {
+        let msg = if budget.is_empty() { "Nothing was forked. Re-run with --confirm after reviewing the price." } else { "Blocked: ${budget}" }
+        comp_emit(g.json, "fork", "\"confirmed\":false,\"forked\":false,\"sourceId\":${std.json.encode(ctx.id)},\"price\":${comp_price_json(price.clone())},\"spend\":${comp_spend_json(spend)},${price_fields}", "Fork of ${sbx} creates a new Billable Boat sandbox (${fork_type}, worst case ${comp_micros_display(worst)} per auto-stop period). ${msg}")?
+        return
+    }
+    if !budget.is_empty() {
+        fail comp_fail(budget, 0, "spend_limit")
+    }
+    let c = comp_ctx_client(ctx.clone())?
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"type\":${std.json.encode(fork_type)},\"ttlSeconds\":${comp_ttl_json(cfg.ttl_seconds)},\"noEnv\":${comp_bool_text(cfg.no_env)}")
+    if !name.is_empty() {
+        b.push_str(",\"name\":${std.json.encode(name)}")
+    }
+    b.push_str("}")
+    let key = comp_new_key("bloodyagent-fork")
+    let created = comp_fork_sandbox(c.clone(), sbx.clone(), b.to_str() ?? "{}", key)?
+    let latest = comp_wait_running_soft(c, created.id.clone(), 180000u64, 1500u64)?
+    let fields = "\"forked\":true,\"sourceId\":${std.json.encode(ctx.id)},\"sourceSandboxId\":${std.json.encode(sbx)},\"fork\":{\"id\":${std.json.encode(created.id)},\"sandbox\":${comp_sandbox_json(latest.clone())}},${price_fields}"
+    comp_emit(g.json, "fork", fields, "Forked ${sbx} into new sandbox ${created.id} (${latest.state}). The workspace computer ${ctx.id} is unchanged. The fork is billed separately; delete it from the Boat dashboard or CLI when done.")?
+}
+
+fn comp_cmd_resize(g: CompGlobals, args: Vec<str>) needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, CompFailure } {
+    let confirm = false
+    let target = ""
+    for a in args {
+        if a == "--confirm" || a == "--yes" {
+            confirm = true
+        } else if a == "--json" {
+            continue
+        } else if target.is_empty() && !a.starts_with("-") {
+            target = a.clone()
+        } else {
+            fail comp_fail("usage: bloody computer resize small|default|large|xlarge --confirm [--computer ID]", 0, "usage")
+        }
+    }
+    let price = comp_price(target.clone(), .None)?
+    let _ = price
+    let ctx = comp_ctx(g.clone(), true)?
+    comp_require_boat(ctx.clone())?
+    let sbx = comp_ctx_sbx(ctx.clone())?
+    let cfg = comp_boat_cfg_for(ctx.clone())?
+    let new_price = comp_price(target.clone(), cfg.ttl_seconds)?
+    let old_type = cfg.type_name.clone()
+    let price_fields = "\"price\":${comp_price_json(new_price.clone())},\"fromType\":${std.json.encode(old_type.clone())},\"toType\":${std.json.encode(target.clone())}"
+    if !confirm {
+        comp_emit(g.json, "resize", "\"confirmed\":false,\"resized\":false,\"computerId\":${std.json.encode(ctx.id)},\"sandboxId\":${std.json.encode(sbx)},${price_fields}", "${comp_price_text(new_price.clone())}Resize stops ${sbx} and resumes it as ${target}; nothing changed. Re-run with: bloody computer resize ${target} --confirm")?
+        return
+    }
+    let c = comp_ctx_client(ctx.clone())?
+    let current = comp_get_sandbox(c.clone(), sbx.clone())?
+    if current.type_name == target {
+        comp_emit(g.json, "resize", "\"resized\":false,\"already\":true,\"computerId\":${std.json.encode(ctx.id)},\"sandbox\":${comp_sandbox_json(current.clone())},${price_fields}", "Computer ${ctx.id} already uses ${target}.")?
+        return
+    }
+    let spend = comp_guard_spend(ctx.home.clone(), ctx.reg.clone(), g.clone(), comp_worst_case_micros(target.clone(), cfg.ttl_seconds))?
+    if current.state != "archived" {
+        let _ = comp_stop_sandbox(c.clone(), sbx.clone(), "{}")?
+        let _ = comp_wait_stopped(c.clone(), sbx.clone(), 180000u64, 1500u64)?
+    }
+    let body = "{\"type\":${std.json.encode(target)},\"ttlSeconds\":${comp_ttl_json(cfg.ttl_seconds)}}"
+    let _ = comp_resume_sandbox(c.clone(), sbx.clone(), body)?
+    let sb = comp_wait_running(c, sbx.clone(), 240000u64, 1500u64)?
+    let mut_cfg = cfg.clone()
+    mut_cfg.type_name = target.clone()
+    comp_save_config(ctx.dir.clone(), mut_cfg)?
+    comp_record_state(ctx.clone(), sbx.clone(), sb.state.clone())
+    comp_emit(g.json, "resize", "\"resized\":true,\"computerId\":${std.json.encode(ctx.id)},\"sandbox\":${comp_sandbox_json(sb.clone())},\"spend\":${comp_spend_json(spend)},${price_fields}", "Resized ${ctx.id} (${sbx}) from ${old_type} to ${target} · ${sb.state}. Config type updated to ${target}.")?
+}
+
+fn comp_cmd_restore(g: CompGlobals, args: Vec<str>) needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, CompFailure } {
+    let confirm = false
+    let name = ""
+    let type_override = ""
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--confirm" || a == "--yes" {
+            confirm = true
+            i += 1u64
+        } else if a == "--json" {
+            i += 1u64
+        } else if a == "--type" && i + 1u64 < args.len() {
+            type_override = args[i + 1u64].clone()
+            i += 2u64
+        } else if name.is_empty() && !a.starts_with("-") {
+            name = a.clone()
+            i += 1u64
+        } else {
+            fail comp_fail("usage: bloody computer restore SNAPSHOT [--type TYPE] --confirm [--computer ID]", 0, "usage")
+        }
+    }
+    if !comp_valid_from(name) {
+        fail comp_fail("snapshot names use 1-63 lowercase letters, digits or dashes; share codes start with bsh_", 0, "usage")
+    }
+    let ctx = comp_ctx(g.clone(), true)?
+    comp_require_boat(ctx.clone())?
+    let cfg = comp_boat_cfg_for(ctx.clone())?
+    let target_type = if type_override.is_empty() { cfg.type_name.clone() } else { type_override.clone() }
+    let price = comp_price(target_type.clone(), cfg.ttl_seconds)?
+    let old_sbx = comp_boat_state_id(ctx.clone())?
+    let spend = comp_spend_status(ctx.home.clone(), ctx.reg.clone(), g.api_url.clone(), g.org.clone(), 0u64)
+    let worst = comp_worst_case_micros(target_type.clone(), cfg.ttl_seconds)
+    let budget = comp_budget_reason(spend.clone(), worst)
+    let fields_preview = "\"confirmed\":false,\"restored\":false,\"from\":${std.json.encode(name.clone())},\"computerId\":${std.json.encode(ctx.id)},\"currentSandboxId\":${comp_opt_str_json(old_sbx.clone())},\"price\":${comp_price_json(price.clone())},\"spend\":${comp_spend_json(spend.clone())}"
+    if !confirm {
+        comp_emit(g.json, "restore", fields_preview, "${comp_price_text(price.clone())}Restore creates a new ${target_type} computer from saved snapshot \"${name}\" and then deletes the current one (${if old_sbx.is_empty() { "none".clone() } else { old_sbx.clone() }}). Nothing changed. Re-run with --confirm.")?
+        return
+    }
+    if !budget.is_empty() {
+        fail comp_fail(budget, 0, "spend_limit")
+    }
+    let env = comp_ctx_env(ctx.clone())?
+    if env.auth is .None {
+        fail comp_fail("not signed in to Boat; set BOAT_API_KEY or run bloody boat login --key-stdin / --email ADDRESS", 0, "not_signed_in")
+    }
+    let mut_cfg = cfg.clone()
+    mut_cfg.type_name = target_type.clone()
+    comp_save_config(ctx.dir.clone(), mut_cfg.clone())?
+    let result = comp_setup_confirmed(env, ctx.dir.clone(), comp_workspace_label(ctx.home.clone(), ctx.id.clone()), mut_cfg, name.clone(), true, 180000u64, 1500u64)?
+    let latest = match result.action.sandbox {
+        .Some(sb) => sb.clone(),
+        .None => comp_wait_running_soft(comp_ctx_client(ctx.clone())?, result.action.id.clone(), 60000u64, 1500u64)?,
+    }
+    if !(latest.state == "ready" || latest.state == "idle" || latest.state == "running") {
+        fail comp_fail("restored sandbox ${result.action.id} is ${latest.state}; the previous computer was kept and is no longer recorded as the workspace computer. Check bloody computer list", 0, "not_ready")
+    }
+    let mut_deleted = "null".clone()
+    if !old_sbx.is_empty() && old_sbx != result.action.id {
+        let mut_old_op = "already gone".clone()
+        let c = comp_ctx_client(ctx.clone())?
+        let del = try {
+            let d = comp_delete_sandbox(c.clone(), old_sbx.clone())?
+            let waited = comp_wait_deletion_step(c.clone(), old_sbx.clone(), d, 60000u64, 1000u64)?
+            mut_old_op = comp_deletion_json(waited)
+        } catch {
+            CompFailure { status, .. } => {
+                if status != 404u16 {
+                    mut_old_op = "previous sandbox delete failed; delete it from the Boat dashboard".clone()
+                }
+            }
+        }
+    }
+    let text = "Restored computer ${ctx.id} from \"${name}\" · new sandbox ${result.action.id} (${latest.state}) · previous sandbox ${if old_sbx.is_empty() { "none".clone() } else { old_sbx.clone() }} deleted: ${mut_deleted}"
+    comp_emit(g.json, "restore", "\"restored\":true,\"from\":${std.json.encode(name)},\"computerId\":${std.json.encode(ctx.id)},\"sandbox\":${comp_sandbox_json(latest.clone())},\"previousSandboxId\":${comp_opt_str_json(old_sbx.clone())},\"previousDeletion\":${mut_deleted},\"price\":${comp_price_json(price)},\"spend\":${comp_spend_json(spend)}", text)?
+}
+
+// A deletion wait helper shared with restore (no state clearing).
+fn comp_wait_deletion_step(c: CompClient, id: str, initial: CompDeletion, wait_ms: u64, poll_ms: u64) -> CompDeletion needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { CompFailure } {
+    let op = initial.clone()
+    let start = std.sys.Clock.now()
+    loop {
+        if op.status == "completed" {
+            break
+        }
+        if (std.sys.Clock.now() - start) / 1_000_000u64 >= wait_ms {
+            fail comp_fail("delete operation ${op.id} is still ${op.status}", 0, "deleting")
+        }
+        comp_sleep_ms(poll_ms)
+        op = comp_get_deletion(c.clone(), op.id.clone())?
+    }
+    let _ = id
+    op
+}
+
+// ---- assign ----
+
+fn comp_cmd_assign(g: CompGlobals, args: Vec<str>) needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, CompFailure } {
+    let words: Vec<str> = []
+    for a in args {
+        if a != "--json" {
+            words.push(a.clone())
+        }
+    }
+    if words.len() != 2u64 {
+        fail comp_fail("usage: bloody computer assign BOT shared|COMPUTER_ID", 0, "usage")
+    }
+    let bot = words[0].clone()
+    let target = words[1].clone()
+    if !name_ok(bot) || bot == "shared" {
+        fail comp_fail("invalid bot name", 0, "usage")
+    }
+    let ctx = comp_ctx(g.clone(), false)?
+    let known = comp_known_bots(ctx.home.clone())
+    let mut_found_bot = false
+    for b in known.clone() {
+        if b == bot {
+            mut_found_bot = true
+        }
+    }
+    if !mut_found_bot {
+        fail comp_fail("unknown teammate: ${bot} (add one with: bloody agent add ${bot} ROLE)", 0, "usage")
+    }
+    let mut_target = target.clone()
+    if mut_target != "shared" {
+        if !comp_valid_computer_id(mut_target) || comp_find_computer(ctx.reg.clone(), mut_target.clone()) is .None {
+            fail comp_fail("unknown computer: ${mut_target} (use shared or an id from bloody computer list)", 0, "usage")
+        }
+        if mut_target == ctx.reg.shared {
+            mut_target = "shared".clone()
+        }
+    }
+    let lock = comp_registry_lock(ctx.home.clone())?
+    defer std.sys.Fs.Lock.release(move lock)
+    let reg = comp_registry_load(ctx.home.clone())?
+    if mut_target != "shared" && comp_find_computer(reg.clone(), mut_target.clone()) is .None {
+        fail comp_fail("unknown computer: ${mut_target}", 0, "usage")
+    }
+    reg.assign.insert(bot.clone(), mut_target.clone())
+    comp_registry_save(ctx.home.clone(), reg.clone())?
+    let resolved = comp_bot_computer_id(reg.clone(), bot.clone())
+    let text = if resolved.is_empty() {
+        "Assigned ${bot} to \"${mut_target}\", but no shared computer is set up yet."
+    } else {
+        "Assigned ${bot} to computer ${resolved}${if mut_target == "shared" { " (shared default)".clone() } else { "".clone() }}. Bots on one computer are not isolated from each other."
+    }
+    comp_emit(g.json, "assign", "\"bot\":${std.json.encode(bot.clone())},\"assigned\":${std.json.encode(mut_target.clone())},\"computerId\":${comp_opt_str_json(resolved.clone())},\"assignments\":${comp_map_json(reg.assign, false)}", text)?
+}
+
+// ---- lease status, take, hand-back ----
+
+fn comp_cmd_lease(g: CompGlobals, args: Vec<str>) needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, CompFailure } {
+    let words: Vec<str> = []
+    for a in args {
+        if a != "--json" {
+            words.push(a.clone())
+        }
+    }
+    if words.len() != 1u64 || words[0] != "status" {
+        fail comp_fail("usage: bloody computer lease status [--computer ID]", 0, "usage")
+    }
+    let ctx = comp_ctx(g.clone(), true)?
+    let step = comp_step_or_io(try { comp_lease_dispatch(ctx.home.clone(), ctx.id.clone(), LeaseEvent.Tick, comp_now_ms())? })?
+    let lease = step.state.clone()
+    let text = "Screen lease · ${ctx.id} · ${comp_lease_describe(lease.clone())}${if lease.person { "\nA person has control. Bots are paused until: bloody computer hand-back" } else { "".clone() }}"
+    comp_emit(g.json, "lease", "\"computerId\":${std.json.encode(ctx.id)},\"lease\":${comp_lease_json(lease.clone())},\"description\":${std.json.encode(comp_lease_describe(lease))}", text)?
+}
+
+fn comp_cmd_take(g: CompGlobals, args: Vec<str>) needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, CompFailure } {
+    for a in args {
+        if a != "--json" {
+            fail comp_fail("usage: bloody computer take [--computer ID]", 0, "usage")
+        }
+    }
+    let ctx = comp_ctx(g.clone(), true)?
+    let before = comp_lease_peek(ctx.home.clone(), ctx.id.clone())
+    let step = comp_step_or_io(try { comp_lease_dispatch(ctx.home.clone(), ctx.id.clone(), LeaseEvent.PersonTake, comp_now_ms())? })?
+    let lease = step.state.clone()
+    let text = if before.holder.is_empty() {
+        "You have control of ${ctx.id}'s screen (fence ${lease.fence}). Bots cannot use the screen until you hand back."
+    } else {
+        "You have control of ${ctx.id}'s screen. ${before.holder}'s lease was revoked, fence is now ${lease.fence}, and ${before.holder} is paused. Bots cannot use the screen until you hand back."
+    }
+    comp_emit(g.json, "take", "\"computerId\":${std.json.encode(ctx.id)},\"taken\":true,\"revoked\":${comp_opt_str_json(before.holder.clone())},\"paused\":${comp_string_array_json(lease.paused.clone())},\"lease\":${comp_lease_json(lease.clone())}", text)?
+}
+
+fn comp_cmd_hand_back(g: CompGlobals, args: Vec<str>) needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, CompFailure } {
+    let bot = ""
+    for a in args {
+        if a == "--json" {
+            continue
+        } else if bot.is_empty() && !a.starts_with("-") {
+            bot = a.clone()
+        } else {
+            fail comp_fail("usage: bloody computer hand-back [BOT] [--computer ID]", 0, "usage")
+        }
+    }
+    if !bot.is_empty() && !name_ok(bot) {
+        fail comp_fail("invalid bot name", 0, "usage")
+    }
+    let ctx = comp_ctx(g.clone(), true)?
+    let before = comp_lease_peek(ctx.home.clone(), ctx.id.clone())
+    let had_person = before.person
+    let step = comp_step_or_io(try { comp_lease_dispatch(ctx.home.clone(), ctx.id.clone(), LeaseEvent.PersonHandBack { bot: bot.clone() }, comp_now_ms())? })?
+    let lease = step.state.clone()
+    let text = if !had_person {
+        "No person had control of ${ctx.id}'s screen; nothing changed (${comp_lease_describe(lease.clone())})."
+    } else if !lease.holder.is_empty() {
+        "Handed ${ctx.id}'s screen back to ${lease.holder} (fence ${lease.fence}). It must take a fresh screenshot before its next input.${if lease.queue.is_empty() { "".clone() } else { " Waiting: ${comp_lease_describe(lease.clone())}".clone() }}"
+    } else {
+        "Handed ${ctx.id}'s screen back. No bot has the lease right now."
+    }
+    comp_emit(g.json, "hand-back", "\"computerId\":${std.json.encode(ctx.id)},\"handedBack\":${comp_bool_text(had_person)},\"resumed\":${comp_opt_str_json(lease.holder.clone())},\"lease\":${comp_lease_json(lease.clone())}", text)?
+}
+
+// ---- cancel / stop everything ----
+
+fn comp_cmd_cancel(g: CompGlobals, args: Vec<str>) needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, CompFailure } {
+    let agent = "*"
+    let mut_agent_set = false
+    for a in args {
+        if a == "--json" {
+            continue
+        } else if !a.starts_with("-") && !mut_agent_set {
+            agent = a.clone()
+            mut_agent_set = true
+        } else {
+            fail comp_fail("usage: bloody computer cancel [AGENT] [--computer ID]", 0, "usage")
+        }
+    }
+    if !comp_valid_agent(agent.clone()) {
+        fail comp_fail("agent must be a bot name or *", 0, "usage")
+    }
+    let ctx = comp_ctx(g.clone(), false)?
+    let ids: Vec<str> = []
+    if !g.computer.is_empty() {
+        ids.push(comp_resolve_computer_arg(ctx.reg.clone(), g.computer.clone())?)
+    } else if !ctx.reg.shared.is_empty() {
+        ids.push(ctx.reg.shared.clone())
+    }
+    if ids.is_empty() {
+        fail comp_fail("no computers are set up", 0, "not_setup")
+    }
+    let now_ns = std.sys.Clock.now()
+    let now = comp_unix_now()
+    for id in ids.clone() {
+        let dir = comp_computer_dir(ctx.home.clone(), id.clone())
+        comp_save_cancel(dir, CompCancel { agent: agent.clone(), ns: now_ns, at: now })?
+    }
+    let text = if agent == "*" {
+        "Cancel requested for every running turn on ${std.text.join(ids.clone(), ", ")}. Commands they started are stopped; leases stay until released or expired."
+    } else {
+        "Cancel requested for ${agent} on ${std.text.join(ids.clone(), ", ")}."
+    }
+    comp_emit(g.json, "cancel", "\"cancelled\":true,\"agent\":${std.json.encode(agent)},\"computers\":${comp_string_array_json(ids)}", text)?
+}
+
+fn comp_cmd_stop_everything(g: CompGlobals, args: Vec<str>) needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, CompFailure } {
+    for a in args {
+        if a != "--json" {
+            fail comp_fail("usage: bloody computer stop-everything [--json]", 0, "usage")
+        }
+    }
+    let ctx = comp_ctx(g.clone(), false)?
+    let now_ns = std.sys.Clock.now()
+    let now = comp_unix_now()
+    let prev = comp_stop_read(ctx.home.clone())
+    let stop = CompStop { ns: now_ns, at: now, epoch: prev.epoch + 1u64 }
+    comp_stop_write(ctx.home.clone(), stop.clone())?
+    let ids: Vec<str> = []
+    for entry in ctx.reg.computers {
+        ids.push(entry.id.clone())
+        let dir = comp_computer_dir(ctx.home.clone(), entry.id.clone())
+        comp_save_cancel(dir, CompCancel { agent: "*".clone(), ns: now_ns, at: now })?
+    }
+    comp_lease_stop_all(ctx.home.clone(), ctx.reg.clone(), comp_now_ms())?
+    let text = "Stop everything · epoch ${stop.epoch}\nCancelled turns on ${ids.len()} computer(s), revoked every screen lease and cleared queues, and closed streams: the viewer and bots see epoch ${stop.epoch} and stop. Any open viewer session must be closed by the app."
+    comp_emit(g.json, "stop-everything", "\"stopped\":true,\"epoch\":${stop.epoch},\"at\":${stop.at},\"computers\":${comp_string_array_json(ids)},\"cancelledTurns\":true,\"leasesRevoked\":true,\"streamsClosed\":true", text)?
+}
+
+// ---- limits ----
+
+fn comp_cmd_limits(g: CompGlobals, args: Vec<str>) needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, CompFailure } {
+    let new_daily = ""
+    let has_daily = false
+    let new_cap: u64 = 0u64
+    let has_cap = false
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--json" {
+            i += 1u64
+        } else if a == "--daily-dollars" && i + 1u64 < args.len() {
+            new_daily = args[i + 1u64].clone()
+            has_daily = true
+            i += 2u64
+        } else if a.starts_with("--daily-dollars=") {
+            new_daily = a[16u64..].clone()
+            has_daily = true
+            i += 1u64
+        } else if a == "--cap" && i + 1u64 < args.len() {
+            new_cap = std.num.parse_u64(args[i + 1u64]) ?? 0u64
+            has_cap = true
+            i += 2u64
+        } else if a.starts_with("--cap=") {
+            new_cap = std.num.parse_u64(a[6u64..]) ?? 0u64
+            has_cap = true
+            i += 1u64
+        } else {
+            fail comp_fail("usage: bloody computer limits [--daily-dollars AMOUNT|off] [--cap N]", 0, "usage")
+        }
+    }
+    let ctx = comp_ctx(g.clone(), false)?
+    let reg = ctx.reg.clone()
+    if has_daily || has_cap {
+        let parsed_daily: Option<u64> = if has_daily { comp_parse_daily_limit(new_daily.clone())? } else { .None }
+        if has_cap && (new_cap < 1u64 || new_cap > COMP_MAX_CAP) {
+            fail comp_fail("cap must be 1-${COMP_MAX_CAP}", 0, "usage")
+        }
+        let lock = comp_registry_lock(ctx.home.clone())?
+        defer std.sys.Fs.Lock.release(move lock)
+        let fresh = comp_registry_load(ctx.home.clone())?
+        if has_cap {
+            if new_cap < fresh.computers.len() {
+                fail comp_fail("cap ${new_cap} is below the ${fresh.computers.len()} existing computers; delete one first", 0, "usage")
+            }
+            fresh.cap = new_cap
+        }
+        if has_daily {
+            if parsed_daily is .Some(m) {
+                fresh.daily_dollars = comp_micros_decimal(m)
+            } else {
+                fresh.daily_dollars = "off".clone()
+            }
+        }
+        comp_registry_save(ctx.home.clone(), fresh)?
+    }
+    let latest = comp_registry_load(ctx.home.clone())?
+    let spend = comp_spend_status(ctx.home.clone(), latest.clone(), g.api_url.clone(), g.org.clone(), 0u64)
+    let limits_json = "null".clone()
+    let env_opt = comp_env_opt(g.clone())
+    if env_opt is .Some(env) {
+        if env.auth is .Some(a) {
+            let tmp = comp_computers_root(ctx.home.clone())
+            comp_ensure_dir(tmp.clone())?
+            let c = comp_client(env, a, tmp)
+            let lim = try { comp_limits(c)? }
+            match lim {
+                .Ok(l) => limits_json = comp_limits_json(l),
+                .Err(_) => {}
+            }
+        }
+    }
+    let counts = "\"computers\":${latest.computers.len()},\"cap\":${latest.cap},\"dailyDollars\":${std.json.encode(latest.daily_dollars)},\"workspacePolicy\":${std.json.encode(latest.policy)},\"spend\":${comp_spend_json(spend.clone())},\"matched\":${comp_bool_text(!comp_budget_reason(spend.clone(), 0u64).is_empty())},\"boatLimits\":${limits_json}"
+    let _ = reg
+    let b = std.bytes.Bytes.new()
+    b.push_str("Limits for this workspace\n")
+    b.push_str("  spend today   ${comp_micros_display(spend.dollars_micros)}${if spend.has_limit { " of ${comp_micros_display(spend.limit_micros)}".clone() } else { " (no daily limit)".clone() }}${if spend.ok { "".clone() } else { " · usage unavailable: ${boat_sanitize_inline(spend.detail, 120)}".clone() }}\n")
+    b.push_str("  computers     ${latest.computers.len()} of ${latest.cap}\n")
+    b.push_str("  policy        ${latest.policy}\n")
+    for cs in spend.per_computer {
+        b.push_str("  ${cs.id}  ${comp_micros_display(cs.dollars_micros)} today${if cs.ok { "".clone() } else { " (unavailable)".clone() }}\n")
+    }
+    comp_emit(g.json, "limits", counts, b.to_str() ?? "")?
+}
+
+// ---- permission and rules ----
+
+fn comp_cmd_permission(g: CompGlobals, args: Vec<str>) needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, CompFailure } {
+    let words: Vec<str> = []
+    for a in args {
+        if a != "--json" {
+            words.push(a.clone())
+        }
+    }
+    if words.is_empty() {
+        fail comp_fail("usage: bloody computer permission list [BOT] | set BOT COMPUTER LEVEL | policy LEVEL", 0, "usage")
+    }
+    let ctx = comp_ctx(g.clone(), false)?
+    let op = words[0].clone()
+    if op == "list" {
+        let bots: Vec<str> = if words.len() == 2u64 {
+            let only = words[1].clone()
+            let found: Vec<str> = []
+            for b in comp_known_bots(ctx.home.clone()) {
+                if b == only {
+                    found.push(b.clone())
+                }
+            }
+            if found.is_empty() {
+                fail comp_fail("unknown teammate: ${only}", 0, "usage")
+            }
+            found
+        } else if words.len() == 1u64 {
+            comp_known_bots(ctx.home.clone())
+        } else {
+            fail comp_fail("usage: bloody computer permission list [BOT]", 0, "usage")
+        }
+        let b = std.bytes.Bytes.new()
+        let j = std.bytes.Bytes.new()
+        j.push_str("{\"workspacePolicy\":${std.json.encode(ctx.reg.policy)},\"grants\":[")
+        let first = true
+        for bot in bots {
+            for entry in ctx.reg.computers {
+                let kind = entry.kind.clone()
+                let explicit = ctx.reg.grants.lookup(comp_grant_key(bot.clone(), entry.id.clone()))
+                let grant_kind = comp_perm_from_name(explicit ?? perm_name(comp_default_grant(kind.clone())))
+                let provider = comp_provider_policy(kind.clone())
+                let workspace = comp_perm_from_name(ctx.reg.policy.clone())
+                let effective = perm_strictest(perm_strictest(workspace, grant_kind), provider)
+                let tools_file = tools_load(ctx.home.clone()) ?? tools_default()
+                let source_level = tools_grant_level(tools_file, bot.clone(), "computer".clone())
+                let effective_all = perm_strictest(effective, source_level)
+                if !first {
+                    j.push_byte(44)
+                }
+                first = false
+                j.push_str("{\"bot\":${std.json.encode(bot)},\"computer\":${std.json.encode(entry.id)},\"grant\":${std.json.encode(perm_name(grant_kind.clone()))},\"grantSource\":${std.json.encode(if explicit is .Some { "explicit".clone() } else { "default".clone() })},\"provider\":${std.json.encode(perm_name(provider.clone()))},\"workspace\":${std.json.encode(ctx.reg.policy)},\"toolsGrant\":${std.json.encode(perm_name(source_level))},\"effective\":${std.json.encode(perm_name(effective_all.clone()))}}")
+                b.push_str("${bot} on ${entry.id}: ${perm_name(effective_all.clone())} (grant ${perm_name(grant_kind.clone())}${if explicit is .Some { " explicit".clone() } else { " default".clone() }}, provider ${perm_name(provider)}, workspace ${ctx.reg.policy}, tool source ${perm_name(source_level)})\n")
+            }
+        }
+        j.push_str("]}")
+        comp_emit(g.json, "permission", "\"workspacePolicy\":${std.json.encode(ctx.reg.policy)},\"grants\":${j.to_str() ?? "[]"}", b.to_str() ?? "")?
+        return
+    }
+    if op == "policy" {
+        if words.len() != 2u64 {
+            fail comp_fail("usage: bloody computer permission policy off|watch|ask|rules|full", 0, "usage")
+        }
+        let level = perm_parse(words[1].clone())?
+        let lock = comp_registry_lock(ctx.home.clone())?
+        defer std.sys.Fs.Lock.release(move lock)
+        let fresh = comp_registry_load(ctx.home.clone())?
+        fresh.policy = perm_name(level.clone())
+        comp_registry_save(ctx.home.clone(), fresh)?
+        comp_emit(g.json, "permission", "\"workspacePolicy\":${std.json.encode(perm_name(level.clone()))}", "Workspace permission policy is now ${perm_name(level)}. It caps every bot and computer.")?
+        return
+    }
+    if op == "set" {
+        if words.len() != 4u64 {
+            fail comp_fail("usage: bloody computer permission set BOT COMPUTER LEVEL", 0, "usage")
+        }
+        let bot = words[1].clone()
+        let comp_arg = words[2].clone()
+        let level = perm_parse(words[3].clone())?
+        if !name_ok(bot) || bot == "shared" {
+            fail comp_fail("invalid bot name", 0, "usage")
+        }
+        let lock = comp_registry_lock(ctx.home.clone())?
+        defer std.sys.Fs.Lock.release(move lock)
+        let fresh = comp_registry_load(ctx.home.clone())?
+        let comp_id = comp_resolve_computer_arg(fresh.clone(), if comp_arg == "shared" { "".clone() } else { comp_arg.clone() })?
+        fresh.grants.insert(comp_grant_key(bot.clone(), comp_id.clone()), perm_name(level.clone()))
+        comp_registry_save(ctx.home.clone(), fresh.clone())?
+        let mut_tools = tools_load(ctx.home.clone()) ?? tools_default()
+        mut_tools.grants.insert(tools_grant_key(bot.clone(), "computer".clone()), perm_name(level.clone()))
+        let _ = try { tools_save(ctx.home.clone(), mut_tools)? }
+        let text = "Granted ${bot} ${perm_name(level.clone())} on ${comp_id}. Effective level is still capped by the workspace policy and the provider policy."
+        comp_emit(g.json, "permission", "\"bot\":${std.json.encode(bot)},\"computer\":${std.json.encode(comp_id)},\"level\":${std.json.encode(perm_name(level))}", text)?
+        return
+    }
+    fail comp_fail("usage: bloody computer permission list [BOT] | set BOT COMPUTER LEVEL | policy LEVEL", 0, "usage")
+}
+
+fn comp_cmd_rule(g: CompGlobals, args: Vec<str>) needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, CompFailure } {
+    if args.is_empty() || args[0] == "help" {
+        fail comp_fail("usage: bloody computer rule list | add BOT COMPUTER PROGRAM [ARGS...] [--all-origins] | rm INDEX", 0, "usage")
+    }
+    let ctx = comp_ctx(g.clone(), false)?
+    let op = args[0].clone()
+    if op == "list" {
+        let b = std.bytes.Bytes.new()
+        let j = std.bytes.Bytes.new()
+        j.push_byte(91)
+        let i: u64 = 0u64
+        for rule in ctx.reg.rules {
+            if i > 0u64 {
+                j.push_byte(44)
+            }
+            j.push_str(comp_rule_json(rule.clone()))
+            b.push_str("${i + 1u64}. ${rule.bot} on ${rule.computer}: ${rule.program} ${std.text.join(rule.args, " ")}${if rule.direct_only { " (direct requests only)".clone() } else { " (any origin)".clone() }}\n")
+            i += 1u64
+        }
+        j.push_byte(93)
+        if ctx.reg.rules.is_empty() {
+            b.push_str("No saved rules. Bots on ask or rules keep asking until an exact rule is saved.\n")
+        }
+        comp_emit(g.json, "rule", "\"rules\":${j.to_str() ?? "[]"}", b.to_str() ?? "")?
+        return
+    }
+    if op == "add" {
+        let all_origins = false
+        let words: Vec<str> = []
+        for a in args[1..] {
+            if a == "--all-origins" {
+                all_origins = true
+            } else if a == "--json" {
+                continue
+            } else {
+                words.push(a.clone())
+            }
+        }
+        if words.len() < 3u64 {
+            fail comp_fail("usage: bloody computer rule add BOT COMPUTER PROGRAM [ARGS...] [--all-origins]", 0, "usage")
+        }
+        let bot = words[0].clone()
+        let comp_arg = words[1].clone()
+        let program = words[2].clone()
+        let rule_args: Vec<str> = []
+        let k: u64 = 3u64
+        while k < words.len() {
+            rule_args.push(words[k].clone())
+            k += 1u64
+        }
+        if !name_ok(bot) || bot == "shared" {
+            fail comp_fail("invalid bot name", 0, "usage")
+        }
+        let comp_id = comp_resolve_computer_arg(ctx.reg.clone(), if comp_arg == "shared" { "".clone() } else { comp_arg.clone() })?
+        let rule = ExactRule { bot: bot.clone(), computer: comp_id.clone(), program: program.clone(), args: rule_args.clone(), direct_only: !all_origins }
+        if !perm_rule_valid(rule.clone()) {
+            fail comp_fail("a rule matches one exact simple command: a fixed program and fixed arguments, never a shell, interpreter, browser or wrapper", 0, "usage")
+        }
+        let lock = comp_registry_lock(ctx.home.clone())?
+        defer std.sys.Fs.Lock.release(move lock)
+        let fresh = comp_registry_load(ctx.home.clone())?
+        fresh.rules.push(rule.clone())
+        comp_registry_save(ctx.home.clone(), fresh.clone())?
+        let index = fresh.rules.len()
+        comp_emit(g.json, "rule", "\"added\":${comp_rule_json(rule.clone())},\"index\":${index}", "Saved rule ${index}: ${bot} on ${comp_id} runs exactly: ${program} ${std.text.join(rule_args, " ")}${if all_origins { " (routines and handoffs may use it too)".clone() } else { " (direct requests only)".clone() }}")?
+        return
+    }
+    if op == "rm" {
+        if args.len() != 2u64 {
+            fail comp_fail("usage: bloody computer rule rm INDEX", 0, "usage")
+        }
+        let index = std.num.parse_u64(args[1].clone()) ?? 0u64
+        if index < 1u64 {
+            fail comp_fail("rule index must be 1 or greater", 0, "usage")
+        }
+        let lock = comp_registry_lock(ctx.home.clone())?
+        defer std.sys.Fs.Lock.release(move lock)
+        let fresh = comp_registry_load(ctx.home.clone())?
+        if index > fresh.rules.len() {
+            fail comp_fail("no saved rule at index ${index}", 0, "usage")
+        }
+        let removed = fresh.rules[index - 1u64].clone()
+        let kept: Vec<ExactRule> = []
+        let i: u64 = 0u64
+        for rule in fresh.rules {
+            if i != index - 1u64 {
+                kept.push(rule.clone())
+            }
+            i += 1u64
+        }
+        fresh.rules = kept
+        comp_registry_save(ctx.home.clone(), fresh)?
+        comp_emit(g.json, "rule", "\"removed\":${comp_rule_json(removed)}", "Removed rule ${index}.")?
+        return
+    }
+    fail comp_fail("usage: bloody computer rule list | add ... | rm INDEX", 0, "usage")
+}
+
+// ---- config get/set ----
+
+fn comp_cmd_config(g: CompGlobals, args: Vec<str>) needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, CompFailure } {
+    let use_stdin = false
+    let words: Vec<str> = []
+    for a in args {
+        if a == "--stdin" {
+            use_stdin = true
+        } else if a == "--json" {
+            continue
+        } else {
+            words.push(a.clone())
+        }
+    }
+    if words.is_empty() {
+        fail comp_fail("usage: bloody computer config get [KEY] | config set KEY VALUE [--stdin]", 0, "usage")
+    }
+    let ctx = comp_ctx(g.clone(), true)?
+    comp_require_boat(ctx.clone())?
+    let cfg = comp_boat_cfg_for(ctx.clone())?
+    if words[0] == "get" {
+        if words.len() > 2u64 {
+            fail comp_fail("usage: bloody computer config get [KEY]", 0, "usage")
+        }
+        if words.len() == 1u64 {
+            let public = comp_config_public_json(cfg.clone())
+            let pretty = try { std.json.format_pretty(public.clone())? } catch { std.json.Bad { .. } => public.clone() }
+            comp_emit(g.json, "config", "\"computerId\":${std.json.encode(ctx.id)},\"config\":${public}", "${pretty}")?
+            return
+        }
+        let key = words[1].clone()
+        let display = comp_cfg_get_key(cfg.clone(), key.clone()) ?? fail comp_fail("unknown config key: ${boat_sanitize_inline(key, 60)}", 0, "usage")
+        comp_emit(g.json, "config", "\"computerId\":${std.json.encode(ctx.id)},\"key\":${std.json.encode(key.clone())},\"value\":${std.json.encode(display.clone())}", "${key} = ${display}")?
+        return
+    }
+    if words[0] == "set" {
+        if words.len() < 2u64 {
+            fail comp_fail("usage: bloody computer config set KEY VALUE [--stdin]", 0, "usage")
+        }
+        let key = words[1].clone()
+        let value = ""
+        if use_stdin {
+            if !(key == "env" || key.starts_with("env.")) {
+                fail comp_fail("--stdin is only for env values; pass other values as arguments", 0, "usage")
+            }
+            let raw = try { std.sys.Stdio.read_all_bytes(1_048_576u64)? } catch {
+                std.sys.IoError { .. } => fail comp_fail("could not read the secret from standard input (1 MiB limit)", 0, "usage")
+            }
+            let text = try { raw.to_str()? } catch {
+                std.Malformed { .. } => fail comp_fail("standard input is not valid UTF-8", 0, "usage")
+            }
+            value = text.trim().clone()
+        } else {
+            if words.len() < 3u64 {
+                fail comp_fail("config set ${key} needs a value (env values use --stdin)", 0, "usage")
+            }
+            let parts: Vec<str> = []
+            let i: u64 = 2u64
+            while i < words.len() {
+                parts.push(words[i].clone())
+                i += 1u64
+            }
+            value = std.text.join(parts, " ")
+        }
+        let updated = comp_cfg_set_key(cfg.clone(), key.clone(), value.clone(), use_stdin)?
+        comp_save_config(ctx.dir.clone(), updated.clone())?
+        let mut_applied = false
+        let mut_apply_error = ""
+        let sbx = comp_boat_state_id(ctx.clone())?
+        let syncable = key == "name" || key == "ttlSeconds" || key == "labels" || key.starts_with("labels.")
+        if syncable && !sbx.is_empty() {
+            let env_res = comp_env_opt(g.clone())
+            let mut_authed = false
+            if env_res is .Some(env) {
+                if env.auth is .Some(a) {
+                    mut_authed = true
+                    let c = comp_client(env, a, ctx.dir.clone())
+                    let body = comp_cfg_patch_body(updated.clone(), comp_workspace_label(ctx.home.clone(), ctx.id.clone()), key.clone())
+                    let patched = try { comp_update_sandbox(c, sbx.clone(), body)? }
+                    match patched {
+                        .Ok(_) => mut_applied = true
+                        .Err(e) => mut_apply_error = boat_sanitize_inline(e.message, 200),
+                    }
+                }
+            }
+            if !mut_authed {
+                mut_apply_error = "not signed in to Boat; the config is saved and applies on the next start".clone()
+            }
+        }
+        let tail = if mut_applied { " Applied to the running sandbox.".clone() } else if mut_apply_error.is_empty() { " It applies to the next setup/start.".clone() } else { " Not applied to the sandbox: ${mut_apply_error}".clone() }
+        let text = "Set ${key} for computer ${ctx.id}.${tail}"
+        comp_emit(g.json, "config", "\"computerId\":${std.json.encode(ctx.id)},\"changed\":${std.json.encode(key.clone())},\"config\":${comp_config_public_json(updated.clone())},\"applied\":${comp_bool_text(mut_applied)},\"applyError\":${comp_opt_str_json(mut_apply_error.clone())}", text)?
+        return
+    }
+    fail comp_fail("usage: bloody computer config get [KEY] | config set KEY VALUE [--stdin]", 0, "usage")
+}
+
+// ---- view (secret viewer session) and screenshot (user only) ----
+
+fn comp_viewer_fields(session: ViewerSession, computer_id: str, epoch: u64, url_json: str, secret_pipe: str) -> str {
+    "\"computerId\":${std.json.encode(computer_id)},\"viewer\":{\"kind\":${std.json.encode(session.kind)},\"mode\":${std.json.encode(session.mode)},\"issuedAt\":${session.issued_at},\"expiresAt\":${session.expires_at},\"epoch\":${epoch},\"url\":${url_json},\"redacted\":${comp_bool_text(url_json == "null")}},\"secretPipe\":${comp_opt_str_json(secret_pipe)}"
+}
+
+fn comp_cmd_view(g: CompGlobals, args: Vec<str>) needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, CompFailure } {
+    let kind = "desktop".clone()
+    let secret_pipe = ""
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--json" {
+            i += 1u64
+        } else if a == "--kind" && i + 1u64 < args.len() {
+            kind = args[i + 1u64].clone()
+            i += 2u64
+        } else if a.starts_with("--kind=") {
+            kind = a[7u64..].clone()
+            i += 1u64
+        } else if a == "--secret-pipe" && i + 1u64 < args.len() {
+            secret_pipe = args[i + 1u64].clone()
+            i += 2u64
+        } else if a.starts_with("--secret-pipe=") {
+            secret_pipe = a[14u64..].clone()
+            i += 1u64
+        } else {
+            fail comp_fail("usage: bloody computer view [--kind desktop|browser] [--secret-pipe PATH] [--computer ID]", 0, "usage")
+        }
+    }
+    if !(kind == "desktop" || kind == "browser") {
+        fail comp_fail("--kind must be desktop or browser", 0, "usage")
+    }
+    let ctx = comp_ctx(g.clone(), true)?
+    let caps = comp_provider_caps(ctx.entry.kind.clone())
+    if !caps.viewer {
+        fail comp_fail("computer ${ctx.id} does not offer a viewer session", 0, "provider_unavailable")
+    }
+    let _ = comp_provider_require_running(ctx.ref.clone())?
+    let session = comp_provider_viewer(ctx.ref.clone(), kind.clone())?
+    let epoch = comp_stop_read(ctx.home.clone()).epoch
+    if !secret_pipe.is_empty() {
+        // The URL goes only to the private pipe the app opened; never stdout.
+        try { std.sys.Fs.write(secret_pipe.clone(), std.bytes.of_str(session.url.clone()))? } catch {
+            std.sys.IoError { .. } => fail comp_fail("could not write the viewer URL to the secret pipe", 0, "io")
+        }
+        let fields = comp_viewer_fields(session.clone(), ctx.id.clone(), epoch, "null".clone(), secret_pipe.clone())
+        comp_emit(g.json, "view", fields, "Viewer session ready (${session.kind}, WebRTC). The secret URL was written to the private pipe, not printed or stored. Open it within ${COMP_VIEWER_TTL_S} seconds.")?
+        return
+    }
+    if g.json {
+        let fields = comp_viewer_fields(session.clone(), ctx.id.clone(), epoch, "null".clone(), "".clone())
+        comp_emit(true, "view", fields, "")?
+        return
+    }
+    // Direct user command in text mode: print the URL with its warning.
+    let fields = comp_viewer_fields(session.clone(), ctx.id.clone(), epoch, "null".clone(), "".clone())
+    let text = "${session.url}\nSecret viewer link (${session.kind}, WebRTC). Anyone with the full URL can use this screen for up to 10 minutes. It is never written to the journal or stored; close the viewer when done."
+    comp_emit(false, "view", fields, text)?
+}
+
+fn comp_cmd_screenshot(g: CompGlobals, args: Vec<str>) needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, CompFailure } {
+    let out = ""
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--json" {
+            i += 1u64
+        } else if a == "--out" && i + 1u64 < args.len() {
+            out = args[i + 1u64].clone()
+            i += 2u64
+        } else if a.starts_with("--out=") {
+            out = a[6u64..].clone()
+            i += 1u64
+        } else {
+            fail comp_fail("usage: bloody computer screenshot [--out FILE.png] [--computer ID]", 0, "usage")
+        }
+    }
+    if !g.json && out.is_empty() {
+        fail comp_fail("use --out FILE.png (or --json) to receive the screenshot", 0, "usage")
+    }
+    let ctx = comp_ctx(g.clone(), true)?
+    let caps = comp_provider_caps(ctx.entry.kind.clone())
+    if !caps.screen {
+        fail comp_fail("computer ${ctx.id} does not offer screenshots", 0, "provider_unavailable")
+    }
+    let _ = comp_provider_require_running(ctx.ref.clone())?
+    let shot = comp_provider_screenshot(ctx.ref.clone(), "user".clone())?
+    if !out.is_empty() {
+        let bytes = comp_b64_decode(shot.png_base64.clone())
+        try { std.sys.Fs.write(out.clone(), bytes)? } catch {
+            std.sys.IoError { .. } => fail comp_fail("could not write the screenshot to ${boat_sanitize_inline(out.clone(), 160)}", 0, "io")
+        }
+        let fields = "\"computerId\":${std.json.encode(ctx.id)},\"bytes\":${shot.bytes},\"width\":${shot.width},\"height\":${shot.height},\"file\":${std.json.encode(out.clone())}"
+        comp_emit(g.json, "screenshot", fields, "Saved a screenshot of ${ctx.id} to ${out} (${shot.bytes} bytes).")?
+        return
+    }
+    let fields = "\"computerId\":${std.json.encode(ctx.id)},\"bytes\":${shot.bytes},\"width\":${shot.width},\"height\":${shot.height},\"file\":null,\"pngBase64\":${std.json.encode(shot.png_base64)}"
+    comp_emit(true, "screenshot", fields, "")?
+}
+
+// ---- exec, stream, attach, kill ----
+
+struct CompStreamSummary {
+    command_id: str = "",
+    exit_code: Option<i64> = .None,
+    success: bool = false,
+    timed_out: bool = false,
+    signal: str = "",
+    oom_killed: bool = false,
+    stdout: str = "",
+    stderr: str = "",
+    stdout_bytes: u64 = 0u64,
+    stderr_bytes: u64 = 0u64,
+    truncated: bool = false,
+    exit_seen: bool = false,
+    finished: bool = false,
+    error: str = "",
+    raw: str = "",
+}
+
+fn comp_eprint_chunk(data: str) needs { std.sys.Stdio } {
+    if data.is_empty() {
+        return
+    }
+    let out = if data.ends_with("\n") { data[0..data.len() - 1u64].clone() } else { data.clone() }
+    std.sys.Stdio.eprintln(out)
+}
+
+fn comp_stream_append(mut s: CompStreamSummary, data: str, is_stderr: bool, json_mode: bool, print_live: bool, cap: u64) -> () needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let used = s.stdout_bytes + s.stderr_bytes
+    if is_stderr {
+        s.stderr_bytes += data.len()
+    } else {
+        s.stdout_bytes += data.len()
+    }
+    let before = used
+    let after = s.stdout_bytes + s.stderr_bytes
+    if before >= cap {
+        s.truncated = true
+        return
+    }
+    let room = cap - before
+    let piece = if data.len() <= room {
+        data.clone()
+    } else {
+        s.truncated = true
+        let cut = std.text.floor_char_boundary(data, room)
+        data[0..cut].clone()
+    }
+    if json_mode {
+        if is_stderr {
+            s.stderr = "${s.stderr}${piece.clone()}".clone()
+        } else {
+            s.stdout = "${s.stdout}${piece.clone()}".clone()
+        }
+    } else if print_live {
+        if is_stderr {
+            comp_eprint_chunk(piece.clone())
+        } else {
+            std.sys.Stdio.write_out(piece.clone())?
+        }
+    }
+    let _ = after
+}
+
+fn comp_stream_line(mut s: CompStreamSummary, line: str, json_mode: bool, print_live: bool, cap: u64) -> str needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let clean = line.trim()
+    if clean.is_empty() {
+        return "continue".clone()
+    }
+    let parsed = try { std.json.Doc.parse(clean)? }
+    let doc = match parsed {
+        .Ok(d) => d
+        .Err(_) => return "raw".clone()
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        return "raw".clone()
+    }
+    let kind = comp_doc_str(root, "type") ?? ""
+    if kind.is_empty() {
+        return "raw".clone()
+    }
+    if kind == "stdout" || kind == "stderr" {
+        let data = comp_doc_str(root, "data") ?? ""
+        // With --json the collected output is returned as one JSON object, so
+        // live printing is off; text mode prints as frames arrive.
+        comp_stream_append(mut s, data, kind == "stderr", json_mode, print_live, cap)?
+        return "continue".clone()
+    }
+    if kind == "started" || kind == "attached" {
+        let cid = comp_doc_str(root, "commandId") ?? ""
+        if !cid.is_empty() {
+            s.command_id = cid
+        }
+        return "continue".clone()
+    }
+    if kind == "heartbeat" {
+        return "continue".clone()
+    }
+    if kind == "exit" {
+        s.exit_code = comp_doc_i64(root, "exitCode")
+        s.success = comp_doc_bool(root, "success", false)
+        s.timed_out = comp_doc_bool(root, "timedOut", false)
+        s.signal = comp_doc_str(root, "signal") ?? ""
+        s.oom_killed = comp_doc_bool(root, "oomKilled", false)
+        s.exit_seen = true
+        s.finished = true
+        return "stop".clone()
+    }
+    if kind == "error" {
+        let msg = comp_doc_str(root, "message") ?? ""
+        let code = comp_doc_str(root, "error") ?? ""
+        s.error = if !msg.is_empty() { boat_sanitize_inline(msg, 300) } else { boat_sanitize_inline(code, 300) }
+        s.finished = true
+        return "stop".clone()
+    }
+    if kind == "reconnect" {
+        s.error = "the stream reached its 10 minute limit; run attach again with the offsets to continue".clone()
+        s.finished = true
+        return "stop".clone()
+    }
+    "continue".clone()
+}
+
+// Opens an NDJSON stream (POST /commands with stream:true, or the attach
+// endpoint) with curl and reads frames as they arrive. Never retries.
+fn comp_stream_open(c: CompClient, path: str, method: str, body: str, has_body: bool, json_mode: bool, print_live: bool, max_time_s: u64, cap: u64) -> CompStreamSummary needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Fs } fails { CompFailure, std.sys.IoError } {
+    let headers = Vec.new<CompHeader>()
+    comp_add_header(mut headers, "Accept", "application/x-ndjson")
+    comp_add_header(mut headers, "Authorization", "Bearer ${c.token}")
+    comp_add_header(mut headers, "User-Agent", COMP_USER_AGENT)
+    if has_body {
+        comp_add_header(mut headers, "Content-Type", "application/json")
+    }
+    let spec = CompRequestSpec { method: method.clone(), url: "${c.api_base}${path}", headers, body: body.clone(), has_body, timeout_ms: max_time_s * 1000u64, max_bytes: 64u64 * 1024u64 * 1024u64 }
+    let cfg = comp_build_curl_config(spec, "/dev/null")
+    let cmd = std.sys.command("/usr/bin/curl")
+    for arg in ["-q", "--silent", "--globoff", "--max-time", "${max_time_s}", "--connect-timeout", "10", "--proto", "=https,http", "--no-buffer", "--config", "-"] {
+        std.sys.arg(mut cmd, arg)
+    }
+    let child = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true })? } catch {
+        std.sys.IoError { .. } => fail comp_fail("could not start /usr/bin/curl", 0, "transport")
+    }
+    let wrote = try { child.write_all(cfg)? }
+    let _ = wrote
+    child.close_stdin()
+    let s = CompStreamSummary {}
+    let pending = std.bytes.Bytes.new()
+    let stop_reading = false
+    loop {
+        if stop_reading {
+            break
+        }
+        let chunk = std.bytes.Bytes.new()
+        let timed_out = false
+        let read_failed = false
+        let got = try { child.read_stdout_within(mut chunk, 200_000_000u64)? } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == .TimedOut {
+                    timed_out = true
+                } else {
+                    read_failed = true
+                }
+                0u64
+            }
+        }
+        if timed_out {
+            continue
+        }
+        if read_failed || got == 0u64 {
+            break
+        }
+        pending.push_bytes(chunk.view_of())
+        loop {
+            // Find the next newline in pending.
+            let bytes = pending.view_of()
+            let nl = std.text.find_byte_in(pending.to_str() ?? "", 0, bytes.len(), 10)
+            if nl >= bytes.len() {
+                break
+            }
+            let line = pending.to_str() ?? ""
+            let one = line[0..nl].clone()
+            let rest = std.bytes.of_str(line[nl + 1u64..].clone())
+            pending.clear()
+            pending.push_bytes(rest.view_of())
+            let action_res = try { comp_stream_line(mut s, one, json_mode, print_live, cap)? }
+            let action = match action_res {
+                .Ok(value) => value
+                .Err(_) => { s.error = "could not write command output".clone(); stop_reading = true; break }
+            }
+            if action == "raw" {
+                if s.raw.len() < 65_536u64 {
+                    s.raw = "${s.raw}${one}\n".clone()
+                }
+            } else if action == "stop" {
+                stop_reading = true
+                break
+            }
+            if pending.len() > 4_194_304u64 {
+                s.error = "stream frame exceeded 4 MiB".clone()
+                stop_reading = true
+                break
+            }
+        }
+        if pending.len() > 4_194_304u64 {
+            s.error = "stream frame exceeded 4 MiB".clone()
+            break
+        }
+    }
+    let out = child.close()?
+    // Flush a final unterminated line.
+    if pending.len() > 0u64 && !stop_reading {
+        let last = pending.to_str() ?? ""
+        if !last.trim().is_empty() {
+            let action_res2 = try { comp_stream_line(mut s, last, json_mode, print_live, cap)? }
+            let action = match action_res2 {
+                .Ok(value) => value
+                .Err(_) => { s.error = "could not write command output".clone(); "continue".clone() }
+            }
+            if action == "raw" {
+                if s.raw.len() < 65_536u64 {
+                    s.raw = "${s.raw}${last}\n".clone()
+                }
+            }
+        }
+    }
+    if !s.finished && s.raw.len() > 0u64 {
+        let err = comp_parse_api_error(s.raw.clone())
+        let code = boat_sanitize_inline(err.code.clone(), 80)
+        let msg = boat_redact_secret(boat_sanitize_inline(err.message.clone(), 300), c.token.clone())
+        if msg.is_empty() && code.is_empty() {
+            fail comp_fail("Boat command stream failed", 0, "stream")
+        }
+        fail comp_fail("Boat command stream failed (${code}): ${msg}", 0, "stream")
+    }
+    if !s.finished && out.status != (std.sys.Exit.Code { code: 0 }) {
+        fail comp_fail("Boat command stream transport failed or timed out", 0, "transport")
+    }
+    if !s.finished && s.error.is_empty() {
+        s.error = "the stream ended without an exit frame".clone()
+    }
+    s
+}
+
+fn comp_exit_code_for(exit_code: Option<i64>, timed_out: bool) -> i64 {
+    match exit_code {
+        .Some(code) => {
+            if code < 0 { 1 } else if code > 125 { 125 } else { code }
+        }
+        .None => 1
+    }
+}
+
+fn comp_print_command_output(res: CompExecResult) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if !res.stdout.is_empty() {
+        std.sys.Stdio.write_out(res.stdout.clone())?
+        if !res.stdout.ends_with("\n") {
+            std.sys.Stdio.write_out("\n")?
+        }
+    }
+    if !res.stderr.is_empty() {
+        comp_eprint_chunk(res.stderr.clone())
+    }
+}
+
+fn comp_cmd_exec(g: CompGlobals, args: Vec<str>) needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, CompFailure } {
+    let cwd = ""
+    let timeout_s: u64 = 30u64
+    let stream = false
+    let status_pid: Option<u64> = .None
+    let words: Vec<str> = []
+    let literal = false
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if !literal {
+            if a == "--" {
+                literal = true
+                i += 1u64
+                continue
+            }
+            if a == "--stream" {
+                stream = true
+                i += 1u64
+                continue
+            }
+            if a == "--json" {
+                i += 1u64
+                continue
+            }
+            if a == "--cwd" && i + 1u64 < args.len() {
+                cwd = args[i + 1u64].clone()
+                i += 2u64
+                continue
+            }
+            if a.starts_with("--cwd=") {
+                cwd = a[6u64..].clone()
+                i += 1u64
+                continue
+            }
+            if a == "--timeout" && i + 1u64 < args.len() {
+                timeout_s = std.num.parse_u64(args[i + 1u64].clone()) ?? 0u64
+                i += 2u64
+                continue
+            }
+            if a.starts_with("--timeout=") {
+                timeout_s = std.num.parse_u64(a[10u64..].clone()) ?? 0u64
+                i += 1u64
+                continue
+            }
+            if a == "--status" && i + 1u64 < args.len() {
+                let pid = std.num.parse_u64(args[i + 1u64].clone()) ?? 0u64
+                if pid == 0u64 {
+                    fail comp_fail("--status needs a numeric process id", 0, "usage")
+                }
+                status_pid = .Some(pid)
+                i += 2u64
+                continue
+            }
+            if a == "-h" || a == "--help" {
+                comp_emit(g.json, "exec", "", "Usage: bloody computer exec [--cwd DIR] [--timeout SECS] [--stream] COMMAND... | exec --status PID [--computer ID]")?
+                return
+            }
+            if a.starts_with("--") {
+                fail comp_fail("unknown exec flag: ${boat_sanitize_inline(a, 40)} (put command flags after --)", 0, "usage")
+            }
+        }
+        words.push(a.clone())
+        i += 1u64
+    }
+    if timeout_s < 1u64 || timeout_s > 600u64 {
+        fail comp_fail("--timeout must be 1-600 seconds", 0, "usage")
+    }
+    if cwd.len() > 256u64 || comp_has_control(cwd.clone()) {
+        fail comp_fail("--cwd must be a short relative path", 0, "usage")
+    }
+    let ctx = comp_ctx(g.clone(), true)?
+    comp_require_boat(ctx.clone())?
+    let sbx = comp_ctx_sbx(ctx.clone())?
+    let c = comp_ctx_client(ctx.clone())?
+    if status_pid is .Some(pid) {
+        let status = comp_command_status(c, sbx.clone(), pid)?
+        let fields = "\"computerId\":${std.json.encode(ctx.id)},\"sandboxId\":${std.json.encode(sbx)},\"status\":${comp_status_json(status.clone())}"
+        let text = "process ${status.process_id} · ${status.status}${if status.running { " (running)".clone() } else if status.exit_code is .Some { " · exit ${status.exit_code ?? 0i64}".clone() } else { "".clone() }}\n${status.stdout}${status.stderr}"
+        comp_emit(g.json, "exec", fields, text)?
+        return
+    }
+    if words.is_empty() {
+        fail comp_fail("usage: bloody computer exec [--cwd DIR] [--timeout SECS] [--stream] COMMAND...", 0, "usage")
+    }
+    let command = std.text.join(words, " ")
+    if command.len() > 8192u64 || command.contains("\x00") {
+        fail comp_fail("command is too long or contains NUL", 0, "usage")
+    }
+    if stream {
+        comp_exec_stream_cmd(g, ctx.clone(), c.clone(), sbx.clone(), command.clone(), cwd.clone(), timeout_s)?
+        return
+    }
+    let req = CompCommandRequest { command: command.clone(), cwd: cwd.clone(), timeout_s }
+    let res = comp_exec_sync(c, sbx.clone(), req)?
+    if g.json {
+        let fields = "\"computerId\":${std.json.encode(ctx.id)},\"sandboxId\":${std.json.encode(sbx)},\"streamed\":false,\"result\":${comp_exec_json(res.clone())}"
+        comp_emit(true, "exec", fields, "")?
+    } else {
+        comp_print_command_output(res.clone())?
+        if res.timed_out {
+            std.sys.Stdio.eprintln("computer exec: timed out after ${timeout_s} s; the command was stopped")
+        } else if res.stdout_truncated || res.stderr_truncated {
+            std.sys.Stdio.eprintln("computer exec: output was truncated by Boat")
+        }
+    }
+    let code = comp_exit_code_for(res.exit_code, res.timed_out)
+    if code != 0i64 {
+        std.sys.Process.exit(code.to_u8())
+    }
+}
+
+fn comp_exec_stream_cmd(g: CompGlobals, ctx: CompCtx, c: CompClient, sbx: str, command: str, cwd: str, timeout_s: u64) needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, CompFailure } {
+    let req = CompCommandRequest { command: command.clone(), cwd: cwd.clone(), timeout_s }
+    let body = comp_command_body(req, false, true)
+    let summary = comp_stream_open(c, "/sandboxes/${sbx}/commands", "POST".clone(), body, true, g.json, true, timeout_s + 45u64, COMP_CLI_OUTPUT_MAX)?
+    let fields = "\"computerId\":${std.json.encode(ctx.id)},\"sandboxId\":${std.json.encode(sbx)},\"streamed\":true,\"exitCode\":${comp_opt_i64_json(summary.exit_code)},\"success\":${comp_bool_text(summary.success)},\"timedOut\":${comp_bool_text(summary.timed_out)},\"signal\":${comp_opt_str_json(summary.signal)},\"oomKilled\":${comp_bool_text(summary.oom_killed)},\"commandId\":${comp_opt_str_json(summary.command_id)},\"stdoutBytes\":${summary.stdout_bytes},\"stderrBytes\":${summary.stderr_bytes},\"truncated\":${comp_bool_text(summary.truncated)},\"stdout\":${std.json.encode(summary.stdout)},\"stderr\":${std.json.encode(summary.stderr)}"
+    if g.json {
+        comp_emit(true, "exec", fields, "")?
+    } else if summary.truncated {
+        std.sys.Stdio.eprintln("computer exec: further output was not printed (1 MiB cap)")
+    }
+    if !summary.error.is_empty() {
+        fail comp_fail(summary.error.clone(), 0, "stream")
+    }
+    if !summary.exit_seen {
+        fail comp_fail("the command stream ended without an exit frame", 0, "stream")
+    }
+    let code = comp_exit_code_for(summary.exit_code, summary.timed_out)
+    if code != 0i64 {
+        std.sys.Process.exit(code.to_u8())
+    }
+}
+
+fn comp_cmd_stream(g: CompGlobals, args: Vec<str>) needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, CompFailure } {
+    let new_args: Vec<str> = ["--stream".clone()]
+    for a in args {
+        if a != "--stream" {
+            new_args.push(a.clone())
+        }
+    }
+    comp_cmd_exec(g, new_args)?
+}
+
+fn comp_cmd_attach(g: CompGlobals, args: Vec<str>) needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, CompFailure } {
+    let pid: u64 = 0u64
+    let stdout_offset: u64 = 0u64
+    let stderr_offset: u64 = 0u64
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--json" {
+            i += 1u64
+        } else if a == "--stdout-offset" && i + 1u64 < args.len() {
+            stdout_offset = std.num.parse_u64(args[i + 1u64].clone()) ?? 0u64
+            i += 2u64
+        } else if a == "--stderr-offset" && i + 1u64 < args.len() {
+            stderr_offset = std.num.parse_u64(args[i + 1u64].clone()) ?? 0u64
+            i += 2u64
+        } else if pid == 0u64 {
+            pid = std.num.parse_u64(a.clone()) ?? 0u64
+            i += 1u64
+        } else {
+            fail comp_fail("usage: bloody computer attach [--stdout-offset N] [--stderr-offset N] PID [--computer ID]", 0, "usage")
+        }
+    }
+    if pid == 0u64 {
+        fail comp_fail("usage: bloody computer attach [--stdout-offset N] [--stderr-offset N] PID", 0, "usage")
+    }
+    let ctx = comp_ctx(g.clone(), true)?
+    comp_require_boat(ctx.clone())?
+    let sbx = comp_ctx_sbx(ctx.clone())?
+    let c = comp_ctx_client(ctx.clone())?
+    let path = "/sandboxes/${sbx}/commands/${pid}/stream?stdoutOffset=${stdout_offset}&stderrOffset=${stderr_offset}"
+    let summary = comp_stream_open(c, path, "GET".clone(), "".clone(), false, g.json, true, 900u64, COMP_CLI_OUTPUT_MAX)?
+    let fields = "\"computerId\":${std.json.encode(ctx.id)},\"sandboxId\":${std.json.encode(sbx)},\"processId\":${pid},\"exitCode\":${comp_opt_i64_json(summary.exit_code)},\"success\":${comp_bool_text(summary.success)},\"timedOut\":${comp_bool_text(summary.timed_out)},\"signal\":${comp_opt_str_json(summary.signal)},\"stdoutBytes\":${summary.stdout_bytes},\"stderrBytes\":${summary.stderr_bytes},\"truncated\":${comp_bool_text(summary.truncated)},\"stdout\":${std.json.encode(summary.stdout)},\"stderr\":${std.json.encode(summary.stderr)}"
+    if g.json {
+        comp_emit(true, "attach", fields, "")?
+    }
+    if !summary.error.is_empty() {
+        fail comp_fail(summary.error.clone(), 0, "stream")
+    }
+    if summary.exit_seen {
+        let code = comp_exit_code_for(summary.exit_code, summary.timed_out)
+        if code != 0i64 {
+            std.sys.Process.exit(code.to_u8())
+        }
+    }
+}
+
+fn comp_cmd_kill(g: CompGlobals, args: Vec<str>) needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, CompFailure } {
+    let words: Vec<str> = []
+    for a in args {
+        if a != "--json" {
+            words.push(a.clone())
+        }
+    }
+    if words.len() != 1u64 || (std.num.parse_u64(words[0].clone()) ?? 0u64) == 0u64 {
+        fail comp_fail("usage: bloody computer kill PID [--computer ID]", 0, "usage")
+    }
+    let pid = std.num.parse_u64(words[0].clone()) ?? 0u64
+    let ctx = comp_ctx(g.clone(), true)?
+    comp_require_boat(ctx.clone())?
+    let sbx = comp_ctx_sbx(ctx.clone())?
+    let c = comp_ctx_client(ctx.clone())?
+    let signaled = comp_command_kill(c, sbx.clone(), pid)?
+    comp_emit(g.json, "kill", "\"computerId\":${std.json.encode(ctx.id)},\"sandboxId\":${std.json.encode(sbx)},\"processId\":${pid},\"signaled\":${comp_bool_text(signaled)}", if signaled { "Stopped process ${pid} and the processes it started." } else { "Process ${pid} had already ended." })?
+}
+
+// ---- logs and ps ----
+
+fn comp_cmd_logs(g: CompGlobals, args: Vec<str>) needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, CompFailure } {
+    let limit: u64 = 20u64
+    let all = false
+    let mode = ""
+    let command_id = ""
+    let want_stderr = false
+    let processes = false
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--json" {
+            i += 1u64
+        } else if a == "--all" {
+            all = true
+            i += 1u64
+        } else if a == "--processes" {
+            processes = true
+            i += 1u64
+        } else if a == "--stderr" {
+            want_stderr = true
+            i += 1u64
+        } else if a == "--limit" && i + 1u64 < args.len() {
+            limit = std.num.parse_u64(args[i + 1u64].clone()) ?? 0u64
+            i += 2u64
+        } else if a == "--mode" && i + 1u64 < args.len() {
+            mode = args[i + 1u64].clone()
+            i += 2u64
+        } else if a == "--command" && i + 1u64 < args.len() {
+            command_id = args[i + 1u64].clone()
+            i += 2u64
+        } else {
+            fail comp_fail("usage: bloody computer logs [--limit N] [--all] [--mode MODE] | logs --command ID [--stderr] | logs --processes [--computer ID]", 0, "usage")
+        }
+    }
+    if limit < 1u64 || limit > 100u64 {
+        fail comp_fail("--limit must be 1-100", 0, "usage")
+    }
+    let ctx = comp_ctx(g.clone(), true)?
+    comp_require_boat(ctx.clone())?
+    let sbx = comp_ctx_sbx(ctx.clone())?
+    let c = comp_ctx_client(ctx.clone())?
+    if processes {
+        let list = comp_processes(c, sbx.clone())?
+        let text = std.bytes.Bytes.new()
+        for p in list.processes {
+            text.push_str("${p.pid}  cpu ${p.cpu}%  mem ${p.memory_mb} MB  ${boat_sanitize_inline(p.command, 160)}\n")
+        }
+        let fields = "\"computerId\":${std.json.encode(ctx.id)},\"sandboxId\":${std.json.encode(sbx)},\"processes\":${comp_processes_json(list)}"
+        comp_emit(g.json, "logs", fields, text.to_str() ?? "")?
+        return
+    }
+    if !command_id.is_empty() {
+        let stream = if want_stderr { "stderr".clone() } else { "stdout".clone() }
+        let buf = comp_read_all_logs(c, sbx.clone(), command_id.clone(), stream.clone(), 1_048_576u64)?
+        if g.json {
+            let fields = "\"computerId\":${std.json.encode(ctx.id)},\"sandboxId\":${std.json.encode(sbx)},\"commandId\":${std.json.encode(command_id.clone())},\"stream\":${std.json.encode(stream.clone())},\"bytes\":${buf.bytes},\"truncated\":${comp_bool_text(buf.truncated)},\"data\":${std.json.encode(buf.text.clone())}"
+            comp_emit(true, "logs", fields, "")?
+        } else {
+            std.sys.Stdio.write_out(buf.text.clone())?
+            if buf.truncated {
+                std.sys.Stdio.eprintln("\n[output truncated at 1 MiB]")
+            }
+        }
+        return
+    }
+    let page = comp_history_pages(c, sbx.clone(), limit, mode.clone(), all, 50u64)?
+    let text = std.bytes.Bytes.new()
+    for record in page.records {
+        let exit_text = match record.exit_code {
+            .Some(code) => "exit ${code}".clone()
+            .None => if record.signal.is_empty() { "-".clone() } else { "sig ${record.signal}".clone() },
+        }
+        text.push_str("${record.command_id}  ${record.mode}  ${record.status}  ${exit_text}  ${record.stdout_bytes}B  ${record.started_at}  ${boat_sanitize_inline(record.command, 120)}\n")
+    }
+    if page.records.is_empty() {
+        text.push_str("No commands in the last 24 hours.\n")
+    }
+    let fields = "\"computerId\":${std.json.encode(ctx.id)},\"sandboxId\":${std.json.encode(sbx)},\"commands\":${comp_records_json(page.records.clone())},\"nextCursor\":${comp_opt_str_json(page.next_cursor.clone())},\"pages\":${page.pages}"
+    comp_emit(g.json, "logs", fields, text.to_str() ?? "")?
+}
+
+fn comp_cmd_ps(g: CompGlobals, args: Vec<str>) needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, CompFailure } {
+    let new_args: Vec<str> = ["--processes".clone()]
+    for a in args {
+        new_args.push(a.clone())
+    }
+    comp_cmd_logs(g, new_args)?
+}
+
+// ---- help, live test and dispatch ----
+
+const COMP_HELP: str = r#"bloody computer · shared computers and their screen leases
+  list                                  Computers, assignments, cost today, limits
+  status                                State of the shared computer (or --computer ID)
+  price [small|default|large|xlarge]    Documented Boat prices and limits
+  setup [ID] --confirm                  Create a Boat computer (prints the price first)
+  start [--fresh] | stop [--wait]       Resume or stop the Boat sandbox (user only)
+  delete --confirm                      Delete the computer, its snapshots and state
+  fork [--name N] --confirm             New sandbox from this one's latest snapshot
+  restore SNAPSHOT --confirm            Replace this computer from a saved snapshot
+  resize TYPE --confirm                 Stop, then resume on another size
+  assign BOT shared|COMPUTER            Give a bot the shared or its own computer
+  config get [KEY] | set KEY VALUE      Boat creation/config (env values via --stdin)
+  exec [--cwd D] [--timeout S] [--stream] CMD...   Run a command (detached/polled by bots)
+  stream CMD... | attach PID | kill PID | exec --status PID
+  logs [--all] [--mode M] | logs --command ID [--stderr] | ps
+  files ls|get|put|rm|mkdir|mv|info|chmod|replace|search|find|url ...
+  ports | port open PORT [--public] [--localhost] | port close PORT
+  link desktop|browser|terminal         Secret links (URLs never stored or journaled)
+  snapshot save NAME [--exact]|list|show NAME|rm NAME
+  network get | network set [--mode] [--allow] [--inbound] [--allow-from] ...
+  view [--kind desktop|browser] [--secret-pipe PATH]   Viewer session; URL to pipe only
+  screenshot [--out FILE.png]           User screenshot (never fed to models)
+  lease status | take | hand-back [BOT] Fenced screen lease: person always wins
+  cancel [AGENT] | stop-everything      Cancel turns; stop everything (leases, queues, streams)
+  limits [--daily-dollars V] [--cap N]  Spend today (documented usage) and limits
+  permission list|set|policy | rule list|add|rm   Permissions and exact-command rules
+  live-test --confirm                   One small real Boat sandbox, then deleted
+Global flags: --json, --computer ID, --api-url URL, --org ORG
+"#
+
+fn comp_cmd_help(g: CompGlobals) needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, CompFailure } {
+    comp_emit(g.json, "help", "", COMP_HELP)?
+}
+
+struct CompLiveCheck {
+    name: str,
+    ok: bool = false,
+    detail: str = "",
+}
+
+fn comp_live_note(mut checks: Vec<CompLiveCheck>, name: str, ok: bool, detail: str) {
+    checks.push(CompLiveCheck { name: name.clone(), ok, detail: boat_sanitize_inline(detail, 200) })
+}
+
+fn comp_live_checks_json(checks: Vec<CompLiveCheck>) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(91)
+    let i: u64 = 0u64
+    for c in checks {
+        if i > 0u64 {
+            b.push_byte(44)
+        }
+        b.push_str("{\"name\":${std.json.encode(c.name)},\"ok\":${comp_bool_text(c.ok)},\"detail\":${std.json.encode(c.detail)}}")
+        i += 1u64
+    }
+    b.push_byte(93)
+    b.to_str() ?? "[]"
+}
+
+fn comp_live_steps_text(snapshots: bool) -> str {
+    let base = "create one small sandbox (ttlSeconds 600) · wait ready · exec echo · files put/get/list · detached command + logs · stop + resume · port open/list/close · desktop viewer session · delete + poll deletion + confirm GET 404"
+    if snapshots { "${base} · snapshot save/list/show/rm" } else { base }
+}
+
+// Runs the live check against the real Boat API. Creates exactly one small
+// sandbox and always tries to delete it. Never logs viewer URLs.
+fn comp_live_run(env: CompAuthEnv, dir: str, g: CompGlobals, snapshots: bool) -> Vec<CompLiveCheck> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let checks: Vec<CompLiveCheck> = []
+    let auth = comp_require_auth(env.clone()) ?? return checks
+    let c = comp_client(env.clone(), auth, dir.clone())
+    let body = "{\"type\":\"small\",\"ttlSeconds\":600,\"noEnv\":true,\"network\":{\"mode\":\"open\",\"inbound\":\"boat-only\"},\"name\":\"bloodyagent live test\",\"labels\":{\"bloodyagent-live-test\":\"1\"}}"
+    let key = comp_new_key("bloodyagent-live")
+    let created = try { comp_create_sandbox(c.clone(), body.clone(), key.clone())? }
+    let action = match created {
+        .Ok(a) => a
+        .Err(e) => { comp_live_note(mut checks, "create", false, e.message); return checks }
+    }
+    let sbx = action.id.clone()
+    comp_live_note(mut checks, "create", true, "${sbx} · status ${action.status}")
+    let mut_ok = true
+    let ready = try { comp_wait_running_soft(c.clone(), sbx.clone(), 180000u64, 1500u64)? }
+    match ready {
+        .Ok(sb) => {
+            comp_live_note(mut checks, "wait-ready", sb.state == "ready" || sb.state == "idle" || sb.state == "running", "state ${sb.state} · type ${sb.type_name}")
+            if !(sb.state == "ready" || sb.state == "idle" || sb.state == "running") { mut_ok = false }
+        }
+        .Err(e) => { comp_live_note(mut checks, "wait-ready", false, e.message); mut_ok = false }
+    }
+    if mut_ok {
+        // exec
+        let exec_res = try { comp_exec_sync(c.clone(), sbx.clone(), CompCommandRequest { command: "echo live-ok && uname -s".clone(), timeout_s: 30u64 })? }
+        match exec_res {
+            .Ok(r) => comp_live_note(mut checks, "exec", r.exit_code == .Some(0) && r.stdout.contains("live-ok"), "exit ${comp_opt_i64_text(r.exit_code)} · ${boat_sanitize_inline(r.stdout.clone(), 80)}"),
+            .Err(e) => { comp_live_note(mut checks, "exec", false, e.message); mut_ok = false }
+        }
+        // files
+        let wrote = try { comp_file_write(c.clone(), sbx.clone(), "/home/user/live-test.txt".clone(), "bGl2ZS1vaw==".clone(), "base64".clone())? }
+        match wrote {
+            .Ok(_) => {
+                let read = try { comp_file_read(c.clone(), sbx.clone(), "/home/user/live-test.txt".clone(), "base64".clone())? }
+                let list = try { comp_file_list(c.clone(), sbx.clone(), "/home/user".clone())? }
+                match read {
+                    .Ok(r) => comp_live_note(mut checks, "files", r.content == "bGl2ZS1vaw==", "read ${r.size} bytes at ${r.path}"),
+                    .Err(e) => { comp_live_note(mut checks, "files", false, e.message); mut_ok = false }
+                }
+                match list {
+                    .Ok(l) => {
+                        let mut_found = false
+                        for entry in l.files {
+                            if entry.name == "live-test.txt" { mut_found = true }
+                        }
+                        comp_live_note(mut checks, "files-list", mut_found, if mut_found { "listed live-test.txt".clone() } else { "live-test.txt not listed".clone() })
+                    }
+                    .Err(e) => comp_live_note(mut checks, "files-list", false, e.message),
+                }
+            }
+            .Err(e) => { comp_live_note(mut checks, "files", false, e.message); mut_ok = false }
+        }
+        // detached exec + journal/history
+        let ran = comp_run_detached(c.clone(), dir.clone(), sbx.clone(), "printf streamed".clone(), CompRunOptions { timeout_ms: 15_000u64, capture_bytes: 1024u64, poll_ms: 100u64 })
+        comp_live_note(mut checks, "detached-exec", ran.reason == "exited" && ran.exit_code == .Some(0) && ran.stdout.contains("streamed"), "${ran.reason} · exit ${comp_opt_i64_text(ran.exit_code)} · ${ran.stdout}")
+        let hist = try { comp_command_history(c.clone(), sbx.clone(), 5u64, "".clone(), "".clone(), "".clone())? }
+        match hist {
+            .Ok(h) => comp_live_note(mut checks, "logs", h.commands.len() >= 1u64, "${h.commands.len()} history records"),
+            .Err(e) => comp_live_note(mut checks, "logs", false, e.message),
+        }
+        // stop + resume
+        let stopped = try { comp_stop_sandbox(c.clone(), sbx.clone(), "{}".clone())? }
+        match stopped {
+            .Ok(_) => {
+                let stopped_ok = try { comp_wait_stopped(c.clone(), sbx.clone(), 120000u64, 1500u64)? }
+                match stopped_ok {
+                    .Ok(sb) => {
+                        comp_live_note(mut checks, "stop", sb.state == "archived", "state ${sb.state}")
+                        let resumed = try { comp_resume_sandbox(c.clone(), sbx.clone(), "{\"ttlSeconds\":600}".clone())? }
+                        match resumed {
+                            .Ok(_) => {
+                                let back = try { comp_wait_running_soft(c.clone(), sbx.clone(), 180000u64, 1500u64)? }
+                                match back {
+                                    .Ok(sb2) => comp_live_note(mut checks, "resume", sb2.state == "ready" || sb2.state == "idle" || sb2.state == "running", "state ${sb2.state}"),
+                                    .Err(e) => comp_live_note(mut checks, "resume", false, e.message),
+                                }
+                            }
+                            .Err(e) => comp_live_note(mut checks, "resume", false, e.message),
+                        }
+                    }
+                    .Err(e) => { comp_live_note(mut checks, "stop", false, e.message) }
+                }
+            }
+            .Err(e) => comp_live_note(mut checks, "stop", false, e.message),
+        }
+        // port host / list / unhost
+        let hosted = try { comp_host_port(c.clone(), sbx.clone(), 8765u64, false, false, "".clone())? }
+        match hosted {
+            .Ok(link) => {
+                comp_live_note(mut checks, "port-host", link.url.starts_with("https://"), "port ${link.port} · protected ${comp_bool_text(link.is_protected)}")
+                let listed = try { comp_list_ports(c.clone(), sbx.clone())? }
+                match listed {
+                    .Ok(ports) => comp_live_note(mut checks, "ports-list", ports.len() >= 1u64, "${ports.len()} hosted ports"),
+                    .Err(e) => comp_live_note(mut checks, "ports-list", false, e.message),
+                }
+                let closed = try { comp_unhost_port(c.clone(), sbx.clone(), 8765u64)? }
+                match closed {
+                    .Ok(_) => comp_live_note(mut checks, "port-close", true, "port 8765 closed"),
+                    .Err(e) => comp_live_note(mut checks, "port-close", false, e.message),
+                }
+            }
+            .Err(e) => comp_live_note(mut checks, "port-host", false, e.message),
+        }
+        // desktop viewer session (URL never recorded)
+        let entry = ComputerEntry { id: "live".clone(), kind: "boat".clone(), name: "live".clone() }
+        let ref = ProviderRef { home: std.path.parent(dir.clone()) ?? ".".clone(), computer: entry, api_url: g.api_url.clone(), org: g.org.clone() }
+        let viewer = try { comp_provider_viewer(ref.clone(), "desktop".clone())? }
+        match viewer {
+            .Ok(v) => comp_live_note(mut checks, "viewer-desktop", v.url.starts_with("https://") && v.url.len() > 20u64 && v.expires_at >= v.issued_at, "mode ${v.mode} · url received (${v.url.len()} chars, redacted) · ttl ${v.expires_at - v.issued_at} s"),
+            .Err(e) => comp_live_note(mut checks, "viewer-desktop", false, e.message),
+        }
+        // cua-driver screenshot inside the sandbox
+        let shot = try { comp_provider_screenshot(ref.clone(), "live".clone())? }
+        match shot {
+            .Ok(s) => comp_live_note(mut checks, "screenshot", s.bytes > 0u64 && s.png_base64.len() > 20u64, "png ${s.bytes} bytes${if s.width > 0u64 { " · ${s.width}x${s.height}".clone() } else { "".clone() }}"),
+            .Err(e) => comp_live_note(mut checks, "screenshot", false, e.message),
+        }
+        if snapshots {
+            let snap_name = "bloodyagent-live-${comp_unix_now()}"
+            let saved = try { comp_save_snapshot(c.clone(), sbx.clone(), snap_name.clone(), false)? }
+            match saved {
+                .Ok(first) => {
+                    let mut_final = first
+                    let mut_tries: u64 = 0u64
+                    while mut_final.status == "saving" && mut_tries < 30u64 {
+                        comp_sleep_ms(2000u64)
+                        let again = try { comp_get_saved(c.clone(), snap_name.clone())? }
+                        match again {
+                            .Ok(s2) => mut_final = s2
+                            .Err(e) => { comp_live_note(mut checks, "snapshot", false, e.message); break }
+                        }
+                        mut_tries += 1u64
+                    }
+                    comp_live_note(mut checks, "snapshot", mut_final.status == "ready", "status ${mut_final.status}")
+                    let removed = try { comp_delete_saved(c.clone(), snap_name.clone())? }
+                    match removed {
+                        .Ok(_) => comp_live_note(mut checks, "snapshot-rm", true, "removed ${snap_name}"),
+                        .Err(e) => comp_live_note(mut checks, "snapshot-rm", false, e.message),
+                    }
+                }
+                .Err(e) => comp_live_note(mut checks, "snapshot", false, e.message),
+            }
+        }
+    }
+    // Always delete the test sandbox, even after a failed check.
+    let deleted = try { comp_delete_sandbox(c.clone(), sbx.clone())? }
+    match deleted {
+        .Ok(op) => {
+            let mut_final_op = op.clone()
+            let mut_polls: u64 = 0u64
+            while mut_final_op.status != "completed" && mut_polls < 60u64 {
+                comp_sleep_ms(1000u64)
+                let again = try { comp_get_deletion(c.clone(), mut_final_op.id.clone())? }
+                match again {
+                    .Ok(op2) => mut_final_op = op2
+                    .Err(_) => break
+                }
+                mut_polls += 1u64
+            }
+            let mut_gone = false
+            let g = try { comp_get_sandbox(c.clone(), sbx.clone())? }
+            match g {
+                .Ok(_) => {}
+                .Err(e) => { if e.status == 404u16 { mut_gone = true } }
+            }
+            comp_live_note(mut checks, "delete", mut_final_op.status == "completed" && mut_gone, "operation ${mut_final_op.status} · GET 404: ${comp_bool_text(mut_gone)}")
+        }
+        .Err(e) => {
+            if e.status == 404u16 {
+                comp_live_note(mut checks, "delete", true, "already gone")
+            } else {
+                comp_live_note(mut checks, "delete", false, e.message)
+            }
+        }
+    }
+    checks
+}
+
+fn comp_cmd_live_test(g: CompGlobals, args: Vec<str>) needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, CompFailure } {
+    let confirm = false
+    let snapshots = false
+    for a in args {
+        if a == "--confirm" || a == "--yes" {
+            confirm = true
+        } else if a == "--snapshots" {
+            snapshots = true
+        } else if a != "--json" {
+            fail comp_fail("usage: bloody computer live-test --confirm [--snapshots]", 0, "usage")
+        }
+    }
+    let price = comp_price("small".clone(), .Some(600u64))?
+    let home = comp_team_home_ready()?
+    let env = comp_ctx_env(comp_ctx(g.clone(), false)?)?
+    if !confirm {
+        let fields = "\"confirmed\":false,\"created\":false,\"price\":${comp_price_json(price.clone())},\"steps\":${std.json.encode(comp_live_steps_text(snapshots))},\"message\":\"Nothing was created. Re-run with --confirm. At most one small sandbox for under 15 minutes, then deleted.\""
+        comp_emit(g.json, "live-test", fields, "${comp_price_text(price.clone())}Live test: ${comp_live_steps_text(snapshots)}. Worst case ${comp_micros_display(comp_worst_case_micros("small".clone(), .Some(600u64)))}. Nothing was created; re-run with --confirm.")?
+        return
+    }
+    if env.auth is .None {
+        fail comp_fail("not signed in to Boat; this client needs its own credential: set BOAT_API_KEY or run bloody boat login --key-stdin / --email ADDRESS", 0, "not_signed_in")
+    }
+    let dir = std.path.join(comp_computers_root(home.clone()), "_live")
+    comp_ensure_dir(dir.clone())?
+    let start = std.sys.Clock.now()
+    let checks = comp_live_run(env, dir, g.clone(), snapshots)
+    let mut_passed = true
+    let mut_failed_names: Vec<str> = []
+    for c in checks.clone() {
+        if !c.ok {
+            mut_passed = false
+            mut_failed_names.push(c.name.clone())
+        }
+    }
+    let elapsed = (std.sys.Clock.now() - start) / 1_000_000u64
+    let text = std.bytes.Bytes.new()
+    text.push_str("Live Boat test · ${if mut_passed { "passed".clone() } else { "failed: ${std.text.join(mut_failed_names.clone(), ", ")}".clone() }} · ${elapsed} ms\n")
+    for c in checks.clone() {
+        text.push_str("  ${if c.ok { "ok  ".clone() } else { "FAIL".clone() }} ${c.name} · ${c.detail}\n")
+    }
+    if mut_passed {
+        text.push_str("Test sandbox deleted and confirmed gone. Documented price for the run: small ${price.display} (billed per second while it ran).\n")
+    } else {
+        text.push_str("Some checks failed. The test sandbox delete step is listed above; if it failed, delete sandbox ${g.computer} from the Boat dashboard.\n")
+    }
+    let fields = "\"passed\":${comp_bool_text(mut_passed)},\"checks\":${comp_live_checks_json(checks)},\"price\":${comp_price_json(price.clone())},\"durationMs\":${elapsed}"
+    comp_emit(g.json, "live-test", fields, text.to_str() ?? "")?
+    if !mut_passed {
+        std.sys.Process.exit(1)
+    }
+}
+
+// Entry point: `bloody computer ...`
+pub fn computer_cli(args: Vec<str>) needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    if args.is_empty() || args[0] != "computer" {
+        fail std.sys.IoError { kind: .Other { code: 1 }, path: "computer: invocation must start with \"computer\"" }
+    }
+    let parsed_res = try { comp_extract_globals(args.clone())? }
+    let parsed = match parsed_res {
+        .Ok(p) => p
+        .Err(e) => {
+            comp_cli_error(false, "computer", e.message)?
+            return
+        }
+    }
+    let g = parsed.g.clone()
+    let rest = parsed.rest.clone()
+    let cmd = if rest.is_empty() { "help".clone() } else { rest[0].clone() }
+    let sub: Vec<str> = if rest.len() > 1u64 { rest[1..].to_vec() } else { Vec.new<str>() }
+    try {
+        if cmd == "help" || cmd == "--help" || cmd == "-h" {
+            comp_cmd_help(g)?
+        } else if cmd == "list" {
+            comp_cmd_list(g)?
+        } else if cmd == "status" {
+            comp_cmd_status(g)?
+        } else if cmd == "price" {
+            comp_cmd_price(g, sub)?
+        } else if cmd == "setup" {
+            comp_cmd_setup(g, sub)?
+        } else if cmd == "start" {
+            comp_cmd_start(g, sub)?
+        } else if cmd == "stop" {
+            comp_cmd_stop(g, sub)?
+        } else if cmd == "delete" {
+            comp_cmd_delete(g, sub)?
+        } else if cmd == "fork" {
+            comp_cmd_fork(g, sub)?
+        } else if cmd == "restore" {
+            comp_cmd_restore(g, sub)?
+        } else if cmd == "resize" {
+            comp_cmd_resize(g, sub)?
+        } else if cmd == "assign" {
+            comp_cmd_assign(g, sub)?
+        } else if cmd == "lease" {
+            comp_cmd_lease(g, sub)?
+        } else if cmd == "take" {
+            comp_cmd_take(g, sub)?
+        } else if cmd == "hand-back" {
+            comp_cmd_hand_back(g, sub)?
+        } else if cmd == "cancel" {
+            comp_cmd_cancel(g, sub)?
+        } else if cmd == "stop-everything" {
+            comp_cmd_stop_everything(g, sub)?
+        } else if cmd == "limits" {
+            comp_cmd_limits(g, sub)?
+        } else if cmd == "permission" {
+            comp_cmd_permission(g, sub)?
+        } else if cmd == "rule" {
+            comp_cmd_rule(g, sub)?
+        } else if cmd == "config" {
+            comp_cmd_config(g, sub)?
+        } else if cmd == "view" {
+            comp_cmd_view(g, sub)?
+        } else if cmd == "screenshot" {
+            comp_cmd_screenshot(g, sub)?
+        } else if cmd == "exec" {
+            comp_cmd_exec(g, sub)?
+        } else if cmd == "stream" {
+            comp_cmd_stream(g, sub)?
+        } else if cmd == "attach" {
+            comp_cmd_attach(g, sub)?
+        } else if cmd == "kill" {
+            comp_cmd_kill(g, sub)?
+        } else if cmd == "logs" {
+            comp_cmd_logs(g, sub)?
+        } else if cmd == "ps" {
+            comp_cmd_ps(g, sub)?
+        } else if cmd == "files" {
+            comp_cmd_files(g, sub)?
+        } else if cmd == "ports" {
+            comp_cmd_ports(g, sub)?
+        } else if cmd == "port" {
+            comp_cmd_port(g, sub)?
+        } else if cmd == "link" {
+            comp_cmd_link(g, sub)?
+        } else if cmd == "snapshot" {
+            comp_cmd_snapshot(g, sub)?
+        } else if cmd == "network" {
+            comp_cmd_network(g, sub)?
+        } else if cmd == "live-test" {
+            comp_cmd_live_test(g, sub)?
+        } else {
+            fail comp_fail("unknown computer command: ${boat_sanitize_inline(cmd.clone(), 40)} (run bloody computer help)", 0, "usage")
+        }
+    } catch {
+        CompFailure { message, .. } => {
+            comp_cli_error(g.json, cmd.clone(), message)?
+        }
+        std.sys.IoError { kind, path } => {
+            comp_cli_error(g.json, cmd.clone(), "I/O error · ${path} · ${std.text.show(kind)}")?
+        }
+    }
 }
