@@ -27,6 +27,7 @@ build: .build/bloodyagent.icns
 	rm -f $(BIN)/bagvision
 	mkdir -p $(BIN) $(APP)/Contents/Resources
 	cp .build/bloodyagent.icns $(APP)/Contents/Resources/
+	cp connectors.json $(APP)/Contents/Resources/
 	cp Info.plist $(APP)/Contents/
 	blood build --release -o $(BIN)/bagcore
 	cd ui && blood build --release -o ../$(BIN)/bloodyagent
@@ -39,10 +40,12 @@ sign:
 	codesign --verify --deep --strict $(APP)
 
 check:
-	for part in . voice desktop ui benchmarks; do (cd "$$part" && blood check && blood lint) || exit 1; done
+	for part in . voice desktop ui benchmarks tests/fake_monid; do (cd "$$part" && blood check && blood lint) || exit 1; done
 
 test:
-	for part in . voice desktop ui benchmarks; do (cd "$$part" && blood test) || exit 1; done
+	(cd tests/fake_monid && blood build -o fake-monid)
+	for part in . voice desktop ui benchmarks tests/fake_monid; do (cd "$$part" && blood test) || exit 1; done
+	bash tests/monid-race.sh
 
 bench:
 	blood run --release -- bench
