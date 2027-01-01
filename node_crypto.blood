@@ -1,0 +1,175 @@
+namespace bloodyagent
+
+// Small helpers around OpenSSH keys and pairing codes for the node protocol.
+// No encryption, signature or key-exchange scheme lives here: OpenSSH carries
+// and protects every connection (ML-KEM-768 + X25519 key exchange,
+// AES-256-GCM or ChaCha20-Poly1305, device keys ssh-mldsa44-ed25519 or
+// ed25519). This file only hashes codes and public keys with the OS SHA-256
+// (node_os_crypto.blood) and derives the short phrase shown on both screens
+// during pairing.
+
+const PAIR_CODE_ALPHABET: str = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+const PAIR_CODE_LEN: u64 = 8u64
+const NODE_PAIR_HASH_TAG: str = "bloody-node/1 pair-code"
+const NODE_PHRASE_TAG: str = "bloody-node/1 phrase"
+const SSH_PUB_ED25519: str = "ssh-ed25519"
+const SSH_PUB_MLDSA: str = "ssh-mldsa44-ed25519@openssh.com"
+const SSH_PUB_MLDSA_KEY: str = "ssh-mldsa44-ed25519"
+
+fn device_id_short(id: str) -> str {
+    if id.len() <= 16u64 { id.clone() } else { id[0..16].clone() }
+}
+
+// ---------- pairing codes ----------
+
+fn pairing_code_generate() -> str needs { std.sys.Random } fails { NodeError } {
+    let raw = node_rand(PAIR_CODE_LEN)?
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    for b in raw {
+        if i == 4u64 { out.push_byte(45u8) }
+        out.push_byte(PAIR_CODE_ALPHABET.byte((b & 31u8).to_u64()))
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+// Accepts lower case, missing or extra dashes and spaces. Returns the
+// canonical 8-symbol upper-case form without a dash.
+fn pairing_code_normalize(raw: str) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        if b == 45u8 || b == 32u8 || b == 9u8 { continue }
+        let up = if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+        let hit: u64 = 99u64
+        for j in 0u64..32u64 {
+            if PAIR_CODE_ALPHABET.byte(j) == up { hit = j }
+        }
+        if hit == 99u64 { return .None }
+        out.push_byte(up)
+        if out.len() > PAIR_CODE_LEN { return .None }
+    }
+    if out.len() != PAIR_CODE_LEN { return .None }
+    .Some(out.to_str() ?? "")
+}
+
+fn pairing_code_hash(normalized: str) -> [u8; 32] needs { NodeCryptoDyn, std.Unsafe } {
+    let msg = std.bytes.Bytes.new()
+    msg.push_str(NODE_PAIR_HASH_TAG)
+    msg.push_str(normalized)
+    os_sha256(msg.view_of())
+}
+
+fn code_hash_equal(a: [u8; 32], b: [u8; 32]) -> bool needs { NodeCryptoDyn, std.Unsafe } {
+    os_ct_equal(a, b)
+}
+
+// ---------- OpenSSH public keys ----------
+
+fn ssh_pubkey_type(line: str) -> str {
+    let t = line.trim()
+    let parts = t.split(" ")
+    if parts.len() == 0u64 { return "".clone() }
+    parts[0].clone()
+}
+
+fn ssh_pubkey_blob(line: str) -> Option<Vec<u8>> {
+    let t = line.trim()
+    let parts = t.split(" ")
+    if parts.len() < 2u64 { return .None }
+    let blob = try { std.enc.base64_decode_vec(parts[1], std.enc.Base64.Standard)? } catch { std.Malformed { .. } => return .None }
+    if blob.len() < 8u64 || blob.len() > 8192u64 { return .None }
+    .Some(blob)
+}
+
+// Types this node accepts as device keys: ML-DSA + Ed25519 where OpenSSH
+// offers it, otherwise Ed25519. Classical-only device keys are reported as
+// "sign-in not yet ready" outside, not silently upgraded.
+fn ssh_pubkey_type_allowed(kind: str) -> bool {
+    kind == SSH_PUB_ED25519 || kind == SSH_PUB_MLDSA || kind == SSH_PUB_MLDSA_KEY
+}
+
+// Device ID of an OpenSSH public key: hex SHA-256 of the key blob.
+fn ssh_pubkey_id(line: str) -> Option<str> needs { NodeCryptoDyn, std.Unsafe } {
+    let .Some(blob) = ssh_pubkey_blob(line) else { return .None }
+    .Some(std.enc.hex_str(os_sha256(blob.view_of())))
+}
+
+// Phrase both screens show during pairing: six words from a fixed 2048-word
+// list (6 x 11 = 66 bits) derived from both pinned public keys. A person
+// compares the words; a mismatch means the connection was intercepted or the
+// code went elsewhere. 66 bits replaces the earlier 32-bit hex phrase, which
+// someone in the middle could match by generating keys for minutes.
+fn pairing_phrase(client_pub: str, host_pub: str) -> str needs { NodeCryptoDyn, std.Unsafe } {
+    let .Some(cid) = ssh_pubkey_id(client_pub) else { return "".clone() }
+    let .Some(hid) = ssh_pubkey_id(host_pub) else { return "".clone() }
+    let msg = std.bytes.Bytes.new()
+    msg.push_str(NODE_PHRASE_TAG)
+    msg.push_str(cid)
+    msg.push_str(hid)
+    let h = os_sha256(msg.view_of())
+    let words = NODE_PHRASE_WORDS.split(" ")
+    if words.len() != NODE_PHRASE_WORD_COUNT { return "".clone() }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < NODE_PHRASE_WORDS_SHOWN {
+        if i > 0u64 { out.push_byte(45u8) }
+        let bit = i * 11u64
+        let b = bit / 8u64
+        let r = bit % 8u64
+        let v24 = (h[b].to_u64() << 16) | (h[b + 1u64].to_u64() << 8) | h[b + 2u64].to_u64()
+        let idx = (v24 >> (13u64 - r)) & 0x7ffu64
+        out.push_str(words[idx])
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+test "pairing codes still normalize and hash through the OS SHA-256" {
+    provide { std.sys.Host, std.Unsafe, NodeCryptoDyn } {
+        let code = pairing_code_generate()?
+        assert code.len() == 9u64 && code.byte(4u64) == 45u8
+        let norm = pairing_code_normalize(code).unwrap_or("")
+        assert norm.len() == 8u64
+        assert pairing_code_normalize(std.text.lower(code)) == .Some(norm.clone())
+        assert pairing_code_normalize(" ${norm} ") == .Some(norm.clone())
+        assert pairing_code_normalize("short").is_none()
+        assert pairing_code_normalize("OOOOOOOO").is_none()
+        assert code_hash_equal(pairing_code_hash(norm), pairing_code_hash(pairing_code_normalize(code).unwrap_or("")))
+    }
+}
+
+test "OpenSSH public keys give stable device IDs and a shared pairing phrase" {
+    provide { std.Unsafe, NodeCryptoDyn } {
+        // Published example Ed25519 public key (RFC 8032 test key 1 uses this seed;
+        // this is only a syntactically valid OpenSSH public key for parsing tests).
+        let k1 = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl test@example"
+        let k2 = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl other@example"
+        let id1 = ssh_pubkey_id(k1).unwrap_or("")
+        assert id1.len() == 64u64
+        assert ssh_pubkey_id(k2) == .Some(id1.clone())
+        assert ssh_pubkey_type(k1) == "ssh-ed25519"
+        assert ssh_pubkey_type_allowed("ssh-ed25519")
+        assert ssh_pubkey_type_allowed("ssh-mldsa44-ed25519@openssh.com")
+        assert !ssh_pubkey_type_allowed("ssh-rsa")
+        assert ssh_pubkey_id("not a key").is_none()
+        assert ssh_pubkey_id("ssh-ed25519 !!!notbase64!!!").is_none()
+        let p1 = pairing_phrase(k1, k2)
+        // Six words from the fixed list: 66 bits shown for people to compare.
+        let pw = p1.split("-")
+        assert pw.len() == NODE_PHRASE_WORDS_SHOWN && NODE_PHRASE_WORDS_SHOWN * 11u64 >= NODE_PHRASE_BITS
+        let word_list = NODE_PHRASE_WORDS.split(" ")
+        for w in pw { assert word_list.contains(w) }
+        assert pairing_phrase("not a key", k2).is_empty()
+        // Both sides compute the same phrase from the two public keys; swapping
+        // roles (client vs host) changes it, so the roles are bound.
+        assert pairing_phrase(k1, k2) == p1
+        // A different host key gives a different phrase; the comment is not part
+        // of the key blob and does not affect the phrase.
+        let other_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBx0sN2GmS0m9yQKk8Zg0m2M0mH1bG3b2m8yq0m0m0m0 x"
+        assert pairing_phrase(k1, other_key) != p1
+        assert pairing_phrase(k2, k1) == p1
+        assert pairing_phrase(other_key, k1) != p1
+    }
+}

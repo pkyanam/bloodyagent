@@ -42,13 +42,21 @@ fn core_wait_stopped(home: str, timeout_ms: u64) -> bool needs { std.sys.Fs, std
     false
 }
 
-pub fn core_cli(args: Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Unix, std.sys.Random, std.Unsafe, std.os.Libc, SystemCryptoOs, SystemCrypto, CoreSealKeys, CoreApprover } fails { std.sys.IoError } {
+pub fn core_cli(args: Vec<str>) needs { NetworkNative, NodeCryptoDyn, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Unix, std.sys.Random, std.Unsafe, std.os.Libc, SystemCryptoOs, SystemCrypto, CoreSealKeys, CoreApprover } fails { std.sys.IoError } {
     let cmd = args.get_cloned(1u64).unwrap_or("status")
     if cmd == "--help" || cmd == "help" || cmd == "-h" {
         std.sys.Stdio.write_out(CORE_CLI_USAGE)?
         return
     }
     let home = core_task_home()?
+    // `core turn` is the worker process the core starts for one turn.
+    if cmd == "turn" {
+        let code = core_worker_main(args)
+        if code != 0u8 {
+            std.sys.Process.exit(code)
+        }
+        return
+    }
     if cmd == "serve" {
         let code = core_serve(home)
         if code != 0u8 {
@@ -83,7 +91,9 @@ pub fn core_cli(args: Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, 
         let uptime = (core_result_u64(reply.clone(), "uptimeMs") ?? 0u64) / 100u64
         let keep = core_result_bool(reply.clone(), "keepAlive", false)
         let daemons = core_result_u64(reply.clone(), "daemonClients") ?? 0u64
-        core_cli_say("bloody core is running · pid ${pid} · protocol v${CORE_PROTO_VERSION} · ${clients} client(s) · ${daemons} daemon client(s) · ${entries} journal entries · up ${uptime / 10u64}.${uptime % 10u64} s · keep-alive ${if keep { "on" } else { "off" }}")
+        let active = core_result_u64(reply.clone(), "turnsRunning") ?? 0u64
+        let pending = core_result_u64(reply.clone(), "turnsPending") ?? 0u64
+        core_cli_say("bloody core is running · pid ${pid} · protocol v${CORE_PROTO_VERSION} · ${clients} client(s) · ${daemons} daemon client(s) · ${active} running turn(s) · ${pending} waiting · ${entries} journal entries · up ${uptime / 10u64}.${uptime % 10u64} s · keep-alive ${if keep { "on" } else { "off" }}")
         return
     }
     if cmd == "watch" {
@@ -138,7 +148,9 @@ pub fn core_cli(args: Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, 
     }
     if cmd == "restart" {
         if core_ping(home.clone()) {
-            let raw = core_client_call_raw(core_sock_path(home.clone()), core_cli_json_request("stop", "{}"), 1_500i32)
+            // ifIdle: an update replaces an idle core and never interrupts a
+            // running or pending turn.
+            let raw = core_client_call_raw(core_sock_path(home.clone()), core_cli_json_request("stop", "{\"ifIdle\":true}"), 1_500i32)
             let reply = raw ?? ""
             let parsed = core_parse_reply(reply.clone())
             if !parsed.ok {

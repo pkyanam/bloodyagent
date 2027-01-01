@@ -1,0 +1,3575 @@
+namespace bloodyagent
+
+// Generated interface (A2UI 1.0) pure core: message parsing, strict validation
+// against our catalog, data model bindings, updates, actions, limits, safety
+// checks, replay and the readable text version. No UI framework is used here.
+// The drawing side consumes the resolved model and catalog styles in
+// docs/generated-interface.md.
+
+pub const GENUI_CATALOG_ID: str = "https://bloodyagent.com/a2ui/v1/catalog.json"
+pub const GENUI_VERSION: str = "1.0"
+
+const UI_MAX_STREAM_BYTES: u64 = 65_536
+const UI_MAX_MESSAGE_BYTES: u64 = 32_768
+const UI_MAX_MESSAGES: u64 = 128
+const UI_MAX_COMPONENTS: u64 = 200
+const UI_MAX_DEPTH: u64 = 12
+const UI_MAX_DATA_DEPTH: u64 = 10
+const UI_MAX_DATA_BYTES: u64 = 32_768
+const UI_MAX_ACTIVE_SURFACES: u64 = 8
+const UI_MAX_STRING: u64 = 2_048
+const UI_MAX_TEXT: u64 = 8_192
+const UI_MAX_LABEL: u64 = 160
+const UI_MAX_ITEMS: u64 = 48
+const UI_MAX_UPDATE_RATE: u64 = 40
+const UI_ACTION_TTL_SECS: u64 = 86_400
+const UI_TEXT_WIDTH: u64 = 88
+
+@derive(Show)
+pub struct GenFailure {
+    pub code: str
+    pub message: str
+}
+
+fn gen_fail(code: str, message: str) -> GenFailure {
+    GenFailure { code: code.clone(), message: message.clone() }
+}
+
+@derive(Show)
+pub struct GenIssue {
+    pub code: str
+    pub message: str
+}
+
+struct GPair {
+    key: str
+    val: GVal
+}
+
+pub enum GVal {
+    Null
+    Bool { v: bool }
+    Num { v: f64 }
+    Str { v: str }
+    List { items: Vec<GVal> }
+    Obj { fields: Vec<GPair> }
+}
+
+fn gval_null() -> GVal { .Null }
+priv fn gval_bool(v: bool) -> GVal { .Bool { v } }
+fn gval_str(v: str) -> GVal { .Str { v: v.clone() } }
+fn gval_num(v: f64) -> GVal { .Num { v } }
+fn gval_list() -> GVal { .List { items: Vec.new<GVal>() } }
+fn gval_obj() -> GVal { .Obj { fields: Vec.new<GPair>() } }
+
+fn gval_clone(v: GVal) -> GVal {
+    match v {
+        .Null => .Null,
+        .Bool { v } => .Bool { v },
+        .Num { v } => .Num { v },
+        .Str { v } => .Str { v: v.clone() },
+        .List { items } => {
+            let out: Vec<GVal> = Vec.new<GVal>()
+            let i = 0u64
+            while i < items.len() {
+                out.push(gval_clone(items[i]))
+                i += 1u64
+            }
+            .List { items: out }
+        }
+        .Obj { fields } => {
+            let out: Vec<GPair> = Vec.new<GPair>()
+            let i = 0u64
+            while i < fields.len() {
+                out.push(GPair { key: fields[i].key.clone(), val: gval_clone(fields[i].val) })
+                i += 1u64
+            }
+            .Obj { fields: out }
+        }
+    }
+}
+
+fn gval_get(v: GVal, key: str) -> Option<GVal> {
+    match v {
+        .Obj { fields } => {
+            let i = 0u64
+            while i < fields.len() {
+                if fields[i].key == key { return .Some(gval_clone(fields[i].val)) }
+                i += 1u64
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+fn gval_has(v: GVal, key: str) -> bool {
+    gval_get(v, key) is .Some
+}
+
+fn gval_keys(v: GVal) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    match v {
+        .Obj { fields } => {
+            let i = 0u64
+            while i < fields.len() {
+                out.push(fields[i].key.clone())
+                i += 1u64
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn gval_obj_set(o: GVal, key: str, val: GVal) -> GVal {
+    match o {
+        .Obj { fields } => {
+            let out: Vec<GPair> = Vec.new<GPair>()
+            let found = false
+            let i = 0u64
+            while i < fields.len() {
+                if fields[i].key == key {
+                    out.push(GPair { key: key.clone(), val: gval_clone(val) })
+                    found = true
+                } else {
+                    out.push(GPair { key: fields[i].key.clone(), val: gval_clone(fields[i].val) })
+                }
+                i += 1u64
+            }
+            if !found { out.push(GPair { key: key.clone(), val: gval_clone(val) }) }
+            .Obj { fields: out }
+        }
+        _ => {
+            let single: Vec<GPair> = Vec.new<GPair>()
+            single.push(GPair { key: key.clone(), val: gval_clone(val) })
+            .Obj { fields: single }
+        }
+    }
+}
+
+fn gval_obj_remove(o: GVal, key: str) -> GVal {
+    match o {
+        .Obj { fields } => {
+            let out: Vec<GPair> = Vec.new<GPair>()
+            let i = 0u64
+            while i < fields.len() {
+                if fields[i].key != key {
+                    out.push(GPair { key: fields[i].key.clone(), val: gval_clone(fields[i].val) })
+                }
+                i += 1u64
+            }
+            .Obj { fields: out }
+        }
+        _ => gval_clone(o),
+    }
+}
+
+fn gval_as_str(v: GVal) -> Option<str> {
+    match v {
+        .Str { v } => .Some(v.clone()),
+        _ => .None,
+    }
+}
+
+fn gval_as_num(v: GVal) -> Option<f64> {
+    match v {
+        .Num { v } => .Some(v),
+        _ => .None,
+    }
+}
+
+fn gval_as_bool(v: GVal) -> Option<bool> {
+    match v {
+        .Bool { v } => .Some(v),
+        _ => .None,
+    }
+}
+
+fn gval_as_list(v: GVal) -> Option<Vec<GVal>> {
+    match v {
+        .List { items } => {
+            let out: Vec<GVal> = Vec.new<GVal>()
+            let i = 0u64
+            while i < items.len() {
+                out.push(gval_clone(items[i]))
+                i += 1u64
+            }
+            .Some(out)
+        }
+        _ => .None,
+    }
+}
+
+fn gval_len(v: GVal) -> u64 {
+    match v {
+        .List { items } => items.len(),
+        .Obj { fields } => fields.len(),
+        .Str { v } => v.len(),
+        _ => 0u64,
+    }
+}
+
+fn gval_truthy(v: GVal) -> bool {
+    match v {
+        .Null => false,
+        .Bool { v } => v,
+        .Num { v } => v != 0.0,
+        .Str { v } => !v.is_empty(),
+        .List { items } => !items.is_empty(),
+        .Obj { fields } => !fields.is_empty(),
+    }
+}
+
+// ----- JSON bridge (std.json.Value -> GVal), keeping order and rejecting duplicate keys -----
+
+fn value_to_gval(move v: std.json.Value, depth: u64) -> GVal fails { GenFailure } {
+    if depth > UI_MAX_DATA_DEPTH + 4u64 { fail gen_fail("LIMIT", "Data is nested too deeply.") }
+    match move v {
+        .Null => .Null,
+        .Bool { value } => .Bool { v: value },
+        .Number { value } => {
+            let n = std.num.parse_f64(value.text) ?? fail gen_fail("VALIDATION_FAILED", "Invalid number.")
+            if n != n || n > 1.0e15 || n < -1.0e15 { fail gen_fail("VALIDATION_FAILED", "Number is out of range.") }
+            .Num { v: n }
+        }
+        .Str { value } => .Str { v: value },
+        .List { items } => {
+            let out: Vec<GVal> = Vec.new<GVal>()
+            let i = 0u64
+            while i < items.len() {
+                out.push(value_to_gval(move items[i].clone(), depth + 1u64)?)
+                i += 1u64
+            }
+            .List { items: out }
+        }
+        .Object { keys, values } => {
+            let out: Vec<GPair> = Vec.new<GPair>()
+            let i = 0u64
+            while i < keys.len() {
+                let k = keys[i].clone()
+                let j = 0u64
+                while j < i {
+                    if keys[j] == k { fail gen_fail("VALIDATION_FAILED", "Duplicate object key: ${k}") }
+                    j += 1u64
+                }
+                out.push(GPair { key: k, val: value_to_gval(move values[i].clone(), depth + 1u64)? })
+                i += 1u64
+            }
+            .Obj { fields: out }
+        }
+    }
+}
+
+fn gval_to_json(v: GVal) -> str {
+    match v {
+        .Null => "null",
+        .Bool { v } => if v { "true" } else { "false" },
+        .Num { v } => std.json.encode(v),
+        .Str { v } => std.json.encode(v),
+        .List { items } => {
+            let out = "["
+            let i = 0u64
+            while i < items.len() {
+                if i > 0u64 { out.push(",") }
+                out.push(gval_to_json(items[i]))
+                i += 1u64
+            }
+            out.push("]")
+            out
+        }
+        .Obj { fields } => {
+            let out = "{"
+            let i = 0u64
+            while i < fields.len() {
+                if i > 0u64 { out.push(",") }
+                out.push(std.json.encode(fields[i].key))
+                out.push(":")
+                out.push(gval_to_json(fields[i].val))
+                i += 1u64
+            }
+            out.push("}")
+            out
+        }
+    }
+}
+
+fn parse_json_value(text: str) -> GVal fails { GenFailure } {
+    if text.len() > UI_MAX_MESSAGE_BYTES { fail gen_fail("LIMIT", "Interface message is too large.") }
+    let v = std.json.Value.parse(text) ?? fail gen_fail("VALIDATION_FAILED", "Not valid JSON.")
+    value_to_gval(move v, 0u64)?
+}
+
+// ----- Character safety: no hidden, control or bidirectional formatting characters -----
+
+fn unsafe_rune(u: u32) -> bool {
+    if u < 32u32 { return !(u == 9u32 || u == 10u32) }
+    if u == 127u32 { return true }
+    if u >= 128u32 && u <= 159u32 { return true }
+    // bidi controls and isolates
+    if u == 0x061Cu32 || u == 0x200Eu32 || u == 0x200Fu32 { return true }
+    if u >= 0x202Au32 && u <= 0x202Eu32 { return true }
+    if u >= 0x2066u32 && u <= 0x2069u32 { return true }
+    // zero width, invisible and tag characters
+    if u == 0x00ADu32 || u == 0x034Fu32 || u == 0x061Cu32 || u == 0x180Eu32 { return true }
+    if u == 0x200Bu32 || u == 0x200Cu32 || u == 0x200Du32 || u == 0x2060u32 || u == 0xFEFFu32 { return true }
+    if u >= 0xE0000u32 && u <= 0xE007Fu32 { return true }
+    false
+}
+
+fn text_unsafe(s: str) -> bool {
+    for c in s.chars() {
+        let u: u32 = c
+        if unsafe_rune(u) { return true }
+    }
+    false
+}
+
+fn clean_inline(s: str, max_bytes: u64) -> str {
+    let out = ""
+    let n = if s.len() < max_bytes { s.len() } else { std.text.floor_char_boundary(s, max_bytes) }
+    for c in s[0..n].chars() {
+        let u: u32 = c
+        if u == 10u32 || u == 13u32 || u == 9u32 || u == 32u32 {
+            out.push(" ")
+        } else if u < 32u32 || u == 127u32 || u == 0x202Eu32 || u == 0x202Du32 || u == 0x200Bu32 || u == 0xFEFFu32 {
+            // drop
+        } else {
+            out.push(std.text.from_scalar(u))
+        }
+    }
+    out.trim().clone()
+}
+
+fn clean_block(s: str, max_bytes: u64) -> str {
+    let out = ""
+    let n = if s.len() < max_bytes { s.len() } else { std.text.floor_char_boundary(s, max_bytes) }
+    for c in s[0..n].chars() {
+        let u: u32 = c
+        if u == 13u32 { continue }
+        if u == 10u32 || u == 9u32 { out.push(std.text.from_scalar(u)) }
+        else if u < 32u32 || u == 127u32 || u == 0x202Eu32 || u == 0x202Du32 || u == 0x200Bu32 || u == 0xFEFFu32 { }
+        else { out.push(std.text.from_scalar(u)) }
+    }
+    out.trim().clone()
+}
+
+fn keyword_in(text: str, words: [str]) -> bool {
+    let t = std.text.ascii_lower_str(text)
+    for w in words {
+        if t.contains(w) { return true }
+    }
+    false
+}
+
+fn text_lookalike(s: str) -> bool {
+    let t = std.text.ascii_lower_str(s)
+    if t.contains("approval needed") { return true }
+    if t.contains("full access") { return true }
+    if t.contains("secure form") { return true }
+    if t.contains("approve request") || t.contains("deny request") { return true }
+    if t.contains("turn on full access") { return true }
+    if t.contains("request is closed or expired") { return true }
+    if t.contains("bloodyagent") && t.contains("approval") { return true }
+    // shield glyphs are reserved for system cards
+    for c in s.chars() {
+        let u: u32 = c
+        if u == 0x1F6E1u32 || u == 0x1F512u32 || u == 0x1F513u32 { return true }
+    }
+    false
+}
+
+fn text_safety(s: str, allow_multiline: bool, max_bytes: u64) -> Option<GenFailure> {
+    if s.len() > max_bytes { return .Some(gen_fail("VALIDATION_FAILED", "Text is too long.")) }
+    if text_unsafe(s) { return .Some(gen_fail("VALIDATION_FAILED", "Text contains hidden or bidirectional characters.")) }
+    if !allow_multiline && s.contains("\n") { return .Some(gen_fail("VALIDATION_FAILED", "Line breaks are not allowed here.")) }
+    if text_lookalike(s) { return .Some(gen_fail("VALIDATION_FAILED", "This text imitates a system card.")) }
+    .None
+}
+
+// ----- URL and image safety -----
+
+@derive(Copy, Eq)
+enum LinkOpen { allowed, blocked }
+
+struct LinkPlan {
+    ok: bool
+    href: str
+    host: str
+    reason: str
+}
+
+fn link_plan(raw: str) -> LinkPlan {
+    let s = raw.trim()
+    if s.is_empty() || s.len() > 1024u64 || text_unsafe(s) || s.contains("\n") || s.contains("\t") {
+        return LinkPlan { ok: false, href: "", host: "", reason: "Invalid address." }
+    }
+    let spaces = s.contains(" ")
+    if spaces { return LinkPlan { ok: false, href: "", host: "", reason: "Invalid address." } }
+    let u = std.url.parse(s) ?? return LinkPlan { ok: false, href: "", host: "", reason: "Invalid address." }
+    let scheme = u.scheme.clone()
+    if scheme != "http" && scheme != "https" && scheme != "mailto" {
+        return LinkPlan { ok: false, href: "", host: "", reason: "Only http, https and mailto links open." }
+    }
+    if !u.userinfo.is_empty() {
+        return LinkPlan { ok: false, href: "", host: "", reason: "Links with a user name or password are blocked." }
+    }
+    if scheme == "mailto" {
+        let addr = s[7..].clone()
+        let at = addr.find("@") ?? return LinkPlan { ok: false, href: "", host: "", reason: "Invalid mail address." }
+        let domain = addr[at+1u64..].clone()
+        if domain.is_empty() || domain.contains("/") || domain.contains("?") {
+            return LinkPlan { ok: false, href: "", host: "", reason: "Invalid mail address." }
+        }
+        return LinkPlan { ok: true, href: s.clone(), host: domain.clone(), reason: "" }
+    }
+    if u.host.is_empty() { return LinkPlan { ok: false, href: "", host: "", reason: "Missing host." } }
+    let host_text = u.host.clone()
+    let port_suffix = match u.port {
+        .None => "",
+        .Some(p) => ":${p}"
+    }
+    LinkPlan { ok: true, href: u.href(), host: "${host_text}${port_suffix}", reason: "" }
+}
+
+struct ImagePlan {
+    allowed: bool
+    src: str
+    reason: str
+}
+
+fn image_plan(raw: str) -> ImagePlan {
+    let s = raw.trim()
+    if s.is_empty() || s.len() > 1024u64 || text_unsafe(s) {
+        return ImagePlan { allowed: false, src: "", reason: "Invalid image address." }
+    }
+    if s.starts_with("https://") || s.starts_with("http://") {
+        return ImagePlan { allowed: false, src: "", reason: "Remote images are off until the checked image loader is connected." }
+    }
+    ImagePlan { allowed: false, src: "", reason: "Images are off until the checked image loader is connected." }
+}
+
+// Secret-like fields never render as plain inputs: they become a secure request.
+struct SecretPlan {
+    needed: bool
+    reason: str
+    field: str
+}
+
+fn secret_field_label(label: str, placeholder: str, name: str) -> bool {
+    let t = std.text.ascii_lower_str("${label} ${placeholder} ${name}")
+    if keyword_in(t, ["password", "passcode", "passphrase", "pin ", " pin", "pincode", "one-time password"]) { return true }
+    if keyword_in(t, ["card number", "card no", "credit card", "debit card", "cvv", "cvc", "security code"]) { return true }
+    if keyword_in(t, ["verification code", "verify code", "one-time code", "one time code", "otp", "2fa", "mfa", "auth code", "authentication code", "sms code"]) { return true }
+    if keyword_in(t, ["api key", "access token", "secret key", "private key", "seed phrase", "recovery phrase"]) { return true }
+    if t == "code" || t == "password" || t == "pin" { return true }
+    false
+}
+
+fn secret_plan(label: str, placeholder: str, path: str) -> SecretPlan {
+    if secret_field_label(label, placeholder, path) {
+        return SecretPlan { needed: true, reason: "This field asks for a secret. Enter it in a secure form instead; the bot gets a reference, not the value.", field: label.clone() }
+    }
+    SecretPlan { needed: false, reason: "", field: "" }
+}
+
+// ----- Catalog: 25 components, each one maps to one design-system component -----
+
+@derive(Copy, Eq)
+enum PKind {
+    dstr, dnum, dbool, dstrlist, options, child, childlist, action, value, choice
+}
+
+struct PropSpec {
+    name: str
+    kind: PKind
+    required: bool
+    choices: Vec<str>
+}
+
+fn ps(name: str, kind: PKind, required: bool) -> PropSpec {
+    let empty: Vec<str> = Vec.new<str>()
+    PropSpec { name: name.clone(), kind, required, choices: empty }
+}
+
+fn pe(name: str, required: bool, choices: [str]) -> PropSpec {
+    let out: Vec<str> = Vec.new<str>()
+    let i = 0u64
+    while i < choices.len() {
+        out.push(choices[i].clone())
+        i += 1u64
+    }
+    PropSpec { name: name.clone(), kind: .choice, required, choices: out }
+}
+
+fn catalog_props(kind: str) -> Option<Vec<PropSpec>> {
+    let p: Vec<PropSpec> = Vec.new<PropSpec>()
+    if kind == "Text" {
+        p.push(ps("text", .dstr, true))
+        p.push(pe("variant", false, ["body", "caption", "strong", "mono", "muted"]))
+    } else if kind == "Heading" {
+        p.push(ps("text", .dstr, true))
+        p.push(pe("level", false, ["1", "2", "3"]))
+    } else if kind == "Image" {
+        p.push(ps("src", .dstr, true))
+        p.push(ps("alt", .dstr, true))
+        p.push(ps("caption", .dstr, false))
+    } else if kind == "Divider" {
+    } else if kind == "Card" {
+        p.push(ps("child", .child, true))
+    } else if kind == "Row" || kind == "Column" {
+        p.push(ps("children", .childlist, true))
+        p.push(pe("align", false, ["start", "center", "end", "stretch"]))
+    } else if kind == "List" {
+        p.push(ps("children", .childlist, true))
+    } else if kind == "Table" {
+        p.push(ps("columns", .value, true))
+        p.push(ps("rows", .value, true))
+        p.push(ps("caption", .dstr, false))
+        p.push(ps("sortable", .dbool, false))
+    } else if kind == "Badge" {
+        p.push(ps("text", .dstr, true))
+        p.push(pe("tone", false, ["neutral", "success", "danger"]))
+    } else if kind == "Button" {
+        p.push(ps("label", .dstr, true))
+        p.push(ps("action", .action, true))
+        p.push(pe("kind", false, ["secondary", "quiet"]))
+    } else if kind == "Link" {
+        p.push(ps("href", .dstr, true))
+        p.push(ps("label", .dstr, false))
+    } else if kind == "Choice" {
+        p.push(ps("label", .dstr, false))
+        p.push(ps("options", .options, true))
+        p.push(ps("value", .dstr, true))
+        p.push(pe("variant", false, ["segmented", "list"]))
+    } else if kind == "MultiChoice" {
+        p.push(ps("label", .dstr, false))
+        p.push(ps("options", .options, true))
+        p.push(ps("values", .dstrlist, true))
+    } else if kind == "TextInput" {
+        p.push(ps("label", .dstr, true))
+        p.push(ps("value", .dstr, true))
+        p.push(ps("placeholder", .dstr, false))
+        p.push(ps("multiline", .dbool, false))
+        p.push(pe("format", false, ["text", "email", "url"]))
+    } else if kind == "Number" {
+        p.push(ps("label", .dstr, true))
+        p.push(ps("value", .dnum, true))
+        p.push(ps("min", .dnum, false))
+        p.push(ps("max", .dnum, false))
+        p.push(ps("step", .dnum, false))
+        p.push(ps("unit", .dstr, false))
+    } else if kind == "Date" {
+        p.push(ps("label", .dstr, true))
+        p.push(ps("value", .dstr, true))
+        p.push(ps("min", .dstr, false))
+        p.push(ps("max", .dstr, false))
+    } else if kind == "Slider" {
+        p.push(ps("label", .dstr, false))
+        p.push(ps("value", .dnum, true))
+        p.push(ps("min", .dnum, false))
+        p.push(ps("max", .dnum, false))
+        p.push(ps("step", .dnum, false))
+        p.push(ps("unit", .dstr, false))
+    } else if kind == "Switch" {
+        p.push(ps("label", .dstr, true))
+        p.push(ps("checked", .dbool, true))
+        p.push(ps("description", .dstr, false))
+    } else if kind == "Progress" {
+        p.push(ps("label", .dstr, false))
+        p.push(ps("value", .dnum, true))
+        p.push(ps("max", .dnum, false))
+        p.push(pe("tone", false, ["neutral", "success", "danger"]))
+    } else if kind == "Chart" {
+        p.push(pe("chart", true, ["bar", "line", "area", "donut", "inline"]))
+        p.push(ps("title", .dstr, false))
+        p.push(ps("data", .value, true))
+        p.push(ps("unit", .dstr, false))
+        p.push(ps("caption", .dstr, false))
+    } else if kind == "Code" {
+        p.push(ps("code", .dstr, true))
+        p.push(ps("language", .dstr, false))
+        p.push(ps("caption", .dstr, false))
+    } else if kind == "Diff" {
+        p.push(ps("before", .dstr, true))
+        p.push(ps("after", .dstr, true))
+        p.push(ps("title", .dstr, false))
+        p.push(ps("path", .dstr, false))
+    } else if kind == "File" {
+        p.push(ps("name", .dstr, true))
+        p.push(ps("meta", .dstr, false))
+    } else if kind == "Steps" {
+        p.push(ps("title", .dstr, false))
+        p.push(ps("items", .value, true))
+    } else {
+        return .None
+    }
+    .Some(p)
+}
+
+priv fn catalog_components() -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for name in ["Text", "Heading", "Image", "Divider", "Card", "Row", "Column", "List", "Table", "Badge", "Button", "Link", "Choice", "MultiChoice", "TextInput", "Number", "Date", "Slider", "Switch", "Progress", "Chart", "Code", "Diff", "File", "Steps"] {
+        out.push(name.clone())
+    }
+    out
+}
+
+fn is_identifier(s: str) -> bool {
+    if s.is_empty() || s.len() > 64u64 { return false }
+    let first = s.byte(0u64)
+    if !((first >= 65u8 && first <= 90u8) || (first >= 97u8 && first <= 122u8) || first == 95u8) { return false }
+    let i = 1u64
+    while i < s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8
+        if !ok { return false }
+        i += 1u64
+    }
+    true
+}
+
+fn is_action_name(s: str) -> bool {
+    if s.is_empty() || s.len() > 64u64 { return false }
+    let first = s.byte(0u64)
+    if !((first >= 65u8 && first <= 90u8) || (first >= 97u8 && first <= 122u8) || first == 95u8) { return false }
+    let i = 1u64
+    while i < s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 56u8 + 1u8) || b == 95u8 || b == 45u8 || b == 46u8
+        if !ok { return false }
+        i += 1u64
+    }
+    true
+}
+
+fn is_pointer(s: str) -> bool {
+    if s.is_empty() || s.len() > 256u64 || text_unsafe(s) { return false }
+    if s == "." { return true }
+    let mut_tokens = pointer_tokens(s) ?? return false
+    let _ = mut_tokens
+    true
+}
+
+fn pointer_tokens(path: str) -> Option<Vec<str>> {
+    let out: Vec<str> = Vec.new<str>()
+    if path.is_empty() || path == "." { return .Some(out) }
+    let p = path.clone()
+    let parts = p.split("/")
+    for part in parts {
+        if part.is_empty() { continue }
+        // decode ~1 and ~0
+        let b = std.bytes.Bytes.new()
+        let i = 0u64
+        while i < part.len() {
+            if part.byte(i) == 126u8 {
+                if i + 1u64 >= part.len() { return .None }
+                let c = part.byte(i + 1u64)
+                if c == 48u8 { b.push_byte(126u8) }
+                else if c == 49u8 { b.push_byte(47u8) }
+                else { return .None }
+                i += 2u64
+            } else {
+                b.push_byte(part.byte(i))
+                i += 1u64
+            }
+        }
+        let token = b.to_str() ?? return .None
+        if token.len() > 128u64 || text_unsafe(token) { return .None }
+        if out.len() >= 24u64 { return .None }
+        out.push(token)
+    }
+    .Some(out)
+}
+
+fn pointer_join(base: str, rel: str) -> Option<Vec<str>> {
+    let out: Vec<str> = Vec.new<str>()
+    if rel.starts_with("/") {
+        let t = pointer_tokens(rel) ?? return .None
+        for x in t { out.push(x.clone()) }
+        return .Some(out)
+    }
+    let b = pointer_tokens(base) ?? return .None
+    for x in b { out.push(x.clone()) }
+    if rel.is_empty() || rel == "." { return .Some(out) }
+    let t = pointer_tokens(rel) ?? return .None
+    for x in t { out.push(x.clone()) }
+    .Some(out)
+}
+
+fn resolve_path(scope: str, path: str) -> Option<Vec<str>> {
+    pointer_join(scope, path)
+}
+
+fn is_reserved_key(k: str) -> bool {
+    if k.len() >= 1u64 && k.byte(0u64) == 64u8 {
+        if k.len() >= 2u64 && k.byte(1u64) == 64u8 { return false }
+        return true
+    }
+    false
+}
+
+fn is_databinding(v: GVal) -> bool {
+    match v {
+        .Obj { fields } => {
+            if fields.len() != 1u64 || fields[0].key != "@path" { return false }
+            match fields[0].val {
+                .Str { v } => is_pointer(v)
+                _ => false
+            }
+        }
+        _ => false,
+    }
+}
+
+fn binding_path(v: GVal) -> str {
+    match v {
+        .Obj { fields } => {
+            if fields.len() == 1u64 && fields[0].key == "@path" {
+                match fields[0].val {
+                    .Str { v } => return v.clone(),
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    ""
+}
+
+fn is_functioncall(v: GVal) -> bool {
+    match v {
+        .Obj { fields } => {
+            let i = 0u64
+            while i < fields.len() {
+                let k = fields[i].key.clone()
+                if k == "@call" {
+                    i += 1u64
+                    continue
+                }
+                if k == "catalogId" || k == "args" { i += 1u64; continue }
+                return false
+            }
+            gval_get(v, "@call") is .Some
+        }
+        _ => false,
+    }
+}
+
+fn validate_dynamic(v: GVal, kind: PKind, depth: u64) -> Option<GenFailure> {
+    if depth > UI_MAX_DEPTH + 2u64 { return .Some(gen_fail("LIMIT", "Value is nested too deeply.")) }
+    if is_databinding(v) { return .None }
+    if is_functioncall(v) {
+        let name = gval_as_str(gval_get(v, "@call") ?? GVal.Null) ?? ""
+        if name != "@index" && name != "formatString" {
+            return .Some(gen_fail("VALIDATION_FAILED", "Unsupported function: ${name}"))
+        }
+        if gval_get(v, "catalogId") is .Some(cid) {
+            let c = gval_as_str(cid) ?? ""
+            if c != GENUI_CATALOG_ID { return .Some(gen_fail("CATALOG_NOT_FOUND", "Unknown function catalog.")) }
+        }
+        if name == "@index" {
+            if kind != .value && kind != .dnum { }
+            if gval_get(v, "args") is .Some(args) {
+                match args {
+                    .Obj { fields } => {
+                        let i = 0u64
+                        while i < fields.len() {
+                            if fields[i].key != "offset" { return .Some(gen_fail("VALIDATION_FAILED", "Unexpected @index argument.")) }
+                            if gval_as_num(fields[i].val) is .None { return .Some(gen_fail("VALIDATION_FAILED", "@index offset must be a number.")) }
+                            i += 1u64
+                        }
+                    }
+                    _ => { return .Some(gen_fail("VALIDATION_FAILED", "@index args must be an object.")) }
+                }
+            }
+            return .None
+        }
+        // formatString
+        let args = gval_get(v, "args") ?? return .Some(gen_fail("VALIDATION_FAILED", "formatString needs args."))
+        let value = gval_get(args, "value") ?? return .Some(gen_fail("VALIDATION_FAILED", "formatString needs a value."))
+        if kind != .dstr && kind != .value && kind != .dstrlist {
+            return .Some(gen_fail("VALIDATION_FAILED", "formatString returns a string."))
+        }
+        if gval_as_str(value) is .None && !is_databinding(value) && !is_functioncall(value) {
+            return .Some(gen_fail("VALIDATION_FAILED", "formatString value must be text or a binding."))
+        }
+        return .None
+    }
+    match v {
+        .Obj { fields } => {
+            let i = 0u64
+            while i < fields.len() {
+                let k = fields[i].key.clone()
+                if is_reserved_key(k) { return .Some(gen_fail("VALIDATION_FAILED", "Unknown reserved key: ${k}")) }
+                if is_databinding(fields[i].val) { return .Some(gen_fail("VALIDATION_FAILED", "Binding must be the whole value.")) }
+                i += 1u64
+            }
+            if kind != .value {
+                return .Some(gen_fail("VALIDATION_FAILED", "Expected a scalar value."))
+            }
+            return .None
+        }
+        _ => {}
+    }
+    match kind {
+        .dstr => match v {
+            .Str { v } => text_safety(v, true, UI_MAX_TEXT),
+            _ => .Some(gen_fail("VALIDATION_FAILED", "Expected text."))
+        },
+        .dnum => match v {
+            .Num { .. } => .None,
+            _ => .Some(gen_fail("VALIDATION_FAILED", "Expected a number."))
+        },
+        .dbool => match v {
+            .Bool { .. } => .None,
+            _ => .Some(gen_fail("VALIDATION_FAILED", "Expected true or false."))
+        },
+        .options => match v {
+            .List { items } => {
+                if items.len() == 0u64 || items.len() > UI_MAX_ITEMS { return .Some(gen_fail("VALIDATION_FAILED", "Options must contain 1 to 48 items.")) }
+                let i = 0u64
+                while i < items.len() {
+                    match items[i] {
+                        .Str { v } => if text_safety(v, false, UI_MAX_LABEL) is .Some(e) { return .Some(e) },
+                        .Obj { fields } => {
+                            if fields.len() != 2u64 || gval_get(items[i], "label") is .None || gval_get(items[i], "value") is .None {
+                                return .Some(gen_fail("VALIDATION_FAILED", "Option objects need label and value."))
+                            }
+                            let label = gval_as_str(gval_get(items[i], "label") ?? GVal.Null) ?? return .Some(gen_fail("VALIDATION_FAILED", "Option label must be text."))
+                            let ov = gval_as_str(gval_get(items[i], "value") ?? GVal.Null) ?? return .Some(gen_fail("VALIDATION_FAILED", "Option value must be text."))
+                            if text_safety(label, false, UI_MAX_LABEL) is .Some(e) { return .Some(e) }
+                            if ov.is_empty() || ov.len() > UI_MAX_LABEL || text_unsafe(ov) { return .Some(gen_fail("VALIDATION_FAILED", "Invalid option value.")) }
+                        },
+                        _ => { return .Some(gen_fail("VALIDATION_FAILED", "Options must be text or label/value objects.")) }
+                    }
+                    i += 1u64
+                }
+                .None
+            }
+            _ => .Some(gen_fail("VALIDATION_FAILED", "Expected a list of options."))
+        },
+        .dstrlist => match v {
+            .List { items } => {
+                if items.len() > UI_MAX_ITEMS { return .Some(gen_fail("LIMIT", "Too many options.")) }
+                let i = 0u64
+                while i < items.len() {
+                    match items[i] {
+                        .Str { v } => if text_safety(v, false, UI_MAX_LABEL) is .Some(e) { return .Some(e) }
+                        _ => { return .Some(gen_fail("VALIDATION_FAILED", "List items must be text.")) }
+                    }
+                    i += 1u64
+                }
+                .None
+            }
+            _ => .Some(gen_fail("VALIDATION_FAILED", "Expected a list of text values."))
+        },
+        .value => validate_literal_value(v, depth + 1u64),
+        _ => .None,
+    }
+}
+
+fn validate_literal_value(v: GVal, depth: u64) -> Option<GenFailure> {
+    if depth > UI_MAX_DEPTH + 2u64 { return .Some(gen_fail("LIMIT", "Value is nested too deeply.")) }
+    match v {
+        .Null | .Bool { .. } | .Num { .. } => .None,
+        .Str { v } => text_safety(v, true, UI_MAX_TEXT),
+        .List { items } => {
+            if items.len() > UI_MAX_ITEMS { return .Some(gen_fail("LIMIT", "Too many items.")) }
+            let i = 0u64
+            while i < items.len() {
+                if validate_literal_value(items[i], depth + 1u64) is .Some(e) { return .Some(e) }
+                i += 1u64
+            }
+            .None
+        }
+        .Obj { fields } => {
+            let i = 0u64
+            while i < fields.len() {
+                let k = fields[i].key.clone()
+                if k.len() > 128u64 || text_unsafe(k) { return .Some(gen_fail("VALIDATION_FAILED", "Invalid object key.")) }
+                if is_reserved_key(k) { return .Some(gen_fail("VALIDATION_FAILED", "Unknown reserved key: ${k}")) }
+                if validate_literal_value(fields[i].val, depth + 1u64) is .Some(e) { return .Some(e) }
+                i += 1u64
+            }
+            .None
+        }
+    }
+}
+
+// ----- Component validation -----
+
+pub struct GComp {
+    pub id: str
+    pub kind: str
+    pub props: GVal
+    pub catalog_id: str
+}
+
+fn gcomp_clone(c: GComp) -> GComp {
+    GComp { id: c.id.clone(), kind: c.kind.clone(), props: gval_clone(c.props), catalog_id: c.catalog_id.clone() }
+}
+
+fn validate_component(raw: GVal, surface_catalog: str) -> GComp fails { GenFailure } {
+    let id = gval_as_str(gval_get(raw, "id") ?? GVal.Null) ?? fail gen_fail("VALIDATION_FAILED", "Component needs an id.")
+    if !is_identifier(id) { fail gen_fail("VALIDATION_FAILED", "Invalid component id: ${id}") }
+    let kind = gval_as_str(gval_get(raw, "component") ?? GVal.Null) ?? fail gen_fail("VALIDATION_FAILED", "Component needs a type.")
+    let specs = catalog_props(kind) ?? fail gen_fail("VALIDATION_FAILED", "Unknown component: ${kind}")
+    let own_cat = gval_as_str(gval_get(raw, "@catalogId") ?? GVal.Null) ?? ""
+    let cid = if !own_cat.is_empty() { own_cat.clone() } else { surface_catalog.clone() }
+    if cid.is_empty() {
+        fail gen_fail("CATALOG_NOT_FOUND", "No catalog is set for component ${id}.")
+    }
+    if cid != GENUI_CATALOG_ID { fail gen_fail("CATALOG_NOT_FOUND", "Unknown catalog: ${cid}") }
+    if gval_get(raw, "@checks") is .Some(_) { fail gen_fail("VALIDATION_FAILED", "Checks are not supported by this catalog.") }
+    let keys = gval_keys(raw)
+    let i = 0u64
+    while i < keys.len() {
+        let k = keys[i].clone()
+        if k == "id" || k == "component" || k == "@catalogId" || k == "@accessibility" || k == "@metadata" { i += 1u64; continue }
+        if k.starts_with("@") { fail gen_fail("VALIDATION_FAILED", "Unknown component key: ${k}") }
+        let found = spec_index(specs, k)
+        if found == 999u64 { fail gen_fail("VALIDATION_FAILED", "Unknown property ${k} on ${kind}.") }
+        i += 1u64
+    }
+    if gval_get(raw, "@accessibility") is .Some(acc) {
+        if validate_accessibility(acc) is .Some(e) { fail e }
+    }
+    if gval_get(raw, "@metadata") is .Some(meta) {
+        if validate_metadata(meta) is .Some(e) { fail e }
+    }
+    let si = 0u64
+    while si < specs.len() {
+        let sp = specs[si]
+        let maybe = gval_get(raw, sp.name.clone())
+        if maybe is .None {
+            if sp.required { fail gen_fail("VALIDATION_FAILED", "${kind}.${sp.name} is required.") }
+            si += 1u64
+            continue
+        }
+        let v = maybe ?? GVal.Null
+        if sp.kind == .choice {
+            let s = gval_as_str(v) ?? fail gen_fail("VALIDATION_FAILED", "${kind}.${sp.name} must be text.")
+            if !in_list(sp.choices, s) { fail gen_fail("VALIDATION_FAILED", "Invalid ${kind}.${sp.name}: ${s}") }
+        } else if sp.kind == .child {
+            let s = gval_as_str(v) ?? fail gen_fail("VALIDATION_FAILED", "${kind}.${sp.name} must be a component id.")
+            if !is_identifier(s) { fail gen_fail("VALIDATION_FAILED", "Invalid child id: ${s}") }
+        } else if sp.kind == .childlist {
+            if validate_child_list(v) is .Some(e) { fail e }
+        } else if sp.kind == .action {
+            if validate_action(v) is .Some(e) { fail e }
+        } else if sp.kind == .value {
+            if validate_value_prop(kind, sp.name, v) is .Some(e) { fail e }
+        } else {
+            if validate_dynamic(v, sp.kind, 0u64) is .Some(e) { fail e }
+        }
+        si += 1u64
+    }
+    GComp { id: id.clone(), kind: kind.clone(), props: gval_clone(raw), catalog_id: cid.clone() }
+}
+
+fn spec_index(specs: Vec<PropSpec>, name: str) -> u64 {
+    let i = 0u64
+    while i < specs.len() {
+        if specs[i].name == name { return i }
+        i += 1u64
+    }
+    999u64
+}
+
+fn in_list(xs: Vec<str>, s: str) -> bool {
+    let i = 0u64
+    while i < xs.len() {
+        if xs[i] == s { return true }
+        i += 1u64
+    }
+    false
+}
+
+fn validate_accessibility(acc: GVal) -> Option<GenFailure> {
+    match acc {
+        .Obj { fields } => {
+            let i = 0u64
+            while i < fields.len() {
+                let k = fields[i].key.clone()
+                if k == "label" || k == "description" {
+                    if validate_dynamic(fields[i].val, .dstr, 0u64) is .Some(e) { return .Some(e) }
+                } else if k == "hidden" {
+                    if validate_dynamic(fields[i].val, .dbool, 0u64) is .Some(e) { return .Some(e) }
+                } else if k == "live" {
+                    let s = gval_as_str(fields[i].val) ?? ""
+                    if s != "off" && s != "polite" && s != "assertive" { return .Some(gen_fail("VALIDATION_FAILED", "Invalid accessibility live value.")) }
+                } else {
+                    return .Some(gen_fail("VALIDATION_FAILED", "Unknown accessibility key: ${k}"))
+                }
+                i += 1u64
+            }
+            .None
+        }
+        _ => .Some(gen_fail("VALIDATION_FAILED", "@accessibility must be an object.")),
+    }
+}
+
+fn validate_metadata(meta: GVal) -> Option<GenFailure> {
+    match meta {
+        .Obj { fields } => {
+            let i = 0u64
+            while i < fields.len() {
+                if fields[i].key != "extensions" {
+                    return .Some(gen_fail("VALIDATION_FAILED", "Unknown metadata key."))
+                }
+                match fields[i].val {
+                    .Obj { fields: ext } => {
+                        let j = 0u64
+                        while j < ext.len() {
+                            let k = ext[j].key.clone()
+                            if k.len() > 64u64 || !is_identifier(k) { return .Some(gen_fail("VALIDATION_FAILED", "Invalid extension key.")) }
+                            j += 1u64
+                        }
+                    }
+                    _ => { return .Some(gen_fail("VALIDATION_FAILED", "Metadata extensions must be an object.")) }
+                }
+                i += 1u64
+            }
+            .None
+        }
+        _ => .Some(gen_fail("VALIDATION_FAILED", "@metadata must be an object.")),
+    }
+}
+
+fn validate_child_list(v: GVal) -> Option<GenFailure> {
+    match v {
+        .List { items } => {
+            if items.len() > UI_MAX_ITEMS * 2u64 { return .Some(gen_fail("LIMIT", "Too many children.")) }
+            let i = 0u64
+            while i < items.len() {
+                let s = gval_as_str(items[i]) ?? return .Some(gen_fail("VALIDATION_FAILED", "Child must be a component id."))
+                if !is_identifier(s) { return .Some(gen_fail("VALIDATION_FAILED", "Invalid child id: ${s}")) }
+                i += 1u64
+            }
+            .None
+        }
+        .Obj { fields } => {
+            if fields.len() != 2u64 { return .Some(gen_fail("VALIDATION_FAILED", "Child template needs componentId and path.")) }
+            let comp_id = gval_as_str(gval_get(v, "componentId") ?? GVal.Null) ?? return .Some(gen_fail("VALIDATION_FAILED", "Template needs componentId."))
+            let path = gval_as_str(gval_get(v, "path") ?? GVal.Null) ?? return .Some(gen_fail("VALIDATION_FAILED", "Template needs path."))
+            if !is_identifier(comp_id) { return .Some(gen_fail("VALIDATION_FAILED", "Invalid template componentId.")) }
+            if !is_pointer(path) { return .Some(gen_fail("VALIDATION_FAILED", "Invalid template path.")) }
+            .None
+        }
+        _ => .Some(gen_fail("VALIDATION_FAILED", "Children must be a list or template.")),
+    }
+}
+
+fn validate_action(v: GVal) -> Option<GenFailure> {
+    match v {
+        .Obj { fields } => {
+            if fields.len() != 1u64 { return .Some(gen_fail("VALIDATION_FAILED", "Action needs exactly one of event or functionCall.")) }
+            let key = fields[0].key.clone()
+            let body = fields[0].val
+            if key == "event" {
+                match body {
+                    .Obj { fields: ef } => {
+                        let name = gval_as_str(gval_get(body, "name") ?? GVal.Null) ?? ""
+                        if !is_action_name(name) { return .Some(gen_fail("VALIDATION_FAILED", "Invalid action name.")) }
+                        let i = 0u64
+                        while i < ef.len() {
+                            let k = ef[i].key.clone()
+                            if k == "name" { i += 1u64; continue }
+                            if k == "userMessage" {
+                                if validate_dynamic(ef[i].val, .dstr, 0u64) is .Some(e) { return .Some(e) }
+                            } else if k == "context" {
+                                match ef[i].val {
+                                    .Obj { fields: cf } => {
+                                        if cf.len() > 24u64 { return .Some(gen_fail("LIMIT", "Too many action values.")) }
+                                        let j = 0u64
+                                        while j < cf.len() {
+                                            let ck = cf[j].key.clone()
+                                            if ck.is_empty() || ck.len() > 64u64 || text_unsafe(ck) { return .Some(gen_fail("VALIDATION_FAILED", "Invalid action value name.")) }
+                                            if validate_dynamic(cf[j].val, .value, 0u64) is .Some(e) { return .Some(e) }
+                                            j += 1u64
+                                        }
+                                    }
+                                    _ => { return .Some(gen_fail("VALIDATION_FAILED", "Action context must be an object.")) }
+                                }
+                            } else {
+                                return .Some(gen_fail("VALIDATION_FAILED", "Unknown action key: ${k}"))
+                            }
+                            i += 1u64
+                        }
+                        .None
+                    }
+                    _ => .Some(gen_fail("VALIDATION_FAILED", "Action event must be an object.")),
+                }
+            } else if key == "functionCall" {
+                match body {
+                    .Obj { fields: ff } => {
+                        let fname = gval_as_str(gval_get(body, "@call") ?? GVal.Null) ?? ""
+                        if fname != "openUrl" { return .Some(gen_fail("VALIDATION_FAILED", "Only openUrl is supported as a local action.")) }
+                        let i = 0u64
+                        while i < ff.len() {
+                            let k = ff[i].key.clone()
+                            if k == "@call" { i += 1u64; continue }
+                            if k == "catalogId" {
+                                if (gval_as_str(ff[i].val) ?? "") != GENUI_CATALOG_ID { return .Some(gen_fail("CATALOG_NOT_FOUND", "Unknown action catalog.")) }
+                            } else if k == "args" {
+                                let args = ff[i].val
+                                match args {
+                                    .Obj { fields: af } => {
+                                        if af.len() != 1u64 || af[0].key != "url" { return .Some(gen_fail("VALIDATION_FAILED", "openUrl needs only url.")) }
+                                        if validate_dynamic(af[0].val, .dstr, 0u64) is .Some(e) { return .Some(e) }
+                                    }
+                                    _ => { return .Some(gen_fail("VALIDATION_FAILED", "openUrl args must be an object.")) }
+                                }
+                            } else {
+                                return .Some(gen_fail("VALIDATION_FAILED", "Unknown functionCall key: ${k}"))
+                            }
+                            i += 1u64
+                        }
+                        .None
+                    }
+                    _ => .Some(gen_fail("VALIDATION_FAILED", "functionCall must be an object.")),
+                }
+            } else {
+                .Some(gen_fail("VALIDATION_FAILED", "Unknown action kind: ${key}"))
+            }
+        }
+        _ => .Some(gen_fail("VALIDATION_FAILED", "Action must be an object.")),
+    }
+}
+
+fn validate_value_prop(kind: str, prop: str, v: GVal) -> Option<GenFailure> {
+    if validate_dynamic(v, .value, 0u64) is .Some(e) { return .Some(e) }
+    if is_databinding(v) || is_functioncall(v) { return .None }
+    if kind == "Table" && prop == "columns" { return validate_columns(v) }
+    if kind == "Chart" && prop == "data" { return validate_chart_data(v) }
+    if kind == "Steps" && prop == "items" { return validate_steps_data(v) }
+    if kind == "Table" && prop == "rows" {
+        match v {
+            .List { items } => {
+                if items.len() > UI_MAX_ITEMS * 2u64 { return .Some(gen_fail("LIMIT", "Too many table rows.")) }
+                let i = 0u64
+                while i < items.len() {
+                    match items[i] {
+                        .Obj { .. } => {}
+                        .List { .. } => {}
+                        _ => { return .Some(gen_fail("VALIDATION_FAILED", "Table rows must be objects or lists.")) }
+                    }
+                    i += 1u64
+                }
+            }
+            _ => {}
+        }
+    }
+    .None
+}
+
+fn validate_columns(v: GVal) -> Option<GenFailure> {
+    match v {
+        .List { items } => {
+            if items.len() == 0u64 || items.len() > 8u64 { return .Some(gen_fail("LIMIT", "Table needs 1 to 8 columns.")) }
+            let seen: Vec<str> = Vec.new<str>()
+            let i = 0u64
+            while i < items.len() {
+                match items[i] {
+                    .Obj { fields } => {
+                        let key = gval_as_str(gval_get(items[i], "key") ?? GVal.Null) ?? return .Some(gen_fail("VALIDATION_FAILED", "Column needs a key."))
+                        let label = gval_as_str(gval_get(items[i], "label") ?? GVal.Null) ?? return .Some(gen_fail("VALIDATION_FAILED", "Column needs a label."))
+                        if key.is_empty() || key.len() > 64u64 || text_unsafe(key) { return .Some(gen_fail("VALIDATION_FAILED", "Invalid column key.")) }
+                        if text_safety(label, false, UI_MAX_LABEL) is .Some(e) { return .Some(e) }
+                        if in_list(seen, key) { return .Some(gen_fail("VALIDATION_FAILED", "Duplicate column key: ${key}")) }
+                        seen.push(key.clone())
+                        let j = 0u64
+                        while j < fields.len() {
+                            let k = fields[j].key.clone()
+                            if k == "key" || k == "label" { j += 1u64; continue }
+                            if k == "align" {
+                                let a = gval_as_str(fields[j].val) ?? ""
+                                if a != "left" && a != "right" { return .Some(gen_fail("VALIDATION_FAILED", "Column align must be left or right.")) }
+                            } else {
+                                return .Some(gen_fail("VALIDATION_FAILED", "Unknown column key: ${k}"))
+                            }
+                            j += 1u64
+                        }
+                    }
+                    _ => { return .Some(gen_fail("VALIDATION_FAILED", "Columns must be objects.")) }
+                }
+                i += 1u64
+            }
+            .None
+        }
+        _ => .Some(gen_fail("VALIDATION_FAILED", "Table columns must be a literal list.")),
+    }
+}
+
+fn validate_chart_data(v: GVal) -> Option<GenFailure> {
+    match v {
+        .List { items } => {
+            if items.len() > UI_MAX_ITEMS { return .Some(gen_fail("LIMIT", "Chart has too many points.")) }
+            let i = 0u64
+            while i < items.len() {
+                let label = gval_as_str(gval_get(items[i], "label") ?? GVal.Null) ?? return .Some(gen_fail("VALIDATION_FAILED", "Chart point needs a label."))
+                if text_safety(label, false, UI_MAX_LABEL) is .Some(e) { return .Some(e) }
+                if gval_as_num(gval_get(items[i], "value") ?? GVal.Null) is .None { return .Some(gen_fail("VALIDATION_FAILED", "Chart point needs a number value.")) }
+                i += 1u64
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+fn validate_steps_data(v: GVal) -> Option<GenFailure> {
+    match v {
+        .List { items } => {
+            if items.len() > 12u64 { return .Some(gen_fail("LIMIT", "Too many steps.")) }
+            let i = 0u64
+            while i < items.len() {
+                let label = gval_as_str(gval_get(items[i], "label") ?? GVal.Null) ?? return .Some(gen_fail("VALIDATION_FAILED", "Step needs a label."))
+                if text_safety(label, false, UI_MAX_LABEL) is .Some(e) { return .Some(e) }
+                let st = gval_as_str(gval_get(items[i], "status") ?? GVal.Null) ?? "pending"
+                if st != "done" && st != "current" && st != "pending" && st != "error" { return .Some(gen_fail("VALIDATION_FAILED", "Unknown step status: ${st}")) }
+                i += 1u64
+            }
+            .None
+        }
+        _ => .None,
+    }
+}
+
+// ----- Data model helpers -----
+
+fn parse_index(token: str) -> Option<u64> {
+    if token.is_empty() || token.len() > 6u64 { return .None }
+    if token.len() > 1u64 && token.byte(0u64) == 48u8 { return .None }
+    let i = 0u64
+    while i < token.len() {
+        let b = token.byte(i)
+        if b < 48u8 || b > 57u8 { return .None }
+        i += 1u64
+    }
+    let n = std.num.parse_u64(token) ?? 0u64
+    .Some(n)
+}
+
+fn data_get(root: GVal, tokens: Vec<str>) -> Option<GVal> {
+    let cur = gval_clone(root)
+    let k = 0u64
+    while k < tokens.len() {
+        let t = tokens[k].clone()
+        match cur {
+            .Obj { fields } => {
+                let found = gval_get(cur, t) ?? return .None
+                cur = found
+            }
+            .List { items } => {
+                let idx = parse_index(t) ?? return .None
+                if idx >= items.len() { return .None }
+                cur = gval_clone(items[idx])
+            }
+            _ => return .None,
+        }
+        k += 1u64
+    }
+    .Some(cur)
+}
+
+fn data_set_rec(root: GVal, tokens: Vec<str>, pos: u64, value: GVal) -> GVal fails { GenFailure } {
+    if pos >= tokens.len() { return gval_clone(value) }
+    let key = tokens[pos].clone()
+    let deleting = match value { .Null => true, _ => false }
+    match root {
+        .Obj { fields } => {
+            if pos + 1u64 >= tokens.len() {
+                if deleting {
+                    let out: Vec<GPair> = Vec.new<GPair>()
+                    let i = 0u64
+                    while i < fields.len() {
+                        if fields[i].key != key {
+                            out.push(GPair { key: fields[i].key.clone(), val: gval_clone(fields[i].val) })
+                        }
+                        i += 1u64
+                    }
+                    return .Obj { fields: out }
+                }
+                return gval_obj_set(root, key, gval_clone(value))
+            }
+            let existing = gval_get(root, key) ?? GVal.Null
+            let child = match existing {
+                .Null => gval_obj(),
+                .Obj { .. } => existing,
+                .List { .. } => existing,
+                _ => fail gen_fail("DATA_ERROR", "A data path parent is not a container.")
+            }
+            let updated = data_set_rec(child, tokens, pos + 1u64, gval_clone(value))?
+            return gval_obj_set(root, key, updated)
+        }
+        .List { items } => {
+            let idx = parse_index(key) ?? fail gen_fail("DATA_ERROR", "Expected an array index in data path.")
+            if pos + 1u64 >= tokens.len() {
+                if deleting {
+                    if idx >= items.len() { return .List { items: gval_list_items(items) } }
+                    let out: Vec<GVal> = Vec.new<GVal>()
+                    let i = 0u64
+                    while i < items.len() {
+                        if i != idx { out.push(gval_clone(items[i])) }
+                        i += 1u64
+                    }
+                    return .List { items: out }
+                }
+                let out: Vec<GVal> = Vec.new<GVal>()
+                let i = 0u64
+                while i < items.len() {
+                    if i == idx { out.push(gval_clone(value)) } else { out.push(gval_clone(items[i])) }
+                    i += 1u64
+                }
+                if idx == items.len() { out.push(gval_clone(value)) }
+                else if idx > items.len() { fail gen_fail("DATA_ERROR", "Array index is out of range.") }
+                return .List { items: out }
+            }
+            if idx >= items.len() { fail gen_fail("DATA_ERROR", "Array index is out of range.") }
+            let child = gval_clone(items[idx])
+            let updated = data_set_rec(child, tokens, pos + 1u64, gval_clone(value))?
+            let out: Vec<GVal> = Vec.new<GVal>()
+            let i = 0u64
+            while i < items.len() {
+                if i == idx { out.push(gval_clone(updated)) } else { out.push(gval_clone(items[i])) }
+                i += 1u64
+            }
+            .List { items: out }
+        }
+        .Null => {
+            let obj = gval_obj()
+            return data_set_rec(obj, tokens, pos, gval_clone(value))?
+        }
+        _ => fail gen_fail("DATA_ERROR", "A data path parent is not a container."),
+    }
+}
+
+fn gval_list_items(items: Vec<GVal>) -> Vec<GVal> {
+    let out: Vec<GVal> = Vec.new<GVal>()
+    let i = 0u64
+    while i < items.len() {
+        out.push(gval_clone(items[i]))
+        i += 1u64
+    }
+    out
+}
+
+pub fn gen_data_get(root: GVal, pointer: str) -> Option<GVal> {
+    let tokens = pointer_tokens(pointer) ?? return .None
+    data_get(root, tokens)
+}
+
+fn validate_data_tree(v: GVal, depth: u64) -> Option<GenFailure> {
+    if depth > UI_MAX_DATA_DEPTH { return .Some(gen_fail("LIMIT", "Data model is nested too deeply.")) }
+    match v {
+        .Null | .Bool { .. } | .Num { .. } => .None,
+        .Str { v } => {
+            if v.len() > UI_MAX_TEXT { return .Some(gen_fail("LIMIT", "A data value is too long.")) }
+            if text_unsafe(v) { return .Some(gen_fail("VALIDATION_FAILED", "Data contains hidden or bidirectional characters.")) }
+            .None
+        }
+        .List { items } => {
+            if items.len() > UI_MAX_ITEMS * 4u64 { return .Some(gen_fail("LIMIT", "A data list is too long.")) }
+            let i = 0u64
+            while i < items.len() {
+                if validate_data_tree(items[i], depth + 1u64) is .Some(e) { return .Some(e) }
+                i += 1u64
+            }
+            .None
+        }
+        .Obj { fields } => {
+            let i = 0u64
+            while i < fields.len() {
+                let k = fields[i].key.clone()
+                if k.len() > 128u64 || text_unsafe(k) { return .Some(gen_fail("VALIDATION_FAILED", "Invalid data key.")) }
+                if validate_data_tree(fields[i].val, depth + 1u64) is .Some(e) { return .Some(e) }
+                i += 1u64
+            }
+            .None
+        }
+    }
+}
+
+// ----- Graph validation -----
+
+fn comp_edges(c: GComp) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    if gval_get(c.props, "child") is .Some(v) {
+        if gval_as_str(v) is .Some(s) { out.push(s.clone()) }
+    }
+    if gval_get(c.props, "children") is .Some(v) {
+        match v {
+            .List { items } => {
+                let i = 0u64
+                while i < items.len() {
+                    if gval_as_str(items[i]) is .Some(s) { out.push(s.clone()) }
+                    i += 1u64
+                }
+            }
+            .Obj { .. } => {
+                if gval_as_str(gval_get(v, "componentId") ?? GVal.Null) is .Some(s) { out.push(s.clone()) }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn comp_index(comps: Vec<GComp>, id: str) -> Option<u64> {
+    let i = 0u64
+    while i < comps.len() {
+        if comps[i].id == id { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+struct GraphFrame {
+    idx: u64
+    depth: u64
+}
+
+fn validate_graph(comps: Vec<GComp>) -> Option<GenFailure> {
+    let n = comps.len()
+    if n > UI_MAX_COMPONENTS { return .Some(gen_fail("LIMIT", "Too many components.")) }
+    if n == 0u64 { return .None }
+    let indeg: Vec<u64> = Vec.new<u64>()
+    let adj: Vec<Vec<u64>> = Vec.new<Vec<u64>>()
+    let a = 0u64
+    while a < n {
+        indeg.push(0u64)
+        let edges: Vec<u64> = Vec.new<u64>()
+        adj.push(edges)
+        a += 1u64
+    }
+    let i = 0u64
+    while i < n {
+        let edges = comp_edges(comps[i])
+        let e = 0u64
+        while e < edges.len() {
+            if comp_index(comps, edges[e].clone()) is .Some(t) {
+                adj[i].push(t)
+                indeg[t] = indeg[t] + 1u64
+            }
+            e += 1u64
+        }
+        i += 1u64
+    }
+    let queue: Vec<u64> = Vec.new<u64>()
+    let q = 0u64
+    while q < n {
+        if indeg[q] == 0u64 { queue.push(q) }
+        q += 1u64
+    }
+    let processed = 0u64
+    let head = 0u64
+    while head < queue.len() {
+        let cur = queue[head]
+        head += 1u64
+        processed += 1u64
+        let list = adj[cur]
+        let k = 0u64
+        while k < list.len() {
+            let to = list[k]
+            indeg[to] = indeg[to] - 1u64
+            if indeg[to] == 0u64 { queue.push(to) }
+            k += 1u64
+        }
+    }
+    if processed != n { return .Some(gen_fail("VALIDATION_FAILED", "Component children form a cycle.")) }
+    if comp_index(comps, "root") is .Some(root_idx) {
+        let stack: Vec<GraphFrame> = Vec.new<GraphFrame>()
+        stack.push(GraphFrame { idx: root_idx, depth: 1u64 })
+        let best = 1u64
+        while !stack.is_empty() {
+            let f = stack[stack.len() - 1u64]
+            let _ = stack.pop() ?? GraphFrame { idx: f.idx, depth: f.depth }
+            if f.depth > UI_MAX_DEPTH { return .Some(gen_fail("LIMIT", "Component tree is nested too deeply.")) }
+            if f.depth > best { best = f.depth }
+            let list = adj[f.idx]
+            let k = 0u64
+            while k < list.len() {
+                stack.push(GraphFrame { idx: list[k], depth: f.depth + 1u64 })
+                k += 1u64
+            }
+        }
+    }
+    .None
+}
+
+// ----- Surfaces and messages -----
+
+pub struct GSurface {
+    pub id: str
+    pub catalog_id: str
+    pub send_data_model: bool
+    pub components: Vec<GComp>
+    pub data: GVal
+    pub created_at: u64
+    pub updated_at: u64
+    pub closed: bool
+    pub window_start: u64
+    pub window_count: u64
+    pub messages: u64
+}
+
+pub struct GenStore {
+    pub surfaces: Vec<GSurface>
+    pub issues: Vec<GenIssue>
+}
+
+pub fn gen_store_new() -> GenStore {
+    let surfaces: Vec<GSurface> = Vec.new<GSurface>()
+    let issues: Vec<GenIssue> = Vec.new<GenIssue>()
+    GenStore { surfaces, issues }
+}
+
+fn gsurface_clone(s: GSurface) -> GSurface {
+    let comps: Vec<GComp> = Vec.new<GComp>()
+    let i = 0u64
+    while i < s.components.len() {
+        comps.push(gcomp_clone(s.components[i]))
+        i += 1u64
+    }
+    GSurface {
+        id: s.id.clone(), catalog_id: s.catalog_id.clone(), send_data_model: s.send_data_model,
+        components: comps, data: gval_clone(s.data), created_at: s.created_at, updated_at: s.updated_at,
+        closed: s.closed, window_start: s.window_start, window_count: s.window_count, messages: s.messages
+    }
+}
+
+fn surface_index(store: GenStore, id: str) -> Option<u64> {
+    let i = 0u64
+    while i < store.surfaces.len() {
+        if store.surfaces[i].id == id { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+pub fn is_surface_id(s: str) -> bool {
+    if s.is_empty() || s.len() > 64u64 { return false }
+    let i = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8 || b == 45u8 || b == 46u8
+        if !ok { return false }
+        i += 1u64
+    }
+    true
+}
+
+fn reject_unknown(v: GVal, allowed: [str], what: str) -> Option<GenFailure> {
+    let keys = gval_keys(v)
+    let i = 0u64
+    while i < keys.len() {
+        if !in_list_slice(allowed, keys[i].clone()) { return .Some(gen_fail("VALIDATION_FAILED", "Unknown ${what} field: ${keys[i]}")) }
+        i += 1u64
+    }
+    .None
+}
+
+fn in_list_slice(xs: [str], s: str) -> bool {
+    let i = 0u64
+    while i < xs.len() {
+        if xs[i] == s { return true }
+        i += 1u64
+    }
+    false
+}
+
+fn map_v09(v: GVal, depth: u64) -> GVal {
+    if depth > UI_MAX_DEPTH + 4u64 { return gval_clone(v) }
+    match v {
+        .Obj { fields } => {
+            // v0.9 binding {"path": "/x"} -> {"@path": "/x"}
+            if fields.len() == 1u64 && fields[0].key == "path" {
+                match fields[0].val {
+                    .Str { v: p } => {
+                        let out: Vec<GPair> = Vec.new<GPair>()
+                        out.push(GPair { key: "@path", val: .Str { v: p.clone() } })
+                        return .Obj { fields: out }
+                    }
+                    _ => {}
+                }
+            }
+            // v0.9 function call {"call": "formatString", ...} -> {"@call": ...}
+            if fields.len() >= 1u64 && fields[0].key == "call" {
+                let out: Vec<GPair> = Vec.new<GPair>()
+                let i = 0u64
+                while i < fields.len() {
+                    let k = fields[i].key.clone()
+                    let nk = if k == "call" { "@call" } else if k == "checks" { "@checks" } else if k == "catalogId" { "catalogId" } else { k.clone() }
+                    out.push(GPair { key: nk, val: map_v09(fields[i].val, depth + 1u64) })
+                    i += 1u64
+                }
+                return .Obj { fields: out }
+            }
+            let out: Vec<GPair> = Vec.new<GPair>()
+            let i = 0u64
+            while i < fields.len() {
+                let k = fields[i].key.clone()
+                let nk = if k == "checks" { "@checks" } else { k.clone() }
+                out.push(GPair { key: nk, val: map_v09(fields[i].val, depth + 1u64) })
+                i += 1u64
+            }
+            .Obj { fields: out }
+        }
+        .List { items } => {
+            let out: Vec<GVal> = Vec.new<GVal>()
+            let i = 0u64
+            while i < items.len() {
+                out.push(map_v09(items[i], depth + 1u64))
+                i += 1u64
+            }
+            .List { items: out }
+        }
+        _ => gval_clone(v),
+    }
+}
+
+fn map_v09_envelope(msg: GVal) -> GVal {
+    let ver = gval_as_str(gval_get(msg, "version") ?? GVal.Null) ?? ""
+    let is_v09 = ver == "v0.9" || ver == "v0.9.1" || ver == "0.9" || ver == "0.9.1"
+    if !is_v09 { return gval_clone(msg) }
+    // Map bindings and calls inside, then normalize the envelope itself.
+    let base = map_v09(msg, 0u64)
+    let out: Vec<GPair> = Vec.new<GPair>()
+    let keys = gval_keys(base)
+    let i = 0u64
+    while i < keys.len() {
+        let k = keys[i].clone()
+        let val = gval_get(base, k.clone()) ?? GVal.Null
+        if k == "version" {
+            out.push(GPair { key: "version", val: gval_str(GENUI_VERSION) })
+        } else if k == "createSurface" {
+            match val {
+                .Obj { fields } => {
+                    let of: Vec<GPair> = Vec.new<GPair>()
+                    let j = 0u64
+                    while j < fields.len() {
+                        if fields[j].key != "theme" { of.push(GPair { key: fields[j].key.clone(), val: gval_clone(fields[j].val) }) }
+                        j += 1u64
+                    }
+                    out.push(GPair { key: k.clone(), val: .Obj { fields: of } })
+                }
+                _ => out.push(GPair { key: k.clone(), val })
+            }
+        } else if k == "updateDataModel" {
+            if gval_get(val, "value") is .None {
+                out.push(GPair { key: k.clone(), val: gval_obj_set(val, "value", GVal.Null) })
+            } else {
+                out.push(GPair { key: k.clone(), val })
+            }
+        } else {
+            out.push(GPair { key: k.clone(), val })
+        }
+        i += 1u64
+    }
+    .Obj { fields: out }
+}
+
+fn check_rate(s: GSurface, now: u64) -> bool {
+    if now == 0u64 { return false }
+    if now < s.window_start || now - s.window_start >= 1u64 {
+        false
+    } else {
+        s.window_count >= UI_MAX_UPDATE_RATE
+    }
+}
+
+fn bump_rate(s: GSurface, now: u64) -> (u64, u64) {
+    if now == 0u64 { return (s.window_start, s.window_count + 1u64) }
+    if now < s.window_start || now - s.window_start >= 1u64 {
+        return (now, 1u64)
+    }
+    (s.window_start, s.window_count + 1u64)
+}
+
+fn apply_envelope_inner(mut store: GenStore, msg: GVal, now: u64) fails { GenFailure } {
+    match msg {
+        .Obj { fields } => if fields.len() != 2u64 { fail gen_fail("VALIDATION_FAILED", "Envelope must contain version and one message.") },
+        _ => fail gen_fail("VALIDATION_FAILED", "Message must be an object."),
+    }
+    let version = gval_as_str(gval_get(msg, "version") ?? GVal.Null) ?? ""
+    if version != GENUI_VERSION { fail gen_fail("VALIDATION_FAILED", "Unsupported A2UI version; expected 1.0.") }
+    let keys = gval_keys(msg)
+    let op = ""
+    let ops = ["createSurface", "updateComponents", "updateDataModel", "deleteSurface", "callRendererFunction", "agentFunctionResponse"]
+    let i = 0u64
+    while i < keys.len() {
+        let k = keys[i].clone()
+        if k != "version" {
+            if !in_list_slice(ops, k.clone()) { fail gen_fail("VALIDATION_FAILED", "Unknown envelope key: ${k}") }
+            if !op.is_empty() { fail gen_fail("VALIDATION_FAILED", "Envelope has more than one message.") }
+            op = k.clone()
+        }
+        i += 1u64
+    }
+    if op.is_empty() { fail gen_fail("VALIDATION_FAILED", "Envelope has no message.") }
+    if op == "callRendererFunction" || op == "agentFunctionResponse" {
+        fail gen_fail("UNSUPPORTED", "This A2UI message type is not supported.")
+    }
+    let payload = gval_get(msg, op.clone()) ?? fail gen_fail("VALIDATION_FAILED", "Message payload is missing.")
+    if op == "deleteSurface" {
+        if reject_unknown(payload, ["surfaceId"], "deleteSurface") is .Some(e) { fail e }
+        let sid = gval_as_str(gval_get(payload, "surfaceId") ?? GVal.Null) ?? fail gen_fail("VALIDATION_FAILED", "deleteSurface needs surfaceId.")
+        if !is_surface_id(sid) { fail gen_fail("VALIDATION_FAILED", "Invalid surfaceId.") }
+        if surface_index(store, sid) is .Some(idx) {
+            let kept: Vec<GSurface> = Vec.new<GSurface>()
+            let s = 0u64
+            while s < store.surfaces.len() {
+                if s != idx { kept.push(gsurface_clone(store.surfaces[s])) }
+                s += 1u64
+            }
+            store.surfaces = kept
+        }
+        return
+    }
+    if op == "createSurface" {
+        if reject_unknown(payload, ["surfaceId", "catalogId", "sendDataModel", "components", "dataModel", "metadata"], "createSurface") is .Some(e) { fail e }
+        let sid = gval_as_str(gval_get(payload, "surfaceId") ?? GVal.Null) ?? fail gen_fail("VALIDATION_FAILED", "createSurface needs surfaceId.")
+        if !is_surface_id(sid) { fail gen_fail("VALIDATION_FAILED", "Invalid surfaceId.") }
+        if surface_index(store, sid) is .Some(_) { fail gen_fail("INTEGRITY_ERROR", "A surface with this id already exists.") }
+        if store.surfaces.len() >= UI_MAX_ACTIVE_SURFACES { fail gen_fail("LIMIT", "Too many active interfaces.") }
+        let catalog = gval_as_str(gval_get(payload, "catalogId") ?? GVal.Null) ?? ""
+        if !catalog.is_empty() && catalog != GENUI_CATALOG_ID { fail gen_fail("CATALOG_NOT_FOUND", "Unknown catalog: ${catalog}") }
+        let send = match gval_get(payload, "sendDataModel") {
+            .None => false,
+            .Some(v) => gval_as_bool(v) ?? fail gen_fail("VALIDATION_FAILED", "sendDataModel must be true or false.")
+        }
+        if gval_get(payload, "metadata") is .Some(meta) {
+            if validate_metadata(meta) is .Some(e) { fail e }
+        }
+        let comps: Vec<GComp> = Vec.new<GComp>()
+        if gval_get(payload, "components") is .Some(list) {
+            match list {
+                .List { items } => {
+                    if items.len() == 0u64 || items.len() > UI_MAX_COMPONENTS { fail gen_fail("LIMIT", "components list is empty or too long.") }
+                    let i = 0u64
+                    while i < items.len() {
+                        let c = validate_component(items[i], catalog)?
+                        if comp_index(comps, c.id.clone()) is .Some(_) { fail gen_fail("VALIDATION_FAILED", "Duplicate component id: ${c.id}") }
+                        comps.push(c)
+                        i += 1u64
+                    }
+                }
+                _ => fail gen_fail("VALIDATION_FAILED", "components must be a list."),
+            }
+        }
+        let data_model: GVal = if gval_get(payload, "dataModel") is .Some(d) {
+            match d {
+                .Obj { .. } => {}
+                _ => fail gen_fail("VALIDATION_FAILED", "dataModel must be an object."),
+            }
+            d
+        } else { gval_obj() }
+        if validate_data_tree(data_model, 0u64) is .Some(e) { fail e }
+        if gval_to_json(data_model).len() > UI_MAX_DATA_BYTES { fail gen_fail("LIMIT", "Data model is too large.") }
+        if validate_graph(comps) is .Some(e) { fail e }
+        let surface = GSurface {
+            id: sid.clone(), catalog_id: catalog.clone(), send_data_model: send,
+            components: comps, data: data_model, created_at: now, updated_at: now, closed: false,
+            window_start: now, window_count: 1u64, messages: 1u64
+        }
+        store.surfaces.push(surface)
+        return
+    }
+    if op == "updateComponents" {
+        if reject_unknown(payload, ["surfaceId", "components"], "updateComponents") is .Some(e) { fail e }
+        let sid = gval_as_str(gval_get(payload, "surfaceId") ?? GVal.Null) ?? fail gen_fail("VALIDATION_FAILED", "updateComponents needs surfaceId.")
+        let idx = surface_index(store, sid) ?? fail gen_fail("INTEGRITY_ERROR", "Surface does not exist: ${sid}")
+        let old = gsurface_clone(store.surfaces[idx])
+        if check_rate(old, now) { fail gen_fail("LIMIT", "Interface updates are arriving too fast.") }
+        let list = gval_get(payload, "components") ?? fail gen_fail("VALIDATION_FAILED", "updateComponents needs components.")
+        let comps = gval_list_comps(old.components)
+        match list {
+            .List { items } => {
+                if items.len() == 0u64 || items.len() > UI_MAX_COMPONENTS { fail gen_fail("LIMIT", "components list is empty or too long.") }
+                let batch_ids: Vec<str> = Vec.new<str>()
+                let i = 0u64
+                while i < items.len() {
+                    let c = validate_component(items[i], old.catalog_id)?
+                    if in_list(batch_ids, c.id.clone()) { fail gen_fail("VALIDATION_FAILED", "Duplicate component id: ${c.id}") }
+                    batch_ids.push(c.id.clone())
+                    if comp_index(comps, c.id.clone()) is .Some(at) {
+                        comps[at] = c
+                    } else {
+                        comps.push(c)
+                    }
+                    i += 1u64
+                }
+            }
+            _ => fail gen_fail("VALIDATION_FAILED", "components must be a list."),
+        }
+        if comps.len() > UI_MAX_COMPONENTS { fail gen_fail("LIMIT", "Too many components.") }
+        if validate_graph(comps) is .Some(e) { fail e }
+        let (ws, wc) = bump_rate(old, now)
+        let next = GSurface {
+            id: old.id.clone(), catalog_id: old.catalog_id.clone(), send_data_model: old.send_data_model,
+            components: comps, data: gval_clone(old.data), created_at: old.created_at, updated_at: now,
+            closed: false, window_start: ws, window_count: wc, messages: old.messages + 1u64
+        }
+        store.surfaces[idx] = next
+        return
+    }
+    if op == "updateDataModel" {
+        if reject_unknown(payload, ["surfaceId", "path", "value"], "updateDataModel") is .Some(e) { fail e }
+        let sid = gval_as_str(gval_get(payload, "surfaceId") ?? GVal.Null) ?? fail gen_fail("VALIDATION_FAILED", "updateDataModel needs surfaceId.")
+        let idx = surface_index(store, sid) ?? fail gen_fail("INTEGRITY_ERROR", "Surface does not exist: ${sid}")
+        let old = gsurface_clone(store.surfaces[idx])
+        if check_rate(old, now) { fail gen_fail("LIMIT", "Interface updates are arriving too fast.") }
+        let path = gval_as_str(gval_get(payload, "path") ?? gval_str("")) ?? ""
+        if !path.is_empty() && !is_pointer(path) { fail gen_fail("VALIDATION_FAILED", "Invalid data path.") }
+        let value = gval_get(payload, "value") ?? fail gen_fail("VALIDATION_FAILED", "updateDataModel needs value.")
+        if validate_data_tree(value, 0u64) is .Some(e) { fail e }
+        let tokens = pointer_tokens(path) ?? fail gen_fail("VALIDATION_FAILED", "Invalid data path.")
+        let updated = data_set_rec(gval_clone(old.data), tokens, 0u64, value)?
+        if validate_data_tree(updated, 0u64) is .Some(e) { fail e }
+        if gval_to_json(updated).len() > UI_MAX_DATA_BYTES { fail gen_fail("LIMIT", "Data model is too large.") }
+        let (ws, wc) = bump_rate(old, now)
+        let next = GSurface {
+            id: old.id.clone(), catalog_id: old.catalog_id.clone(), send_data_model: old.send_data_model,
+            components: gval_list_comps(old.components), data: updated, created_at: old.created_at, updated_at: now,
+            closed: false, window_start: ws, window_count: wc, messages: old.messages + 1u64
+        }
+        store.surfaces[idx] = next
+        return
+    }
+}
+
+fn gval_list_comps(comps: Vec<GComp>) -> Vec<GComp> {
+    let out: Vec<GComp> = Vec.new<GComp>()
+    let i = 0u64
+    while i < comps.len() {
+        out.push(gcomp_clone(comps[i]))
+        i += 1u64
+    }
+    out
+}
+
+// ----- Streams, parse results and the readable fallback -----
+
+fn apply_envelope(mut store: GenStore, msg: GVal, now: u64) -> Option<GenIssue> {
+    let issue: Option<GenIssue> = try {
+        apply_envelope_inner(mut store, msg, now)?
+        Option.None
+    } catch {
+        GenFailure { code, message } => Option.Some(GenIssue { code, message })
+    }
+    if issue is .Some(x) {
+        store.issues.push(GenIssue { code: x.code.clone(), message: x.message.clone() })
+    }
+    issue
+}
+
+pub fn gen_apply_line(mut store: GenStore, line: str, now: u64) -> Option<GenIssue> {
+    let text = line.trim()
+    if text.is_empty() { return .None }
+    if text.len() > UI_MAX_MESSAGE_BYTES {
+        let issue = GenIssue { code: "LIMIT", message: "Interface message is too large." }
+        store.issues.push(GenIssue { code: issue.code.clone(), message: issue.message.clone() })
+        return .Some(issue)
+    }
+    let g = try { parse_json_value(text)? } catch {
+        GenFailure { code, message } => {
+            let issue = GenIssue { code, message }
+            store.issues.push(GenIssue { code: issue.code.clone(), message: issue.message.clone() })
+            return .Some(issue)
+        }
+    }
+    let mapped = map_v09_envelope(g)
+    apply_envelope(mut store, mapped, now)
+}
+
+pub fn gen_apply_stream(mut store: GenStore, stream: str, now: u64) -> Vec<GenIssue> {
+    let out: Vec<GenIssue> = Vec.new<GenIssue>()
+    if stream.len() > UI_MAX_STREAM_BYTES {
+        let issue = GenIssue { code: "LIMIT", message: "Interface block is too large." }
+        store.issues.push(GenIssue { code: issue.code.clone(), message: issue.message.clone() })
+        out.push(issue)
+        return out
+    }
+    let count = 0u64
+    for line in stream.lines() {
+        let t = line.trim()
+        if t.is_empty() { continue }
+        count += 1u64
+        if count > UI_MAX_MESSAGES {
+            let issue = GenIssue { code: "LIMIT", message: "Too many interface messages." }
+            store.issues.push(GenIssue { code: issue.code.clone(), message: issue.message.clone() })
+            out.push(issue)
+            break
+        }
+        if gen_apply_line(mut store, t, now) is .Some(issue) { out.push(issue) }
+    }
+    out
+}
+
+pub struct UiParse {
+    pub ok: bool
+    pub error: str
+    pub store: GenStore
+}
+
+pub fn gen_parse_ui(stream: str, now: u64) -> UiParse {
+    let store = gen_store_new()
+    let issues = gen_apply_stream(mut store, stream, now)
+    let failure = ""
+    if !issues.is_empty() {
+        failure = gen_issue_text(issues[0])
+    } else if store.surfaces.is_empty() {
+        failure = "The interface has no surface."
+    } else {
+        let i = 0u64
+        while i < store.surfaces.len() {
+            if comp_index(store.surfaces[i].components, "root") is .None {
+                failure = "The interface has no root component."
+                break
+            }
+            i += 1u64
+        }
+    }
+    let ok = failure.is_empty()
+    UiParse { ok, error: failure, store }
+}
+
+pub fn gen_issue_text(issue: GenIssue) -> str {
+    if issue.code == "LIMIT" { return "Interface limit reached: ${issue.message}" }
+    if issue.code == "CATALOG_NOT_FOUND" { return "This interface asks for a catalog this app does not have." }
+    if issue.code == "INTEGRITY_ERROR" { return "This interface update arrived out of order: ${issue.message}" }
+    "This interface could not be shown: ${issue.message}"
+}
+
+pub struct UiReply {
+    pub has_ui: bool
+    pub prose: str
+    pub stream: str
+    pub error: str
+}
+
+fn fence_index(reply: str, from: u64) -> Option<u64> {
+    let mut_pos = from
+    while mut_pos < reply.len() {
+        let idx = reply.find_from("```a2ui", mut_pos) ?? return .None
+        let before_ok = idx == 0u64 || reply.byte(idx - 1u64) == 10u8 || reply.byte(idx - 1u64) == 32u8
+        if before_ok {
+            let after = idx + 7u64
+            let tail = if after < reply.len() { reply[after..after + 1u64].clone() } else { "" }
+            if tail == "\n" || tail == "\r" || tail == " " || tail == "\t" || tail.is_empty() {
+                return .Some(idx)
+            }
+        }
+        mut_pos = idx + 7u64
+    }
+    .None
+}
+
+pub fn genui_split_reply(reply: str, now: u64) -> UiReply {
+    let trimmed = reply.trim().clone()
+    let open = fence_index(trimmed, 0u64) ?? return UiReply { has_ui: false, prose: trimmed.clone(), stream: "", error: "" }
+    let first_nl = trimmed.find_from("\n", open) ?? trimmed.len()
+    let content_start = if first_nl < trimmed.len() { first_nl + 1u64 } else { trimmed.len() }
+    let close = trimmed.find_from("```", content_start) ?? return UiReply {
+        has_ui: true, prose: trimmed[0..open].trim().clone(), stream: "", error: "The interface block is not closed."
+    }
+    let end_line = trimmed.find_from("\n", close + 3u64) ?? trimmed.len()
+    let rest = if end_line < trimmed.len() { trimmed[end_line+1u64..].trim().clone() } else { "" }
+    let before = trimmed[0..open].trim().clone()
+    let prose = if before.is_empty() { rest.clone() } else if rest.is_empty() { before.clone() } else { "${before}\n\n${rest}" }
+    // A second interface block is rejected: one reply, one interface.
+    if fence_index(trimmed, end_line + 1u64) is .Some(_) {
+        return UiReply { has_ui: true, prose, stream: "", error: "A reply may contain only one interface block." }
+    }
+    let raw = trimmed[content_start..close].trim().clone()
+    if raw.is_empty() {
+        return UiReply { has_ui: true, prose, stream: "", error: "The interface block is empty." }
+    }
+    let parsed = gen_parse_ui(raw, now)
+    if !parsed.ok {
+        return UiReply { has_ui: true, prose, stream: "", error: parsed.error }
+    }
+    UiReply { has_ui: true, prose, stream: raw, error: "" }
+}
+
+pub fn genui_fallback_text(error: str) -> str {
+    let clean = clean_inline(error, 240u64)
+    if clean.is_empty() { return "Interface unavailable." }
+    "Interface unavailable · ${clean}"
+}
+
+// ----- Dynamic values, bindings and the resolved tree -----
+
+fn fmt_number(n: f64) -> str {
+    if !std.f64.is_finite(n) { return "0" }
+    let r = std.f64.round(n)
+    if std.f64.abs(n - r) < 0.0000001 && std.f64.abs(n) < 1.0e15 {
+        return "${r.to_i64()}"
+    }
+    "${n}"
+}
+
+fn neutralize_text(s: str) -> str {
+    if text_lookalike(s) { return "[text hidden]" }
+    s.clone()
+}
+
+fn neutralize_value(v: GVal, depth: u64) -> GVal {
+    if depth > UI_MAX_DEPTH + 2u64 { return gval_clone(v) }
+    match v {
+        .Str { v } => .Str { v: neutralize_text(v) },
+        .List { items } => {
+            let out: Vec<GVal> = Vec.new<GVal>()
+            let i = 0u64
+            while i < items.len() {
+                out.push(neutralize_value(items[i], depth + 1u64))
+                i += 1u64
+            }
+            .List { items: out }
+        }
+        .Obj { fields } => {
+            let out: Vec<GPair> = Vec.new<GPair>()
+            let i = 0u64
+            while i < fields.len() {
+                out.push(GPair { key: fields[i].key.clone(), val: neutralize_value(fields[i].val, depth + 1u64) })
+                i += 1u64
+            }
+            .Obj { fields: out }
+        }
+        _ => gval_clone(v),
+    }
+}
+
+fn gval_display(v: GVal) -> str {
+    match v {
+        .Null => "",
+        .Bool { v } => if v { "true" } else { "false" },
+        .Num { v } => fmt_number(v),
+        .Str { v } => neutralize_text(v),
+        .List { .. } => gval_to_json(v),
+        .Obj { .. } => gval_to_json(v),
+    }
+}
+
+fn pointer_text(tokens: Vec<str>) -> str {
+    let out = ""
+    let i = 0u64
+    while i < tokens.len() {
+        out.push("/")
+        let t = tokens[i].clone()
+        let esc = t.replace("~", "~0").replace("/", "~1")
+        out.push(esc)
+        i += 1u64
+    }
+    out
+}
+
+fn scope_join(scope: str, piece: str) -> str {
+    let base = pointer_tokens(scope) ?? return piece.clone()
+    base.push(piece.clone())
+    pointer_text(base)
+}
+
+struct EvalCtx {
+    data: GVal
+}
+
+fn eval_format_string(text: str, data: GVal, scope: str, has_index: bool, index: u64, depth: u64) -> str fails { GenFailure } {
+    if depth > 8u64 { fail gen_fail("EXPRESSION_ERROR", "Interpolation is nested too deeply.") }
+    let out = ""
+    let i = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == 92u8 && i + 1u64 < text.len() && text.byte(i + 1u64) == 36u8 {
+            // escaped \${
+            if i + 2u64 < text.len() && text.byte(i + 2u64) == 123u8 {
+                out.push("$${")
+                i += 3u64
+                continue
+            }
+        }
+        if b == 36u8 && i + 1u64 < text.len() && text.byte(i + 1u64) == 123u8 {
+            let close = text.find_from("}", i + 2u64) ?? fail gen_fail("EXPRESSION_ERROR", "Unclosed $${...} in formatString.")
+            let expr = text[i+2u64..close].trim()
+            if expr.is_empty() { fail gen_fail("EXPRESSION_ERROR", "Empty interpolation.") }
+            if expr.contains("$${") { fail gen_fail("EXPRESSION_ERROR", "Nested interpolation is not supported.") }
+            if expr.starts_with("@index") {
+                if !has_index { fail gen_fail("EXPRESSION_ERROR", "@index is only available inside a list template.") }
+                let mut_offset = 0u64
+                let lp = expr.find("(") ?? expr.len()
+                if lp < expr.len() {
+                    let inner = expr[lp+1u64..expr.len()-1u64].trim()
+                    let colon = inner.find(":") ?? inner.len()
+                    let key = inner[0..colon].trim()
+                    if key != "offset" { fail gen_fail("EXPRESSION_ERROR", "Unsupported @index argument.") }
+                    let arg = inner[colon+1u64..].trim()
+                    mut_offset = std.num.parse_u64(arg) ?? fail gen_fail("EXPRESSION_ERROR", "@index offset must be a number.")
+                }
+                out.push("${fmt_number((index + mut_offset).to_f64())}")
+                i = close + 1u64
+                continue
+            }
+            if expr.contains("(") || expr.contains(":") {
+                fail gen_fail("EXPRESSION_ERROR", "Unsupported expression in formatString.")
+            }
+            if !is_pointer(expr) { fail gen_fail("EXPRESSION_ERROR", "Invalid data path in formatString.") }
+            let tokens = resolve_path(scope, expr) ?? fail gen_fail("EXPRESSION_ERROR", "Invalid data path in formatString.")
+            let val = data_get(data, tokens) ?? GVal.Null
+            out.push(gval_display(val))
+            i = close + 1u64
+            continue
+        }
+        let b0 = text.byte(i)
+        let width = if b0 < 128u8 { 1u64 } else if b0 < 224u8 { 2u64 } else if b0 < 240u8 { 3u64 } else { 4u64 }
+        if i + width > text.len() { break }
+        out.push(text[i..i+width])
+        i += width
+    }
+    out
+}
+
+fn eval_dynamic(v: GVal, data: GVal, scope: str, has_index: bool, index: u64, depth: u64) -> GVal fails { GenFailure } {
+    if depth > 12u64 { fail gen_fail("EXPRESSION_ERROR", "Expression is nested too deeply.") }
+    if is_databinding(v) {
+        let path = binding_path(v)
+        let tokens = resolve_path(scope, path) ?? fail gen_fail("EXPRESSION_ERROR", "Invalid data path: ${path}")
+        return data_get(data, tokens) ?? GVal.Null
+    }
+    if is_functioncall(v) {
+        let name = gval_as_str(gval_get(v, "@call") ?? GVal.Null) ?? ""
+        if name == "@index" {
+            if !has_index { fail gen_fail("EXPRESSION_ERROR", "@index is only available inside a list template.") }
+            let offset = 0u64
+            if gval_get(v, "args") is .Some(args) {
+                if gval_get(args, "offset") is .Some(o) {
+                    let n = gval_as_num(o) ?? 0.0
+                    if n < 0.0 || n > 1000.0 { fail gen_fail("EXPRESSION_ERROR", "@index offset is out of range.") }
+                    offset = n.to_u64()
+                }
+            }
+            return .Num { v: (index + offset).to_f64() }
+        }
+        if name == "formatString" {
+            let args = gval_get(v, "args") ?? fail gen_fail("EXPRESSION_ERROR", "formatString needs args.")
+            let raw = gval_get(args, "value") ?? fail gen_fail("EXPRESSION_ERROR", "formatString needs a value.")
+            let text_val = eval_dynamic(raw, data, scope, has_index, index, depth + 1u64)?
+            let text = gval_display(text_val)
+            return .Str { v: eval_format_string(text, data, scope, has_index, index, depth + 1u64)? }
+        }
+        fail gen_fail("EXPRESSION_ERROR", "Unsupported function: ${name}")
+    }
+    gval_clone(v)
+}
+
+pub struct RenderRef {
+    pub comp_id: str
+    pub scope: str
+    pub index: u64
+    pub has_index: bool
+}
+
+pub struct GNode {
+    pub key: str
+    pub id: str
+    pub kind: str
+    pub scope: str
+    pub index: u64
+    pub has_index: bool
+    pub props: GVal
+    pub children: Vec<GNode>
+    pub error: str
+    pub secret: bool
+    pub secret_reason: str
+    pub hidden: bool
+    pub a11y_label: str
+    pub a11y_description: str
+    pub link_ok: bool
+    pub link_host: str
+    pub link_href: str
+    pub link_reason: str
+    pub image_allowed: bool
+    pub image_reason: str
+}
+
+struct BuildState {
+    nodes: u64
+    errors: Vec<str>
+}
+
+fn node_prop(props: GVal, key: str) -> GVal {
+    gval_get(props, key) ?? GVal.Null
+}
+
+fn node_str_prop(props: GVal, key: str) -> str {
+    gval_as_str(node_prop(props, key)) ?? ""
+}
+
+fn expand_refs(surface: GSurface, comp: GComp, scope: str, has_index: bool, index: u64) -> Vec<RenderRef> {
+    let out: Vec<RenderRef> = Vec.new<RenderRef>()
+    if comp.kind == "Card" {
+        let id = gval_as_str(gval_get(comp.props, "child") ?? GVal.Null) ?? ""
+        if !id.is_empty() { out.push(RenderRef { comp_id: id.clone(), scope: scope.clone(), index, has_index }) }
+        return out
+    }
+    if comp.kind != "Row" && comp.kind != "Column" && comp.kind != "List" { return out }
+    let raw = gval_get(comp.props, "children") ?? return out
+    match raw {
+        .List { items } => {
+            let i = 0u64
+            while i < items.len() {
+                let id = gval_as_str(items[i]) ?? ""
+                if !id.is_empty() { out.push(RenderRef { comp_id: id.clone(), scope: scope.clone(), index, has_index }) }
+                i += 1u64
+            }
+        }
+        .Obj { .. } => {
+            let template_id = gval_as_str(gval_get(raw, "componentId") ?? GVal.Null) ?? ""
+            let path = gval_as_str(gval_get(raw, "path") ?? GVal.Null) ?? ""
+            if template_id.is_empty() || path.is_empty() { return out }
+            let tokens = resolve_path(scope, path) ?? return out
+            let arr = data_get(surface.data, tokens) ?? return out
+            let list = gval_as_list(arr) ?? return out
+            let base = tokens.clone()
+            let i = 0u64
+            while i < list.len() && i < UI_MAX_ITEMS * 2u64 {
+                let child_tokens: Vec<str> = Vec.new<str>()
+                let k = 0u64
+                while k < base.len() {
+                    child_tokens.push(base[k].clone())
+                    k += 1u64
+                }
+                child_tokens.push("${i}")
+                let child_scope = pointer_text(child_tokens)
+                out.push(RenderRef { comp_id: template_id.clone(), scope: child_scope, index: i, has_index: true })
+                i += 1u64
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn infer_a11y_label(kind: str, props: GVal) -> str {
+    if kind == "Text" || kind == "Heading" || kind == "Badge" || kind == "Button" { return node_str_prop(props, if kind == "Button" { "label" } else { "text" }) }
+    if kind == "Link" {
+        let l = node_str_prop(props, "label")
+        return if l.is_empty() { node_str_prop(props, "href") } else { l }
+    }
+    if kind == "Chart" { return node_str_prop(props, "title") }
+    if kind == "Progress" || kind == "Slider" || kind == "Switch" || kind == "Choice" || kind == "MultiChoice" || kind == "TextInput" || kind == "Number" || kind == "Date" { return node_str_prop(props, "label") }
+    if kind == "Steps" { return node_str_prop(props, "title") }
+    if kind == "Code" { return node_str_prop(props, "caption") }
+    if kind == "Diff" { return node_str_prop(props, "title") }
+    if kind == "File" { return node_str_prop(props, "name") }
+    if kind == "Image" { return node_str_prop(props, "alt") }
+    ""
+}
+
+fn build_node(surface: GSurface, comp: GComp, scope: str, has_index: bool, index: u64, depth: u64, mut state: BuildState) -> GNode {
+    if depth > UI_MAX_DEPTH + 4u64 {
+        state.errors.push("The interface tree is too deep.")
+        return missing_node("depth", "Tree is too deep.")
+    }
+    state.nodes += 1u64
+    if state.nodes > UI_MAX_COMPONENTS * 3u64 {
+        if state.nodes == UI_MAX_COMPONENTS * 3u64 + 1u64 { state.errors.push("The interface expands to too many parts.") }
+        return missing_node(comp.id.clone(), "Too many expanded parts.")
+    }
+    let specs = catalog_props(comp.kind) ?? return missing_node(comp.id.clone(), "Unknown component ${comp.kind}.")
+    let resolved_fields: Vec<GPair> = Vec.new<GPair>()
+    let mut_spec_idx = 0u64
+    while mut_spec_idx < specs.len() {
+        let sp = specs[mut_spec_idx]
+        let raw = gval_get(comp.props, sp.name.clone())
+        if raw is .Some(rv) {
+            let value = if sp.kind == .action || sp.kind == .child || sp.kind == .childlist || sp.kind == .choice {
+                rv
+            } else if sp.kind == .value {
+                let evaluated = try { eval_dynamic(rv, surface.data, scope, has_index, index, 0u64)? } catch {
+                    GenFailure { message, .. } => { state.errors.push(message.clone()); GVal.Null }
+                }
+                evaluated
+            } else {
+                let evaluated = try { eval_dynamic(rv, surface.data, scope, has_index, index, 0u64)? } catch {
+                    GenFailure { message, .. } => { state.errors.push(message.clone()); GVal.Null }
+                }
+                evaluated
+            }
+            let safe_value = if sp.kind == .action || sp.kind == .child || sp.kind == .childlist || sp.kind == .choice { value } else { neutralize_value(value, 0u64) }
+            resolved_fields.push(GPair { key: sp.name.clone(), val: safe_value })
+        }
+        mut_spec_idx += 1u64
+    }
+    let props = GVal.Obj { fields: resolved_fields }
+    let mut_hidden = false
+    let mut_a11y_label = ""
+    let mut_a11y_desc = ""
+    if gval_get(comp.props, "@accessibility") is .Some(acc) {
+        if gval_get(acc, "hidden") is .Some(hv) {
+            let ok = try { eval_dynamic(hv, surface.data, scope, has_index, index, 0u64)? } catch { GenFailure { .. } => GVal.Null }
+            mut_hidden = gval_as_bool(ok) ?? false
+        }
+        if gval_get(acc, "label") is .Some(lv) {
+            let v = try { eval_dynamic(lv, surface.data, scope, has_index, index, 0u64)? } catch { GenFailure { .. } => GVal.Null }
+            mut_a11y_label = gval_as_str(v) ?? ""
+        }
+        if gval_get(acc, "description") is .Some(dv) {
+            let v = try { eval_dynamic(dv, surface.data, scope, has_index, index, 0u64)? } catch { GenFailure { .. } => GVal.Null }
+            mut_a11y_desc = gval_as_str(v) ?? ""
+        }
+    }
+    if mut_a11y_label.is_empty() { mut_a11y_label = infer_a11y_label(comp.kind, props) }
+    // Secret detection on input fields
+    let mut_secret = false
+    let mut_secret_reason = ""
+    let mut_secret_field = ""
+    if comp.kind == "TextInput" || comp.kind == "Number" {
+        let label = node_str_prop(props, "label")
+        let ph = node_str_prop(props, "placeholder")
+        let path = binding_path(gval_get(comp.props, "value") ?? GVal.Null)
+        let plan = secret_plan(label, ph, path)
+        if plan.needed {
+            mut_secret = true
+            mut_secret_reason = plan.reason.clone()
+            mut_secret_field = plan.field.clone()
+        }
+    }
+    // Link and image checks
+    let mut_link_ok = false
+    let mut_link_host = ""
+    let mut_link_href = ""
+    let mut_link_reason = ""
+    if comp.kind == "Link" {
+        let href = node_str_prop(props, "href")
+        let plan = link_plan(href)
+        mut_link_ok = plan.ok
+        mut_link_host = plan.host.clone()
+        mut_link_href = plan.href.clone()
+        mut_link_reason = plan.reason.clone()
+    }
+    let mut_img_allowed = false
+    let mut_img_reason = ""
+    if comp.kind == "Image" {
+        let plan = image_plan(node_str_prop(props, "src"))
+        mut_img_allowed = plan.allowed
+        mut_img_reason = plan.reason.clone()
+    }
+    // Children
+    let kids: Vec<GNode> = Vec.new<GNode>()
+    if comp.kind == "Card" || comp.kind == "Row" || comp.kind == "Column" || comp.kind == "List" {
+        let refs = expand_refs(surface, comp, scope, has_index, index)
+        let ri = 0u64
+        while ri < refs.len() {
+            let r = refs[ri]
+            if comp_index(surface.components, r.comp_id.clone()) is .Some(ci) {
+                let child = build_node(surface, surface.components[ci], r.scope.clone(), r.has_index, r.index, depth + 1u64, mut state)
+                kids.push(child)
+            } else {
+                kids.push(missing_node(r.comp_id.clone(), "Missing part: ${r.comp_id}"))
+            }
+            ri += 1u64
+        }
+    }
+    let key = if has_index && scope != "" { "${comp.id}@${scope}" } else { comp.id.clone() }
+    let _ = mut_secret_field
+    GNode {
+        key: key.clone(), id: comp.id.clone(), kind: comp.kind.clone(), scope: scope.clone(), index, has_index,
+        props, children: kids, error: "", secret: mut_secret, secret_reason: mut_secret_reason,
+        hidden: mut_hidden, a11y_label: mut_a11y_label.clone(), a11y_description: mut_a11y_desc.clone(),
+        link_ok: mut_link_ok, link_host: mut_link_host, link_href: mut_link_href, link_reason: mut_link_reason,
+        image_allowed: mut_img_allowed, image_reason: mut_img_reason
+    }
+}
+
+fn missing_node(id: str, error: str) -> GNode {
+    let empty: Vec<GPair> = Vec.new<GPair>()
+    let kids: Vec<GNode> = Vec.new<GNode>()
+    GNode {
+        key: "missing:${id}".clone(), id: id.clone(), kind: "Missing", scope: "", index: 0u64, has_index: false,
+        props: .Obj { fields: empty }, children: kids, error: error.clone(), secret: false, secret_reason: "",
+        hidden: false, a11y_label: "Missing part", a11y_description: error.clone(), link_ok: false, link_host: "",
+        link_href: "", link_reason: "", image_allowed: false, image_reason: ""
+    }
+}
+
+pub struct GRender {
+    pub root: Option<GNode>
+    pub errors: Vec<str>
+    pub live: bool
+}
+
+pub fn gen_surface_expired(surface: GSurface, now: u64) -> bool {
+    if now == 0u64 { return false }
+    if surface.updated_at == 0u64 { return false }
+    now > surface.updated_at + UI_ACTION_TTL_SECS
+}
+
+pub fn gen_surface_live(surface: GSurface, now: u64) -> bool {
+    !surface.closed && !gen_surface_expired(surface, now)
+}
+
+pub fn gen_render_surface(surface: GSurface, now: u64) -> GRender {
+    let state = BuildState { nodes: 0u64, errors: Vec.new<str>() }
+    if comp_index(surface.components, "root") is .Some(ri) {
+        let node = build_node(surface, surface.components[ri], "", false, 0u64, 0u64, mut state)
+        let errs = gval_str_list(state.errors)
+        return GRender { root: Option.Some(node), errors: errs, live: gen_surface_live(surface, now) }
+    }
+    let errs = gval_str_list(state.errors)
+    GRender { root: Option.None, errors: errs, live: gen_surface_live(surface, now) }
+}
+
+fn gval_str_list(xs: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    let i = 0u64
+    while i < xs.len() {
+        out.push(xs[i].clone())
+        i += 1u64
+    }
+    out
+}
+
+// ----- Actions, local writes and lifecycle -----
+
+pub struct GenAction {
+    pub ok: bool
+    pub error: str
+    pub kind: str
+    pub name: str
+    pub surface_id: str
+    pub component_id: str
+    pub user_message: str
+    pub context: GVal
+    pub event_json: str
+    pub local_url: str
+    pub local_host: str
+    pub text: str
+}
+
+fn pad_num(n: u64, width: u64) -> str {
+    let s = "${n}"
+    let out = ""
+    let i = s.len()
+    while i < width {
+        out.push("0")
+        i += 1u64
+    }
+    out.push(s)
+    out
+}
+
+pub fn gen_iso_time(now: u64) -> str {
+    let days = (now / 86_400u64).to_i64()
+    let secs = now % 86_400u64
+    let z = days + 719_468i64
+    let era = if z >= 0i64 { z / 146_097i64 } else { (z - 146_096i64) / 146_097i64 }
+    let doe = z - era * 146_097i64
+    let yoe = (doe - doe / 1_460i64 + doe / 36_524i64 - doe / 146_096i64) / 365i64
+    let y = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m = mp + if mp < 10i64 { 3i64 } else { -9i64 }
+    let yy = y + if m <= 2i64 { 1i64 } else { 0i64 }
+    let hh = secs / 3_600u64
+    let mm = (secs % 3_600u64) / 60u64
+    let ss = secs % 60u64
+    "${pad_num(yy.to_u64(), 4u64)}-${pad_num(m.to_u64(), 2u64)}-${pad_num(d.to_u64(), 2u64)}T${pad_num(hh, 2u64)}:${pad_num(mm, 2u64)}:${pad_num(ss, 2u64)}Z"
+}
+
+fn action_values_text(context: GVal) -> str {
+    let out = ""
+    match context {
+        .Obj { fields } => {
+            let i = 0u64
+            while i < fields.len() {
+                if i > 0u64 { out.push(", ") }
+                let k = clean_inline(fields[i].key, 40u64)
+                let v = clean_inline(gval_display(fields[i].val), 120u64)
+                out.push("${k} = ${v}")
+                i += 1u64
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+pub fn gen_action_text(name: str, user_message: str, context: GVal) -> str {
+    let values = action_values_text(context)
+    let head = if !user_message.trim().is_empty() { clean_inline(user_message, 160u64) } else { clean_inline(name, 80u64) }
+    let line = if values.is_empty() {
+        "Interface · ${head}"
+    } else if head.is_empty() {
+        "Interface · ${values}"
+    } else {
+        "Interface · ${head} — ${values}"
+    }
+    clean_inline(line, 900u64)
+}
+
+fn action_payload_json(surface_id: str, comp_id: str, name: str, user_message: str, context: GVal, now: u64) -> str {
+    let act_fields: Vec<GPair> = Vec.new<GPair>()
+    act_fields.push(GPair { key: "name", val: gval_str(name) })
+    act_fields.push(GPair { key: "surfaceId", val: gval_str(surface_id) })
+    act_fields.push(GPair { key: "sourceComponentId", val: gval_str(comp_id) })
+    act_fields.push(GPair { key: "timestamp", val: gval_str(gen_iso_time(now)) })
+    if !user_message.is_empty() { act_fields.push(GPair { key: "userMessage", val: gval_str(user_message) }) }
+    act_fields.push(GPair { key: "context", val: gval_clone(context) })
+    let top: Vec<GPair> = Vec.new<GPair>()
+    top.push(GPair { key: "version", val: gval_str(GENUI_VERSION) })
+    top.push(GPair { key: "action", val: .Obj { fields: act_fields } })
+    gval_to_json(.Obj { fields: top })
+}
+
+priv fn gen_action_for(surface: GSurface, comp_id: str, scope: str, has_index: bool, index: u64, now: u64) -> GenAction {
+    let fail = GenAction {
+        ok: false, error: "", kind: "", name: "", surface_id: surface.id.clone(),
+        component_id: comp_id.clone(), user_message: "", context: GVal.Null, event_json: "",
+        local_url: "", local_host: "", text: ""
+    }
+    if surface.closed { fail.error = "This interface is no longer active."; return fail }
+    if gen_surface_expired(surface, now) { fail.error = "This interface has expired. Ask the bot for a fresh one."; return fail }
+    let ci = comp_index(surface.components, comp_id) ?? { fail.error = "This part is no longer available."; return fail }
+    let comp = surface.components[ci]
+    let raw = gval_get(comp.props, "action") ?? { fail.error = "This part has no action."; return fail }
+    let event = gval_get(raw, "event")
+    if event is .Some(ev) {
+        let name = gval_as_str(gval_get(ev, "name") ?? GVal.Null) ?? ""
+        let mut_user_msg = ""
+        if gval_get(ev, "userMessage") is .Some(um) {
+            let uv = try { eval_dynamic(um, surface.data, scope, has_index, index, 0u64)? } catch {
+                GenFailure { message, .. } => { fail.error = message.clone(); return fail }
+            }
+            mut_user_msg = gval_as_str(uv) ?? gval_display(uv)
+            if text_safety(mut_user_msg, false, 240u64) is .Some(e) { fail.error = e.message.clone(); return fail }
+            mut_user_msg = clean_inline(mut_user_msg, 160u64)
+        }
+        let ctx_fields: Vec<GPair> = Vec.new<GPair>()
+        if gval_get(ev, "context") is .Some(ctx) {
+            match ctx {
+                .Obj { fields } => {
+                    let i = 0u64
+                    while i < fields.len() {
+                        let v = try { eval_dynamic(fields[i].val, surface.data, scope, has_index, index, 0u64)? } catch {
+                            GenFailure { message, .. } => { fail.error = message.clone(); return fail }
+                        }
+                        ctx_fields.push(GPair { key: fields[i].key.clone(), val: v })
+                        i += 1u64
+                    }
+                }
+                _ => {}
+            }
+        }
+        let context = GVal.Obj { fields: ctx_fields }
+        let event_json = action_payload_json(surface.id.clone(), comp_id.clone(), name.clone(), mut_user_msg.clone(), gval_clone(context), now)
+        let text = gen_action_text(name.clone(), mut_user_msg.clone(), gval_clone(context))
+        return GenAction {
+            ok: true, error: "", kind: "event", name: name.clone(), surface_id: surface.id.clone(),
+            component_id: comp_id.clone(), user_message: mut_user_msg, context, event_json, local_url: "",
+            local_host: "", text
+        }
+    }
+    if gval_get(raw, "functionCall") is .Some(fc) {
+        let fname = gval_as_str(gval_get(fc, "@call") ?? GVal.Null) ?? ""
+        if fname != "openUrl" { fail.error = "This action is not supported."; return fail }
+        let args = gval_get(fc, "args") ?? GVal.Null
+        let url_raw = gval_get(args, "url") ?? GVal.Null
+        let url_val = try { eval_dynamic(url_raw, surface.data, scope, has_index, index, 0u64)? } catch {
+            GenFailure { message, .. } => { fail.error = message.clone(); return fail }
+        }
+        let url = gval_as_str(url_val) ?? gval_display(url_val)
+        let plan = link_plan(url)
+        if !plan.ok { fail.error = plan.reason.clone(); return fail }
+        return GenAction {
+            ok: true, error: "", kind: "open", name: "openUrl", surface_id: surface.id.clone(),
+            component_id: comp_id.clone(), user_message: "Open ${plan.host}".clone(), context: GVal.Null, event_json: "",
+            local_url: plan.href.clone(), local_host: plan.host.clone(), text: "Open ${plan.host}".clone()
+        }
+    }
+    fail.error = "This part has no action."
+    fail
+}
+
+pub struct ActionPayload {
+    pub ok: bool
+    pub error: str
+    pub name: str
+    pub surface_id: str
+    pub component_id: str
+    pub user_message: str
+    pub context: GVal
+    pub timestamp: str
+}
+
+pub fn gen_parse_action_event(payload_json: str) -> ActionPayload {
+    let fail = ActionPayload {
+        ok: false, error: "", name: "", surface_id: "", component_id: "",
+        user_message: "", context: GVal.Null, timestamp: ""
+    }
+    if payload_json.len() > 16_384u64 { fail.error = "Interface action is too large."; return fail }
+    let doc = try { parse_json_value(payload_json)? } catch {
+        GenFailure { message, .. } => { fail.error = "Invalid interface action: ${message}".clone(); return fail }
+    }
+    if (gval_as_str(gval_get(doc, "version") ?? GVal.Null) ?? "") != GENUI_VERSION {
+        fail.error = "Unsupported action version."
+        return fail
+    }
+    let act = gval_get(doc, "action") ?? { fail.error = "Missing action."; return fail }
+    if reject_unknown(act, ["name", "surfaceId", "sourceComponentId", "catalogId", "timestamp", "userMessage", "context", "metadata"], "action") is .Some(e) {
+        fail.error = e.message.clone()
+        return fail
+    }
+    let name = gval_as_str(gval_get(act, "name") ?? GVal.Null) ?? ""
+    if !is_action_name(name) { fail.error = "Invalid action name."; return fail }
+    let sid = gval_as_str(gval_get(act, "surfaceId") ?? GVal.Null) ?? ""
+    if !is_surface_id(sid) { fail.error = "Invalid action surface."; return fail }
+    let cid = gval_as_str(gval_get(act, "sourceComponentId") ?? GVal.Null) ?? ""
+    if !is_identifier(cid) { fail.error = "Invalid action component."; return fail }
+    if gval_get(act, "catalogId") is .Some(cat) {
+        if (gval_as_str(cat) ?? "") != GENUI_CATALOG_ID && (gval_as_str(cat) ?? "") != "" {
+            fail.error = "Unknown action catalog."
+            return fail
+        }
+    }
+    let ts = gval_as_str(gval_get(act, "timestamp") ?? GVal.Null) ?? ""
+    if ts.len() > 64u64 || text_unsafe(ts) { fail.error = "Invalid action timestamp."; return fail }
+    let mut_user_msg = ""
+    if gval_get(act, "userMessage") is .Some(um) {
+        mut_user_msg = gval_as_str(um) ?? ""
+        if text_safety(mut_user_msg, false, 240u64) is .Some(e) { fail.error = e.message.clone(); return fail }
+    }
+    let ctx = gval_get(act, "context") ?? GVal.Null
+    match ctx {
+        .Obj { fields } => {
+            if fields.len() > 24u64 { fail.error = "Too many action values."; return fail }
+            let i = 0u64
+            while i < fields.len() {
+                if fields[i].key.is_empty() || fields[i].key.len() > 64u64 || text_unsafe(fields[i].key) {
+                    fail.error = "Invalid action value name."
+                    return fail
+                }
+                if validate_data_tree(fields[i].val, 0u64) is .Some(e) { fail.error = e.message.clone(); return fail }
+                i += 1u64
+            }
+        }
+        _ => { fail.error = "Action values must be an object."; return fail }
+    }
+    ActionPayload {
+        ok: true, error: "", name: name.clone(), surface_id: sid.clone(), component_id: cid.clone(),
+        user_message: mut_user_msg.clone(), context: gval_clone(ctx), timestamp: ts.clone()
+    }
+}
+
+pub struct VerifiedAction {
+    pub ok: bool
+    pub error: str
+    pub text: str
+    pub event_json: str
+}
+
+// Verify an action against the replayed journal state before journaling it as
+// a normal message from the person. It can never become an approval.
+pub fn gen_verify_action(store: GenStore, payload: ActionPayload, now: u64) -> VerifiedAction {
+    let fail = VerifiedAction { ok: false, error: "", text: "", event_json: "" }
+    if !payload.ok { fail.error = payload.error.clone(); return fail }
+    let si = surface_index(store, payload.surface_id.clone()) ?? { fail.error = "This interface is no longer available."; return fail }
+    let surface = store.surfaces[si]
+    if surface.closed { fail.error = "This interface is no longer active."; return fail }
+    if gen_surface_expired(surface, now) { fail.error = "This interface has expired. Ask the bot for a fresh one."; return fail }
+    let ci = comp_index(surface.components, payload.component_id.clone()) ?? { fail.error = "This part is no longer available."; return fail }
+    let comp = surface.components[ci]
+    let raw = gval_get(comp.props, "action") ?? { fail.error = "This part has no action."; return fail }
+    if gval_get(raw, "event") is .None { fail.error = "Local actions stay in the app."; return fail }
+    let ev = gval_get(raw, "event") ?? GVal.Null
+    let expected = gval_as_str(gval_get(ev, "name") ?? GVal.Null) ?? ""
+    if expected != payload.name { fail.error = "That action does not belong to this part."; return fail }
+    // Reject undeclared or missing values and keep context key order from the component.
+    let ctx = payload.context
+    let expected_ctx = gval_get(ev, "context")
+    if expected_ctx is .Some(ec) {
+        match ec {
+            .Obj { fields } => {
+                let have = match ctx { .Obj { fields: hf } => hf.len(), _ => 0u64 }
+                if have != fields.len() { fail.error = "Action values do not match this part."; return fail }
+                let i = 0u64
+                while i < fields.len() {
+                    if gval_get(ctx, fields[i].key.clone()) is .None { fail.error = "Missing action value."; return fail }
+                    i += 1u64
+                }
+            }
+            _ => {}
+        }
+    } else {
+        match ctx { .Obj { fields } => if fields.len() != 0u64 { fail.error = "This action takes no values."; return fail }, _ => {} }
+    }
+    if validate_data_tree(ctx, 0u64) is .Some(e) { fail.error = e.message.clone(); return fail }
+    let um = clean_inline(payload.user_message.clone(), 160u64)
+    let text = gen_action_text(payload.name.clone(), um.clone(), gval_clone(ctx))
+    let event_json = action_payload_json(surface.id.clone(), payload.component_id.clone(), payload.name.clone(), um, gval_clone(ctx), now)
+    VerifiedAction { ok: true, error: "", text, event_json }
+}
+
+pub fn gen_close_all(mut store: GenStore) {
+    let i = 0u64
+    while i < store.surfaces.len() {
+        store.surfaces[i].closed = true
+        i += 1u64
+    }
+}
+
+pub fn gen_close_older(mut store: GenStore, keep_id: str) {
+    let i = 0u64
+    while i < store.surfaces.len() {
+        if store.surfaces[i].id != keep_id { store.surfaces[i].closed = true }
+        i += 1u64
+    }
+}
+
+pub fn gen_close_surface(mut store: GenStore, sid: str) {
+    if surface_index(store, sid) is .Some(i) { store.surfaces[i].closed = true }
+}
+
+priv fn gen_write_binding(mut store: GenStore, sid: str, comp_id: str, scope: str, prop: str, value: GVal, now: u64) -> Option<GenIssue> {
+    let si = surface_index(store, sid) ?? return .Some(GenIssue { code: "INTEGRITY_ERROR", message: "Surface does not exist." })
+    let s = gsurface_clone(store.surfaces[si])
+    if s.closed { return .Some(GenIssue { code: "INTEGRITY_ERROR", message: "This interface is no longer active." }) }
+    if gen_surface_expired(s, now) { return .Some(GenIssue { code: "INTEGRITY_ERROR", message: "This interface has expired." }) }
+    let ci = comp_index(s.components, comp_id) ?? return .Some(GenIssue { code: "VALIDATION_FAILED", message: "Component does not exist." })
+    let comp = s.components[ci]
+    let expected = if comp.kind == "Switch" { "checked" } else if comp.kind == "MultiChoice" { "values" } else if comp.kind == "TextInput" || comp.kind == "Number" || comp.kind == "Date" || comp.kind == "Slider" || comp.kind == "Choice" { "value" } else { "" }
+    if expected.is_empty() { return .Some(GenIssue { code: "VALIDATION_FAILED", message: "This part does not accept input." }) }
+    if prop != expected { return .Some(GenIssue { code: "VALIDATION_FAILED", message: "Unknown input field: ${prop}".clone() }) }
+    let raw = gval_get(comp.props, prop) ?? return .Some(GenIssue { code: "VALIDATION_FAILED", message: "Input has no value binding." })
+    if !is_databinding(raw) { return .Some(GenIssue { code: "VALIDATION_FAILED", message: "This input is not bound to the data model." }) }
+    if comp.kind == "TextInput" {
+        let plan = secret_plan(node_str_prop(comp.props, "label"), node_str_prop(comp.props, "placeholder"), binding_path(raw))
+        if plan.needed { return .Some(GenIssue { code: "SECRET_REQUIRED", message: plan.reason.clone() }) }
+    }
+    let kind = if comp.kind == "Number" || comp.kind == "Slider" { PKind.dnum } else if comp.kind == "Switch" { PKind.dbool } else if comp.kind == "MultiChoice" { PKind.dstrlist } else { PKind.dstr }
+    if validate_dynamic(value, kind, 0u64) is .Some(e) { return .Some(GenIssue { code: e.code.clone(), message: e.message.clone() }) }
+    let path = binding_path(raw)
+    let tokens = resolve_path(scope, path) ?? return .Some(GenIssue { code: "DATA_ERROR", message: "Invalid data path." })
+    let updated = try { data_set_rec(gval_clone(s.data), tokens, 0u64, value)? } catch {
+        GenFailure { code, message } => return .Some(GenIssue { code, message })
+    }
+    if validate_data_tree(updated, 0u64) is .Some(e) { return .Some(GenIssue { code: e.code.clone(), message: e.message.clone() }) }
+    if gval_to_json(updated).len() > UI_MAX_DATA_BYTES { return .Some(GenIssue { code: "LIMIT", message: "Data model is too large." }) }
+    store.surfaces[si].data = updated
+    .None
+}
+
+// ----- Replay over journal rows -----
+
+pub struct GenReplay {
+    pub store: GenStore
+    pub errors: Vec<str>
+    pub last_surface: str
+}
+
+pub fn gen_replay_rows(rows: Vec<Row>, now: u64) -> GenReplay {
+    let store = gen_store_new()
+    let errors: Vec<str> = Vec.new<str>()
+    let last_surface = ""
+    let i = 0u64
+    while i < rows.len() {
+        let row = rows[i]
+        let kind = row.kind.clone()
+        if kind == "user" || kind == "reply" || kind == "result" || kind == "queued" {
+            if kind == "user" {
+                gen_close_all(mut store)
+            } else if kind == "reply" {
+                gen_close_all(mut store)
+                if !row.ui.is_empty() {
+                    let before = store.surfaces.len()
+                    let at = if row.at > 0u64 { row.at } else { now }
+                    let issues = gen_apply_stream(mut store, row.ui.clone(), at)
+                    let k = 0u64
+                    while k < issues.len() {
+                        errors.push(gen_issue_text(issues[k]))
+                        k += 1u64
+                    }
+                    if store.surfaces.len() > 0u64 {
+                        last_surface = store.surfaces[store.surfaces.len() - 1u64].id.clone()
+                    }
+                    let _ = before
+                } else if !row.ui_error.is_empty() {
+                    errors.push(row.ui_error.clone())
+                }
+            }
+        }
+        i += 1u64
+    }
+    GenReplay { store, errors, last_surface }
+}
+
+fn gen_rows_for_agent(b: Book, name: str) -> Vec<Row> {
+    let rows: Vec<Row> = Vec.new<Row>()
+    let i = 0u64
+    while i < b.entries.len() {
+        let e = b.entries[i]
+        if e.agent == name && (e.kind == "user" || e.kind == "reply" || e.kind == "result" || e.kind == "error" || e.kind == "queued") {
+            rows.push(e.row())
+        }
+        i += 1u64
+    }
+    rows
+}
+
+pub fn Book.ui_action(b: Book, name: str, payload_json: str, now: u64) -> Entry fails { std.sys.IoError } {
+    require_agent(b, name.clone())?
+    let rows = gen_rows_for_agent(b, name.clone())
+    let replay = gen_replay_rows(rows, now)
+    let payload = gen_parse_action_event(payload_json)
+    let verified = gen_verify_action(replay.store, payload, now)
+    if !verified.ok { fail team_error(verified.error) }
+    let text = clean_inline(verified.text, 900u64)
+    if text.is_empty() || !text.starts_with("Interface · ") { fail team_error("Invalid interface action") }
+    let e = event("user", name.clone(), text)
+    e.ui_action = verified.event_json
+    e
+}
+
+// ----- Text version (CLI, tests and VoiceOver summaries) -----
+
+fn spaces(n: u64) -> str {
+    let out = ""
+    let i = 0u64
+    while i < n { out.push(" "); i += 1u64 }
+    out
+}
+
+fn truncate_text(s: str, max_len: u64) -> str {
+    let t = clean_inline(s, max_len + 8u64)
+    if t.len() <= max_len { return t }
+    let cut = std.text.floor_char_boundary(t, max_len)
+    "${t[0..cut]}…"
+}
+
+fn wrap_line(text: str, width: u64) -> str {
+    let out = ""
+    let first = true
+    for raw_line in text.split("\n") {
+        if !first { out.push("\n") }
+        first = false
+        let line = raw_line.trim_end()
+        if line.len() <= width || width < 8u64 { out.push(line); continue }
+        let cur = ""
+        for word in line.split(" ") {
+            if cur.is_empty() {
+                cur.push(word)
+            } else if cur.len() + 1u64 + word.len() <= width {
+                cur.push(" ")
+                cur.push(word)
+            } else {
+                out.push(cur)
+                out.push("\n")
+                cur = word.clone()
+            }
+        }
+        out.push(cur)
+    }
+    out
+}
+
+fn pad_right(s: str, width: u64) -> str {
+    let out = s.clone()
+    let n = out.len()
+    if n >= width { return truncate_text(out, width) }
+    let i = n
+    while i < width { out.push(" "); i += 1u64 }
+    out
+}
+
+fn pad_left(s: str, width: u64) -> str {
+    let t = truncate_text(s, width)
+    let out = ""
+    let n = t.len()
+    if n < width { out.push(spaces(width - n)) }
+    out.push(t)
+    out
+}
+
+fn prop_text(props: GVal, key: str) -> str {
+    let v = gval_get(props, key) ?? GVal.Null
+    let s = gval_display(v)
+    clean_block(s, UI_MAX_TEXT)
+}
+
+struct TableCol {
+    key: str
+    label: str
+    right: bool
+}
+
+fn table_cols(props: GVal) -> Vec<TableCol> {
+    let out: Vec<TableCol> = Vec.new<TableCol>()
+    let raw = gval_get(props, "columns") ?? GVal.Null
+    if gval_as_list(raw) is .Some(items) {
+        let i = 0u64
+        while i < items.len() {
+            let key = gval_as_str(gval_get(items[i], "key") ?? GVal.Null) ?? ""
+            let label = gval_as_str(gval_get(items[i], "label") ?? GVal.Null) ?? key.clone()
+            let align = gval_as_str(gval_get(items[i], "align") ?? GVal.Null) ?? ""
+            out.push(TableCol { key: key.clone(), label: clean_inline(label, 30u64), right: align == "right" })
+            i += 1u64
+        }
+    }
+    out
+}
+
+pub fn gen_table_grid(props: GVal) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = Vec.new<Vec<str>>()
+    let cols = table_cols(props)
+    let raw = gval_get(props, "rows") ?? GVal.Null
+    let rows = gval_as_list(raw) ?? return out
+    let i = 0u64
+    while i < rows.len() && i < 100u64 {
+        let cells: Vec<str> = Vec.new<str>()
+        match rows[i] {
+            .Obj { .. } => {
+                let c = 0u64
+                while c < cols.len() {
+                    let v = gval_get(rows[i], cols[c].key.clone()) ?? GVal.Null
+                    cells.push(truncate_text(gval_display(v), 30u64))
+                    c += 1u64
+                }
+            }
+            .List { items } => {
+                let c = 0u64
+                while c < cols.len() {
+                    let v = if c < items.len() { gval_clone(items[c]) } else { GVal.Null }
+                    cells.push(truncate_text(gval_display(v), 30u64))
+                    c += 1u64
+                }
+            }
+            _ => {}
+        }
+        out.push(cells)
+        i += 1u64
+    }
+    out
+}
+
+struct ChartPoint {
+    label: str
+    value: f64
+}
+
+fn chart_points(props: GVal) -> Vec<ChartPoint> {
+    let out: Vec<ChartPoint> = Vec.new<ChartPoint>()
+    let raw = gval_get(props, "data") ?? GVal.Null
+    let items = gval_as_list(raw) ?? return out
+    let i = 0u64
+    while i < items.len() && i < UI_MAX_ITEMS {
+        let label = gval_as_str(gval_get(items[i], "label") ?? GVal.Null) ?? "${i + 1u64}"
+        let value = gval_as_num(gval_get(items[i], "value") ?? GVal.Null) ?? 0.0
+        out.push(ChartPoint { label: clean_inline(label, 24u64), value })
+        i += 1u64
+    }
+    out
+}
+
+priv fn gen_chart_summary(kind: str, title: str, props: GVal) -> str {
+    let pts = chart_points(props)
+    let unit = node_str_prop(props, "unit")
+    let head = if title.is_empty() { "${kind} chart" } else { title }
+    let out = "${head}: "
+    let i = 0u64
+    while i < pts.len() {
+        if i > 0u64 { out.push(", ") }
+        out.push("${pts[i].label} ${fmt_number(pts[i].value)}${unit}")
+        i += 1u64
+    }
+    if pts.is_empty() { out.push("no data") }
+    out
+}
+
+pub struct DiffRow {
+    pub mark: str
+    pub text: str
+}
+
+fn split_lines_cap(text: str, cap: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for line in text.split("\n") {
+        if out.len() >= cap { break }
+        out.push(line.trim_end().clone())
+    }
+    out
+}
+
+pub fn gen_diff_rows(before: str, after: str) -> Vec<DiffRow> {
+    let out: Vec<DiffRow> = Vec.new<DiffRow>()
+    let a = split_lines_cap(before.replace("\r\n", "\n"), 120u64)
+    let b = split_lines_cap(after.replace("\r\n", "\n"), 120u64)
+    let n = a.len()
+    let m = b.len()
+    if n * m > 12_000u64 {
+        // Too large for an LCS table: show a clear replacement summary.
+        let i = 0u64
+        while i < n { out.push(DiffRow { mark: "-", text: a[i].clone() }); i += 1u64 }
+        let j = 0u64
+        while j < m { out.push(DiffRow { mark: "+", text: b[j].clone() }); j += 1u64 }
+        return out
+    }
+    let cols = m + 1u64
+    let mut_dp: Vec<u64> = Vec.new<u64>()
+    let total = (n + 1u64) * cols
+    let z = 0u64
+    while z < total { mut_dp.push(0u64); z += 1u64 }
+    let ri = n
+    while ri > 0u64 {
+        let ci = m
+        while ci > 0u64 {
+            let idx = ri * cols + ci
+            if a[ri - 1u64] == b[ci - 1u64] {
+                mut_dp[idx] = mut_dp[(ri - 1u64) * cols + (ci - 1u64)] + 1u64
+            } else {
+                let up = mut_dp[(ri - 1u64) * cols + ci]
+                let left = mut_dp[ri * cols + (ci - 1u64)]
+                mut_dp[idx] = if up >= left { up } else { left }
+            }
+            ci -= 1u64
+        }
+        ri -= 1u64
+    }
+    let i = 0u64
+    let j = 0u64
+    while i < n && j < m {
+        if a[i] == b[j] {
+            out.push(DiffRow { mark: " ", text: a[i].clone() })
+            i += 1u64
+            j += 1u64
+        } else if mut_dp[(i + 1u64) * cols + j] >= mut_dp[i * cols + (j + 1u64)] {
+            out.push(DiffRow { mark: "-", text: a[i].clone() })
+            i += 1u64
+        } else {
+            out.push(DiffRow { mark: "+", text: b[j].clone() })
+            j += 1u64
+        }
+    }
+    while i < n { out.push(DiffRow { mark: "-", text: a[i].clone() }); i += 1u64 }
+    while j < m { out.push(DiffRow { mark: "+", text: b[j].clone() }); j += 1u64 }
+    out
+}
+
+pub fn gen_option_label(v: GVal) -> str {
+    match v {
+        .Str { v } => neutralize_text(v),
+        .Obj { .. } => {
+            let l = gval_as_str(gval_get(v, "label") ?? GVal.Null) ?? ""
+            neutralize_text(l)
+        }
+        _ => gval_display(v),
+    }
+}
+
+pub fn gen_option_value(v: GVal) -> str {
+    match v {
+        .Str { v } => v.clone(),
+        .Obj { .. } => gval_as_str(gval_get(v, "value") ?? GVal.Null) ?? "",
+        _ => gval_display(v),
+    }
+}
+
+fn step_items(props: GVal) -> Vec<GVal> {
+    let raw = gval_get(props, "items") ?? GVal.Null
+    gval_as_list(raw) ?? Vec.new<GVal>()
+}
+
+fn render_table_text(props: GVal, width: u64, indent: u64) -> str {
+    let cols = table_cols(props)
+    let grid = gen_table_grid(props)
+    if cols.is_empty() { return "${spaces(indent * 2u64)}[Table has no columns]" }
+    let widths: Vec<u64> = Vec.new<u64>()
+    let c = 0u64
+    while c < cols.len() {
+        widths.push(cols[c].label.len())
+        c += 1u64
+    }
+    let r = 0u64
+    while r < grid.len() {
+        let c2 = 0u64
+        while c2 < cols.len() {
+            let l = if c2 < grid[r].len() { grid[r][c2].len() } else { 0u64 }
+            if l > widths[c2] { widths[c2] = l }
+            c2 += 1u64
+        }
+        r += 1u64
+    }
+    let out = ""
+    let pad = spaces(indent * 2u64)
+    // header
+    out.push(pad)
+    let c3 = 0u64
+    while c3 < cols.len() {
+        if c3 > 0u64 { out.push("  ") }
+        let w = if widths[c3] > 28u64 { 28u64 } else { widths[c3] }
+        out.push(if cols[c3].right { pad_left(cols[c3].label.clone(), w) } else { pad_right(cols[c3].label.clone(), w) })
+        c3 += 1u64
+    }
+    out.push("\n")
+    let total_w = 0u64
+    let c4 = 0u64
+    while c4 < cols.len() {
+        total_w += if widths[c4] > 28u64 { 28u64 } else { widths[c4] }
+        if c4 > 0u64 { total_w += 2u64 }
+        c4 += 1u64
+    }
+    out.push(pad)
+    let dashes = ""
+    let d = 0u64
+    while d < total_w { dashes.push("-"); d += 1u64 }
+    out.push(dashes)
+    out.push("\n")
+    let ri = 0u64
+    while ri < grid.len() {
+        out.push(pad)
+        let c5 = 0u64
+        while c5 < cols.len() {
+            if c5 > 0u64 { out.push("  ") }
+            let w = if widths[c5] > 28u64 { 28u64 } else { widths[c5] }
+            let cell = if c5 < grid[ri].len() { grid[ri][c5].clone() } else { "" }
+            out.push(if cols[c5].right { pad_left(cell, w) } else { pad_right(cell, w) })
+            c5 += 1u64
+        }
+        out.push("\n")
+        ri += 1u64
+    }
+    if grid.is_empty() { out.push(pad); out.push("(no rows)\n") }
+    let caption = prop_text(props, "caption")
+    if !caption.is_empty() { out.push(pad); out.push(wrap_line(caption, width)); out.push("\n") }
+    let _ = width
+    out
+}
+
+fn render_chart_text(node: GNode, width: u64, indent: u64) -> str {
+    let out = ""
+    let pad = spaces(indent * 2u64)
+    let kind = node_str_prop(node.props, "chart")
+    let title = prop_text(node.props, "title")
+    let unit_raw = node_str_prop(node.props, "unit").trim().clone()
+    let unit = if unit_raw.is_empty() { "" } else { " ${unit_raw}" }
+    let pts = chart_points(node.props)
+    if !title.is_empty() { out.push(pad); out.push(wrap_line(title, width)); out.push("\n") }
+    let maxv = 0.0
+    let sum = 0.0
+    let i = 0u64
+    while i < pts.len() {
+        let v = pts[i].value
+        if v > maxv { maxv = v }
+        if v > 0.0 { sum += v }
+        i += 1u64
+    }
+    if kind == "inline" {
+        out.push(pad)
+        let j = 0u64
+        while j < pts.len() {
+            if j > 0u64 { out.push(" -> ") }
+            out.push("${pts[j].label} ${fmt_number(pts[j].value)}${unit}")
+            j += 1u64
+        }
+        out.push("\n")
+    } else {
+        let j = 0u64
+        while j < pts.len() {
+            out.push(pad)
+            if kind == "bar" {
+                let lw = 14u64
+                out.push(pad_right(pts[j].label.clone(), lw))
+                out.push(" ")
+                let bars = if maxv > 0.0 && pts[j].value > 0.0 { (pts[j].value / maxv * 16.0 + 0.5).to_u64() } else { 0u64 }
+                let b = 0u64
+                while b < bars { out.push("#"); b += 1u64 }
+                out.push(" ${fmt_number(pts[j].value)}${unit}")
+            } else if kind == "donut" {
+                let pct = if sum > 0.0 { (pts[j].value / sum * 100.0 + 0.5).to_u64() } else { 0u64 }
+                out.push("${pts[j].label}: ${fmt_number(pts[j].value)}${unit} (${pct}%)")
+            } else {
+                out.push("${pts[j].label}: ${fmt_number(pts[j].value)}${unit}")
+            }
+            out.push("\n")
+            j += 1u64
+        }
+        if pts.is_empty() { out.push(pad); out.push("(no data)\n") }
+    }
+    let caption = prop_text(node.props, "caption")
+    if !caption.is_empty() { out.push(pad); out.push(wrap_line(caption, width)); out.push("\n") }
+    let _ = node.a11y_label
+    out
+}
+
+fn render_node_text(node: GNode, width: u64, indent: u64, live: bool) -> str {
+    if node.hidden { return "" }
+    let pad = spaces(indent * 2u64)
+    let kind = node.kind.clone()
+    let out = ""
+    if kind == "Missing" {
+        out.push(pad); out.push("[${node.error}]\n")
+        return out
+    }
+    if kind == "Heading" {
+        let text = prop_text(node.props, "text")
+        out.push(pad); out.push(wrap_line(text, width)); out.push("\n")
+        let underline = ""
+        let lim = if text.len() < 32u64 { text.len() } else { 32u64 }
+        let u = 0u64
+        while u < lim { underline.push("-"); u += 1u64 }
+        out.push(pad); out.push(underline); out.push("\n")
+        return out
+    }
+    if kind == "Text" {
+        let text = prop_text(node.props, "text")
+        let variant = node_str_prop(node.props, "variant")
+        let wrapped = wrap_line(text, width)
+        for line in wrapped.split("\n") {
+            out.push(pad)
+            if variant == "caption" || variant == "muted" { out.push("· ") }
+            out.push(line)
+            out.push("\n")
+        }
+        return out
+    }
+    if kind == "Image" {
+        out.push(pad)
+        out.push("[Image: ${node_str_prop(node.props, "alt")} — ${node.image_reason}]\n")
+        return out
+    }
+    if kind == "Divider" {
+        out.push(pad)
+        let line = ""
+        let lim = if width < 40u64 { width } else { 40u64 }
+        let d = 0u64
+        while d < lim { line.push("-"); d += 1u64 }
+        out.push(line)
+        out.push("\n")
+        return out
+    }
+    if kind == "Card" || kind == "Column" || kind == "Row" || kind == "List" {
+        let inline_kinds = kind == "Row"
+        let all_inline = inline_kinds
+        if all_inline {
+            let i = 0u64
+            while i < node.children.len() {
+                let k = node.children[i].kind.clone()
+                if k != "Text" && k != "Badge" && k != "Button" && k != "Link" && k != "Progress" && k != "Missing" { 
+                    // keep row simple: still join lines using compact rendering
+                }
+                i += 1u64
+            }
+        }
+        if kind == "Row" {
+            let parts: Vec<str> = Vec.new<str>()
+            let i = 0u64
+            while i < node.children.len() {
+                let child = node.children[i]
+                let s = render_node_text(child, width, 0u64, live)
+                let t = s.trim().replace("\n", " | ")
+                if !t.is_empty() { parts.push(t) }
+                i += 1u64
+            }
+            out.push(pad)
+            let j = 0u64
+            while j < parts.len() {
+                if j > 0u64 { out.push("   ") }
+                out.push(parts[j].clone())
+                j += 1u64
+            }
+            if !parts.is_empty() { out.push("\n") }
+            return out
+        }
+        if kind == "Card" {
+            let i = 0u64
+            while i < node.children.len() {
+                out.push(render_node_text(node.children[i], width, indent, live))
+                i += 1u64
+            }
+            return out
+        }
+        let bullet = kind == "List"
+        let i = 0u64
+        while i < node.children.len() {
+            let child = node.children[i]
+            if bullet {
+                let s = render_node_text(child, width, 0u64, live).trim_end()
+                let mut_first = true
+                for line in s.split("\n") {
+                    out.push(pad)
+                    if mut_first { out.push("- ") } else { out.push("  ") }
+                    out.push(line)
+                    out.push("\n")
+                    mut_first = false
+                }
+            } else {
+                out.push(render_node_text(child, width, indent, live))
+            }
+            i += 1u64
+        }
+        return out
+    }
+    if kind == "Table" {
+        out.push(render_table_text(node.props, width, indent))
+        return out
+    }
+    if kind == "Badge" {
+        out.push(pad); out.push("[${prop_text(node.props, "text")}]\n")
+        return out
+    }
+    if kind == "Button" {
+        out.push(pad); out.push("[${prop_text(node.props, "label")}]")
+        if !live { out.push(" (not active)") }
+        out.push("\n")
+        return out
+    }
+    if kind == "Link" {
+        let label = prop_text(node.props, "label")
+        let text = if label.is_empty() { node.link_host.clone() } else { label.clone() }
+        out.push(pad)
+        if node.link_ok {
+            out.push("${text} (${node.link_host})")
+        } else {
+            out.push("${text} [blocked link: ${node.link_reason}]")
+        }
+        out.push("\n")
+        return out
+    }
+    if kind == "Choice" {
+        let label = prop_text(node.props, "label")
+        let selected = prop_text(node.props, "value")
+        let opts = gval_as_list(gval_get(node.props, "options") ?? GVal.Null) ?? Vec.new<GVal>()
+        if !label.is_empty() { out.push(pad); out.push("${label}: "); }
+        else { out.push(pad) }
+        let i = 0u64
+        while i < opts.len() {
+            if i > 0u64 { out.push("  ") }
+            let o = gen_option_label(opts[i])
+            if gen_option_value(opts[i]) == selected { out.push("(*) ${o}") } else { out.push("( ) ${o}") }
+            i += 1u64
+        }
+        out.push("\n")
+        return out
+    }
+    if kind == "MultiChoice" {
+        let label = prop_text(node.props, "label")
+        if !label.is_empty() { out.push(pad); out.push("${label}:\n") }
+        let selected = gval_as_list(gval_get(node.props, "values") ?? GVal.Null) ?? Vec.new<GVal>()
+        let opts = gval_as_list(gval_get(node.props, "options") ?? GVal.Null) ?? Vec.new<GVal>()
+        let i = 0u64
+        while i < opts.len() {
+            let o = gen_option_label(opts[i])
+            let ov = gen_option_value(opts[i])
+            let mut_checked = false
+            let j = 0u64
+            while j < selected.len() {
+                if gval_display(selected[j]) == ov { mut_checked = true }
+                j += 1u64
+            }
+            out.push(pad); out.push("  "); out.push(if mut_checked { "[x] " } else { "[ ] " }); out.push(o); out.push("\n")
+            i += 1u64
+        }
+        return out
+    }
+    if kind == "TextInput" {
+        let label = prop_text(node.props, "label")
+        out.push(pad)
+        if node.secret {
+            out.push("${label}: [Secure field — opens secure form]")
+        } else {
+            let v = prop_text(node.props, "value")
+            let ph = prop_text(node.props, "placeholder")
+            let shown = if !v.is_empty() { v } else if !ph.is_empty() { ph } else { "________" }
+            out.push("${label}: ${shown}")
+        }
+        out.push("\n")
+        return out
+    }
+    if kind == "Number" {
+        let label = prop_text(node.props, "label")
+        let v = node_str_prop(node.props, "value")
+        let unit_raw = prop_text(node.props, "unit")
+        let unit = if unit_raw.is_empty() { "" } else { " ${unit_raw}" }
+        out.push(pad); out.push("${label}: ${v}${unit}\n")
+        return out
+    }
+    if kind == "Date" {
+        let label = prop_text(node.props, "label")
+        let v = prop_text(node.props, "value")
+        out.push(pad); out.push("${label}: ${v}\n")
+        return out
+    }
+    if kind == "Slider" {
+        let label = prop_text(node.props, "label")
+        let v = gval_as_num(gval_get(node.props, "value") ?? GVal.Null) ?? 0.0
+        let lo = gval_as_num(gval_get(node.props, "min") ?? GVal.Null) ?? 0.0
+        let hi = gval_as_num(gval_get(node.props, "max") ?? GVal.Null) ?? 100.0
+        let unit_raw = prop_text(node.props, "unit")
+        let unit = if unit_raw.is_empty() { "" } else { " ${unit_raw}" }
+        out.push(pad)
+        if !label.is_empty() { out.push("${label}: ") }
+        out.push("${fmt_number(v)}${unit} (${fmt_number(lo)}${unit}–${fmt_number(hi)}${unit})\n")
+        return out
+    }
+    if kind == "Switch" {
+        let label = prop_text(node.props, "label")
+        let on = gval_as_bool(gval_get(node.props, "checked") ?? GVal.Null) ?? false
+        out.push(pad); out.push(if on { "[x] " } else { "[ ] " }); out.push(label); out.push("\n")
+        let desc = prop_text(node.props, "description")
+        if !desc.is_empty() { out.push(pad); out.push("  "); out.push(wrap_line(desc, width)); out.push("\n") }
+        return out
+    }
+    if kind == "Progress" {
+        let label = prop_text(node.props, "label")
+        let v = gval_as_num(gval_get(node.props, "value") ?? GVal.Null) ?? 0.0
+        let maxv = gval_as_num(gval_get(node.props, "max") ?? GVal.Null) ?? 100.0
+        let frac = if maxv > 0.0 { std.f64.clamp(v / maxv, 0.0, 1.0) } else { 0.0 }
+        out.push(pad)
+        if !label.is_empty() { out.push("${label}: ") }
+        out.push("[")
+        let filled = (frac * 20.0 + 0.5).to_u64()
+        let i = 0u64
+        while i < 20u64 { out.push(if i < filled { "#" } else { "-" }); i += 1u64 }
+        out.push("] ${fmt_number(v)} / ${fmt_number(maxv)}\n")
+        return out
+    }
+    if kind == "Chart" {
+        out.push(render_chart_text(node, width, indent))
+        return out
+    }
+    if kind == "Code" {
+        let code = clean_block(prop_text(node.props, "code"), UI_MAX_TEXT)
+        let lang = prop_text(node.props, "language")
+        out.push(pad)
+        if !lang.is_empty() { out.push("```${lang}\n") } else { out.push("```\n") }
+        for line in code.split("\n") { out.push(pad); out.push("  "); out.push(line); out.push("\n") }
+        out.push(pad); out.push("```\n")
+        let caption = prop_text(node.props, "caption")
+        if !caption.is_empty() { out.push(pad); out.push(wrap_line(caption, width)); out.push("\n") }
+        return out
+    }
+    if kind == "Diff" {
+        let title = prop_text(node.props, "title")
+        let path = prop_text(node.props, "path")
+        if !title.is_empty() || !path.is_empty() {
+            out.push(pad); out.push(if title.is_empty() { path } else { "${title}${if path.is_empty() { "" } else { " · ${path}" }}" })
+            out.push("\n")
+        }
+        let rows = gen_diff_rows(prop_text(node.props, "before"), prop_text(node.props, "after"))
+        let i = 0u64
+        while i < rows.len() && i < 200u64 {
+            out.push(pad); out.push(rows[i].mark.clone()); out.push(" "); out.push(rows[i].text.clone()); out.push("\n")
+            i += 1u64
+        }
+        return out
+    }
+    if kind == "File" {
+        let meta = prop_text(node.props, "meta")
+        out.push(pad); out.push("[File] ${prop_text(node.props, "name")}")
+        if !meta.is_empty() { out.push(" · ${meta}") }
+        out.push("\n")
+        return out
+    }
+    if kind == "Steps" {
+        let title = prop_text(node.props, "title")
+        if !title.is_empty() { out.push(pad); out.push(title); out.push("\n") }
+        let items = step_items(node.props)
+        let i = 0u64
+        while i < items.len() {
+            let label = gval_as_str(gval_get(items[i], "label") ?? GVal.Null) ?? ""
+            let status = gval_as_str(gval_get(items[i], "status") ?? GVal.Null) ?? "pending"
+            let mark = if status == "done" { "✓" } else if status == "current" { "·" } else if status == "error" { "!" } else { "○" }
+            out.push(pad); out.push("${mark} ${label}")
+            let detail = gval_as_str(gval_get(items[i], "detail") ?? GVal.Null) ?? ""
+            if !detail.is_empty() { out.push(" — ${clean_inline(detail, 120u64)}") }
+            out.push("\n")
+            i += 1u64
+        }
+        return out
+    }
+    out.push(pad); out.push("[${kind}]\n")
+    out
+}
+
+pub fn gen_node_text(node: GNode, width: u64, live: bool) -> str {
+    render_node_text(node, width, 0u64, live)
+}
+
+pub fn gen_surface_text(surface: GSurface, now: u64, width: u64) -> str {
+    let render = gen_render_surface(surface, now)
+    let out = ""
+    if render.root is .Some(root) {
+        out.push(gen_node_text(root, width, render.live))
+        let e = 0u64
+        while e < render.errors.len() {
+            out.push("(part could not be shown: ${render.errors[e]})\n")
+            e += 1u64
+        }
+        if !render.live {
+            if surface.closed { out.push("(This interface is no longer active.)\n") }
+            else { out.push("(This interface has expired.)\n") }
+        }
+    } else {
+        out.push("(Interface has no root component.)\n")
+    }
+    out.trim_end().clone()
+}
+
+pub fn gen_stream_text(stream: str, now: u64, width: u64) -> str {
+    let parsed = gen_parse_ui(stream, now)
+    if !parsed.ok { return genui_fallback_text(parsed.error) }
+    let out = ""
+    let i = 0u64
+    while i < parsed.store.surfaces.len() {
+        if i > 0u64 { out.push("\n") }
+        out.push(gen_surface_text(parsed.store.surfaces[i], now, width))
+        i += 1u64
+    }
+    out
+}
+
+pub fn gen_history_text(rows: Vec<Row>, now: u64, width: u64) -> str {
+    let out = ""
+    let i = 0u64
+    while i < rows.len() {
+        let row = rows[i]
+        let kind = row.kind.clone()
+        if kind == "user" {
+            out.push("You: ${row.text}\n")
+        } else if kind == "reply" {
+            if !row.text.is_empty() { out.push("Bot: ${row.text}\n") }
+            if !row.ui.is_empty() {
+                out.push(gen_stream_text(row.ui.clone(), if row.at > 0u64 { row.at } else { now }, width))
+                out.push("\n")
+            }
+            if !row.ui_error.is_empty() { out.push("${row.ui_error}\n") }
+        } else if kind == "error" {
+            out.push("Error: ${row.text}\n")
+        }
+        i += 1u64
+    }
+    out.trim_end().clone()
+}
+
+// ----- Negotiation, instructions and examples -----
+
+priv fn gen_renderer_capabilities() -> str {
+    r#"{"1.0":{"supportedCatalogIds":["https://bloodyagent.com/a2ui/v1/catalog.json"]}}"#
+}
+
+pub fn genui_catalog_summary() -> str {
+    "Components: Text(text[,variant=body|caption|strong|mono|muted]); Heading(text); Image(src,alt[,caption]); Divider; Card(child); Row(children[,align=start|center|end|stretch]); Column(children[,align]); List(children); Table(columns=[{key,label[,align=left|right]}],rows[,caption,sortable]); Badge(text[,tone=neutral|success|danger]); Button(label,action,kind=secondary|quiet); Link(href[,label]); Choice(options,value[,label,variant=segmented|list]); MultiChoice(options,values[,label]); TextInput(label,value[,placeholder,multiline,format=text|email|url]); Number(label,value[,min,max,step,unit]); Date(label,value[,min,max]); Slider(value[,label,min,max,step,unit]); Switch(label,checked[,description]); Progress(value[,label,max,tone]); Chart(chart=bar|line|area|donut|inline,data=[{label,value}][,title,unit,caption]); Code(code[,language,caption]); Diff(before,after[,title,path]); File(name[,meta]); Steps(items=[{label,status=done|current|pending|error,detail?}][,title])."
+}
+
+pub fn genui_system_instruction() -> str {
+    let out = "When options, a table, a form, a chart, steps or a checklist answer better than prose, add one fenced block tagged a2ui after your prose. Inside it put JSON Lines of A2UI 1.0 messages (usually one createSurface with inline components and dataModel) for catalogId https://bloodyagent.com/a2ui/v1/catalog.json. Use only the catalog components below. Bind values with {\"@path\":\"/data/key\"}; lists use children:{\"componentId\":\"row_id\",\"path\":\"/items\"} and {\"@call\":\"@index\"} or {\"@call\":\"formatString\",\"args\":{\"value\":\"#$${@index(offset: 1)}\"}}. Buttons use action:{\"event\":{\"name\":\"choose\",\"userMessage\":\"...\",\"context\":{\"id\":{\"@path\":\"/selected\"}}}}; updates use updateDataModel; delete with deleteSurface. No HTML, no scripts, no secrets in fields (password/code/card fields become secure requests), no approval or full-access cards. Keep one root component, at most 200 components, depth 12, 32 KB; labels short; prefer 2-8 parts.\n"
+    out.push(genui_catalog_summary())
+    out.push("\nExample:\n")
+    out.push(r#"{"version":"1.0","createSurface":{"surfaceId":"plan1","catalogId":"https://bloodyagent.com/a2ui/v1/catalog.json","components":[{"id":"root","component":"Column","children":["h","t","go"]},{"id":"h","component":"Heading","text":"Launch plan"},{"id":"t","component":"Text","text":"Freeze scope, review glass, send notes.","variant":"muted"},{"id":"go","component":"Button","label":"Start review","action":{"event":{"name":"start_review","context":{"plan":"launch"}}}}],"dataModel":{}}}"#)
+    out
+}
+
+pub fn genui_example_reply() -> str {
+    "I made a short plan.\n\n```a2ui\n{\"version\":\"1.0\",\"createSurface\":{\"surfaceId\":\"plan1\",\"catalogId\":\"https://bloodyagent.com/a2ui/v1/catalog.json\",\"components\":[{\"id\":\"root\",\"component\":\"Column\",\"children\":[\"h\",\"t\"]},{\"id\":\"h\",\"component\":\"Heading\",\"text\":\"Launch plan\"},{\"id\":\"t\",\"component\":\"Text\",\"text\":\"Freeze scope, review glass, send notes.\",\"variant\":\"muted\"}],\"dataModel\":{}}}\n```"
+}

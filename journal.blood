@@ -23,16 +23,21 @@ struct Entry {
     action_hash:str = ""
     fence:u64 = 0
     full_access:bool = false
+    ui:str = ""
+    ui_error:str = ""
+    ui_action:str = ""
+    bot:u64 = 0
+    look:str = ""
 }
 
 @derive(std.Json)
-struct Row { id:u64, kind:str, agent:str, text:str, at:u64 = 0 }
+struct Row { id:u64, kind:str, agent:str, text:str, at:u64 = 0, ui:str = "", ui_error:str = "", ui_action:str = "" }
 
 @derive(std.Json)
-struct AgentCard { kind:str, agent:str, text:str, id:u64, description:str, preview:str, at:u64 }
+struct AgentCard { kind:str, agent:str, text:str, id:u64, description:str, preview:str, at:u64, bot:u64 = 0, look:str = "", status:str = "", status_at:u64 = 0 }
 
 fn Entry.row(e:Entry) -> Row {
-    Row { id:e.id, kind:e.kind.clone(), agent:e.agent.clone(), text:e.text.clone(), at:e.at }
+    Row { id:e.id, kind:e.kind.clone(), agent:e.agent.clone(), text:e.text.clone(), at:e.at, ui:e.ui.clone(), ui_error:e.ui_error.clone(), ui_action:e.ui_action.clone() }
 }
 
 fn event(kind:str, agent:str, text:str) -> Entry {
@@ -97,8 +102,38 @@ fn fresh_book() -> Book {
     b
 }
 
-fn Book.apply(mut b:Book,e:Entry) fails {std.sys.IoError} {
-    if e.id!=b.entries.len()+1 { fail team_error("Invalid event sequence") }
+fn Book.used_looks(b:Book) -> Vec<mascot.Look> {
+    let used:Vec<mascot.Look>=[]
+    for name in b.agents.keys_view() {
+        let a=b.agents.lookup(name) ?? continue
+        used.push(mascot.look_for(a.bot,a.look))
+    }
+    used
+}
+
+fn Book.prepare_event(b:Book,e0:Entry) -> Entry {
+    let e=e0.clone()
+    if e.kind=="agent" {
+        let old=e.key.clone()
+        if !old.is_empty() && b.agents.contains(old) {
+            let p=(b.agents.lookup(old) ?? return e).clone()
+            e.bot=p.bot
+            if e.look.is_empty() { e.look=p.look.clone() }
+        } else {
+            if e.bot==0 { e.bot=e.id }
+            let (look,code)=mascot.assign(mascot.base_look(e.bot),b.used_looks().view_of())
+            e.look=code
+            let _=look
+        }
+    } else if e.kind=="look" {
+        if mascot.parse_code(e.text) is .Some(p) { e.text=mascot.format_code(p) }
+    }
+    e
+}
+
+fn Book.apply(mut b:Book,e0:Entry) fails {std.sys.IoError} {
+    if e0.id!=b.entries.len()+1 { fail team_error("Invalid event sequence") }
+    let e=b.prepare_event(e0)
     if e.kind=="agent" {
         let old=e.key.clone()
         if !old.is_empty() && old!=e.agent && b.agents.contains(old) {
@@ -153,6 +188,14 @@ fn Book.apply(mut b:Book,e:Entry) fails {std.sys.IoError} {
         }
         b.agents.insert(e.agent.clone(),e.clone())
     }
+    else if e.kind=="look" {
+        let canon=mascot.format_code(mascot.parse_code(e.text) ?? fail team_error("Invalid look code"))
+        if b.agents.contains(e.agent) {
+            let found=(b.agents.lookup(e.agent) ?? return).clone()
+            found.look=canon
+            b.agents.insert(e.agent.clone(),move found)
+        }
+    }
     else if e.kind=="select" { b.active=e.agent.clone(); b.voice=true }
     else if e.kind=="unlink" { b.voice=false }
     else if e.kind=="memory" { b.notes.insert("${e.agent}/${e.key}",e.clone()) }
@@ -170,6 +213,36 @@ fn Book.apply(mut b:Book,e:Entry) fails {std.sys.IoError} {
         let _=b.open.remove(e.parent)
     }
     b.entries.push(e.clone())
+}
+
+fn Book.agent_status(b:Book,name:str) -> (str,u64) {
+    let last_kind=""
+    let last_at=0u64
+    let i=b.entries.len()
+    while i>0 {
+        i-=1
+        let x=b.entries[i]
+        if x.agent!=name { continue }
+        if x.kind=="user" || x.kind=="reply" || x.kind=="result" || x.kind=="error" || x.kind=="claim" || x.kind=="approve" || x.kind=="deny" || x.kind=="queued" {
+            last_kind=x.kind.clone()
+            last_at=x.at
+            break
+        }
+    }
+    let waiting=false
+    let working=false
+    for id in b.open.keys_view() {
+        let o=b.open.lookup(id) ?? continue
+        if o.agent!=name { continue }
+        if o.kind=="request" { waiting=true }
+        if o.kind=="queued" || o.kind=="claim" { working=true }
+    }
+    if waiting { return ("waiting",last_at) }
+    if working { return ("working",last_at) }
+    if last_kind=="claim" { return ("working",last_at) }
+    if last_kind=="error" { return ("error",last_at) }
+    if last_kind=="reply" || last_kind=="result" || last_kind=="approve" { return ("done",last_at) }
+    ("idle",last_at)
 }
 
 fn Book.replay(mut b:Book,data:str) fails {std.sys.IoError} {
@@ -228,3 +301,4 @@ test "workspace names cannot be paths or mentions" {
     assert name_ok("ivy-2")
     for s in ["", " ", "x/y", "Ivy","@ann","_ann","../ann","a\nb"] { assert !name_ok(s) }
 }
+

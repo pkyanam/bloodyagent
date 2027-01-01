@@ -1,0 +1,499 @@
+namespace bloodyagent
+
+// Local operations the node performs on behalf of an approved workspace:
+// confined file access, input through the native helper (or a test recorder),
+// the local human-activity watcher, and screen frame sources. Policy and
+// lease decisions happen in the server before anything here is called.
+
+struct ResolvedPath {
+    ok: bool = false
+    path: str = ""
+    root: str = ""
+    code: u8 = 0u8
+    detail: str = ""
+}
+
+fn sys_lstat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    try {
+        let s = std.sys.Fs.lstat(path)?;
+        .Some(s)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+// Walks the components of an absolute normalized path and refuses if any
+// existing component is a symbolic link, so a link inside a root can never
+// lead outside it.
+fn path_crosses_symlink(path: str) -> bool needs { std.sys.Fs } {
+    let i: u64 = 1u64
+    while i <= path.len() {
+        if i == path.len() || path.byte(i) == 47u8 {
+            let prefix = path[0..i]
+            let .Some(st) = sys_lstat(prefix) else { return false }
+            if st.kind == std.sys.FileKind.Symlink { return true }
+        }
+        i += 1u64
+    }
+    false
+}
+
+fn safe_resolve(roots: Vec<str>, raw: str) -> ResolvedPath needs { std.sys.Fs } {
+    let r = resolve_in_roots(roots, raw)
+    if r is .None {
+        return ResolvedPath { code: NODE_E_OUTSIDE_ROOTS, detail: "path is outside the node's allowed roots".clone() }
+    }
+    let (norm, root) = r ?? ("".clone(), "".clone())
+    if path_crosses_symlink(norm) {
+        return ResolvedPath { code: NODE_E_OUTSIDE_ROOTS, detail: "path crosses a symbolic link".clone() }
+    }
+    ResolvedPath { ok: true, path: norm, root, code: 0u8, detail: "" }
+}
+
+fn file_kind_code(kind: std.sys.FileKind) -> u8 {
+    match kind {
+        std.sys.FileKind.File => 1u8,
+        std.sys.FileKind.Dir => 2u8,
+        std.sys.FileKind.Symlink => 3u8,
+        _ => 4u8,
+    }
+}
+
+fn read_bounded_no_follow(path: str, max: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    try {
+        let b = std.sys.Fs.read_regular_bounded_nofollow(path, max)?
+        .Some(b.into_vec())
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+fn op_file_list(roots: Vec<str>, raw: str) -> Result<Vec<FileEntry>, NodeError> needs { std.sys.Fs } {
+    let res = safe_resolve(roots, raw)
+    if !res.ok { return .Err(nerr(res.code, res.detail)) }
+    let entries = try { std.sys.Fs.list(res.path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == .NotFound { return .Err(nerr(NODE_E_NOT_FOUND, "no such directory")) }
+            return .Err(nerr(NODE_E_IO, "cannot list directory"))
+        }
+    }
+    let out: Vec<FileEntry> = []
+    for e in entries {
+        if out.len() >= NODE_FILE_LIST_MAX { break }
+        let full = "${res.path}/${e.name}"
+        let size = if e.kind == std.sys.FileKind.File { (sys_lstat(full) ?? std.sys.Stat { kind: .File, len: 0u64, modified: std.time.Timestamp { ns: 0i64 }, inode: 0u64 }).len } else { 0u64 }
+        out.push(FileEntry { name: e.name.clone(), kind: file_kind_code(e.kind), size })
+    }
+    out.sort_by { (a: FileEntry, b: FileEntry) -> std.Ordering => a.name.cmp(b.name) }
+    .Ok(out)
+}
+
+fn op_file_read(roots: Vec<str>, raw: str, offset: u64, max: u32) -> Result<FileChunk, NodeError> needs { std.sys.Fs } {
+    let res = safe_resolve(roots, raw)
+    if !res.ok { return .Err(nerr(res.code, res.detail)) }
+    let .Some(st) = sys_lstat(res.path) else { return .Err(nerr(NODE_E_NOT_FOUND, "no such file")) }
+    if st.kind == std.sys.FileKind.Dir { return .Err(nerr(NODE_E_BAD_REQUEST, "path is a directory")) }
+    if st.len > NODE_FILE_READ_MAX { return .Err(nerr(NODE_E_TOO_LARGE, "file is larger than the 8 MiB read limit")) }
+    let .Some(data) = read_bounded_no_follow(res.path, NODE_FILE_READ_MAX) else {
+        return .Err(nerr(NODE_E_IO, "cannot read file"))
+    }
+    let total = data.len()
+    if offset > total { return .Err(nerr(NODE_E_BAD_REQUEST, "offset is past the end of the file")) }
+    let want = if max == 0u32 { NODE_FILE_READ_CHUNK } else { std.num.min(max.to_u64(), NODE_FILE_READ_CHUNK) }
+    let avail = total - offset
+    let take = std.num.min(want, avail)
+    let chunk = data[offset..offset + take].to_vec()
+    .Ok(FileChunk { req: 0u64, offset, total, eof: offset + take >= total, data: chunk })
+}
+
+fn hash_matches(data: [u8], expected: [u8; 32]) -> bool needs { NodeCryptoDyn, std.Unsafe } {
+    os_ct_equal(os_sha256(data), expected)
+}
+
+fn op_file_write(roots: Vec<str>, raw: str, mode: u8, data: [u8], sha256: [u8; 32]) -> Result<u64, NodeError> needs { std.sys.Fs, std.sys.Random, std.Unsafe, bloodyagent.NodeCryptoDyn } {
+    if mode > 1u8 { return .Err(nerr(NODE_E_BAD_REQUEST, "unknown write mode")) }
+    if !hash_matches(data, sha256) { return .Err(nerr(NODE_E_BAD_REQUEST, "content hash does not match the data")) }
+    let res = safe_resolve(roots, raw)
+    if !res.ok { return .Err(nerr(res.code, res.detail)) }
+    let path = res.path
+    if path == res.root { return .Err(nerr(NODE_E_BAD_REQUEST, "cannot write to a root directory itself")) }
+    // Parent must exist, be a directory inside the root and not a symlink.
+    let slash = last_slash(path)
+    let parent = path[0..slash]
+    let name = path[slash + 1u64..path.len()]
+    let .Some(pst) = sys_lstat(parent) else { return .Err(nerr(NODE_E_NOT_FOUND, "parent directory does not exist")) }
+    if pst.kind != std.sys.FileKind.Dir { return .Err(nerr(NODE_E_BAD_REQUEST, "parent is not a directory")) }
+    if name.is_empty() || name == "." || name == ".." { return .Err(nerr(NODE_E_BAD_REQUEST, "bad file name")) }
+    if sys_lstat(path) is .Some(existing) {
+        if existing.kind == std.sys.FileKind.Dir { return .Err(nerr(NODE_E_BAD_REQUEST, "path is a directory")) }
+    }
+    if mode == 1u8 {
+        // Append: existing file plus data stays inside the read bound.
+        let current = (sys_lstat(path) ?? std.sys.Stat { kind: .File, len: 0u64, modified: std.time.Timestamp { ns: 0i64 }, inode: 0u64 }).len
+        if current + data.len() > NODE_FILE_READ_MAX { return .Err(nerr(NODE_E_TOO_LARGE, "append would exceed 8 MiB")) }
+        let fd = try { std.sys.Fs.open(path, std.sys.OpenHow.Append)? } catch { _ => return .Err(nerr(NODE_E_IO, "cannot open file for append")) }
+        let wrote = try { std.sys.Fs.write_all(fd, data)?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Fs.close_quiet(move fd)
+        if !wrote { return .Err(nerr(NODE_E_IO, "write failed")) }
+        return .Ok(current + data.len())
+    }
+    // Replace atomically through a sibling temporary file in the same directory.
+    let suffix_raw = node_rand(6u64) ?? []
+    let suffix = if suffix_raw.is_empty() { "tmp".clone() } else { std.enc.hex_str(suffix_raw) }
+    let tmp = "${parent}/.${name}.node-tmp.${suffix}"
+    let fd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), std.sys.OpenHow.ReadWriteCreateNew, 384u32)? } catch {
+        _ => return .Err(nerr(NODE_E_IO, "cannot create temporary file"))
+    }
+    let wrote = try { std.sys.Fs.write_all(fd, data)?; true } catch { std.sys.IoError { .. } => false }
+    std.sys.Fs.close_quiet(move fd)
+    if !wrote {
+        let _ = try { std.sys.Fs.remove(tmp)?; true } catch { std.sys.IoError { .. } => false }
+        return .Err(nerr(NODE_E_IO, "write failed"))
+    }
+    let renamed = try { std.sys.Fs.rename(tmp, path)?; true } catch { std.sys.IoError { .. } => false }
+    if !renamed {
+        let _ = try { std.sys.Fs.remove(tmp)?; true } catch { std.sys.IoError { .. } => false }
+        return .Err(nerr(NODE_E_IO, "cannot replace file"))
+    }
+    .Ok(data.len())
+}
+
+fn last_slash(path: str) -> u64 {
+    let at: u64 = 0u64
+    let i: u64 = 0u64
+    while i < path.len() {
+        if path.byte(i) == 47u8 { at = i }
+        i += 1u64
+    }
+    at
+}
+
+fn op_file_delete(roots: Vec<str>, raw: str) -> Result<(), NodeError> needs { std.sys.Fs } {
+    let res = safe_resolve(roots, raw)
+    if !res.ok { return .Err(nerr(res.code, res.detail)) }
+    if res.path == res.root { return .Err(nerr(NODE_E_BAD_REQUEST, "cannot delete a root directory")) }
+    let .Some(st) = sys_lstat(res.path) else { return .Err(nerr(NODE_E_NOT_FOUND, "no such file")) }
+    if st.kind != std.sys.FileKind.File { return .Err(nerr(NODE_E_BAD_REQUEST, "only regular files can be deleted")) }
+    let gone = try { std.sys.Fs.remove(res.path)?; true } catch { std.sys.IoError { .. } => false }
+    if !gone { return .Err(nerr(NODE_E_IO, "cannot delete file")) }
+    .Ok(())
+}
+
+// ---------- input sink ----------
+
+struct InputSink {
+    helper: str = ""
+    fake_file: str = ""
+    kind: str = ""
+}
+
+fn input_sink_for(helper: str) -> InputSink needs { std.sys.Env } {
+    let fake = env_or_empty("BLOODYAGENT_NODE_TEST_INPUT")
+    if !fake.is_empty() {
+        return InputSink { helper: "".clone(), fake_file: fake, kind: "fake".clone() }
+    }
+    if !helper.is_empty() {
+        return InputSink { helper: helper.clone(), fake_file: "".clone(), kind: "helper".clone() }
+    }
+    InputSink { kind: "none".clone() }
+}
+
+fn InputSink.available(s: InputSink) -> bool {
+    s.kind == "fake" || s.kind == "helper"
+}
+
+fn validate_input_event(m: InputEventMsg) -> Option<NodeError> {
+    if m.kind == INPUT_CLICK {
+        if m.a < 0i64 || m.a > 1000i64 || m.b < 0i64 || m.b > 1000i64 {
+            return .Some(nerr(NODE_E_BAD_REQUEST, "click coordinates must be in 0..1000"))
+        }
+        return .None
+    }
+    if m.kind == INPUT_KEY {
+        if m.text.is_empty() || m.text.len() > NODE_KEY_MAX { return .Some(nerr(NODE_E_BAD_REQUEST, "key name must be 1..64 bytes")) }
+        return .None
+    }
+    if m.kind == INPUT_TYPE {
+        if m.text.len() > NODE_TYPE_MAX { return .Some(nerr(NODE_E_TOO_LARGE, "typed text is limited to 4096 bytes")) }
+        return .None
+    }
+    if m.kind == INPUT_SCROLL {
+        if m.a < -1000i64 || m.a > 1000i64 { return .Some(nerr(NODE_E_BAD_REQUEST, "scroll units are limited to +-1000")) }
+        return .None
+    }
+    .Some(nerr(NODE_E_BAD_REQUEST, "unknown input kind"))
+}
+
+fn input_argv(helper: str, m: InputEventMsg) -> Vec<str> {
+    if m.kind == INPUT_CLICK { return [helper.clone(), "click".clone(), "${m.a}", "${m.b}"] }
+    if m.kind == INPUT_KEY { return [helper.clone(), "key".clone(), m.text.clone()] }
+    if m.kind == INPUT_TYPE { return [helper.clone(), "type".clone(), m.text.clone()] }
+    [helper.clone(), "scroll".clone(), "${m.a}"]
+}
+
+// Applies one validated input event. Returns true when posted or recorded.
+fn InputSink.apply(s: InputSink, m: InputEventMsg) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if s.kind == "fake" {
+        let line = "{\"kind\":${m.kind},\"a\":${m.a},\"b\":${m.b},\"fencing\":${m.fencing},\"text\":${std.json.encode(m.text)}}\n"
+        let fd = try { std.sys.Fs.open(s.fake_file, std.sys.OpenHow.Append)? } catch { std.sys.IoError { .. } => return false }
+        let ok = try { std.sys.Fs.write_all(fd, std.bytes.of_str(line))?; true } catch { std.sys.IoError { .. } => false }
+        std.sys.Fs.close_quiet(move fd)
+        return ok
+    }
+    if s.kind == "helper" {
+        if m.kind == INPUT_TYPE && m.text.is_empty() { return true }
+        let cmd = std.sys.command(s.helper.clone())
+        for a in input_argv(s.helper, m) { std.sys.arg(mut cmd, a) }
+        cmd.timeout_ns = 5_000_000_000u64
+        let out = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => return false }
+        if out.timed_out { return false }
+        return out.status == (std.sys.Exit.Code { code: 0 })
+    }
+    false
+}
+
+// ---------- local human-activity watcher ----------
+
+struct LocalWatcher {
+    children: Vec<std.sys.IoChild> = []
+    partial: str = ""
+    active: bool = false
+}
+
+fn watcher_start(helper: str) -> LocalWatcher needs { std.sys.Process } {
+    if helper.is_empty() { return LocalWatcher {} }
+    let cmd = std.sys.command(helper.clone())
+    std.sys.arg(mut cmd, "watch")
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
+    let child = try { std.sys.spawn_io(cmd, opts)? } catch { std.sys.IoError { .. } => return LocalWatcher {} }
+    LocalWatcher { children: [child], partial: "".clone(), active: true }
+}
+
+// Non-blocking poll for watcher lines ("pause", "stop", "toggle", ...).
+fn LocalWatcher.poll(mut w: LocalWatcher) -> Vec<str> needs { std.sys.Process } {
+    let lines: Vec<str> = []
+    if !w.active { return lines }
+    let c = try { w.children.pop()? } catch { std.NotFound { .. } => { w.active = false; return lines } }
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    let n = try { c.read_stdout_within(mut buf, 0u64)? } catch { std.sys.IoError { .. } => 0u64 }
+    let acc = std.bytes.Bytes.new()
+    acc.push_str(w.partial)
+    acc.push_bytes(buf.view_of())
+    let parts = (acc.to_str() ?? "").split("\n")
+    // Keep the last (possibly incomplete) piece.
+    let last = parts[parts.len() - 1u64].clone()
+    let i: u64 = 0u64
+    while i + 1u64 < parts.len() {
+        let line = parts[i].trim()
+        if !line.is_empty() { lines.push(line.clone()) }
+        i += 1u64
+    }
+    w.partial = last
+    let done = false
+    if n == 0u64 {
+        // Either nothing right now or the helper closed stdout. Check exit.
+        let exited = try { c.wait_within(0u64)? } catch { std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown) }
+        if exited is .Some { done = true }
+    }
+    if done {
+        std.sys.IoChild.abort(move c)
+        w.active = false
+    } else {
+        w.children.push(move c)
+    }
+    lines
+}
+
+fn watcher_close(move w: LocalWatcher) needs { std.sys.Process } {
+    let kids = w.children
+    for c in move kids {
+        std.sys.IoChild.abort(move c)
+    }
+}
+
+// ---------- frame sources ----------
+
+struct FrameData {
+    seq: u64 = 0u64
+    width: u32 = 0u32
+    height: u32 = 0u32
+    captured_ms: u64 = 0u64
+    data: Vec<u8> = Vec.new<u8>()
+}
+
+struct FrameSource {
+    kind: str = ""
+    files: Vec<str> = Vec.new<str>()
+    cursor: u64 = 0u64
+    last: Vec<u8> = Vec.new<u8>()
+    seq: u64 = 0u64
+    helpers: Vec<std.sys.IoChild> = []
+    helper_path: str = ""
+    partial: str = ""
+    width: u32 = 0u32
+    height: u32 = 0u32
+    active: bool = false
+}
+
+// JPEG dimensions from the start-of-frame marker; (0, 0) if not found.
+fn jpeg_dimensions(data: [u8]) -> (u32, u32) {
+    if data.len() < 4u64 || data[0] != 0xFFu8 || data[1] != 0xD8u8 { return (0u32, 0u32) }
+    let i: u64 = 2u64
+    while i + 4u64 <= data.len() {
+        if data[i] != 0xFFu8 { i += 1u64; continue }
+        let marker = data[i + 1u64]
+        if marker == 0xFFu8 { i += 1u64; continue }
+        if marker == 0xD8u8 || marker == 0x01u8 || (marker >= 0xD0u8 && marker <= 0xD7u8) { i += 2u64; continue }
+        if marker == 0xD9u8 || marker == 0xDAu8 { break }
+        let len = (data[i + 2u64].to_u64() << 8) | data[i + 3u64].to_u64()
+        if len < 2u64 { break }
+        let is_sof = marker >= 0xC0u8 && marker <= 0xCFu8 && marker != 0xC4u8 && marker != 0xC8u8 && marker != 0xCCu8
+        if is_sof && i + 9u64 <= data.len() {
+            let h = (data[i + 5u64].to_u32() << 8) | data[i + 6u64].to_u32()
+            let w = (data[i + 7u64].to_u32() << 8) | data[i + 8u64].to_u32()
+            return (w, h)
+        }
+        i += 2u64 + len
+    }
+    (0u32, 0u32)
+}
+
+// Lists *.jpg / *.jpeg in a directory, sorted by name.
+fn list_test_frames(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return out }
+    for e in entries {
+        let lower = std.text.lower(e.name)
+        if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+            out.push("${dir}/${e.name}")
+        }
+    }
+    out.sort_by { (a: str, b: str) -> std.Ordering => a.cmp(b) }
+    out
+}
+
+fn frame_test_source(dir: str) -> FrameSource needs { std.sys.Fs } {
+    let files = list_test_frames(dir)
+    let last: Vec<u8> = []
+    FrameSource { kind: "test".clone(), files, cursor: 0u64, last, seq: 0u64, active: !files.is_empty() }
+}
+
+// Next frame from the recorded test directory. Files are cycled; a frame is
+// only returned when its bytes differ from the previous returned frame.
+fn FrameSource.next_test(mut s: FrameSource, now_ms: u64) -> Option<FrameData> needs { std.sys.Fs } {
+    if s.files.is_empty() { return .None }
+    let tries = s.files.len()
+    let k: u64 = 0u64
+    while k < tries {
+        let idx = s.cursor % s.files.len()
+        s.cursor = (idx + 1u64) % s.files.len()
+        let .Some(bytes) = read_bounded_no_follow(s.files[idx], NODE_FRAME_MAX) else { k += 1u64; continue }
+        if bytes.len() > 0u64 && bytes != s.last {
+            s.last = bytes.clone()
+            s.seq += 1u64
+            let (w, h) = jpeg_dimensions(bytes.view_of())
+            return .Some(FrameData { seq: s.seq, width: w, height: h, captured_ms: now_ms, data: bytes })
+        }
+        k += 1u64
+    }
+    .None
+}
+
+// Creates one valid JPEG variant from a recorded seed by inserting a JPEG
+// comment segment right after SOI. Used for synthetic frame benchmarks.
+priv fn jpeg_comment_variant(seed: [u8], label: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    if seed.len() >= 2u64 && seed[0] == 0xFFu8 && seed[1] == 0xD8u8 {
+        out.push_byte(0xFFu8)
+        out.push_byte(0xD8u8)
+        out.push_byte(0xFFu8)
+        out.push_byte(0xFEu8)
+        out.push_u16_be((label.len() + 2u64).to_u16())
+        out.push_str(label)
+        out.push_bytes(seed[2u64..seed.len()])
+    } else {
+        out.push_bytes(seed)
+    }
+    out.into_vec()
+}
+
+// Starts `helper stream <path> <interval_ms> <quality>` on macOS. The helper
+// captures the main display natively, skips unchanged frames and publishes
+// the latest JPEG atomically; each stdout line is "frame <seq> <w> <h>".
+fn FrameSource.start_mac(mut s: FrameSource, helper: str, path: str, interval_ms: u64, quality: u8) -> bool needs { std.sys.Process } {
+    if helper.is_empty() || path.is_empty() { return false }
+    let cmd = std.sys.command(helper.clone())
+    for a in ["stream".clone(), path.clone(), "${interval_ms}", "${quality}"] { std.sys.arg(mut cmd, a) }
+    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
+    let child = try { std.sys.spawn_io(cmd, opts)? } catch { std.sys.IoError { .. } => return false }
+    s.kind = "mac".clone()
+    s.helpers.push(move child)
+    s.helper_path = path.clone()
+    s.partial = "".clone()
+    s.last = Vec.new<u8>()
+    s.active = true
+    true
+}
+
+// Waits up to timeout_ms for the helper to publish a changed frame.
+fn FrameSource.next_mac(mut s: FrameSource, now_ms: u64, timeout_ms: u64) -> Option<FrameData> needs { std.sys.Process, std.sys.Fs } {
+    if !s.active || s.helpers.is_empty() { return .None }
+    let c = try { s.helpers.pop()? } catch { std.NotFound { .. } => { s.active = false; return .None } }
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    let ended = false
+    let n = try { c.read_stdout_within(mut buf, timeout_ms * 1_000_000u64)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind != .TimedOut { ended = true }
+            0u64
+        }
+    }
+    let text = if s.partial.is_empty() {
+        buf.to_str() ?? ""
+    } else {
+        let acc = std.bytes.Bytes.new()
+        acc.push_str(s.partial)
+        acc.push_bytes(buf.view_of())
+        acc.to_str() ?? ""
+    }
+    let parts = text.split("\n")
+    let last = parts[parts.len() - 1u64].clone()
+    let got: Option<FrameData> = .None
+    let i: u64 = 0u64
+    while i + 1u64 < parts.len() {
+        let line = parts[i].trim()
+        if line.starts_with("frame ") {
+            let fields = line.split(" ")
+            if fields.len() >= 4u64 {
+                let w = (std.num.parse_u64(fields[2]) ?? 0u64).to_u32()
+                let h = (std.num.parse_u64(fields[3]) ?? 0u64).to_u32()
+                let .Some(bytes) = read_bounded_no_follow(s.helper_path, NODE_FRAME_MAX) else { i += 1u64; continue }
+                if bytes.len() > 0u64 && bytes != s.last {
+                    s.last = bytes.clone()
+                    s.seq += 1u64
+                    got = .Some(FrameData { seq: s.seq, width: w, height: h, captured_ms: now_ms, data: bytes })
+                }
+            }
+        }
+        i += 1u64
+    }
+    s.partial = last
+    if !ended && n == 0u64 {
+        let st = try { c.wait_within(0u64)? } catch { std.sys.IoError { .. } => .None }
+        if st is .Some { ended = true }
+    }
+    if ended {
+        s.active = false
+        std.sys.IoChild.abort(move c)
+    } else {
+        s.helpers.push(move c)
+    }
+    got
+}
+
+fn FrameSource.stop(mut s: FrameSource) needs { std.sys.Process } {
+    while s.helpers.len() > 0u64 {
+        let c = try { s.helpers.pop()? } catch { std.NotFound { .. } => break }
+        std.sys.IoChild.abort(move c)
+    }
+    s.active = false
+}

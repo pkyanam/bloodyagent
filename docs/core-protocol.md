@@ -1,7 +1,9 @@
 # Core protocol (v1)
 
-Status: implementation on branch `core`. One long-lived process per workspace,
-`bloody core`, owns the journal, turns, leases, connections, secrets and timers.
+Status: implementation on branch `core` (merged with `origin/next` 2745b54:
+network layer, MCP, generated interface, mascots, node). One long-lived process
+per workspace, `bloody core`, owns the journal, turns, leases, connections,
+secrets and timers; turns run in worker processes off its event loop.
 The app, every command, `bloody daemon`, and the NODE and MCP agents are clients.
 This page is the wire contract; the client library is `core_client.blood`.
 
@@ -48,15 +50,16 @@ version gets `unknown_op` naming the op. Invalid JSON is `bad_json`.
 | `status` | – | pid, home, socket, startedAt, uptimeMs, clients, subscribers, daemonClients, turnsRunning, queuedTurns, routines, journalEntries, requests, dropped, keepAlive, pendingSecrets |
 | `subscribe` | `from` (last seen seq) | `subscribed, from, latest, clamped`; then every journal entry with `id > from`, from the journal itself, then live |
 | `unsubscribe` | – | stops events on this connection |
-| `cli` | `argv`, `stdin` | runs one journal/team command (`agent`, `memory`, `routine`, `emit`, `handoff`, `approve`, `deny`, `pending`, `history`, `replay`, `provider`, `chat`, `post`, `ask`, `daemon --once`) and returns `stdout`, `stderr`, `exit` — the same rows and exit code the standalone command printed |
-| `daemon.start` | – | marks this connection as a daemon client; the core runs due routines and queued turns, rows arrive as `journal` events |
+| `cli` | `argv`, `stdin` | runs one journal/team command (`agent`, `agent mascot`, `memory`, `routine`, `emit`, `handoff`, `approve`, `deny`, `pending`, `history [--text]`, `replay`, `provider`, `ui-text`, `ui-action`, `chat`, `post`, `ask`, `daemon --once`) and returns `stdout`, `exit` — the same rows and exit code the standalone command printed. A command that starts a turn is answered when that turn finishes (see Life cycle) |
+| `daemon.start` | – | marks this connection as a daemon client; the core starts due routines and queued turns in workers, rows arrive as `journal` events |
+| `turn.finish` | `token`, `job`, `kind` (`reply`|`error`), `text` | worker → core only: ends the running turn with this token; the core redacts, splits any generated interface, appends the reply/error row, answers the waiting `cli` client and starts the next waiting turn |
 | `daemon.stop` | – | clears that mark |
 | `hold` | – | keeps the core alive while the connection is open (secret form) |
 | `lease` | `computer`, `event` (`request`, `renew`, `input`, `screenshot`, `release`, `tick`, `person_take`, `person_handback`, `stop_all`), `bot`, `fence`, `reason` | `accepted, code, state` from the lease engine |
 | `leases` | – | computer ids that have a lease |
 | `secret.expire` | – | sweeps expired secrets, returns `expired` |
 | `power` | `action`, `argv` or `id` | see below |
-| `stop` | – | `stopping:true`; refused with `busy` while a turn is running |
+| `stop` | `ifIdle` | explicit stop ends every running and waiting turn now (workers killed, one `unknown` row each, waiting clients get that row and exit 1), replies `stopping:true` and stops. `ifIdle:true` (used by `core restart`) refuses with `busy` while any turn is running or waiting, so an update never interrupts work |
 
 Folded secret socket: legacy lines `{"op":"ping"|"status"|"next"|"submit"|
 "cancel"|"delete"|"keep","id":...,...}` (no `v`, no `args`) are answered in
@@ -81,9 +84,10 @@ refreshes when a relevant journal kind arrives (`ui/feed.blood`).
   exactly one core. `bloody core serve` runs it in the foreground.
 - **Ready.** `core serve` binds and answers ping in a few milliseconds (test
   asserts < 50 ms wall clock from spawn to pong on this Mac).
-- **Stops by itself** when no client is connected, no turn is running, no
-  live screen lease still needs its timer, and keep-alive is off (600 ms grace).
-  Routines are driven by an attached daemon client, which counts as open.
+- **Stops by itself** when no client is connected, no turn is running or
+  waiting, no live screen lease still needs its timer, and keep-alive is off
+  (600 ms grace). Routines are driven by an attached daemon client, which
+  counts as open.
 - **Keep-alive** (`core-settings.json`, off by default): on → stays after
   clients leave until `bloody core stop` or `bloody core keepalive off`.
   launchd/systemd units are opt-in documentation only; the core never installs
@@ -91,12 +95,34 @@ refreshes when a relevant journal kind arrives (`ui/feed.blood`).
 - **`bloody core status [--json] | stop | restart | keepalive on|off | protocol`**.
   `stop` and `restart` refuse with `busy` while a turn is running: an update
   replaces an idle core and never interrupts work.
-- **Crash safety.** Only the core appends to the journal (`Book.append`,
-  fsync per entry). On start: a torn tail (kill -9 mid write) is cut at the
+- **Turns never block the core.** A turn runs in a worker process,
+  `bloody core turn`, started by the core (a process, not a task, because the
+  turn code — model HTTP, sandbox commands, approvals — uses the
+  single-threaded host services and blocking calls). The core appends the
+  `claim`, writes the Turn to a private file in `<home>/.core-turns`, spawns
+  the worker in its own process group, and returns to its event loop. At most
+  `CORE_MAX_TURNS` (4) turns run at once and at most one per bot; further
+  turns wait (claimed) in order. A `cli` request that started a turn is
+  answered later when the worker reports `turn.finish`; the connection stays
+  free for events and other requests meanwhile. The worker reads the Turn,
+  runs the skill/computer/teammate/vendor work, and hands back only
+  `(kind, text)`; the core alone writes the lifecycle rows and the reply
+  (redaction, `genui_split_reply`, `ui`/`ui_error`/text). Tool, approval,
+  lease and secret rows are appended by the turn's existing helpers under the
+  journal lock; the core takes the same lock and refreshes its Book before
+  every lifecycle append.
+- **Crash safety.** On start: a torn tail (kill -9 mid write) is cut at the
   last newline and kept in `events.jsonl.torn`; the journal is replaced
-  atomically. Every turn is claimed in the journal before any model, tool or
-  vendor call; a claim with no reply/error after it becomes one `unknown`
-  entry on the next start and is never run again. Leases past their time are
+  atomically; leftover `.core-turns` files are removed. Every turn is claimed
+  in the journal when it is queued, before any model, tool or vendor call. A
+  claim with no reply/error after it becomes one `unknown` entry on the next
+  start and is never run again. A worker that dies without reporting (kill
+  -9, crash, OOM) is noticed by its exited process handle: the core appends
+  one `unknown` row for that turn, answers its waiting client with exit 1 and
+  never restarts it. Each worker keeps a small `/bin/sh` watchdog in a
+  separate process group; when the worker exits — including when the core
+  itself is killed with SIGKILL — it kills the worker's process group and
+  direct children, so no worker outlives the core. Leases past their time are
   swept before the first client is served. The first core start on an old
   workspace copies `events.jsonl` to `events.jsonl.pre-core` once and writes
   `core-workspace.json`.
@@ -155,4 +181,9 @@ Policy, pairing, local MCP servers, source grants / re-enabling changed
 sources, and `bloody computer lease …` CLI still run outside the core and
 reply `not_implemented` through `power`. `computer`, `access status`, `skill`,
 `monid`, `mcp`, `boat`, `tools`, `connect` commands still write their own
-files; only journal, turns, leases, secrets and timers are core-owned.
+files; only the journal lifecycle, turns, leases, secrets and timers are
+core-owned. A worker's tool/approval/lease rows are appended with the
+journal's file lock rather than through the core's event loop, so "only the
+core writes the journal" holds for claims, user rows, replies, errors and
+unknowns, not literally for every kind. The watchdog is POSIX `/bin/sh`; on
+Windows no watchdog runs and a worker is not killed when the core dies.

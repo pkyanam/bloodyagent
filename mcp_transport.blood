@@ -1,7 +1,7 @@
 namespace bloodyagent
 
-// JSON-RPC framing, Streamable HTTP through curl's stdin config (so tokens never
-// appear in argv), SSE parsing, redirect/private-address rechecks and stdio.
+// JSON-RPC framing, Streamable HTTP through the shared network layer (no
+// secrets in argv), SSE parsing, redirect/private-address rechecks and stdio.
 
 struct McpHeader {
     name: str,
@@ -81,6 +81,7 @@ fn mcp_jsonrpc_request(id: u64, method: str, params_json: str) -> str {
     let b = std.bytes.Bytes.new()
     b.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
     b.push_u64(id)
+    b.push_byte(44)
     mcp_put_key(mut b, "method")
     b.push_str(std.json.encode(method))
     if !params_json.is_empty() && params_json != "{}" {
@@ -94,6 +95,7 @@ fn mcp_jsonrpc_request(id: u64, method: str, params_json: str) -> str {
 fn mcp_jsonrpc_notification(method: str, params_json: str) -> str {
     let b = std.bytes.Bytes.new()
     b.push_str("{\"jsonrpc\":\"2.0\"")
+    b.push_byte(44)
     mcp_put_key(mut b, "method")
     b.push_str(std.json.encode(method))
     if !params_json.is_empty() && params_json != "{}" {
@@ -191,67 +193,7 @@ fn mcp_sse_event_count(text: str) -> u64 {
     mcp_parse_sse(text, false).len()
 }
 
-// ---- curl transport ---------------------------------------------------------
-
-fn mcp_curl_program() -> str {
-    if std.os.windows() { "curl.exe" } else { "/usr/bin/curl" }
-}
-
-fn mcp_curl_config(method: str, url: str, headers: Vec<McpHeader>, body: str, has_body: bool) -> str {
-    let b = std.bytes.Bytes.new()
-    b.push_str("url = ")
-    b.push_str(std.json.encode(url))
-    b.push_byte(10)
-    if !method.is_empty() {
-        b.push_str("request = ")
-        b.push_str(std.json.encode(method))
-        b.push_byte(10)
-    }
-    for h in headers {
-        b.push_str("header = ")
-        b.push_str(std.json.encode("${h.name}: ${h.value}"))
-        b.push_byte(10)
-    }
-    b.push_str("header = \"Expect:\"\n")
-    if has_body {
-        b.push_str("data-binary = ")
-        b.push_str(std.json.encode(body))
-        b.push_byte(10)
-    }
-    b.to_str() ?? ""
-}
-
-fn mcp_curl_command(
-    method: str,
-    url: str,
-    headers: Vec<McpHeader>,
-    body: str,
-    has_body: bool,
-    timeout_ms: u64,
-    pinned_host: str,
-    pinned_addr: str,
-) -> std.sys.Command {
-    let cmd = std.sys.command(mcp_curl_program())
-    let secs: u64 = (timeout_ms + 1999u64) / 1000u64
-    let max_secs: u64 = if secs < 2u64 { 2u64 } else { secs }
-    for arg in ["-q", "--silent", "--show-error", "--globoff", "--no-buffer",
-        "--proto", "=http,https", "--noproxy", "*", "--include", "--config", "-",
-        "--max-filesize", "${MCP_MAX_RESPONSE}", "--max-time", "${max_secs}"] {
-        std.sys.arg(mut cmd, arg)
-    }
-    if !pinned_host.is_empty() && !pinned_addr.is_empty() {
-        std.sys.arg(mut cmd, "--resolve")
-        std.sys.arg(mut cmd, "${pinned_host}:${mcp_url_port_for_resolve(url)}:${pinned_addr}")
-    }
-    cmd.timeout_ns = (timeout_ms + 4000u64) * 1_000_000u64
-    cmd
-}
-
-fn mcp_url_port_for_resolve(url: str) -> u16 {
-    let parsed = try { std.url.parse(url)? } catch { std.Malformed { .. } => return 443u16 }
-    if parsed.port is .Some(p) { return p }
-    if parsed.scheme == "http" { 80u16 } else { 443u16 }
-}
+// ---- HTTP response helpers --------------------------------------------------
 
 fn mcp_find_bytes(haystack: [u8], needle: str, from: u64) -> u64 {
     let n = needle.len()
@@ -271,112 +213,6 @@ fn mcp_find_bytes(haystack: [u8], needle: str, from: u64) -> u64 {
         i += 1
     }
     haystack.len()
-}
-
-fn mcp_parse_http_head(raw: [u8]) -> (u64, u64) {
-    // returns (status, body_offset) or (0, raw.len()) when headers are incomplete.
-    let sep_crlf = mcp_find_bytes(raw, "\r\n\r\n", 0)
-    let sep_lf = mcp_find_bytes(raw, "\n\n", 0)
-    let sep = if sep_crlf < raw.len() { sep_crlf } else { sep_lf }
-    if sep >= raw.len() { return (0u64, raw.len()) }
-    let sep_len: u64 = if sep_crlf < raw.len() { 4u64 } else { 2u64 }
-    let head_bytes = raw[0..sep]
-    let head = std.text.from_utf8_slice(head_bytes) ?? return (0u64, sep + sep_len)
-    let first_end = std.text.find_byte_in(head, 0, head.len(), 10)
-    let first = if first_end < head.len() { head[0..first_end].clone() } else { head.clone() }
-    let line = first.trim()
-    if !line.starts_with("HTTP/") { return (0u64, sep + sep_len) }
-    let sp1 = std.text.find_byte_in(line, 0, line.len(), 32)
-    if sp1 >= line.len() { return (0u64, sep + sep_len) }
-    let rest = line[sp1 + 1..].trim()
-    let sp2 = std.text.find_byte_in(rest, 0, rest.len(), 32)
-    let code_text = if sp2 < rest.len() { rest[0..sp2].clone() } else { rest.clone() }
-    let code = std.num.parse_u64(code_text) ?? 0
-    (code, sep + sep_len)
-}
-
-fn mcp_parse_http_headers(head: str) -> (Vec<McpHeader>, u16) {
-    let headers = Vec.new<McpHeader>()
-    let status: u16 = 0
-    let first = true
-    for line in head.lines() {
-        if first {
-            first = false
-            let parts = line.trim().split(" ")
-            if parts.len() >= 2 {
-                let code = std.num.parse_u64(parts[1]) ?? 0u64
-                if code >= 100 && code <= 599 {
-                    status = code.to_u16()
-                }
-            }
-            continue
-        }
-        let colon = std.text.find_byte_in(line, 0, line.len(), 58)
-        if colon < line.len() {
-            let name = line[0..colon].trim()
-            let value = line[colon + 1..].trim()
-            if !name.is_empty() {
-                headers.push(McpHeader { name: name.clone(), value: value.clone() })
-            }
-        }
-    }
-    (headers, status)
-}
-
-fn mcp_http_parse_full(raw_bytes: [u8]) -> McpHttpResponse fails { McpFailure } {
-    let resp = McpHttpResponse {}
-    let offset: u64 = 0
-    // Skip any interim 1xx header blocks.
-    let status: u16 = 0
-    let headers = Vec.new<McpHeader>()
-    loop {
-        if offset >= raw_bytes.len() { break }
-        let (code, body_off) = mcp_parse_http_head(raw_bytes[offset..])
-        if code == 0 { break }
-        let sep_crlf = mcp_find_bytes(raw_bytes[offset..], "\r\n\r\n", 0)
-        let sep_lf = mcp_find_bytes(raw_bytes[offset..], "\n\n", 0)
-        let sep = if sep_crlf < raw_bytes.len() - offset { sep_crlf } else { sep_lf }
-        if sep >= raw_bytes.len() - offset { break }
-        let sep_len: u64 = if sep_crlf < raw_bytes.len() - offset { 4u64 } else { 2u64 }
-        let head_text = std.text.from_utf8_slice(raw_bytes[offset..offset + sep]) ?? fail mcp_failure("HTTP response headers are not UTF-8")
-        let (hs, st) = mcp_parse_http_headers(head_text)
-        status = st
-        headers = hs
-        offset = offset + sep + sep_len
-        if st >= 200 || st == 0 { break }
-        // 1xx interim response: continue to the real response.
-        if st == 100 || st == 102 || st == 103 { continue }
-        break
-    }
-    if status == 0 {
-        fail mcp_failure("HTTP response was malformed")
-    }
-    let body_bytes = raw_bytes[offset..]
-    if body_bytes.len() > MCP_MAX_RESPONSE {
-        fail mcp_failure("HTTP response exceeded the size limit")
-    }
-    resp.status = status
-    resp.headers = headers
-    resp.content_type = std.text.ascii_lower_str(mcp_header_value(resp.headers, "Content-Type") ?? "")
-    let semi = std.text.find_byte_in(resp.content_type, 0, resp.content_type.len(), 59)
-    if semi < resp.content_type.len() {
-        resp.content_type = resp.content_type[0..semi].trim().clone()
-    }
-    resp.body = std.text.from_utf8_slice(body_bytes) ?? fail mcp_failure("HTTP response is not UTF-8")
-    if resp.content_type == "text/event-stream" {
-        resp.sse_events = mcp_parse_sse(resp.body, false)
-    }
-    resp
-}
-
-fn head_error() -> str fails { McpFailure } {
-    fail mcp_failure("HTTP response headers are not UTF-8")
-}
-
-fn mcp_http_status_line_ok(raw: [u8]) -> bool {
-    let n = raw.len()
-    if n < 5 { return false }
-    raw[0] == 72u8 && raw[1] == 84u8 && raw[2] == 84u8 && raw[3] == 80u8
 }
 
 fn mcp_sse_event_is_response(ev: McpSseEvent, expect_id: str) -> bool {
@@ -407,115 +243,105 @@ fn mcp_http_exchange_once(
     body: str,
     has_body: bool,
     timeout_ms: u64,
-    pinned_host: str,
-    pinned_addr: str,
+    pinned_address: str,
     expect_id: str,
     max_sse_events: u64,
-) -> McpHttpResponse needs { std.sys.Process, std.sys.Clock } fails { McpFailure } {
-    let cfg = mcp_curl_config(method, url, headers, body, has_body)
-    let cmd = mcp_curl_command(method, url, headers, body, has_body, timeout_ms, pinned_host, pinned_addr)
-    let child = try {
-        std.sys.spawn_io(cmd, std.sys.SpawnOptions {
-            stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true
-        })?
-    } catch {
-        std.sys.IoError { .. } => fail mcp_failure("could not start curl")
+) -> McpHttpResponse needs { NetworkNative, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { McpFailure } {
+    let net_headers: Vec<NetworkHeader> = []
+    for h in headers {
+        net_headers.push(NetworkHeader { name: h.name.clone(), value: h.value.clone() })
     }
-    try { child.write_all(std.bytes.of_str(cfg).view_of())? } catch {
-        std.sys.IoError { .. } => {
-            std.sys.IoChild.abort(move child)
+    let req = NetworkRequest {
+        method: method.clone(),
+        url: url.clone(),
+        headers: net_headers,
+        body: if has_body { std.bytes.of_str(body) } else { Vec.new<u8>() },
+        upload_file: "",
+        timeout_ms: timeout_ms,
+        max_bytes: MCP_MAX_RESPONSE,
+        follow_redirects: 0u32,
+        allow_plain_http_local: url.starts_with("http://"),
+        pin_address: pinned_address.clone(),
+    }
+    let stream = try { network_open(req)? } catch {
+        NetworkFailure { kind, .. } => {
+            if kind == .Timeout { fail mcp_failure("HTTP request timed out") }
+            if kind == .TooLarge { fail mcp_failure("HTTP response exceeded the size limit") }
             fail mcp_failure("could not send HTTP request")
         }
+        std.sys.IoError { .. } => fail mcp_failure("could not send HTTP request")
     }
-    child.close_stdin()
+    defer network_close(move stream)
+    let meta = network_stream_response(stream)
+    if meta.status == 0u16 {
+        fail mcp_failure("HTTP response was malformed")
+    }
+    let resp = McpHttpResponse {}
+    resp.status = meta.status
+    let out_headers: Vec<McpHeader> = []
+    for h in meta.headers {
+        out_headers.push(McpHeader { name: h.name.clone(), value: h.value.clone() })
+    }
+    resp.headers = out_headers
+    resp.content_type = std.text.ascii_lower_str(mcp_header_value(resp.headers, "Content-Type") ?? "")
+    let semi = std.text.find_byte_in(resp.content_type, 0, resp.content_type.len(), 59)
+    if semi < resp.content_type.len() {
+        resp.content_type = resp.content_type[0..semi].trim().clone()
+    }
+    let is_sse = resp.content_type == "text/event-stream"
     let raw = std.bytes.Bytes.new()
-    let chunk = std.bytes.Bytes.new()
-    let started = std.sys.Clock.now()
-    let deadline = started + timeout_ms * 1_000_000u64
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
     let done = false
-    let eof = false
-    let timed_out = false
-    let truncated = false
     while !done {
         let now = std.sys.Clock.now()
-        if now >= deadline {
-            timed_out = true
-            done = true
-            break
-        }
-        let remain = deadline - now
-        let slice_ns: u64 = if remain > 100_000_000u64 { 100_000_000u64 } else { remain }
-        chunk.clear()
-        let slice_timed_out = false
-        let got: u64 = try {
-            child.read_stdout_within(mut chunk, slice_ns)?
-        } catch {
-            std.sys.IoError { kind, .. } => {
-                if kind == .TimedOut {
-                    slice_timed_out = true
-                    0u64
-                } else {
-                    std.sys.IoChild.abort(move child)
-                    fail mcp_failure("HTTP transport failed")
+        if now >= deadline { fail mcp_failure("HTTP request timed out") }
+        let remaining_ms = ((deadline - now) + 999_999u64) / 1_000_000u64
+        let slice_ms = if remaining_ms < 1u64 { 1u64 } else { remaining_ms }
+        let chunk_opt = try { network_next(mut stream, slice_ms)? } catch {
+            NetworkFailure { kind, .. } => {
+                if kind == .Timeout {
+                    if std.sys.Clock.now() >= deadline { fail mcp_failure("HTTP request timed out") }
+                    continue
                 }
+                if kind == .TooLarge { fail mcp_failure("HTTP response exceeded the size limit") }
+                fail mcp_failure("HTTP transport failed")
             }
         }
-        if slice_timed_out { continue }
-        if got == 0 {
-            eof = true
-            done = true
-            break
-        }
-        if raw.len() + chunk.len() > MCP_MAX_RESPONSE {
-            truncated = true
-            done = true
-            break
-        }
-        raw.push_bytes(chunk.view_of())
-        // Inspect the current response head for an early completion.
-        let bytes = raw.view_of()
-        let (code, body_off) = mcp_parse_http_head(bytes)
-        if code == 0 { continue }
-        let sep_crlf = mcp_find_bytes(bytes, "\r\n\r\n", 0)
-        let sep_lf = mcp_find_bytes(bytes, "\n\n", 0)
-        let sep = if sep_crlf < bytes.len() { sep_crlf } else { sep_lf }
-        let sep_len: u64 = if sep_crlf < bytes.len() { 4u64 } else { 2u64 }
-        let head_text = std.text.from_utf8_slice(bytes[0..sep]) ?? continue
-        let (hs, st) = mcp_parse_http_headers(head_text)
-        if st == 0 { continue }
-        let ctype = std.text.ascii_lower_str(mcp_header_value(hs, "Content-Type") ?? "")
-        if ctype.starts_with("text/event-stream") {
-            let body_text = std.text.from_utf8_slice(bytes[body_off..]) ?? continue
-            let events = mcp_parse_sse(body_text, false)
-            if max_sse_events > 0 && events.len() >= max_sse_events {
-                done = true
-                break
+        if chunk_opt is .Some(chunk) {
+            if raw.len() + chunk.len() > MCP_MAX_RESPONSE {
+                fail mcp_failure("HTTP response exceeded the size limit")
             }
-            if !expect_id.is_empty() {
-                for ev in events {
-                    if mcp_sse_event_is_response(ev, expect_id) {
+            raw.push_bytes(chunk)
+            if is_sse {
+                let body_text = std.text.from_utf8_slice(raw.view_of()) ?? continue
+                let events = mcp_parse_sse(body_text, false)
+                if max_sse_events > 0u64 && events.len() >= max_sse_events {
+                    done = true
+                    break
+                }
+                if !expect_id.is_empty() {
+                    let found = false
+                    for ev in events {
+                        if mcp_sse_event_is_response(ev, expect_id) {
+                            found = true
+                            break
+                        }
+                    }
+                    if found {
                         done = true
                         break
                     }
                 }
             }
         } else {
-            // A complete Content-Length response can finish without waiting for EOF.
-            if mcp_header_value(hs, "Content-Length") is .Some(cl_text) {
-                let cl = std.num.parse_u64(cl_text.trim()) ?? 0u64
-                if cl > 0u64 && bytes.len() - body_off >= cl {
-                    done = true
-                    break
-                }
-            }
+            done = true
         }
     }
-    std.sys.IoChild.abort(move child)
-    let resp = mcp_http_parse_full(raw.view_of())?
-    resp.timed_out = timed_out
-    resp.truncated = truncated
-    if timed_out { fail mcp_failure("HTTP request timed out") }
-    if truncated { fail mcp_failure("HTTP response exceeded the size limit") }
+    let body_bytes = raw.view_of()
+    resp.body = std.text.from_utf8_slice(body_bytes) ?? fail mcp_failure("HTTP response is not UTF-8")
+    if is_sse {
+        resp.sse_events = mcp_parse_sse(resp.body, false)
+    }
     resp
 }
 
@@ -537,17 +363,6 @@ fn mcp_headers_for_redirect(headers: Vec<McpHeader>) -> Vec<McpHeader> {
     out
 }
 
-fn mcp_resolve_pin(u: McpUrl, allow_private: bool) -> str needs { std.sys.Dns } {
-    let host = if u.host.starts_with("[") { u.host[1..u.host.len() - 1].clone() } else { u.host.clone() }
-    let is_ipv4 = try { let _ = std.sys.Ipv4Addr.parse(host)?; true } catch { std.Malformed { .. } => false }
-    if is_ipv4 || host.contains(":") { return "" }
-    let addrs = try { std.sys.Dns.resolve(host)? } catch { _ => return "" }
-    if addrs.is_empty() { return "" }
-    if !allow_private && u.host != "localhost" {
-        // Validation already checked every address; pin the first public one.
-    }
-    addrs[0].clone()
-}
 
 fn mcp_http_request(
     method: str,
@@ -556,10 +371,10 @@ fn mcp_http_request(
     body: str,
     has_body: bool,
     timeout_ms: u64,
-    allow_private: bool,
+    allow: McpNetPolicy,
     expect_id: str,
     max_sse_events: u64,
-) -> McpHttpResponse needs { std.sys.Process, std.sys.Clock, std.sys.Dns } fails { McpFailure } {
+) -> McpHttpResponse needs { std.sys.Fs, NetworkNative, std.sys.Process, std.sys.Clock, std.sys.Dns } fails { McpFailure } {
     mcp_validate_headers(headers)?
     let cur_method = method.clone()
     let cur_url = url.clone()
@@ -569,19 +384,21 @@ fn mcp_http_request(
     let t_ms: u64 = if timeout_ms == 0 { MCP_DEFAULT_TIMEOUT_MS } else if timeout_ms > MCP_MAX_TIMEOUT_MS { MCP_MAX_TIMEOUT_MS } else { timeout_ms }
     let hops: u64 = 0
     loop {
-        let target = "${cur_url}"
         if hops > MCP_MAX_REDIRECTS {
             fail mcp_failure("too many redirects")
         }
-        let u = mcp_validate_url(cur_url, allow_private)?
-        let pin = mcp_resolve_pin(u, allow_private)
-        let pin_host = if u.host.starts_with("[") { u.host[1..u.host.len() - 1].clone() } else { u.host.clone() }
+        let u = mcp_validate_url(cur_url, allow)?
+        cur_url = u.text.clone()
         let resp = mcp_http_exchange_once(cur_method, cur_url, cur_headers, cur_body, cur_has_body,
-            t_ms, pin_host, pin, expect_id, max_sse_events)?
+            t_ms, u.pin.clone(), expect_id, max_sse_events)?
         if resp.status == 301 || resp.status == 302 || resp.status == 303
             || resp.status == 307 || resp.status == 308 {
             if mcp_header_value(resp.headers, "Location") is .Some(loc) {
                 let next_url = mcp_redirect_target(u, loc)?
+                let next_u = mcp_url_parse(next_url)?
+                if mcp_host_is_private(next_u.host.clone()) && !mcp_net_policy_matches(allow, std.text.ascii_lower_str(next_u.host.clone()), next_u.port) {
+                    fail mcp_failure("refusing redirect to a private or loopback address")
+                }
                 let cross = mcp_url_is_cross_origin(cur_url, next_url)
                 let next_headers = if cross { mcp_headers_for_redirect(cur_headers) } else { cur_headers.clone() }
                 if resp.status == 303 || ((resp.status == 301 || resp.status == 302) && cur_method == "POST") {
@@ -599,8 +416,8 @@ fn mcp_http_request(
     }
 }
 
-fn mcp_http_get(url: str, headers: Vec<McpHeader>, timeout_ms: u64, allow_private: bool) -> McpHttpResponse needs { std.sys.Process, std.sys.Clock, std.sys.Dns } fails { McpFailure } {
-    mcp_http_request("GET", url, headers, "", false, timeout_ms, allow_private, "", 0)?
+fn mcp_http_get(url: str, headers: Vec<McpHeader>, timeout_ms: u64, allow: McpNetPolicy) -> McpHttpResponse needs { std.sys.Fs, NetworkNative, std.sys.Process, std.sys.Clock, std.sys.Dns } fails { McpFailure } {
+    mcp_http_request("GET", url, headers, "", false, timeout_ms, allow, "", 0)?
 }
 
 fn mcp_http_post(
@@ -608,10 +425,10 @@ fn mcp_http_post(
     headers: Vec<McpHeader>,
     body: str,
     timeout_ms: u64,
-    allow_private: bool,
+    allow: McpNetPolicy,
     expect_id: str,
     max_sse_events: u64,
-) -> McpHttpResponse needs { std.sys.Process, std.sys.Clock, std.sys.Dns } fails { McpFailure } {
+) -> McpHttpResponse needs { std.sys.Fs, NetworkNative, std.sys.Process, std.sys.Clock, std.sys.Dns } fails { McpFailure } {
     let h = Vec.new<McpHeader>()
     let has_ct = false
     for x in headers {
@@ -619,7 +436,7 @@ fn mcp_http_post(
         h.push(x.clone())
     }
     if !has_ct { h.push(mcp_header("Content-Type", "application/json")) }
-    mcp_http_request("POST", url, h, body, true, timeout_ms, allow_private, expect_id, max_sse_events)?
+    mcp_http_request("POST", url, h, body, true, timeout_ms, allow, expect_id, max_sse_events)?
 }
 
 // ---- JSON-RPC result envelope helpers --------------------------------------
@@ -704,31 +521,43 @@ fn mcp_http_sse_rpc(
     request_json: str,
     expect_id: u64,
     timeout_ms: u64,
-    allow_private: bool,
-) -> McpRpcResult needs { std.sys.Process, std.sys.Clock, std.sys.Dns } fails { McpFailure } {
-    let u = mcp_validate_url(server_url, allow_private)?
-    let pin = mcp_resolve_pin(u, allow_private)
-    let pin_host = if u.host.starts_with("[") { u.host[1..u.host.len() - 1].clone() } else { u.host.clone() }
-    let get_headers = Vec.new<McpHeader>()
+    allow: McpNetPolicy,
+) -> McpRpcResult needs { NetworkNative, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Dns } fails { McpFailure } {
+    let u = mcp_validate_url(server_url, allow)?
+    let get_headers: Vec<NetworkHeader> = []
     for h in headers {
         if std.text.eq_ignore_ascii_case(h.name, "content-type") { continue }
-        get_headers.push(h.clone())
+        get_headers.push(NetworkHeader { name: h.name.clone(), value: h.value.clone() })
     }
-    get_headers.push(mcp_header("Accept", "text/event-stream"))
-    let cfg = mcp_curl_config("GET", server_url, get_headers, "", false)
-    let cmd = mcp_curl_command("GET", server_url, get_headers, "", false, timeout_ms, pin_host, pin)
-    let stream_child = try {
-        std.sys.spawn_io(cmd, std.sys.SpawnOptions {
-            stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true
-        })?
-    } catch { std.sys.IoError { .. } => fail mcp_failure("could not start curl") }
-    defer std.sys.IoChild.abort(move stream_child)
-    try { stream_child.write_all(std.bytes.of_str(cfg).view_of())? } catch {
-        std.sys.IoError { .. } => { fail mcp_failure("could not open SSE stream") }
+    get_headers.push(NetworkHeader { name: "Accept".clone(), value: "text/event-stream".clone() })
+    let req = NetworkRequest {
+        method: "GET",
+        url: u.text.clone(),
+        headers: get_headers,
+        body: Vec.new<u8>(),
+        upload_file: "",
+        timeout_ms: timeout_ms,
+        max_bytes: MCP_MAX_RESPONSE,
+        follow_redirects: 0u32,
+        allow_plain_http_local: u.text.starts_with("http://"),
+        pin_address: u.pin.clone(),
     }
-    stream_child.close_stdin()
+    let stream = try { network_open(req)? } catch {
+        NetworkFailure { kind, .. } => {
+            if kind == .Timeout { fail mcp_failure("SSE request timed out") }
+            fail mcp_failure("could not open SSE stream")
+        }
+        std.sys.IoError { .. } => fail mcp_failure("could not open SSE stream")
+    }
+    defer network_close(move stream)
+    let meta = network_stream_response(stream)
+    if meta.status == 405u16 || meta.status == 404u16 || meta.status == 400u16 {
+        return McpRpcResult { ok: false, error_code: -32601, error_message: "server does not use HTTP+SSE" }
+    }
+    if meta.status < 200u16 || meta.status >= 300u16 {
+        fail mcp_failure("SSE endpoint returned HTTP ${meta.status}")
+    }
     let raw = std.bytes.Bytes.new()
-    let chunk = std.bytes.Bytes.new()
     let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
     let endpoint = ""
     let post_done = false
@@ -737,33 +566,24 @@ fn mcp_http_sse_rpc(
     while !loop_done {
         let now = std.sys.Clock.now()
         if now >= deadline { fail mcp_failure("SSE request timed out") }
-        chunk.clear()
-        let slice_ns: u64 = if deadline - now > 100_000_000u64 { 100_000_000u64 } else { deadline - now }
-        let slice_timeout = false
-        let got: u64 = try { stream_child.read_stdout_within(mut chunk, slice_ns)? } catch {
-            std.sys.IoError { kind, .. } => {
-                if kind == .TimedOut { slice_timeout = true; 0u64 } else {
-                    fail mcp_failure("SSE stream failed")
+        let remaining_ms = ((deadline - now) + 999_999u64) / 1_000_000u64
+        let slice_ms = if remaining_ms < 1u64 { 1u64 } else { remaining_ms }
+        let chunk_opt = try { network_next(mut stream, slice_ms)? } catch {
+            NetworkFailure { kind, .. } => {
+                if kind == .Timeout {
+                    if std.sys.Clock.now() >= deadline { fail mcp_failure("SSE request timed out") }
+                    continue
                 }
+                fail mcp_failure("SSE stream failed")
             }
         }
-        if slice_timeout { continue }
-        if got == 0 { break }
+        if chunk_opt is .None { break }
+        let chunk = chunk_opt.unwrap_or(Vec.new<u8>())
         if raw.len() + chunk.len() > MCP_MAX_RESPONSE {
             fail mcp_failure("SSE stream exceeded the size limit")
         }
-        raw.push_bytes(chunk.view_of())
-        let bytes = raw.view_of()
-        let (code, body_off) = mcp_parse_http_head(bytes)
-        if code == 0 { continue }
-        if code < 200 || code >= 300 {
-            let resp = mcp_http_parse_full(bytes)?
-            if resp.status == 405 || resp.status == 404 || resp.status == 400 {
-                return McpRpcResult { ok: false, error_code: -32601, error_message: "server does not use HTTP+SSE" }
-            }
-            fail mcp_failure("SSE endpoint returned HTTP ${resp.status}")
-        }
-        let body_text = std.text.from_utf8_slice(bytes[body_off..]) ?? continue
+        raw.push_bytes(chunk)
+        let body_text = std.text.from_utf8_slice(raw.view_of()) ?? continue
         let events = mcp_parse_sse(body_text, false)
         if endpoint.is_empty() {
             for ev in events {
@@ -774,12 +594,12 @@ fn mcp_http_sse_rpc(
             }
             if !endpoint.is_empty() {
                 let target = mcp_redirect_target(u, endpoint)?
-                mcp_validate_url(target, allow_private)?
+                mcp_validate_url(target, allow)?
                 let post_headers = Vec.new<McpHeader>()
                 for h in headers { post_headers.push(h.clone()) }
                 post_headers.push(mcp_header("Content-Type", "application/json"))
                 post_headers.push(mcp_header("Accept", "application/json, text/event-stream"))
-                let post_resp = mcp_http_post(target, post_headers, request_json, timeout_ms, allow_private, "", 0)?
+                let post_resp = mcp_http_post(target, post_headers, request_json, timeout_ms, allow, "", 0)?
                 if post_resp.status < 200 || post_resp.status >= 300 {
                     fail mcp_failure("SSE POST endpoint returned HTTP ${post_resp.status}")
                 }
@@ -820,13 +640,7 @@ test "MCP SSE parser handles comments, multiple data lines and event ids" {
     assert events[1].data == "[DONE]"
 }
 
-test "MCP HTTP head parser handles interim 100 and content types" {
-    let raw = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer resource_metadata=\"https://x\"\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: 2\r\n\r\n{}"
-    let resp = mcp_http_parse_full(std.bytes.of_str(raw).view_of())?
-    assert resp.status == 401
-    assert resp.content_type == "application/json"
-    assert mcp_header_value(resp.headers, "www-authenticate") == .Some("Bearer resource_metadata=\"https://x\"")
-    assert resp.body == "{}"
+test "MCP redirect target resolution" {
     let next = mcp_redirect_target(mcp_url_parse("https://a.example/mcp")?, "/v2/mcp")?
     assert next == "https://a.example/v2/mcp"
 }

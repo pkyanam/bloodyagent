@@ -182,6 +182,10 @@ struct ReqField {
     where_text: str,
     short: str,
     shared: bool = false,
+    // True when the destination is a paired node: the value will be sent to
+    // that machine (a different computer) over SSH.
+    node: bool = false,
+    machine: str = "",
 }
 
 struct Req {
@@ -275,6 +279,8 @@ fn req_from_json(reply: str) -> Req {
                         where_text: flatten_bot_text(json_str(item, "where"), 160u64),
                         short: flatten_bot_text(json_str(item, "short"), 80u64),
                         shared: json_bool(item, "shared", false),
+                        node: json_bool(item, "node", false),
+                        machine: flatten_bot_text(json_str(item, "machine"), 80u64),
                     }
                     if r.fields.len() < 8u64 && !f.name.is_empty() {
                         r.fields.push(f)
@@ -406,15 +412,14 @@ fn build_form(app: Id, req: Req, dark: bool) -> Form needs { Fw } {
     let n = req.fields.len()
     let field_block = 86.0
     let warn_block = 22.0
-    let mut_has_warn = false
+    let mut_warn_lines: u64 = 0u64
     for f in req.fields {
-        if f.shared {
-            mut_has_warn = true
-        }
+        if f.shared { mut_warn_lines += 1u64 }
+        if f.node { mut_warn_lines += 1u64 }
     }
     let head = 196.0
     let foot = 70.0
-    let h = head + field_block * n.to_f64() + (if mut_has_warn { warn_block * n.to_f64() + 4.0 } else { 0.0 }) + foot
+    let h = head + field_block * n.to_f64() + warn_block * mut_warn_lines.to_f64() + (if mut_warn_lines > 0u64 { 4.0 } else { 0.0 }) + foot
     let win = Fw.init_window(Fw.alloc(Fw.window_class()), rect(0.0, 0.0, WINDOW_W, h), 3u64, 2u64, false)
     Fw.set_title(win, ns("bloodyagent secret"))
     Fw.set_released(win, false)
@@ -461,7 +466,13 @@ fn build_form(app: Id, req: Req, dark: bool) -> Form needs { Fw } {
         if f.shared {
             let _ = make_label(root, rect(24.0, y, WINDOW_W - 48.0, 16.0), "Warning: this value will enter a shared computer that other bots can read.", 11.5, 0.23, warn)
             y -= warn_block
-        } else {
+        }
+        if f.node {
+            let machine = if f.machine.is_empty() { "a paired node" } else { f.machine.clone() }
+            let _ = make_label(root, rect(24.0, y, WINDOW_W - 48.0, 16.0), "This value goes to ${machine}, a paired node on another machine, over SSH.", 11.5, 0.23, warn)
+            y -= warn_block
+        }
+        if !f.shared && !f.node {
             y -= 4.0
         }
         let fid = make_secure_field(root, rect(24.0, y - 30.0, WINDOW_W - 48.0, 30.0), "Type ${f.label} for ${f.short}", "Secret ${f.label} for ${f.short}")

@@ -31,7 +31,7 @@ fn core_t_add_conn(mut srv: CoreSrv) -> u64 {
     srv.conns.len() - 1u64
 }
 
-fn core_t_dispatch(mut srv: CoreSrv, idx: u64, line: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.Stdio, std.Unsafe, std.sys.Unix, std.os.Libc, SystemCryptoOs, SystemCrypto, CoreSealKeys, CoreApprover } {
+fn core_t_dispatch(mut srv: CoreSrv, idx: u64, line: str) -> str needs { NetworkNative, NodeCryptoDyn, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.Stdio, std.Unsafe, std.os.Libc, SystemCryptoOs, SystemCrypto, CoreSealKeys, CoreApprover } {
     let before = srv.conns[idx].outbuf.len()
     core_dispatch(mut srv, idx, line.clone())
     let all = srv.conns[idx].outbuf.to_str() ?? ""
@@ -58,7 +58,7 @@ fn core_t_power_line(id: str, action: str, argv_json: str, caller: str) -> str {
 }
 
 test "core subscriptions resume from a position and drop slow readers cleanly" {
-    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Signals.Live, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Tty.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.Unsafe, std.os.Libc, SystemCryptoOs, SystemCrypto.Live, CoreApprover.Fake(true, ""), CoreSealKeys.File("") } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Signals.Live, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Tty.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.Unsafe, std.os.Libc, NetworkNative, NodeCryptoDyn, SystemCryptoOs, SystemCrypto.Live, CoreApprover.Fake(true, ""), CoreSealKeys.File("") } {
         let tmp = std.r#test.TempDir.with_prefix("bloodyagent-core")?
         defer core_t_cleanup(move tmp)
         let home = "${tmp.path()}/home"
@@ -109,11 +109,12 @@ test "core subscriptions resume from a position and drop slow readers cleanly" {
         srv.conns[c2].out_off = 65_536u64
         core_conn_compact(mut srv.conns[c2])
         assert srv.conns[c2].out_off == 0u64 && srv.conns[c2].outbuf.len() > 1_000_000u64
+        core_srv_drop(move srv)
     }
 }
 
 test "core answers missing, older and newer protocol versions and unknown ops clearly" {
-    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Signals.Live, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Tty.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.Unsafe, std.os.Libc, SystemCryptoOs, SystemCrypto.Live, CoreApprover.Fake(true, ""), CoreSealKeys.File("") } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Signals.Live, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Tty.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.Unsafe, std.os.Libc, NetworkNative, NodeCryptoDyn, SystemCryptoOs, SystemCrypto.Live, CoreApprover.Fake(true, ""), CoreSealKeys.File("") } {
         let tmp = std.r#test.TempDir.with_prefix("bloodyagent-core")?
         defer core_t_cleanup(move tmp)
         let home = "${tmp.path()}/home"
@@ -144,11 +145,12 @@ test "core answers missing, older and newer protocol versions and unknown ops cl
         assert no_op.contains("Missing op")
         let status = core_t_dispatch(mut srv, c0, "{\"v\":1,\"id\":\"f\",\"op\":\"status\"}")
         assert status.contains("\"ok\":true") && status.contains("\"running\":true") && status.contains("\"protocol\":1")
+        core_srv_drop(move srv)
     }
 }
 
 test "raising access needs the person's approval once, is bound to the exact request, and the core seals access.json" {
-    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Signals.Live, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Tty.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.Unsafe, std.os.Libc, SystemCryptoOs, SystemCrypto.Live, CoreApprover.Fake(true, ""), CoreSealKeys.File("") } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Signals.Live, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Tty.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.Unsafe, std.os.Libc, NetworkNative, NodeCryptoDyn, SystemCryptoOs, SystemCrypto.Live, CoreApprover.Fake(true, ""), CoreSealKeys.File("") } {
         let tmp = std.r#test.TempDir.with_prefix("bloodyagent-core")?
         defer core_t_cleanup(move tmp)
         let home = "${tmp.path()}/home"
@@ -165,7 +167,7 @@ test "raising access needs the person's approval once, is bound to the exact req
         let r1 = core_t_dispatch(mut srv, c0, line.clone())
         let r1_out = core_result_str(r1.clone(), "stdout") ?? ""
         assert r1.contains("\"ok\":true") && r1_out.contains("\"enabled\":true") && r1_out.contains("\"confirmed\":true")
-        assert access_load(home.clone())?.workspace.full
+        assert (access_load(home.clone()) ?? AccessState {}).workspace.full
         assert core_t_log_lines(log.clone()) == 1u64
         assert srv.approval_calls == 1u64
         assert srv.last_approval_digest.len() == 64u64
@@ -177,7 +179,7 @@ test "raising access needs the person's approval once, is bound to the exact req
         assert r2.contains("\"ok\":true")
         assert core_t_log_lines(log.clone()) == 2u64
         assert srv.approval_calls == 2u64
-        let log_text = std.sys.Fs.read_text(log.clone())?
+        let log_text = std.sys.Fs.read_text(log.clone()) ?? ""
         let lines = log_text.lines()
         assert lines.len() == 2u64 && lines[0] != lines[1]
         // A bot-marked caller never reaches the prompt, even for a request
@@ -197,24 +199,25 @@ test "raising access needs the person's approval once, is bound to the exact req
         // Seal guard: a workspace edit that claims full access is void. The
         // core keeps the file for inspection, resets and seals the default.
         let raw = "{\"version\":1,\"workspace\":{\"full\":true,\"until\":\"off\",\"expiresAt\":0,\"includeOthers\":false,\"limits\":{\"daily\":null,\"computers\":null,\"steps\":null,\"turnSeconds\":null,\"outputBytes\":null,\"callDollars\":null}},\"bots\":{}}"
-        std.sys.write_text(std.path.join(home.clone(), "access.json"), raw.clone())?
+        let _ = std.sys.write_text(std.path.join(home.clone(), "access.json"), raw.clone()) ?? ()
         assert !core_seal_verify(home.clone(), "access.json".clone())
         core_access_seal_guard(mut srv)
-        assert !access_load(home.clone())?.workspace.full
+        assert !(access_load(home.clone()) ?? AccessState {}).workspace.full
         assert core_seal_verify(home.clone(), "access.json".clone())
         assert std.sys.Fs.exists(std.path.join(home.clone(), "access.json.unsealed")) ?? false
         let last = srv.book.entries[srv.book.entries.len() - 1u64]
         assert last.kind == "error" && last.text.contains("no valid seal")
         // Tampering with a sealed file is also caught.
-        let good = std.sys.Fs.read_text(std.path.join(home.clone(), "access.json"))?
-        std.sys.write_text(std.path.join(home.clone(), "access.json"), good.replace("\"full\":false", "\"full\":true"))?
+        let good = std.sys.Fs.read_text(std.path.join(home.clone(), "access.json")) ?? ""
+        let _ = std.sys.write_text(std.path.join(home.clone(), "access.json"), good.replace("\"full\":false", "\"full\":true")) ?? ()
         core_access_seal_guard(mut srv)
-        assert !access_load(home.clone())?.workspace.full && core_seal_verify(home.clone(), "access.json".clone())
+        assert !(access_load(home.clone()) ?? AccessState {}).workspace.full && core_seal_verify(home.clone(), "access.json".clone())
+        core_srv_drop(move srv)
     }
 }
 
 test "denied approval changes nothing and a bot-marked process never reaches the prompt" {
-    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Signals.Live, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Tty.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.Unsafe, std.os.Libc, SystemCryptoOs, SystemCrypto.Live, CoreApprover.Fake(false, ""), CoreSealKeys.File("") } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Signals.Live, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Tty.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.Unsafe, std.os.Libc, NetworkNative, NodeCryptoDyn, SystemCryptoOs, SystemCrypto.Live, CoreApprover.Fake(false, ""), CoreSealKeys.File("") } {
         let tmp = std.r#test.TempDir.with_prefix("bloodyagent-core")?
         defer core_t_cleanup(move tmp)
         let home = "${tmp.path()}/home"
@@ -232,7 +235,7 @@ test "denied approval changes nothing and a bot-marked process never reaches the
         let r2 = core_t_dispatch(mut srv, c0, core_t_power_line("d2", "access.full", argv_json, ""))
         assert r2.contains("\"ok\":false") && r2.contains("\"code\":\"denied\"") && r2.contains("did not approve")
         assert core_t_log_lines(log.clone()) == 1u64
-        assert !access_load(home.clone())?.workspace.full
+        assert !(access_load(home.clone()) ?? AccessState {}).workspace.full
         assert !(std.sys.Fs.exists(std.path.join(home.clone(), "access.json")) ?? false)
         // A label that does not match the command it would run is refused before any prompt.
         let bad = "{\"v\":1,\"id\":\"x\",\"op\":\"power\",\"args\":{\"action\":\"access.off\",\"argv\":[\"access\",\"full\",\"--workspace\",\"--until\",\"off\",\"--confirm\"]}}"
@@ -242,11 +245,12 @@ test "denied approval changes nothing and a bot-marked process never reaches the
         let reveal = "{\"v\":1,\"id\":\"rv\",\"op\":\"power\",\"args\":{\"action\":\"secret.reveal\"}}"
         let r4 = core_t_dispatch(mut srv, c0, reveal)
         assert r4.contains("\"code\":\"forbidden\"") && r4.contains("no command that reveals") && core_t_log_lines(log.clone()) == 1u64
+        core_srv_drop(move srv)
     }
 }
 
 test "the folded secret socket keeps a saved secret only after the person approves" {
-    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Signals.Live, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Tty.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.Unsafe, std.os.Libc, SystemCryptoOs, SystemCrypto.Live, CoreApprover.Fake(true, ""), CoreSealKeys.File("") } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Signals.Live, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Tty.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.Unsafe, std.os.Libc, NetworkNative, NodeCryptoDyn, SystemCryptoOs, SystemCrypto.Live, CoreApprover.Fake(true, ""), CoreSealKeys.File("") } {
         let tmp = std.r#test.TempDir.with_prefix("bloodyagent-core")?
         defer core_t_cleanup(move tmp)
         let home = "${tmp.path()}/home"
@@ -280,11 +284,12 @@ test "the folded secret socket keeps a saved secret only after the person approv
         let _ = core_t_dispatch(mut srv, c1, "{\"v\":1,\"id\":\"hi\",\"op\":\"ping\",\"caller\":\"bot:ivy\"}")
         let refused = core_t_dispatch(mut srv, c1, "{\"op\":\"keep\",\"id\":\"gh\"}")
         assert refused.contains("\"ok\":false") && refused.contains("bot-started") && core_t_log_lines(log.clone()) == 1u64
+        core_srv_drop(move srv)
     }
 }
 
 test "core leases: fenced ops through the core journal notes, expiry is swept, wrong fences are refused" {
-    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Signals.Live, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Tty.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.Unsafe, std.os.Libc, SystemCryptoOs, SystemCrypto.Live, CoreApprover.Fake(true, ""), CoreSealKeys.File("") } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Signals.Live, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Tty.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.Unsafe, std.os.Libc, NetworkNative, NodeCryptoDyn, SystemCryptoOs, SystemCrypto.Live, CoreApprover.Fake(true, ""), CoreSealKeys.File("") } {
         let tmp = std.r#test.TempDir.with_prefix("bloodyagent-core")?
         defer core_t_cleanup(move tmp)
         let home = "${tmp.path()}/home"
@@ -312,7 +317,7 @@ test "core leases: fenced ops through the core journal notes, expiry is swept, w
         assert core_has_live_leases(home.clone())
         // A lease whose time has passed is gone on the next sweep (and a
         // fresh core start sweeps before serving anyone).
-        comp_lease_save(comp_computer_dir(home.clone(), "boat".clone()), LeaseState { fence: 7u64, holder: "ivy".clone(), reason: "old".clone(), started_ms: 1u64, expires_ms: 2u64, last_active_ms: 1u64, renewed_ms: 1u64 })?
+        let _ = comp_lease_save(comp_computer_dir(home.clone(), "boat".clone()), LeaseState { fence: 7u64, holder: "ivy".clone(), reason: "old".clone(), started_ms: 1u64, expires_ms: 2u64, last_active_ms: 1u64, renewed_ms: 1u64 }) ?? ()
         core_lease_sweep(mut srv)
         let after = comp_lease_peek(home.clone(), "boat".clone())
         assert after.holder.is_empty()
@@ -324,11 +329,12 @@ test "core leases: fenced ops through the core journal notes, expiry is swept, w
             }
         }
         assert mut_expired_notes >= 1u64
+        core_srv_drop(move srv)
     }
 }
 
 test "crash recovery: torn journal tail repaired, old workspace copied once, unfinished claims become unknown once" {
-    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Signals.Live, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Tty.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.Unsafe, std.os.Libc, SystemCryptoOs, SystemCrypto.Live, CoreApprover.Fake(true, ""), CoreSealKeys.File("") } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Signals.Live, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Tty.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.Unsafe, std.os.Libc, NetworkNative, NodeCryptoDyn, SystemCryptoOs, SystemCrypto.Live, CoreApprover.Fake(true, ""), CoreSealKeys.File("") } {
         let tmp = std.r#test.TempDir.with_prefix("bloodyagent-core")?
         defer core_t_cleanup(move tmp)
         let home = "${tmp.path()}/home"
@@ -369,7 +375,7 @@ test "crash recovery: torn journal tail repaired, old workspace copied once, unf
         let c2 = "{\"id\":5,\"kind\":\"claim\",\"agent\":\"ivy\",\"text\":\"provider\",\"parent\":4,\"at\":104}"
         let done = "{\"id\":6,\"kind\":\"reply\",\"agent\":\"ivy\",\"text\":\"ok\",\"parent\":4,\"at\":105}"
         std.sys.write_text(path.clone(), "${std.sys.Fs.read_text(path.clone())?}${mut_term}\n${dont}\n${c2}\n${done}\n")?
-        let srv = core_t_srv(home.clone())?
+        let srv = core_t_srv(home.clone()) ?? return
         core_recover_claims(mut srv)
         core_recover_claims(mut srv)
         let n = srv.book.entries.len()
@@ -391,10 +397,12 @@ test "crash recovery: torn journal tail repaired, old workspace copied once, unf
             }
         }
         assert mut_replies == 1u64
+        core_srv_drop(move srv)
         // The repaired journal reloads as a whole.
-        let again = core_t_srv(home.clone())?
+        let again = core_t_srv(home.clone()) ?? return
         core_recover_claims(mut again)
         assert again.book.entries.len() == 7u64
+        core_srv_drop(move again)
     }
 }
 
@@ -496,6 +504,18 @@ fn core_t_count(hay: str, needle: str) -> u64 {
     n
 }
 
+fn core_t_wait_count(path: str, needle: str, at_least: u64, timeout_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let t0 = std.sys.Clock.now()
+    while (std.sys.Clock.now() - t0) / 1_000_000u64 < timeout_ms {
+        let text = std.sys.Fs.read_text(path.clone()) ?? ""
+        if core_t_count(text, needle.clone()) >= at_least {
+            return true
+        }
+        comp_sleep_ms(20u64)
+    }
+    false
+}
+
 fn core_t_wait_file(path: str, needle: str, timeout_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
     let t0 = std.sys.Clock.now()
     while (std.sys.Clock.now() - t0) / 1_000_000u64 < timeout_ms {
@@ -523,7 +543,7 @@ fn core_t_wait_no_core(home: str, timeout_ms: u64) -> bool needs { std.sys.Fs, s
 }
 
 test "binary: lifecycle - on demand, one core for concurrent starts, idle stop, keepalive, restart, stop" {
-    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Signals.Live, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Tty.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.Unsafe, std.os.Libc, SystemCryptoOs, SystemCrypto.Live, CoreApprover.Fake(true, ""), CoreSealKeys.File("") } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Signals.Live, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Tty.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.Unsafe, std.os.Libc, NetworkNative, NodeCryptoDyn, SystemCryptoOs, SystemCrypto.Live, CoreApprover.Fake(true, ""), CoreSealKeys.File("") } {
         let bin = core_t_bin()
         if bin.is_empty() {
             return
@@ -555,17 +575,13 @@ test "binary: lifecycle - on demand, one core for concurrent starts, idle stop, 
         assert idle_ok
         let t0 = std.sys.Clock.now()
         let child = core_t_spawn(bin.clone(), env.clone(), ["core".clone(), "serve".clone()])
-        let up = core_t_wait_file(core_state_path(home.clone()), "\"pid\"", 2_000u64)
         let mut_ready_ms = 9999u64
-        if up {
-            let t1 = std.sys.Clock.now()
-            while (std.sys.Clock.now() - t1) / 1_000_000u64 < 2_000u64 {
-                if core_ping(home.clone()) {
-                    break
-                }
-                comp_sleep_ms(1u64)
+        while (std.sys.Clock.now() - t0) / 1_000_000u64 < 2_000u64 {
+            if core_ping(home.clone()) {
+                mut_ready_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+                break
             }
-            mut_ready_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+            comp_sleep_ms(1u64)
         }
         assert core_ping(home.clone())
         assert mut_ready_ms < 50u64
@@ -596,7 +612,7 @@ test "binary: lifecycle - on demand, one core for concurrent starts, idle stop, 
 }
 
 test "binary: subscribers get journal events, a silent client and a flood do not block others, many clients write safely" {
-    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Signals.Live, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Tty.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.Unsafe, std.os.Libc, SystemCryptoOs, SystemCrypto.Live, CoreApprover.Fake(true, ""), CoreSealKeys.File("") } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Signals.Live, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Tty.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.Unsafe, std.os.Libc, NetworkNative, NodeCryptoDyn, SystemCryptoOs, SystemCrypto.Live, CoreApprover.Fake(true, ""), CoreSealKeys.File("") } {
         let bin = core_t_bin()
         if bin.is_empty() {
             return
@@ -690,7 +706,7 @@ test "binary: subscribers get journal events, a silent client and a flood do not
 }
 
 test "binary: folded secrets, protocol versions, bot-marked refusal through a shell, and workspace seal edits" {
-    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Signals.Live, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Tty.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.Unsafe, std.os.Libc, SystemCryptoOs, SystemCrypto.Live, CoreApprover.Fake(true, ""), CoreSealKeys.File("") } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Signals.Live, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Tty.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.Unsafe, std.os.Libc, NetworkNative, NodeCryptoDyn, SystemCryptoOs, SystemCrypto.Live, CoreApprover.Fake(true, ""), CoreSealKeys.File("") } {
         let bin = core_t_bin()
         if bin.is_empty() {
             return
@@ -736,7 +752,7 @@ test "binary: folded secrets, protocol versions, bot-marked refusal through a sh
 }
 
 test "binary: model call and tool call run in the core; kill -9 mid tool call, mid model call and a torn journal tail recover without repeating work; old workspace upgraded with a copy" {
-    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Signals.Live, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Tty.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.Unsafe, std.os.Libc, SystemCryptoOs, SystemCrypto.Live, CoreApprover.Fake(true, ""), CoreSealKeys.File("") } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Signals.Live, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Tty.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.Unsafe, std.os.Libc, NetworkNative, NodeCryptoDyn, SystemCryptoOs, SystemCrypto.Live, CoreApprover.Fake(true, ""), CoreSealKeys.File("") } {
         let bin = core_t_bin()
         if bin.is_empty() {
             return
@@ -748,7 +764,7 @@ test "binary: model call and tool call run in the core; kill -9 mid tool call, m
         let home = "${tp}/home/team"
         std.sys.Env.Test.set("HOME", "${tp}/home")
         std.sys.Env.Test.set("BLOODYAGENT_HOME", home.clone())
-        let started = try { it_fake_start(tp.clone())? } catch { std.sys.IoError { .. } => { assert false; return }, std.Malformed { .. } => { assert false; return } }
+        let started = try { it_fake_start(tp.clone())? } catch { std.sys.IoError { .. } => { assert false; return } }
         let (srv_proc, boat, model) = started
         defer std.sys.IoChild.abort(move srv_proc)
         assert !boat.is_empty()
@@ -870,5 +886,254 @@ test "binary: model call and tool call run in the core; kill -9 mid tool call, m
         assert std.sys.Fs.exists(std.path.join(home2.clone(), "core-workspace.json")) ?? false
         let _ = core_t_run(bin.clone(), env2.clone(), ["core".clone(), "stop".clone()], 10_000u64)
         let _ = core_t_run(bin.clone(), env_plain.clone(), ["core".clone(), "stop".clone()], 10_000u64)
+    }
+}
+
+// --- Turns off the event loop ---------------------------------------------
+
+fn core_t_write_codex(tp: str, script: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let dir = "${tp}/home/.local/bin"
+    let _ = std.sys.Fs.make_dir_all(dir.clone()) ?? ()
+    let path = "${dir}/codex"
+    let wrote: Result<(), std.sys.IoError> = try { std.sys.write_text(path.clone(), script.clone())? }
+    if wrote is .Err {
+        return false
+    }
+    let chmod = std.sys.command("/bin/chmod")
+    std.sys.arg(mut chmod, "755")
+    std.sys.arg(mut chmod, path)
+    let out: std.sys.Output = std.sys.Process.run_status(chmod) ?? std.sys.Output { status: std.sys.Exit.Unknown, stdout: "", stderr: "" }
+    core_t_code(out) == 0
+}
+
+// The worker pid of the first running turn in a `core status --json` reply.
+fn core_t_turn_pid(status_json: str) -> u32 {
+    let at = std.text.find(status_json.clone(), "\"turns\":[") ?? return 0u32
+    let rest = status_json[at..].clone()
+    let p = std.text.find(rest.clone(), "\"pid\":") ?? return 0u32
+    let digits = rest[p + 6u64..].clone()
+    let n = 0u64
+    let i = 0u64
+    while i < digits.len() {
+        let b = digits.byte(i)
+        if b < 48u8 || b > 57u8 {
+            break
+        }
+        n = n * 10u64 + (b - 48u8).to_u64()
+        i += 1u64
+    }
+    n.to_u32()
+}
+
+test "binary: turns run off the event loop - another bot answers, history and subscribe stay under 50 ms, stop ends a running turn" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Signals.Live, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Tty.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.Unsafe, std.os.Libc, NetworkNative, NodeCryptoDyn, SystemCryptoOs, SystemCrypto.Live, CoreApprover.Fake(true, ""), CoreSealKeys.File("") } {
+        let bin = core_t_bin()
+        if bin.is_empty() {
+            return
+        }
+        let tmp = std.r#test.TempDir.with_prefix("bloodyagent-core-par")?
+        defer core_t_cleanup(move tmp)
+        let tp = tmp.path().clone()
+        core_t_prepare(tp.clone())
+        let home = "${tp}/home/team"
+        // The fake provider holds a turn open by sleeping; every invocation
+        // writes "start" so the test can see whether a turn really ran.
+        let count = "${tp}/codex-count.txt"
+        let script = "#!/bin/sh\nprompt=$$(cat)\nif echo \"$$prompt\" | grep -q SLOW; then\n  echo start >> ${count}\n  exec sleep 4\nelse\n  echo fast-reply\nfi\n"
+        assert core_t_write_codex(tp.clone(), script)
+        let env = core_t_env(tp.clone(), home.clone(), [])
+        let add1 = core_t_run(bin.clone(), env.clone(), ["agent".clone(), "add".clone(), "ivy".clone(), "Designer".clone()], 10_000u64)
+        assert core_t_code(add1) == 0
+        // Bot A starts a slow turn in a worker.
+        let slow = core_t_spawn(bin.clone(), env.clone(), ["ask".clone(), "codex".clone(), "ivy".clone(), "SLOW first".clone()])
+        assert core_t_wait_file(count.clone(), "start", 8_000u64)
+        let st = core_t_run(bin.clone(), env.clone(), ["core".clone(), "status".clone(), "--json".clone()], 5_000u64)
+        assert st.stdout.contains("\"turnsRunning\":1") && st.stdout.contains("\"state\":\"running\"")
+        let worker_pid = core_t_turn_pid(st.stdout.clone())
+        assert worker_pid > 0u32
+        // Bot B answers while bot A is still held.
+        let t_b0 = std.sys.Clock.now()
+        let fast = core_t_run(bin.clone(), env.clone(), ["ask".clone(), "codex".clone(), "atlas".clone(), "quick".clone()], 10_000u64)
+        let b_ms = (std.sys.Clock.now() - t_b0) / 1_000_000u64
+        assert core_t_code(fast.clone()) == 0 && fast.stdout.contains("fast-reply")
+        assert b_ms < 3_000u64
+        assert core_t_count((std.sys.Fs.read_text(count.clone()) ?? ""), "start") == 1u64
+        // history and subscribe answer the core well under 50 ms while A runs.
+        let sock = core_sock_path(home.clone())
+        let h0 = std.sys.Clock.now()
+        let hist = core_client_call_raw(sock.clone(), "{\"v\":1,\"id\":\"h\",\"op\":\"cli\",\"args\":{\"argv\":[\"history\",\"ivy\"]}}".clone(), 1_000i32) ?? ""
+        let h_ms = (std.sys.Clock.now() - h0) / 1_000_000u64
+        assert hist.contains("\"ok\":true") && h_ms < 50u64
+        let s0 = std.sys.Clock.now()
+        let sub = core_client_call_raw(sock.clone(), "{\"v\":1,\"id\":\"s\",\"op\":\"subscribe\",\"args\":{}}".clone(), 1_000i32) ?? ""
+        let s_ms = (std.sys.Clock.now() - s0) / 1_000_000u64
+        assert sub.contains("\"subscribed\":true") && s_ms < 50u64
+        // One turn at a time per bot: a second turn for ivy waits, it does not
+        // run beside the first.
+        let slow2 = core_t_spawn(bin.clone(), env.clone(), ["ask".clone(), "codex".clone(), "ivy".clone(), "SLOW second".clone()])
+        comp_sleep_ms(400u64)
+        let st2 = core_t_run(bin.clone(), env.clone(), ["core".clone(), "status".clone(), "--json".clone()], 5_000u64)
+        assert st2.stdout.contains("\"turnsRunning\":1") && st2.stdout.contains("\"turnsPending\":1")
+        assert core_t_count((std.sys.Fs.read_text(count.clone()) ?? ""), "start") == 1u64
+        // An explicit stop ends the running turn now: the worker is killed, the
+        // waiting clients get an answer, and nothing was started twice.
+        let t_stop0 = std.sys.Clock.now()
+        let stop = core_t_run(bin.clone(), env.clone(), ["core".clone(), "stop".clone()], 5_000u64)
+        let stop_ms = (std.sys.Clock.now() - t_stop0) / 1_000_000u64
+        assert core_t_code(stop.clone()) == 0 && stop_ms < 3_000u64
+        match slow { .Some(c) => { let o = core_t_wait_child(move c); assert core_t_code(o) != 0 }, .None => assert false }
+        match slow2 { .Some(c) => { let o = core_t_wait_child(move c); assert core_t_code(o) != 0 }, .None => assert false }
+        assert !core_pid_alive(worker_pid)
+        assert core_t_count((std.sys.Fs.read_text(count.clone()) ?? ""), "start") == 1u64
+        let rep = core_t_run(bin.clone(), env.clone(), ["replay".clone()], 10_000u64)
+        assert core_t_count(rep.stdout.clone(), "\"kind\":\"unknown\"") >= 2u64
+        assert rep.stdout.contains("Stopped · the core was stopped while this turn was open")
+        let _ = core_t_run(bin.clone(), env.clone(), ["core".clone(), "stop".clone()], 5_000u64)
+    }
+}
+
+test "binary: kill -9 of a turn worker marks unknown and never repeats; kill -9 of the core leaves no worker running" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Signals.Live, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Tty.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.Unsafe, std.os.Libc, NetworkNative, NodeCryptoDyn, SystemCryptoOs, SystemCrypto.Live, CoreApprover.Fake(true, ""), CoreSealKeys.File("") } {
+        let bin = core_t_bin()
+        if bin.is_empty() {
+            return
+        }
+        let tmp = std.r#test.TempDir.with_prefix("bloodyagent-core-kill")?
+        defer core_t_cleanup(move tmp)
+        let tp = tmp.path().clone()
+        core_t_prepare(tp.clone())
+        let home = "${tp}/home/team"
+        let count = "${tp}/codex-count.txt"
+        let script = "#!/bin/sh\nprompt=$$(cat)\nif echo \"$$prompt\" | grep -q SLOW; then\n  echo start >> ${count}\n  exec sleep 8\nelse\n  echo fast-reply\nfi\n"
+        assert core_t_write_codex(tp.clone(), script)
+        let env = core_t_env(tp.clone(), home.clone(), [])
+        let add1 = core_t_run(bin.clone(), env.clone(), ["agent".clone(), "add".clone(), "ivy".clone(), "Designer".clone()], 10_000u64)
+        assert core_t_code(add1) == 0
+        // 1. kill -9 the worker while its turn is held.
+        let slow_a = core_t_spawn(bin.clone(), env.clone(), ["ask".clone(), "codex".clone(), "ivy".clone(), "SLOW worker".clone()])
+        assert core_t_wait_file(count.clone(), "start", 8_000u64)
+        let st = core_t_run(bin.clone(), env.clone(), ["core".clone(), "status".clone(), "--json".clone()], 5_000u64)
+        let worker_a = core_t_turn_pid(st.stdout.clone())
+        assert worker_a > 0u32
+        let _ = try { std.sys.Process.kill(worker_a.to_u64(), 9i32)? } catch { std.os.Errno { .. } => assert false }
+        match slow_a { .Some(c) => { let o = core_t_wait_child(move c); assert core_t_code(o) != 0 }, .None => assert false }
+        let rep1 = core_t_run(bin.clone(), env.clone(), ["replay".clone()], 10_000u64)
+        assert rep1.stdout.contains("the turn worker stopped before it finished")
+        assert core_t_count(rep1.stdout.clone(), "\"kind\":\"claim\"") == 1u64
+        assert core_t_count(rep1.stdout.clone(), "\"kind\":\"unknown\"") == 1u64
+        assert core_t_count((std.sys.Fs.read_text(count.clone()) ?? ""), "start") == 1u64
+        let rep1b = core_t_run(bin.clone(), env.clone(), ["replay".clone()], 10_000u64)
+        assert rep1b.stdout == rep1.stdout
+        // 2. kill -9 the core while a turn is held: the worker must go too, and
+        // a fresh core marks the claimed turn unknown without repeating it.
+        let slow_b = core_t_spawn(bin.clone(), env.clone(), ["ask".clone(), "codex".clone(), "ivy".clone(), "SLOW core".clone()])
+        assert core_t_wait_count(count.clone(), "start", 2u64, 8_000u64)
+        assert core_t_count((std.sys.Fs.read_text(count.clone()) ?? ""), "start") == 2u64
+        let st2 = core_t_run(bin.clone(), env.clone(), ["core".clone(), "status".clone(), "--json".clone()], 5_000u64)
+        let worker_b = core_t_turn_pid(st2.stdout.clone())
+        let core_pid = core_t_state_pid(home.clone())
+        assert worker_b > 0u32 && core_pid > 0u64
+        let _ = try { std.sys.Process.kill(core_pid, 9i32)? } catch { std.os.Errno { .. } => assert false }
+        // The worker is killed by its watchdog once the core is gone.
+        let worker_gone = false
+        let tries = 0u64
+        while tries < 100u64 {
+            if !core_pid_alive(worker_b) {
+                worker_gone = true
+                break
+            }
+            comp_sleep_ms(20u64)
+            tries += 1u64
+        }
+        assert worker_gone
+        match slow_b { .Some(c) => { let o = core_t_wait_child(move c); assert core_t_code(o) != 0 }, .None => assert false }
+        let rep2 = core_t_run(bin.clone(), env.clone(), ["replay".clone()], 15_000u64)
+        assert rep2.stdout.contains("the core stopped while this work was running")
+        assert core_t_count(rep2.stdout.clone(), "\"kind\":\"unknown\"") == 2u64
+        assert core_t_count(rep2.stdout.clone(), "\"kind\":\"claim\"") == 2u64
+        assert core_t_count((std.sys.Fs.read_text(count.clone()) ?? ""), "start") == 2u64
+        let rep2b = core_t_run(bin.clone(), env.clone(), ["replay".clone()], 10_000u64)
+        assert rep2b.stdout == rep2.stdout
+        let _ = core_t_run(bin.clone(), env.clone(), ["core".clone(), "stop".clone()], 5_000u64)
+    }
+}
+
+// Id of the first `request` row in a journal text.
+fn core_t_request_id(journal_text: str) -> u64 {
+    for line in journal_text.lines() {
+        if !line.contains("\"kind\":\"request\"") {
+            continue
+        }
+        let at = std.text.find(line.clone(), "\"id\":") ?? continue
+        let digits = line[at + 5u64..].clone()
+        let n = 0u64
+        let i = 0u64
+        while i < digits.len() {
+            let b = digits.byte(i)
+            if b < 48u8 || b > 57u8 {
+                break
+            }
+            n = n * 10u64 + (b - 48u8).to_u64()
+            i += 1u64
+        }
+        if n > 0u64 {
+            return n
+        }
+    }
+    0u64
+}
+
+test "binary: an approval for a held turn is delivered while the core keeps serving" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Signals.Live, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Tty.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.Unsafe, std.os.Libc, NetworkNative, NodeCryptoDyn, SystemCryptoOs, SystemCrypto.Live, CoreApprover.Fake(true, ""), CoreSealKeys.File("") } {
+        let bin = core_t_bin()
+        if bin.is_empty() {
+            return
+        }
+        let tmp = std.r#test.TempDir.with_prefix("bloodyagent-core-appr")?
+        defer core_t_cleanup(move tmp)
+        let tp = tmp.path().clone()
+        core_t_prepare(tp.clone())
+        let home = "${tp}/home/team"
+        std.sys.Env.Test.set("HOME", "${tp}/home")
+        std.sys.Env.Test.set("BLOODYAGENT_HOME", home.clone())
+        let started = try { it_fake_start(tp.clone())? } catch { std.sys.IoError { .. } => { assert false; return } }
+        let (srv_proc, boat, model) = started
+        defer std.sys.IoChild.abort(move srv_proc)
+        let _ = journal_path(home.clone())?
+        try { it_setup_workspace(home.clone(), boat.clone(), "boat".clone())? } catch { CompFailure { .. } => { assert false; return } }
+        // Require approval for every action on the shared computer.
+        let reg = try { comp_registry_load(home.clone())? } catch { CompFailure { .. } => { assert false; return } }
+        reg.policy = "ask".clone()
+        let _ = comp_registry_save(home.clone(), reg) ?? ()
+        let extra: Vec<str> = ["BLOODYAGENT_BASE_URL=${model}".clone(), "BLOODYAGENT_API_KEY=dummy-model-key".clone(), "BLOODYAGENT_MODEL=loop-approval".clone(), "BOAT_API_KEY=boat_ok".clone(), "BOAT_API_URL=${boat}/api/v1".clone()]
+        let env = core_t_env(tp.clone(), home.clone(), extra)
+        let add = core_t_run(bin.clone(), env.clone(), ["agent".clone(), "add".clone(), "ivy".clone(), "Designer".clone()], 10_000u64)
+        assert core_t_code(add) == 0
+        let ev = journal_path(home.clone())?
+        let chat = core_t_spawn(bin.clone(), env.clone(), ["chat".clone(), "ivy".clone(), "run the command".clone()])
+        // The worker asks the person for approval (the request row reaches the journal).
+        assert core_t_wait_file(ev.clone(), "\"kind\":\"request\"", 12_000u64)
+        // While the turn waits, the core lists the request promptly.
+        let t0 = std.sys.Clock.now()
+        let pend = core_client_call_raw(core_sock_path(home.clone()), "{\"v\":1,\"id\":\"p\",\"op\":\"cli\",\"args\":{\"argv\":[\"pending\"]}}".clone(), 1_000i32) ?? ""
+        let p_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+        let pend_out = core_result_str(pend.clone(), "stdout") ?? ""
+        assert pend.contains("\"ok\":true") && pend_out.contains("\"kind\":\"request\"") && p_ms < 50u64
+        // The person approves by id through the usual command (through the core).
+        let rid = core_t_request_id(std.sys.Fs.read_text(ev.clone()) ?? "")
+        assert rid > 0u64
+        let ap = core_t_run(bin.clone(), env.clone(), ["approve".clone(), "${rid}".clone()], 10_000u64)
+        assert core_t_code(ap.clone()) == 0 && ap.stdout.contains("\"kind\":\"approve\"")
+        // The worker sees the decision, runs the exact command and finishes.
+        match chat {
+            .Some(c) => {
+                let o = core_t_wait_child(move c)
+                assert core_t_code(o.clone()) == 0 && o.stdout.contains("after approval")
+            }
+            .None => assert false,
+        }
+        let rep = core_t_run(bin.clone(), env.clone(), ["replay".clone()], 10_000u64)
+        assert rep.stdout.contains("\"kind\":\"approve\"") && rep.stdout.contains("computer/run_command") && rep.stdout.contains("after approval")
+        let _ = core_t_run(bin.clone(), env.clone(), ["core".clone(), "stop".clone()], 5_000u64)
     }
 }

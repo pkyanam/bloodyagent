@@ -3,6 +3,7 @@ namespace bloodyagent
 // allowed_tool_ids is the per-turn tool narrowing hook: empty means no narrowing;
 // otherwise only tools whose registry id (source/name) is listed may be offered or run.
 // allowed_tools keeps the skill's own text so command rules are checked at call time.
+@derive(std.Json)
 struct Turn { parent:u64, agent:str, prompt:str, direct:bool = true, origin:str = "outside", allowed_tool_ids:Vec<str> = [], skill:str = "", allowed_tools:str = "" }
 
 fn emit_row(r:Row) needs {std.sys.Stdio} fails {std.sys.IoError} {
@@ -22,8 +23,39 @@ fn Book.agent_card(b:Book,name:str,e:Entry) -> AgentCard {
             break
         }
     }
-    AgentCard { kind:"agent", agent:name.clone(), text:e.text.clone(), id:e.id, description:e.description.clone(), preview, at }
+    let (status,status_at)=b.agent_status(name)
+    AgentCard { kind:"agent", agent:name.clone(), text:e.text.clone(), id:e.id, description:e.description.clone(), preview, at, bot:e.bot, look:e.look.clone(), status, status_at }
 }
+
+const UI_ORIGIN_DEPTH: u64 = 32
+
+// The job whose reply carried the newest interface before this press.
+fn Book.ui_source(b:Book,press:Entry) -> Option<Entry> {
+    let i=b.entries.len()
+    while i>0 {
+        i-=1
+        let e=b.entries[i]
+        if (press.id>0 && e.id>=press.id) || e.agent!=press.agent || e.kind!="reply" || e.ui.is_empty() { continue }
+        for j in 0u64..i { if b.entries[j].id==e.parent && e.parent>0 { return .Some(b.entries[j].clone()) } }
+        return .None
+    }
+    .None
+}
+
+fn Book.job_origin(b:Book,job:Entry,depth:u64) -> str {
+    if !job.ui_action.is_empty() {
+        if depth>=UI_ORIGIN_DEPTH { return "outside" }
+        let source=b.ui_source(job) ?? return "outside"
+        return b.job_origin(source,depth+1)
+    }
+    if job.kind=="skill" { return if job.parent==0 {"person"} else {"routine"} }
+    if job.kind=="user" && job.parent==0 && job.key.is_empty() { return "person" }
+    if job.parent>0 { return "routine" }
+    if job.kind=="queued" && !job.key.is_empty() { return "handoff" }
+    "outside"
+}
+
+fn Book.job_direct(b:Book,job:Entry,depth:u64) -> bool { b.job_origin(job,depth)=="person" }
 
 fn Book.turn(b:Book,job:Entry,home:str) -> Turn needs {std.sys.Fs,std.Unsafe,SystemCryptoOs} {
     let is_skill=job.kind=="skill"
@@ -37,8 +69,10 @@ fn Book.turn(b:Book,job:Entry,home:str) -> Turn needs {std.sys.Fs,std.Unsafe,Sys
     // Routines (parent rule), handoffs from another bot (queued with a key) and
     // posted/external work are tracked separately; outside work stays at the
     // normal permission level even under full access.
-    let direct=if is_skill { job.parent==0 } else { job.kind=="user" && job.parent==0 && job.key.is_empty() }
-    let origin=if direct {"person"} else if job.parent>0 {"routine"} else if job.kind=="queued" && !job.key.is_empty() {"handoff"} else {"outside"}
+    // A press in a bot-made interface is the person's click but the bot's words,
+    // so it keeps the trust of the work that produced that interface.
+    let direct=b.job_direct(job,0u64)
+    let origin=b.job_origin(job,0u64)
     let skill=if is_skill { job.key.clone() } else { "" }
     Turn {agent:job.agent.clone(),parent:job.id,prompt:move prompt,direct,origin,skill}
 }

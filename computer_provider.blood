@@ -24,6 +24,9 @@ struct ProviderRef {
     computer: ComputerEntry,
     api_url: str = "",
     org: str = "",
+    // True when the workspace is calling this provider under Full access.
+    // Only node providers act on it (it tells the node the workspace has Full).
+    full_access: bool = false,
 }
 
 struct CostSample {
@@ -38,25 +41,28 @@ fn comp_provider_ref(home: str, entry: ComputerEntry) -> ProviderRef {
 }
 
 // Whether this provider's own policy (node local file / OS permission) lets a
-// bot with Full access run at Full. A paired node follows its own file: NODE
-// returns true here only when its owner allowed full access there.
-fn comp_provider_allows_full(kind: str) -> bool {
-    kind == "boat" || kind == "mac"
+// bot with Full access run at Full. A paired node follows its own file: for a
+// node we ask the node itself (SessionReady.allow_full_access) and only its
+// owner's local switch can make this true.
+fn comp_provider_allows_full(home: str, entry: ComputerEntry) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.Unsafe, bloodyagent.NodeCryptoDyn, std.sys.Env } {
+    if entry.kind == "node" {
+        return node_provider_allows_full(home, entry)
+    }
+    entry.kind == "boat" || entry.kind == "mac"
 }
 
 fn comp_provider_caps(kind: str) -> ProviderCaps {
     if kind == "boat" {
         return ProviderCaps { commands: true, files: true, screen: true, viewer: true, cost: true }
     }
-    // NODE: return the paired node's capabilities here.
+    if kind == "node" {
+        return node_provider_caps()
+    }
     // MAC: the existing supervised Control session is not wired into this core.
     ProviderCaps {}
 }
 
 fn comp_provider_unavailable(kind: str) -> CompFailure {
-    if kind == "node" {
-        return comp_fail("this computer is a node, and the node provider is not connected in this build; run bloody node and pair it", 0, "provider_unavailable")
-    }
     if kind == "mac" {
         return comp_fail("this computer is this Mac; the Mac provider is not connected to the shared computer core", 0, "provider_unavailable")
     }
@@ -92,8 +98,11 @@ fn comp_boat_ref_sandbox_id(ref: ProviderRef) -> str needs { std.sys.Fs } fails 
 
 // ---- Status ----
 
-fn comp_provider_status(ref: ProviderRef) -> ProviderStatus needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CompFailure } {
+fn comp_provider_status(ref: ProviderRef) -> ProviderStatus needs { bloodyagent.NetworkNative, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.Unsafe, bloodyagent.NodeCryptoDyn } fails { CompFailure } {
     let kind = ref.computer.kind
+    if kind == "node" {
+        return node_provider_status(ref)
+    }
     if kind != "boat" {
         // NODE / MAC: return the provider's status here.
         let message = comp_provider_unavailable(kind).message
@@ -162,7 +171,7 @@ fn comp_provider_status(ref: ProviderRef) -> ProviderStatus needs { std.sys.Env,
     }
 }
 
-fn comp_provider_require_running(ref: ProviderRef) -> ProviderStatus needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CompFailure } {
+fn comp_provider_require_running(ref: ProviderRef) -> ProviderStatus needs { bloodyagent.NetworkNative, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.Unsafe, bloodyagent.NodeCryptoDyn } fails { CompFailure } {
     let status = comp_provider_status(ref)?
     if status.running {
         return status
@@ -190,7 +199,10 @@ fn comp_provider_exec(
     env: Map<str, str>,
     stdin: str,
     has_stdin: bool,
-) -> CompRunOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CompFailure } {
+) -> CompRunOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.Unsafe, bloodyagent.NodeCryptoDyn, bloodyagent.NetworkNative } fails { CompFailure } {
+    if ref.computer.kind == "node" {
+        return node_provider_exec(ref, agent, command, cwd, timeout_ms, capture_bytes, deadline_ns, cancel_from_ns, env, stdin, has_stdin)?
+    }
     if ref.computer.kind != "boat" {
         fail comp_provider_unavailable(ref.computer.kind)
     }
@@ -215,7 +227,10 @@ fn comp_provider_exec(
 
 // ---- Files ----
 
-fn comp_provider_read_file(ref: ProviderRef, path: str, encoding: str) -> CompFileRead needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CompFailure } {
+fn comp_provider_read_file(ref: ProviderRef, path: str, encoding: str) -> CompFileRead needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.Unsafe, bloodyagent.NodeCryptoDyn, bloodyagent.NetworkNative } fails { CompFailure } {
+    if ref.computer.kind == "node" {
+        return node_provider_read_file(ref, path, encoding)?
+    }
     if ref.computer.kind != "boat" {
         fail comp_provider_unavailable(ref.computer.kind)
     }
@@ -224,7 +239,10 @@ fn comp_provider_read_file(ref: ProviderRef, path: str, encoding: str) -> CompFi
     comp_file_read(c, id, path, encoding)?
 }
 
-fn comp_provider_write_file(ref: ProviderRef, path: str, content: str, encoding: str) -> CompFileWrite needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CompFailure } {
+fn comp_provider_write_file(ref: ProviderRef, path: str, content: str, encoding: str) -> CompFileWrite needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.Unsafe, bloodyagent.NodeCryptoDyn, bloodyagent.NetworkNative } fails { CompFailure } {
+    if ref.computer.kind == "node" {
+        return node_provider_write_file(ref, path, content, encoding)?
+    }
     if ref.computer.kind != "boat" {
         fail comp_provider_unavailable(ref.computer.kind)
     }
@@ -256,7 +274,10 @@ fn comp_provider_write_file(ref: ProviderRef, path: str, content: str, encoding:
     CompFileWrite { path: moved.destination, encoding: written.encoding, size: written.size }
 }
 
-fn comp_provider_list_files(ref: ProviderRef, path: str) -> CompFileList needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CompFailure } {
+fn comp_provider_list_files(ref: ProviderRef, path: str) -> CompFileList needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.Unsafe, bloodyagent.NodeCryptoDyn, bloodyagent.NetworkNative } fails { CompFailure } {
+    if ref.computer.kind == "node" {
+        return node_provider_list_files(ref, path)?
+    }
     if ref.computer.kind != "boat" {
         fail comp_provider_unavailable(ref.computer.kind)
     }
@@ -265,7 +286,10 @@ fn comp_provider_list_files(ref: ProviderRef, path: str) -> CompFileList needs {
     comp_file_list(c, id, path)?
 }
 
-fn comp_provider_mkdir(ref: ProviderRef, path: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CompFailure } {
+fn comp_provider_mkdir(ref: ProviderRef, path: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.Unsafe, bloodyagent.NodeCryptoDyn, bloodyagent.NetworkNative } fails { CompFailure } {
+    if ref.computer.kind == "node" {
+        return node_provider_mkdir(ref, path)?
+    }
     if ref.computer.kind != "boat" {
         fail comp_provider_unavailable(ref.computer.kind)
     }
@@ -286,7 +310,10 @@ fn comp_viewer_failure(e: CompFailure) -> CompFailure {
     CompFailure { message: e.message.clone(), status: e.status, code: e.code.clone() }
 }
 
-fn comp_provider_viewer(ref: ProviderRef, kind: str) -> ViewerSession needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CompFailure } {
+fn comp_provider_viewer(ref: ProviderRef, kind: str) -> ViewerSession needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, bloodyagent.NetworkNative } fails { CompFailure } {
+    if ref.computer.kind == "node" {
+        fail comp_fail("node viewers are drawn natively from the node's live frames; there is no viewer URL", 0, "viewer_unavailable")
+    }
     if ref.computer.kind != "boat" {
         fail comp_provider_unavailable(ref.computer.kind)
     }
@@ -378,7 +405,10 @@ fn comp_cua_text_result(doc: std.json.Doc) -> str {
     boat_sanitize_inline(out, 400)
 }
 
-fn comp_provider_screenshot(ref: ProviderRef, agent: str) -> ScreenShot needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CompFailure } {
+fn comp_provider_screenshot(ref: ProviderRef, agent: str) -> ScreenShot needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.Unsafe, bloodyagent.NodeCryptoDyn, bloodyagent.NetworkNative } fails { CompFailure } {
+    if ref.computer.kind == "node" {
+        return node_provider_screenshot(ref, agent)?
+    }
     if ref.computer.kind != "boat" {
         fail comp_provider_unavailable(ref.computer.kind)
     }
@@ -489,7 +519,10 @@ fn comp_screen_action_args(action: ScreenAction) -> (str, str) {
     }
 }
 
-fn comp_provider_input(ref: ProviderRef, action: ScreenAction) -> ScreenResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CompFailure } {
+fn comp_provider_input(ref: ProviderRef, action: ScreenAction) -> ScreenResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.Unsafe, bloodyagent.NodeCryptoDyn, bloodyagent.NetworkNative } fails { CompFailure } {
+    if ref.computer.kind == "node" {
+        return node_provider_input(ref, action)?
+    }
     if ref.computer.kind != "boat" {
         fail comp_provider_unavailable(ref.computer.kind)
     }
@@ -539,7 +572,7 @@ fn comp_provider_input(ref: ProviderRef, action: ScreenAction) -> ScreenResult n
     ScreenResult { ok: true, message: "sent", detail }
 }
 
-fn comp_provider_cost_today(ref: ProviderRef, day_start_epoch: u64) -> CostSample needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CompFailure } {
+fn comp_provider_cost_today(ref: ProviderRef, day_start_epoch: u64) -> CostSample needs {bloodyagent.NetworkNative,  std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CompFailure } {
     if ref.computer.kind != "boat" {
         return CostSample { ok: true, dollars_micros: 0u64, seconds: 0u64, detail: "no cloud cost" }
     }

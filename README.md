@@ -14,10 +14,12 @@ Give your Mac a goal by voice. Try “Find the total in this document and tell m
 
 The Apple silicon app includes the official Hex worker and English Parakeet speech model. Move the extracted app to Applications. Open the speech bubble for chat without a microphone. Connect a [model](#free-form-requests) for free-form tasks.
 
-The standalone `bloody` CLI runs teammates and the daemon on macOS and Linux. Download the matching binary, verify its SHA-256 against the release, and install it as `bloody` on your PATH. From a source checkout, `make install-cli` installs to `~/.local/bin` and backs up an existing command. Model calls need curl. The Linux build has no desktop or microphone driver.
+The standalone `bloody` CLI runs teammates and the daemon on macOS and Linux. Download the matching binary, verify its SHA-256 against the release, and install it as `bloody` on your PATH. From a source checkout, `make install-cli` installs to `~/.local/bin` and backs up an existing command. Model calls use the system network stack on macOS; the Linux build needs curl built with OpenSSL 3.5 or newer and has no desktop or microphone driver. See [network and system cryptography](docs/network.md) and `bloody security`.
 
 ```sh
 bloody agent add ivy 'Design reviewer'
+bloody agent look ivy 1-492*1
+bloody agent mascot ivy --svg --size 256 --style a > ivy.svg
 bloody memory set shared project 'Field notes'
 bloody chat ivy 'Suggest a title'
 bloody handoff ivy atlas 'Review the title'
@@ -25,7 +27,7 @@ bloody daemon --once
 bloody history atlas
 ```
 
-[Teammates, routines and Docker](docs/teammates.md) · [Boat sign-in and inspection](docs/boat.md) · [Optional continuous perception](docs/perception.md) · [Benchmarks](benchmarks/README.md)
+[Teammates, routines and Docker](docs/teammates.md) · [Mascots and styles](docs/mascots.md) · [Boat sign-in and inspection](docs/boat.md) · [Network and system cryptography](docs/network.md) · [Optional continuous perception](docs/perception.md) · [Benchmarks](benchmarks/README.md)
 
 ## Build on Apple silicon
 
@@ -111,7 +113,10 @@ The app and every command now talk to one long-lived process, `bloody core`,
 over a private local socket in the workspace folder (`core.sock`, mode 0600,
 same user id only). It owns the journal, turns, screen leases, the secret
 form's socket and timers. It starts on demand, answers in milliseconds, and
-stops by itself when nothing is open, running or scheduled. `bloody daemon`
+stops by itself when nothing is open, running or scheduled. Each turn runs in
+a worker process (`bloody core turn`) off the core's event loop, one turn at a
+time per bot and several bots at once, so one bot's slow model or long command
+never blocks another bot, history, events, approvals or stop. `bloody daemon`
 stays attached as a daemon client; `bloody core watch` prints journal events.
 
 ```sh

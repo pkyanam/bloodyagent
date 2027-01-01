@@ -18,6 +18,21 @@ struct CoreConn {
     is_bot: bool = false
     opened_ms: u64 = 0u64
     requests: u64 = 0u64
+    wait_job: u64 = 0u64
+    wait_req: str = ""
+}
+
+// A spawned worker's linear process handle, kept until it exits so the core
+// reaps it and notices a worker that died without delivering a result.
+struct CoreWorkerProc {
+    job: u64
+    token: str
+    child: std.sys.IoChild
+}
+
+struct CoreDoneProc {
+    job: u64
+    token: str
 }
 
 struct CoreSrv {
@@ -28,7 +43,8 @@ struct CoreSrv {
     conns: Vec<CoreConn> = Vec.new_linear<CoreConn>()
     listener_raw: i32 = -1i32
     started_ms: u64 = 0u64
-    running: u64 = 0u64
+    turns: Vec<CoreTurn> = []
+    procs: Vec<CoreWorkerProc> = Vec.new_linear<CoreWorkerProc>()
     stopping: bool = false
     stop_deadline_ms: u64 = 0u64
     last_timer_ms: u64 = 0u64
@@ -50,6 +66,23 @@ struct CoreCliOut {
     out: str = ""
     code: u64 = 0u64
     worked: bool = false
+    waiting: bool = false
+    wait_job: u64 = 0u64
+}
+
+// One turn known to the core: waiting for a slot (running=false) or held by a
+// worker process (running=true, pid set). Turns are claimed in the journal
+// when queued, so a crash at any point turns into one `unknown` row later.
+struct CoreTurn {
+    job: u64 = 0u64
+    parent: u64 = 0u64
+    agent: str = ""
+    token: str = ""
+    vendor: str = ""
+    turn: Turn = Turn { parent: 0u64, agent: "", prompt: "" }
+    pid: u32 = 0u32
+    running: bool = false
+    started_ms: u64 = 0u64
 }
 
 fn core_now_ms() -> u64 needs { std.sys.Clock } {
@@ -71,6 +104,44 @@ fn core_private_write(path: str, text: str) -> bool needs { std.sys.Fs } {
     }
     let _ = done
     true
+}
+
+// Every journal append from the core takes the journal lock, refreshes its
+// in-memory Book (tool, approval and lease rows are appended by the turn's own
+// lock-protected helpers) and then appends, so ids stay sequential.
+fn core_append(mut srv: CoreSrv, move e: Entry) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let path = srv.path.clone()
+    let lock = std.sys.Fs.lock_path(path.clone()) ?? return false
+    defer std.sys.Fs.Lock.release(move lock)
+    let _ = srv.book.refresh(path.clone()) ?? return false
+    let _ = srv.book.append(path, move e) ?? return false
+    true
+}
+
+fn core_turns_running(srv: CoreSrv) -> u64 {
+    let n = 0u64
+    for t in srv.turns {
+        if t.running {
+            n += 1u64
+        }
+    }
+    n
+}
+
+// Sends the queued `cli` reply to whichever connection is waiting for this
+// turn. A worker finishing after its client left simply finds no waiter.
+fn core_notify_waiter(mut srv: CoreSrv, job: u64, row_line: str, code: u64) {
+    let i = 0u64
+    while i < srv.conns.len() {
+        if srv.conns[i].wait_job == job && !srv.conns[i].wait_req.is_empty() {
+            let result = "{\"stdout\":${std.json.encode(row_line)},\"stderr\":\"\",\"exit\":${code}}"
+            let req = srv.conns[i].wait_req.clone()
+            srv.conns[i].wait_job = 0u64
+            srv.conns[i].wait_req = ""
+            let _ = core_conn_send(mut srv.conns[i], core_result_line(req, result))
+        }
+        i += 1u64
+    }
 }
 
 // --- Workspace lifecycle -------------------------------------------------
@@ -293,9 +364,87 @@ fn core_error_row(message: str) -> CoreCliOut {
     CoreCliOut { out: core_row_line(Row { id: 0u64, kind: "error", agent: "", text: message.clone(), at: 0u64 }), code: 1u64 }
 }
 
-fn core_team_read(srv: CoreSrv, a: Vec<str>) -> Option<CoreCliOut> {
+// `agent mascot NAME [flags]`: the same SVG or description the standalone
+// command printed, returned as text for the client.
+fn core_mascot_output(b: Book, a: Vec<str>) -> Result<str, str> {
+    if !b.agents.contains(a[2]) {
+        return .Err("Unknown teammate. Use agent list.".clone())
+    }
+    let e = b.agents.lookup(a[2]) ?? return .Err("Unknown teammate. Use agent list.".clone())
+    let card = b.agent_card(a[2].clone(), e)
+    let svg = false
+    let size = 256u64
+    let state_name = "idle"
+    let override = ""
+    let style_name = "a"
+    let theme_name = "light"
+    let phase = 0u64
+    let i = 3u64
+    while i < a.len() {
+        let flag = a[i]
+        if flag == "--svg" {
+            svg = true
+        } else if flag == "--size" && i + 1u64 < a.len() {
+            i += 1u64
+            size = std.num.parse_u64(a[i]) ?? return .Err("Size must be a number".clone())
+        } else if flag == "--state" && i + 1u64 < a.len() {
+            i += 1u64
+            state_name = a[i].clone()
+        } else if flag == "--look" && i + 1u64 < a.len() {
+            i += 1u64
+            override = a[i].clone()
+        } else if flag == "--style" && i + 1u64 < a.len() {
+            i += 1u64
+            style_name = a[i].clone()
+        } else if flag == "--theme" && i + 1u64 < a.len() {
+            i += 1u64
+            theme_name = a[i].clone()
+        } else if flag == "--phase" && i + 1u64 < a.len() {
+            i += 1u64
+            phase = std.num.parse_u64(a[i]) ?? 0u64
+        } else {
+            return .Err("Use agent mascot NAME [--svg] [--size N] [--state STATE] [--phase N] [--theme light|dark] [--style a|b|c] [--look CODE]".clone())
+        }
+        i += 1u64
+    }
+    let state = match mascot.state_index(state_name.clone()) {
+        .Some(v) => v,
+        .None => return .Err("Unknown mascot state".clone()),
+    }
+    let style = match mascot.style_index(style_name.clone()) {
+        .Some(v) => v,
+        .None => return .Err("Unknown mascot style".clone()),
+    }
+    let appearance = if theme_name == "dark" {
+        1u64
+    } else if theme_name == "light" {
+        0u64
+    } else {
+        return .Err("Theme must be light or dark".clone())
+    }
+    if !override.is_empty() && mascot.parse_code(override.clone()) is .None {
+        return .Err("Invalid look code".clone())
+    }
+    let code = if override.is_empty() { card.look.clone() } else { override.clone() }
+    let look = mascot.look_for(card.bot, code.clone())
+    if svg {
+        let ph = phase % mascot.phase_count(state)
+        return .Ok("${mascot.svg(look, state, size.to_f64(), 1.0, appearance, ph, style)}\n")
+    }
+    let shown = if code.is_empty() { "auto" } else { code.clone() }
+    .Ok("${mascot.describe(look)}\nseed ${card.bot} · look ${shown} · state ${mascot.state_name(state)} · style ${mascot.style_name(style)}\n")
+}
+
+fn core_team_read(srv: CoreSrv, a: Vec<str>) -> Option<CoreCliOut> needs { std.sys.Clock } {
     let b = srv.book
     let out = ""
+    if a.len() >= 3u64 && a[0] == "agent" && a[1] == "mascot" {
+        let rendered = core_mascot_output(b, a)
+        match rendered {
+            .Ok(text) => return .Some(CoreCliOut { out: text, code: 0u64 }),
+            .Err(message) => return .Some(core_error_row(message)),
+        }
+    }
     if a == ["agent", "list"] {
         for name in b.agents.keys_view() {
             let e = b.agents.lookup(name) ?? continue
@@ -303,7 +452,7 @@ fn core_team_read(srv: CoreSrv, a: Vec<str>) -> Option<CoreCliOut> {
         }
         return .Some(CoreCliOut { out, code: 0u64 })
     }
-    if a.len() == 2u64 && a[0] == "history" {
+    if (a.len() == 2u64 || (a.len() == 3u64 && a[2] == "--text")) && a[0] == "history" {
         if !b.agents.contains(a[1]) {
             return .Some(core_error_row("Unknown teammate. Use agent list."))
         }
@@ -314,6 +463,18 @@ fn core_team_read(srv: CoreSrv, a: Vec<str>) -> Option<CoreCliOut> {
             if b.entries[start].agent == a[1] {
                 n += 1u64
             }
+        }
+        if a.len() == 3u64 {
+            let rows: Vec<Row> = []
+            let i = start
+            while i < b.entries.len() {
+                let e = b.entries[i]
+                if b.activity(e.clone(), a[1].clone()) is .Some(row) {
+                    rows.push(row)
+                }
+                i += 1u64
+            }
+            return .Some(CoreCliOut { out: "${gen_history_text(rows, core_wall_s(), 88u64)}\n", code: 0u64 })
         }
         let i = start
         while i < b.entries.len() {
@@ -363,65 +524,333 @@ fn core_team_read(srv: CoreSrv, a: Vec<str>) -> Option<CoreCliOut> {
 }
 
 fn core_finish(mut srv: CoreSrv, job: Turn, kind: str, reply: str, elapsed: u64) -> CoreCliOut needs { std.sys.Fs, std.sys.Clock, std.Unsafe, SystemCryptoOs } {
-    core_refresh(mut srv)
-    let vcfg = secrets_prod_vault(srv.home.clone())
-    let response = event(kind, job.agent.clone(), secrets_redact(srv.home.clone(), vcfg, reply))
+    // Redact first: the interface is cut from this same text. Then split a
+    // generated interface out of the reply and keep its readable fallback.
+    let home = srv.home.clone()
+    let clean = secrets_redact(home.clone(), secrets_prod_vault(home), reply)
+    let split = genui_split_reply(clean, core_wall_s())
+    let response = event(kind, job.agent.clone(), split.prose.clone())
+    if split.has_ui {
+        if split.error.is_empty() {
+            response.ui = split.stream.clone()
+            if response.text.is_empty() {
+                response.text = "Here is an interface.".clone()
+            }
+        } else {
+            response.ui_error = genui_fallback_text(split.error)
+        }
+    }
     response.parent = job.parent
     response.elapsed_ms = elapsed
-    let _ = srv.book.append(srv.path.clone(), move response) ?? return core_error_row("The workspace journal could not be written.")
+    if !core_append(mut srv, move response) {
+        return core_error_row("The workspace journal could not be written.")
+    }
     let e = srv.book.entries[srv.book.entries.len() - 1u64]
     CoreCliOut { out: core_row_line(e.row()), code: 0u64, worked: true }
 }
 
-fn core_run_turn(mut srv: CoreSrv, work_in: Turn, vendor: str) -> CoreCliOut needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random, std.Unsafe, SystemCryptoOs } {
-    let work = work_in.clone()
-    let start = std.sys.Clock.now()
-    // Persist the claim before any model, tool or vendor call. A kill from
-    // here on leaves a claim with no answer, which restart marks unknown and
-    // never repeats, for direct chats as well as queued work.
-    let claim = event("claim", work.agent.clone(), "provider")
-    claim.parent = work.parent
-    let _ = srv.book.append(srv.path.clone(), move claim) ?? return core_error_row("The workspace journal could not be written.")
-    if !work.skill.is_empty() {
-        let loaded: Result<SkillTurn, SkillFailure> = skill_activate(srv.home.clone(), work.agent.clone(), work.skill.clone())
-        match loaded {
-            .Ok(skill) => {
-                let joined = "${skill_render_turn(skill.clone())}\n\n${work.prompt}"
-                work.prompt = secrets_redact(srv.home.clone(), secrets_prod_vault(srv.home.clone()), joined)
-                work.allowed_tools = skill.allowed_tools.clone()
-                work.allowed_tool_ids = skill_turn_tool_ids(skill.allowed_tools.clone(), comp_agent_tool_ids())
-            }
-            .Err(SkillFailure { message }) => {
-                let out = core_finish(mut srv, work.clone(), "error", "Skill /${work.skill} is not available: ${message}", 0u64)
-                return CoreCliOut { out: out.out, code: 1u64, worked: true }
-            }
+// --- Turns off the event loop ---------------------------------------------
+
+// A worker disappeared, could not start, or was stopped. The turn was already
+// claimed, so it becomes exactly one `unknown` row, its client gets a failed
+// reply, and nothing ever starts it again.
+fn core_worker_failed(mut srv: CoreSrv, idx: u64, text: str, reschedule: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if idx >= srv.turns.len() {
+        return
+    }
+    let t = srv.turns[idx].clone()
+    let _ = srv.turns.remove(idx) ?? return
+    let _ = secrets_try_remove(core_turn_file(srv.home.clone(), t.token.clone()))
+    core_refresh(mut srv)
+    let u = event("unknown", t.agent.clone(), text.clone())
+    u.parent = t.job
+    u.status = "unknown"
+    let row = if core_append(mut srv, move u) {
+        let e = srv.book.entries[srv.book.entries.len() - 1u64]
+        core_row_line(e.row())
+    } else {
+        core_row_line(Row { id: 0u64, kind: "error", agent: t.agent.clone(), text: text.clone(), at: 0u64 })
+    }
+    core_notify_waiter(mut srv, t.job, row, 1u64)
+    if reschedule {
+        core_schedule_turns(mut srv)
+    }
+}
+
+fn core_kill_worker(pid: u32) needs { std.sys.Process } {
+    if pid == 0u32 {
+        return
+    }
+    // The worker runs in its own process group; kill the group (worker and
+    // any model or tool child it started), then the worker itself.
+    let sh = std.sys.command("/bin/sh")
+    std.sys.arg(mut sh, "-c")
+    std.sys.arg(mut sh, "kill -9 -${pid} 2>/dev/null; kill -9 ${pid} 2>/dev/null; exit 0")
+    let _ = std.sys.Process.run_status(sh) ?? return
+    let _ = std.sys.Process.kill(pid.to_u64(), 9i32) ?? ()
+}
+
+fn core_start_worker(mut srv: CoreSrv, idx: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if idx >= srv.turns.len() {
+        return
+    }
+    let t = srv.turns[idx].clone()
+    let file = core_turn_file(srv.home.clone(), t.token.clone())
+    let wrote = core_private_write(file, std.json.encode(t.turn))
+    if !wrote {
+        core_worker_failed(mut srv, idx, "Outcome unknown · the turn worker could not be prepared. It was not started again.".clone(), false)
+        return
+    }
+    let exe = std.sys.Process.self_path() ?? ""
+    if exe.is_empty() {
+        core_worker_failed(mut srv, idx, "Outcome unknown · the turn worker could not be started. It was not started again.".clone(), false)
+        return
+    }
+    let cmd = std.sys.command(exe)
+    std.sys.arg(mut cmd, "core")
+    std.sys.arg(mut cmd, "turn")
+    std.sys.arg(mut cmd, "--home")
+    std.sys.arg(mut cmd, srv.home.clone())
+    std.sys.arg(mut cmd, "--token")
+    std.sys.arg(mut cmd, t.token.clone())
+    std.sys.arg(mut cmd, "--job")
+    std.sys.arg(mut cmd, "${t.job}")
+    std.sys.arg(mut cmd, "--agent")
+    std.sys.arg(mut cmd, t.agent.clone())
+    std.sys.arg(mut cmd, "--core-pid")
+    std.sys.arg(mut cmd, "${srv.pid}")
+    if !t.vendor.is_empty() {
+        std.sys.arg(mut cmd, "--vendor")
+        std.sys.arg(mut cmd, t.vendor.clone())
+    }
+    let child_res: Result<std.sys.IoChild, std.sys.IoError> = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })?
+    }
+    match child_res {
+        .Ok(child) => {
+            let pid = child.pid()
+            srv.turns[idx].pid = pid
+            srv.turns[idx].running = true
+            srv.turns[idx].started_ms = srv.now_ms
+            srv.procs.push_linear(CoreWorkerProc { job: t.job, token: t.token.clone(), child })
+        }
+        .Err(_) => {
+            core_worker_failed(mut srv, idx, "Outcome unknown · the turn worker could not be started. It was not started again.".clone(), false)
         }
     }
-    srv.running += 1u64
-    let result: Option<str> = try {
-        if vendor.is_empty() {
-            if computer_agent_handles(srv.home.clone(), work.agent.clone()) {
-                computer_agent_turn(srv.home.clone(), work.clone())?
-            } else {
-                bagvision.teammate(work.prompt.clone())?
+}
+
+// Starts waiting turns while there is a free slot (cap CORE_MAX_TURNS) and the
+// turn's bot has no other turn running: one turn at a time per bot, several
+// bots at once.
+fn core_schedule_turns(mut srv: CoreSrv) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    loop {
+        if core_turns_running(srv) >= CORE_MAX_TURNS {
+            break
+        }
+        let pick: i64 = -1i64
+        let i = 0u64
+        while i < srv.turns.len() {
+            if !srv.turns[i].running {
+                let busy = false
+                let j = 0u64
+                while j < srv.turns.len() {
+                    if srv.turns[j].running && srv.turns[j].agent == srv.turns[i].agent {
+                        busy = true
+                        break
+                    }
+                    j += 1u64
+                }
+                if !busy {
+                    pick = i.to_i64()
+                    break
+                }
             }
+            i += 1u64
+        }
+        if pick < 0i64 {
+            break
+        }
+        let before = srv.turns.len()
+        core_start_worker(mut srv, pick.to_u64())
+        // A failed start removes the entry; a successful one marks it running.
+        if srv.turns.len() == before && pick.to_u64() < srv.turns.len() && !srv.turns[pick.to_u64()].running {
+            break
+        }
+    }
+}
+
+// Claims the turn and queues it. The caller (a waiting `cli` connection) gets
+// no reply until the turn finishes.
+fn core_enqueue_turn(mut srv: CoreSrv, turn: Turn, vendor: str) -> CoreCliOut needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process } {
+    let claim = event("claim", turn.agent.clone(), "provider")
+    claim.parent = turn.parent
+    if !core_append(mut srv, move claim) {
+        return core_error_row("The workspace journal could not be written.")
+    }
+    let token = core_random_nonce()
+    let job = turn.parent
+    let agent = turn.agent.clone()
+    if token.is_empty() {
+        core_refresh(mut srv)
+        let u = event("unknown", agent.clone(), "Outcome unknown · the turn worker could not be prepared. It was not started again.".clone())
+        u.parent = job
+        u.status = "unknown"
+        if core_append(mut srv, move u) {
+            let e = srv.book.entries[srv.book.entries.len() - 1u64]
+            return CoreCliOut { out: core_row_line(e.row()), code: 1u64, worked: true }
+        }
+        return core_error_row("The workspace journal could not be written.")
+    }
+    srv.turns.push(CoreTurn { job, parent: job, agent, token, vendor: vendor.clone(), turn: turn.clone(), pid: 0u32, running: false, started_ms: 0u64 })
+    CoreCliOut { waiting: true, wait_job: job, worked: true }
+}
+
+// Called after socket input is handled each loop: reap workers that exited.
+// A running turn whose worker exited without a handled `turn.finish` becomes
+// unknown once; a worker that finished normally has no turn left and is just
+// reaped.
+fn core_worker_exited(mut srv: CoreSrv, job: u64, token: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let i = 0u64
+    while i < srv.turns.len() {
+        if srv.turns[i].running && srv.turns[i].job == job && srv.turns[i].token == token {
+            core_worker_failed(mut srv, i, "Outcome unknown · the turn worker stopped before it finished. It was not started again.".clone(), true)
+            return
+        }
+        i += 1u64
+    }
+}
+
+fn core_poll_workers(mut srv: CoreSrv) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let ended: Vec<CoreDoneProc> = Vec.new<CoreDoneProc>()
+    // Inspect each handle once: pop it, and push survivors back; the count
+    // taken now stops the loop before re-inspecting them.
+    let total = srv.procs.len()
+    let seen = 0u64
+    while seen < total {
+        let w = std.Vec.pop_linear(mut srv.procs) ?? break
+        seen += 1u64
+        let CoreWorkerProc { job, token, child } = w
+        let gone = false
+        let waited: Result<Option<std.sys.Exit>, std.sys.IoError> = try { child.try_wait()? }
+        match waited {
+            .Ok(state) => {
+                match state {
+                    .Some(_) => { gone = true }
+                    .None => {}
+                }
+            }
+            .Err(_) => { gone = true }
+        }
+        if gone {
+            let _ = try { child.close()? } catch { std.sys.IoError { .. } => std.sys.Output { status: std.sys.Exit.Unknown, stdout: "", stderr: "" } }
+            ended.push(CoreDoneProc { job, token })
         } else {
-            vendor_reply(vendor.clone(), work.prompt.clone())?
+            srv.procs.push_linear(CoreWorkerProc { job, token, child })
         }
     }
-    srv.running -= 1u64
-    let elapsed = (std.sys.Clock.now() - start) / 1_000_000u64
-    if result is .Some(answer) {
-        let out = core_finish(mut srv, work.clone(), "reply", answer, elapsed)
-        return CoreCliOut { out: out.out, code: 0u64, worked: true }
+    for e in ended {
+        core_worker_exited(mut srv, e.job, e.token)
     }
-    let out = core_finish(mut srv, work.clone(), "error", "No reply. Check the model connection or sign-in.", elapsed)
-    CoreCliOut { out: out.out, code: 1u64, worked: true }
+}
+
+// Consumes a CoreSrv that holds no live workers (tests and early returns):
+// any worker handles are waited for and released.
+fn core_srv_drop(move srv: CoreSrv) needs { std.sys.Process } {
+    let CoreSrv { procs, .. } = move srv
+    procs.drain_with(|move w| {
+        let CoreWorkerProc { job, token, child } = w
+        let _ = job
+        let _ = token
+        let _ = try { child.close()? } catch { std.sys.IoError { .. } => std.sys.Output { status: std.sys.Exit.Unknown, stdout: "", stderr: "" } }
+    })
+}
+
+// Waits for every worker handle to exit after they were killed.
+fn core_reap_workers(mut srv: CoreSrv) needs { std.sys.Process } {
+    while !srv.procs.is_empty() {
+        let w = std.Vec.pop_linear(mut srv.procs) ?? break
+        let CoreWorkerProc { job, token, child } = w
+        let _ = job
+        let _ = token
+        let _ = try { child.close()? } catch { std.sys.IoError { .. } => std.sys.Output { status: std.sys.Exit.Unknown, stdout: "", stderr: "" } }
+    }
+}
+
+// Explicit stop: end every running or waiting turn now. Workers are killed
+// with their process groups; each turn becomes one `unknown` row.
+fn core_abort_all_turns(mut srv: CoreSrv, text: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    while !srv.turns.is_empty() {
+        let t = srv.turns[0].clone()
+        if t.running && t.pid > 0u32 {
+            core_kill_worker(t.pid)
+        }
+        let _ = srv.turns.remove(0u64) ?? break
+        let _ = secrets_try_remove(core_turn_file(srv.home.clone(), t.token.clone()))
+        core_refresh(mut srv)
+        let u = event("unknown", t.agent.clone(), text.clone())
+        u.parent = t.job
+        u.status = "stopped"
+        let row = if core_append(mut srv, move u) {
+            let e = srv.book.entries[srv.book.entries.len() - 1u64]
+            core_row_line(e.row())
+        } else {
+            core_row_line(Row { id: 0u64, kind: "error", agent: t.agent.clone(), text: text.clone(), at: 0u64 })
+        }
+        core_notify_waiter(mut srv, t.job, row, 1u64)
+    }
+    core_reap_workers(mut srv)
+}
+
+// One daemon step: append due routines, then start queued jobs for bots that
+// are free. Never waits for a turn; replies and rows arrive as journal events.
+fn core_daemon_step(mut srv: CoreSrv) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Unsafe, SystemCryptoOs, std.sys.Process } {
+    core_refresh(mut srv)
+    let jobs = srv.book.due(core_wall_s(), "".clone())
+    for job in jobs {
+        let _ = core_append(mut srv, job.clone())
+    }
+    loop {
+        if core_turns_running(srv) >= CORE_MAX_TURNS {
+            break
+        }
+        let target = 0u64
+        for id in srv.book.open.keys_view() {
+            if srv.book.open.lookup(id) is .Some(e) && e.kind == "queued" {
+                let busy = false
+                let j = 0u64
+                while j < srv.turns.len() {
+                    if srv.turns[j].agent == e.agent {
+                        busy = true
+                        break
+                    }
+                    j += 1u64
+                }
+                if !busy {
+                    target = id
+                    break
+                }
+            }
+        }
+        if target == 0u64 {
+            break
+        }
+        let job = match srv.book.open.lookup(target) {
+            .Some(e) => e.clone(),
+            .None => break,
+        }
+        let turn = srv.book.turn(job.clone(), srv.home.clone())
+        let out = core_enqueue_turn(mut srv, turn, "".clone())
+        if !out.waiting {
+            break
+        }
+        core_schedule_turns(mut srv)
+    }
 }
 
 // Runs one team/journal command in the core. Returns the exact stdout rows and
 // exit code the old standalone command produced, so clients print them as-is.
-fn core_cli_dispatch(mut srv: CoreSrv, argv: Vec<str>, stdin_text: str) -> CoreCliOut needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random, std.Unsafe, SystemCryptoOs, SystemCrypto, CoreSealKeys } {
+fn core_cli_dispatch(mut srv: CoreSrv, argv: Vec<str>, stdin_text: str) -> CoreCliOut needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Random, std.Unsafe, SystemCryptoOs, SystemCrypto, CoreSealKeys } {
     let _ = stdin_text
     if argv.is_empty() {
         return core_error_row("Unknown command or wrong arguments. Use --help.")
@@ -445,6 +874,14 @@ fn core_cli_dispatch(mut srv: CoreSrv, argv: Vec<str>, stdin_text: str) -> CoreC
     if core_team_read(srv, a.clone()) is .Some(r) {
         return r
     }
+    // `ui-text FILE`: the readable text version of a stored interface.
+    if a[0] == "ui-text" {
+        if a.len() != 2u64 {
+            return core_error_row("Use ui-text FILE")
+        }
+        let stream = std.sys.Fs.read_text(a[1].clone()) ?? return core_error_row("Cannot read interface file")
+        return CoreCliOut { out: "${gen_stream_text(stream, core_wall_s(), 88u64)}\n", code: 0u64 }
+    }
     if a[0] == "daemon" || a[0] == "emit" {
         let worker = a[0] == "daemon"
         let once = a == ["daemon", "--once"]
@@ -454,10 +891,12 @@ fn core_cli_dispatch(mut srv: CoreSrv, argv: Vec<str>, stdin_text: str) -> CoreC
         if !worker && (a.len() != 2u64 || !name_ok(a[1])) {
             return core_error_row("Expected an event name")
         }
-        let jobs = srv.book.due(core_wall_s(), if worker { "" } else { a[1].clone() })
+        let jobs = srv.book.due(core_wall_s(), if worker { "".clone() } else { a[1].clone() })
         let out = ""
         for job in jobs {
-            let _ = srv.book.append(srv.path.clone(), job.clone()) ?? return core_error_row("The workspace journal could not be written.")
+            if !core_append(mut srv, job.clone()) {
+                return core_error_row("The workspace journal could not be written.")
+            }
             if !worker {
                 let e = srv.book.entries[srv.book.entries.len() - 1u64]
                 out.push(core_row_line(e.row()))
@@ -466,6 +905,7 @@ fn core_cli_dispatch(mut srv: CoreSrv, argv: Vec<str>, stdin_text: str) -> CoreC
         if !worker {
             return CoreCliOut { out, code: 0u64 }
         }
+        // `daemon --once`: claim the first queued job and wait for its turn.
         let target = 0u64
         for id in srv.book.open.keys_view() {
             if srv.book.open.lookup(id) is .Some(e) && e.kind == "queued" {
@@ -478,19 +918,38 @@ fn core_cli_dispatch(mut srv: CoreSrv, argv: Vec<str>, stdin_text: str) -> CoreC
             .None => return CoreCliOut { out, code: 0u64 },
         }
         let turn = srv.book.turn(job.clone(), srv.home.clone())
-        return core_run_turn(mut srv, turn, vendor)
+        return core_enqueue_turn(mut srv, turn, vendor)
     }
     if a[0] == "daemon" {
         return core_error_row("Use daemon [--once]")
     }
-    let next = try { srv.book.change(a.clone(), core_wall_s())? } catch {
-        std.sys.IoError { path: why, .. } => return core_error_row(why),
+    // `ui-action NAME PAYLOAD`: a press in a bot-made interface runs a turn.
+    if a.len() == 3u64 && a[0] == "ui-action" {
+        let made: Result<Entry, std.sys.IoError> = try { srv.book.ui_action(a[1].clone(), a[2].clone(), core_wall_s())? }
+        match made {
+            .Ok(e) => {
+                if !core_append(mut srv, e) {
+                    return core_error_row("The workspace journal could not be written.")
+                }
+                let entry = srv.book.entries[srv.book.entries.len() - 1u64].clone()
+                let turn = srv.book.turn(entry, srv.home.clone())
+                return core_enqueue_turn(mut srv, turn, vendor)
+            }
+            .Err(std.sys.IoError { path: why, .. }) => return core_error_row(why),
+        }
     }
-    let _ = srv.book.append(srv.path.clone(), move next) ?? return CoreCliOut { out: core_error_row("The workspace journal could not be written.").out, code: 1u64 }
-    let e = srv.book.entries[srv.book.entries.len() - 1u64]
+    let next_res: Result<Entry, std.sys.IoError> = try { srv.book.change(a.clone(), core_wall_s())? }
+    let next = match next_res {
+        .Ok(e) => e,
+        .Err(std.sys.IoError { path: why, .. }) => return core_error_row(why),
+    }
+    if !core_append(mut srv, next) {
+        return core_error_row("The workspace journal could not be written.")
+    }
+    let e = srv.book.entries[srv.book.entries.len() - 1u64].clone()
     if e.kind == "user" || e.kind == "skill" {
-        let turn = srv.book.turn(e.clone(), srv.home.clone())
-        return core_run_turn(mut srv, turn, vendor)
+        let turn = srv.book.turn(e, srv.home.clone())
+        return core_enqueue_turn(mut srv, turn, vendor)
     }
     CoreCliOut { out: core_row_line(e.row()), code: 0u64 }
 }
@@ -510,7 +969,24 @@ fn core_status_json(srv: CoreSrv) -> str needs { std.sys.Fs, std.sys.Clock } {
         }
     }
     let pending_secrets = secrets_link_status(srv.home.clone(), secrets_prod_vault(srv.home.clone()), core_wall_s(), std.sys.Clock.now()).contains("\"pending\":[{")
-    "{\"running\":true,\"pid\":${srv.pid},\"protocol\":${CORE_PROTO_VERSION},\"home\":${std.json.encode(srv.home)},\"socket\":${std.json.encode(srv.sock)},\"startedAt\":${srv.started_ms},\"uptimeMs\":${srv.now_ms - srv.started_ms},\"clients\":${clients},\"subscribers\":${subs},\"daemonClients\":${daemons},\"turnsRunning\":${srv.running},\"queuedTurns\":${srv.book.open.len()},\"routines\":${srv.book.schedules.len()},\"journalEntries\":${srv.book.entries.len()},\"requests\":${srv.requests},\"dropped\":${srv.dropped},\"keepAlive\":${core_bool_text(srv.keep_alive)},\"pendingSecrets\":${core_bool_text(pending_secrets)}}".clone()
+    let turns = std.bytes.Bytes.new()
+    turns.push_byte(91)
+    let ti = 0u64
+    let running = 0u64
+    for t in srv.turns {
+        if ti > 0u64 {
+            turns.push_byte(44)
+        }
+        let state = if t.running { "running" } else { "pending" }
+        if t.running {
+            running += 1u64
+        }
+        turns.push_str("{\"job\":${t.job},\"agent\":${std.json.encode(t.agent)},\"pid\":${t.pid},\"state\":\"${state}\",\"startedMs\":${t.started_ms}}")
+        ti += 1u64
+    }
+    turns.push_byte(93)
+    let pending = srv.turns.len() - running
+    "{\"running\":true,\"pid\":${srv.pid},\"protocol\":${CORE_PROTO_VERSION},\"home\":${std.json.encode(srv.home)},\"socket\":${std.json.encode(srv.sock)},\"startedAt\":${srv.started_ms},\"uptimeMs\":${srv.now_ms - srv.started_ms},\"clients\":${clients},\"subscribers\":${subs},\"daemonClients\":${daemons},\"turnsRunning\":${running},\"turnsPending\":${pending},\"turns\":${turns.to_str() ?? "[]"},\"queuedTurns\":${srv.book.open.len()},\"routines\":${srv.book.schedules.len()},\"journalEntries\":${srv.book.entries.len()},\"requests\":${srv.requests},\"dropped\":${srv.dropped},\"keepAlive\":${core_bool_text(srv.keep_alive)},\"pendingSecrets\":${core_bool_text(pending_secrets)}}".clone()
 }
 
 // --- Legacy secret socket folded in -------------------------------------
@@ -564,7 +1040,7 @@ fn core_legacy_secret(mut srv: CoreSrv, conn_idx: u64, line: str) needs { std.sy
 
 // --- Dispatch ------------------------------------------------------------
 
-fn core_dispatch(mut srv: CoreSrv, idx: u64, line: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.Stdio, std.Unsafe, std.os.Libc, SystemCryptoOs, SystemCrypto, CoreSealKeys, CoreApprover } {
+fn core_dispatch(mut srv: CoreSrv, idx: u64, line: str) needs { NetworkNative, NodeCryptoDyn, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.Stdio, std.Unsafe, std.os.Libc, SystemCryptoOs, SystemCrypto, CoreSealKeys, CoreApprover } {
     let now = core_now_ms()
     srv.now_ms = now
     srv.conns[idx].requests += 1u64
@@ -622,7 +1098,7 @@ fn core_dispatch(mut srv: CoreSrv, idx: u64, line: str) needs { std.sys.Fs, std.
     }
     if op == "status" {
         core_refresh(mut srv)
-        let _ = core_conn_send(mut srv.conns[idx], core_result_line(id_raw, core_status_json(srv.clone())))
+        let _ = core_conn_send(mut srv.conns[idx], core_result_line(id_raw, core_status_json(srv)))
         return
     }
     if op == "subscribe" {
@@ -654,9 +1130,16 @@ fn core_dispatch(mut srv: CoreSrv, idx: u64, line: str) needs { std.sys.Fs, std.
         return
     }
     if op == "stop" {
-        if srv.running > 0u64 {
-            let _ = core_conn_send(mut srv.conns[idx], core_error_line(id_raw, "busy", "The core is running work (${srv.running}). It will not stop in the middle of it."))
+        let if_idle = match args { .Some(a) => comp_doc_bool(a, "ifIdle", false), .None => false }
+        if if_idle && !srv.turns.is_empty() {
+            let _ = core_conn_send(mut srv.conns[idx], core_error_line(id_raw, "busy", "The core is running or has pending turns (${srv.turns.len()}). Nothing was stopped."))
             return
+        }
+        // An explicit stop ends work now: workers are killed and every open
+        // turn becomes one `unknown` row. `ifIdle` (used by restart) refuses
+        // above instead, so an update never interrupts work.
+        if !srv.turns.is_empty() {
+            core_abort_all_turns(mut srv, "Stopped · the core was stopped while this turn was open. It was not started again.".clone())
         }
         srv.stopping = true
         srv.stop_deadline_ms = now + 1_000u64
@@ -686,11 +1169,54 @@ fn core_dispatch(mut srv: CoreSrv, idx: u64, line: str) needs { std.sys.Fs, std.
                 }
             }
         }
-        srv.running += 1u64
         let out = core_cli_dispatch(mut srv, argv, stdin_text)
-        srv.running -= 1u64
+        if out.waiting {
+            // The turn runs in a worker; this connection gets its reply when
+            // the turn finishes, and the event loop stays free meanwhile. The
+            // waiter is registered before scheduling, so a worker that cannot
+            // start still answers this request.
+            srv.conns[idx].wait_job = out.wait_job
+            srv.conns[idx].wait_req = id_raw.clone()
+            core_schedule_turns(mut srv)
+            return
+        }
         let result = "{\"stdout\":${std.json.encode(out.out)},\"exit\":${out.code}}"
         let _ = core_conn_send(mut srv.conns[idx], core_result_line(id_raw, result))
+        return
+    }
+    if op == "turn.finish" {
+        // A worker reports its result here; the core stays the only writer of
+        // the reply row (redaction, interface split and journal append).
+        let token = match args { .Some(a) => comp_doc_str(a, "token") ?? "", .None => "" }
+        let kind = match args { .Some(a) => comp_doc_str(a, "kind") ?? "", .None => "" }
+        let text = match args { .Some(a) => comp_doc_str(a, "text") ?? "", .None => "" }
+        let job = match args { .Some(a) => comp_doc_u64(a, "job") ?? 0u64, .None => 0u64 }
+        if token.is_empty() || (kind != "reply" && kind != "error") {
+            let _ = core_conn_send(mut srv.conns[idx], core_error_line(id_raw, "bad_request", "turn.finish needs token, job and kind reply|error."))
+            return
+        }
+        let found: i64 = -1i64
+        let i = 0u64
+        while i < srv.turns.len() {
+            if srv.turns[i].running && srv.turns[i].token == token && srv.turns[i].job == job {
+                found = i.to_i64()
+                break
+            }
+            i += 1u64
+        }
+        if found < 0i64 {
+            let _ = core_conn_send(mut srv.conns[idx], core_error_line(id_raw, "not_found", "No running turn matches this token."))
+            return
+        }
+        let ti = found.to_u64()
+        let t = srv.turns[ti].clone()
+        let _ = srv.turns.remove(ti) ?? return
+        let _ = secrets_try_remove(core_turn_file(srv.home.clone(), t.token.clone()))
+        let elapsed = if srv.now_ms >= t.started_ms { srv.now_ms - t.started_ms } else { 0u64 }
+        let out = core_finish(mut srv, t.turn.clone(), kind, text, elapsed)
+        core_notify_waiter(mut srv, t.job, out.out.clone(), out.code)
+        core_schedule_turns(mut srv)
+        let _ = core_conn_send(mut srv.conns[idx], core_result_line(id_raw, "{\"finished\":true,\"job\":${t.job},\"exit\":${out.code}}"))
         return
     }
     if op == "daemon.start" {
@@ -900,7 +1426,7 @@ fn core_conn_read(mut conn: CoreConn) needs { std.os.Libc } {
 
 // Reads complete lines from one connection and dispatches up to a bounded
 // number per tick, so a flooding client cannot starve the others.
-fn core_conn_lines(mut srv: CoreSrv, idx: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.Stdio, std.Unsafe, std.os.Libc, SystemCryptoOs, SystemCrypto, CoreSealKeys, CoreApprover } {
+fn core_conn_lines(mut srv: CoreSrv, idx: u64) needs { NetworkNative, NodeCryptoDyn, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.Stdio, std.Unsafe, std.os.Libc, SystemCryptoOs, SystemCrypto, CoreSealKeys, CoreApprover } {
     let processed = 0u64
     while processed < CORE_LINES_PER_TICK && !srv.conns[idx].closing {
         let start = srv.conns[idx].in_off
@@ -972,7 +1498,7 @@ fn core_daemon_clients(srv: CoreSrv) -> u64 {
     n
 }
 
-fn core_tick_timers(mut srv: CoreSrv) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random, std.Unsafe, std.os.Libc, SystemCryptoOs, SystemCrypto, CoreSealKeys } {
+fn core_tick_timers(mut srv: CoreSrv) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Unsafe, SystemCryptoOs, std.sys.Process } {
     let now = srv.now_ms
     if now < srv.last_timer_ms || now - srv.last_timer_ms < CORE_TIMER_MS {
         return
@@ -988,8 +1514,8 @@ fn core_tick_timers(mut srv: CoreSrv) needs { std.sys.Fs, std.sys.Clock, std.sys
         core_lease_sweep(mut srv)
     }
     if core_daemon_clients(srv) > 0u64 && now >= srv.next_daemon_ms && !srv.stopping {
-        let out = core_cli_dispatch(mut srv, ["daemon".clone(), "--once".clone()], "")
-        srv.next_daemon_ms = now + if out.worked { 40u64 } else { 1_000u64 }
+        core_daemon_step(mut srv)
+        srv.next_daemon_ms = now + CORE_DAEMON_STEP_MS
     }
 }
 
@@ -1042,10 +1568,13 @@ fn core_cleanup(home: str, sock: str, listener_raw: i32) needs { std.sys.Fs, std
     let _ = secrets_try_remove(core_state_path(home))
 }
 
-pub fn core_serve(home: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Stdio, std.Unsafe, std.sys.Unix, std.os.Libc, SystemCryptoOs, SystemCrypto, CoreSealKeys, CoreApprover } {
+pub fn core_serve(home: str) -> u8 needs { NetworkNative, NodeCryptoDyn, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Stdio, std.Unsafe, std.sys.Unix, std.os.Libc, SystemCryptoOs, SystemCrypto, CoreSealKeys, CoreApprover } {
     let path = match (try { journal_path(home.clone())? }) {
         .Ok(p) => p,
-        .Err(_) => return 1u8,
+        .Err(_) => {
+            std.sys.Stdio.eprintln("bloody core: the workspace home is not usable (use a private 0700 directory)")
+            return 1u8
+        }
     }
     core_upgrade_once(home.clone(), path.clone())
     let _ = core_repair_journal(home.clone(), path.clone())
@@ -1081,11 +1610,13 @@ pub fn core_serve(home: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.En
         .Ok(l) => l,
         .Err(_) => {
             std.sys.Stdio.eprintln("bloody core: another start is in progress")
+            core_srv_drop(move mut_srv)
             return 1u8
         }
     }
     if core_socket_live(sock.clone()) {
         std.sys.Fs.Lock.release(move lock)
+        core_srv_drop(move mut_srv)
         return 0u8
     }
     let _ = secrets_try_remove(sock.clone())
@@ -1094,6 +1625,7 @@ pub fn core_serve(home: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.En
         .Err(_) => {
             std.sys.Fs.Lock.release(move lock)
             std.sys.Stdio.eprintln("bloody core: could not listen at ${sock}")
+            core_srv_drop(move mut_srv)
             return 1u8
         }
     }
@@ -1112,8 +1644,14 @@ pub fn core_serve(home: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.En
     let _ = core_private_write(core_state_path(home.clone()), state_text)
     std.sys.Fs.Lock.release(move lock)
     let my_uid = SystemCryptoOs.getuid()
-    // Leases past their time are gone before the first client is served.
+    // Leases past their time are gone before the first client is served;
+    // turn files from an earlier core are stale (their claims are recovered
+    // as unknown) and expired secrets are swept.
+    core_turn_dir_clean(home.clone())
     core_lease_sweep(mut mut_srv)
+    let sweep_t = secrets_now()
+    let _ = secrets_expire(home.clone(), secrets_prod_vault(home.clone()), sweep_t.wall, sweep_t.mono)
+    core_refresh(mut mut_srv)
     let mut_sleep_ms = 2u64
     loop {
         let now = core_now_ms()
@@ -1156,6 +1694,7 @@ pub fn core_serve(home: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.En
             j += 1u64
         }
         mut_srv.conns = kept
+        core_poll_workers(mut mut_srv)
         core_tick_timers(mut mut_srv)
         if mut_srv.stopping {
             if mut_srv.conns.is_empty() || now >= mut_srv.stop_deadline_ms {
@@ -1167,7 +1706,7 @@ pub fn core_serve(home: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.En
         // expire/hand over); routines are driven by an attached daemon client,
         // which already counts as open.
         let scheduled = core_has_live_leases(mut_srv.home.clone())
-        let busy = mut_srv.conns.len() > 0u64 || mut_srv.running > 0u64 || scheduled || mut_srv.keep_alive || core_daemon_clients(mut_srv) > 0u64
+        let busy = mut_srv.conns.len() > 0u64 || !mut_srv.turns.is_empty() || scheduled || mut_srv.keep_alive || core_daemon_clients(mut_srv) > 0u64
         if busy {
             mut_srv.idle_since_ms = 0u64
         } else if mut_srv.idle_since_ms == 0u64 {
@@ -1177,11 +1716,12 @@ pub fn core_serve(home: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.En
         }
         std.sys.Clock.sleep(std.time.millis(mut_sleep_ms.to_i64()))
         // Idle cores with keep-alive on wake 40 times a second, not 500.
-        let active = mut_srv.conns.len() > 0u64 || core_daemon_clients(mut_srv) > 0u64
+        let active = mut_srv.conns.len() > 0u64 || !mut_srv.turns.is_empty() || core_daemon_clients(mut_srv) > 0u64
         mut_sleep_ms = if active { 2u64 } else { 25u64 }
     }
     core_cleanup(home.clone(), sock.clone(), mut_srv.listener_raw)
     mut_srv.listener_raw = -1i32
+    core_srv_drop(move mut_srv)
     0u8
 }
 

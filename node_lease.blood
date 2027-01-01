@@ -1,0 +1,170 @@
+namespace bloodyagent
+
+// Screen lease and fencing state kept by the node. Pure state machine; the
+// clock is always passed in so tests can drive expiry and takeover exactly.
+
+struct Lease {
+    state: u8 = LEASE_NONE
+    lease_id: [u8; 16] = [0u8; 16]
+    bot: str = ""
+    screen: str = ""
+    reason: str = ""
+    high_water: u64 = 0u64        // newest fencing number ever accepted
+    last_grant: u64 = 0u64        // fencing number of the newest grant
+    expires_ms: u64 = 0u64
+    updated_ms: u64 = 0u64
+    last_reason: str = ""
+}
+
+fn Lease.active(l: Lease) -> bool { l.state == LEASE_ACTIVE }
+
+fn Lease.expire_if_due(mut l: Lease, now_ms: u64) -> bool {
+    if l.state == LEASE_ACTIVE && now_ms >= l.expires_ms {
+        l.state = LEASE_EXPIRED
+        l.last_reason = "lease expired".clone()
+        l.updated_ms = now_ms
+        true
+    } else {
+        false
+    }
+}
+
+// Result codes: 0 granted, 7 stale_fencing, 6 busy (another live lease), 9 expired (time already past).
+fn Lease.grant(mut l: Lease, lease_id: [u8; 16], bot: str, screen: str, reason: str, fencing: u64, expires_ms: u64, now_ms: u64) -> u8 {
+    let _ = l.expire_if_due(now_ms)
+    if l.state == LEASE_ACTIVE { return NODE_E_BUSY }
+    if fencing < l.high_water || fencing <= l.last_grant { return NODE_E_STALE_FENCING }
+    if expires_ms <= now_ms { return NODE_E_LEASE_EXPIRED }
+    l.state = LEASE_ACTIVE
+    l.lease_id = lease_id
+    l.bot = bot.clone()
+    l.screen = screen.clone()
+    l.reason = reason.clone()
+    l.high_water = fencing
+    l.last_grant = fencing
+    l.expires_ms = expires_ms
+    l.updated_ms = now_ms
+    l.last_reason = reason.clone()
+    0u8
+}
+
+// Result codes: 0 allowed, 7 stale_fencing, 8 no_lease, 9 lease_expired.
+fn Lease.check_input(mut l: Lease, lease_id: [u8; 16], fencing: u64, now_ms: u64) -> u8 {
+    if l.state == LEASE_ACTIVE && now_ms >= l.expires_ms {
+        let _ = l.expire_if_due(now_ms)
+        return NODE_E_LEASE_EXPIRED
+    }
+    if fencing < l.high_water { return NODE_E_STALE_FENCING }
+    if l.state != LEASE_ACTIVE { return NODE_E_NO_LEASE }
+    if fencing != l.high_water { return NODE_E_STALE_FENCING }
+    if lease_id != l.lease_id { return NODE_E_NO_LEASE }
+    0u8
+}
+
+// Result codes: 0 released (or already idle), 7 stale_fencing.
+fn Lease.release(mut l: Lease, lease_id: [u8; 16], fencing: u64, now_ms: u64, why: str) -> u8 {
+    let _ = l.expire_if_due(now_ms)
+    if fencing < l.high_water { return NODE_E_STALE_FENCING }
+    if l.state == LEASE_ACTIVE {
+        if fencing != l.high_water { return NODE_E_STALE_FENCING }
+        if lease_id != l.lease_id { return NODE_E_NO_LEASE }
+        l.state = LEASE_RELEASED
+        l.last_reason = if why.is_empty() { "released".clone() } else { why.clone() }
+        l.updated_ms = now_ms
+    }
+    0u8
+}
+
+// Result codes: 0 revoked, 7 stale_fencing (new_fencing must strictly rise).
+fn Lease.revoke(mut l: Lease, lease_id: [u8; 16], new_fencing: u64, now_ms: u64, why: str) -> u8 {
+    if new_fencing <= l.high_water { return NODE_E_STALE_FENCING }
+    let _ = lease_id
+    l.high_water = new_fencing
+    l.state = LEASE_REVOKED
+    l.last_reason = if why.is_empty() { "revoked".clone() } else { why.clone() }
+    l.updated_ms = now_ms
+    0u8
+}
+
+// A real local mouse or keyboard event while a lease is live takes over.
+// Returns true when a live lease was ended (so the client must be told).
+fn Lease.local_takeover(mut l: Lease, now_ms: u64) -> bool {
+    let _ = l.expire_if_due(now_ms)
+    if l.state != LEASE_ACTIVE { return false }
+    l.state = LEASE_TAKEN_OVER
+    l.high_water = l.high_water + 1u64
+    l.last_reason = "local takeover".clone()
+    l.updated_ms = now_ms
+    true
+}
+
+fn Lease.state_msg(l: Lease, req: u64) -> LeaseStateMsg {
+    LeaseStateMsg {
+        req,
+        state: l.state,
+        lease_id: l.lease_id,
+        fencing: l.high_water,
+        bot: l.bot.clone(),
+        reason: l.last_reason.clone(),
+        expires_ms: l.expires_ms,
+    }
+}
+
+test "lease grants enforce rising fencing and one live lease" {
+    let l = Lease {}
+    let id1 = [1u8; 16]
+    let id2 = [2u8; 16]
+    assert l.grant(id1, "atlas", "main", "task", 5u64, 10_000u64, 1_000u64) == 0u8
+    assert l.state == LEASE_ACTIVE && l.high_water == 5u64
+    // Another bot cannot take a live lease.
+    assert l.grant(id2, "ivy", "main", "other", 6u64, 11_000u64, 1_001u64) == NODE_E_BUSY
+    // Input with the right lease and fencing is allowed; a lower fencing is stale.
+    assert l.check_input(id1, 5u64, 1_001u64) == 0u8
+    assert l.check_input(id1, 4u64, 1_001u64) == NODE_E_STALE_FENCING
+    assert l.check_input(id2, 5u64, 1_001u64) == NODE_E_NO_LEASE
+    assert l.check_input(id2, 6u64, 1_001u64) == NODE_E_STALE_FENCING
+}
+
+test "lease expiry, release, revocation and stale fencing" {
+    let l = Lease {}
+    let id = [3u8; 16]
+    assert l.grant(id, "atlas", "main", "task", 1u64, 10_000u64, 1_000u64) == 0u8
+    // At expiry input is refused with lease_expired and the lease ends.
+    assert l.check_input(id, 1u64, 10_000u64) == NODE_E_LEASE_EXPIRED
+    assert l.state == LEASE_EXPIRED
+    assert l.check_input(id, 1u64, 10_001u64) == NODE_E_NO_LEASE
+    // A new grant must not reuse fencing 1.
+    assert l.grant(id, "atlas", "main", "task", 1u64, 20_000u64, 10_002u64) == NODE_E_STALE_FENCING
+    assert l.grant(id, "atlas", "main", "task", 2u64, 20_000u64, 10_002u64) == 0u8
+    // Release works, old fencing is stale forever.
+    assert l.release(id, 2u64, 10_500u64, "done") == 0u8
+    assert l.state == LEASE_RELEASED
+    assert l.check_input(id, 2u64, 10_501u64) == NODE_E_NO_LEASE
+    // Revocation raises the fencing number and rejects anything not above it.
+    assert l.revoke(id, 2u64, 10_600u64, "person took control") == NODE_E_STALE_FENCING
+    assert l.revoke(id, 9u64, 10_600u64, "person took control") == 0u8
+    assert l.state == LEASE_REVOKED && l.high_water == 9u64
+    assert l.grant(id, "atlas", "main", "again", 8u64, 30_000u64, 10_601u64) == NODE_E_STALE_FENCING
+    assert l.grant(id, "atlas", "main", "again", 9u64, 30_000u64, 10_601u64) == 0u8
+}
+
+test "local takeover ends the lease and raises fencing" {
+    let l = Lease {}
+    let id = [4u8; 16]
+    assert !l.local_takeover(5u64)
+    assert l.high_water == 0u64
+    assert l.grant(id, "atlas", "main", "task", 4u64, 50_000u64, 1_000u64) == 0u8
+    assert l.local_takeover(1_001u64)
+    assert l.state == LEASE_TAKEN_OVER && l.high_water == 5u64
+    // The bot's old fencing is rejected after takeover.
+    assert l.check_input(id, 4u64, 1_002u64) == NODE_E_STALE_FENCING
+    // A late grant carrying the old number cannot resume control.
+    assert l.grant(id, "atlas", "main", "resume", 4u64, 60_000u64, 1_003u64) == NODE_E_STALE_FENCING
+    assert l.grant(id, "atlas", "main", "hand back", 5u64, 60_000u64, 1_003u64) == 0u8
+    // A second local takeover raises again.
+    assert l.local_takeover(1_004u64)
+    assert l.high_water == 6u64
+    // Takeover while nobody controls changes nothing.
+    let idle = Lease {}
+    assert !idle.local_takeover(10u64)
+}

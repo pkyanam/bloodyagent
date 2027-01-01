@@ -1,0 +1,743 @@
+namespace mascot
+
+// Scene builder for the Glassware family, parameterised by the style table:
+// shapes and eyes never branch on the style; only StyleDef fields do.
+
+@derive(Copy)
+pub struct EyeSpec {
+    pub pair: bool
+    pub rx: f64
+    pub ry: f64
+    pub lid: f64
+    pub lower: f64
+    pub gap_f: f64
+    pub r: f64
+    pub pupil: f64
+}
+
+pub fn eye_spec(i: u64) -> EyeSpec {
+    if i == 1u64 { return EyeSpec { pair: true, rx: 51.0, ry: 59.0, lid: 0.03, lower: 0.0, gap_f: 1.12, r: 0.0, pupil: 0.0 } }
+    if i == 2u64 { return EyeSpec { pair: true, rx: 37.0, ry: 43.0, lid: 0.09, lower: 0.0, gap_f: 1.08, r: 0.0, pupil: 0.0 } }
+    if i == 3u64 { return EyeSpec { pair: true, rx: 39.0, ry: 54.0, lid: 0.12, lower: 0.0, gap_f: 0.90, r: 0.0, pupil: 0.0 } }
+    if i == 4u64 { return EyeSpec { pair: true, rx: 48.0, ry: 56.0, lid: 0.10, lower: 0.045, gap_f: 0.98, r: 0.0, pupil: 0.0 } }
+    if i == 5u64 { return EyeSpec { pair: false, rx: 0.0, ry: 0.0, lid: 0.05, lower: 0.0, gap_f: 0.0, r: 86.0, pupil: 40.0 } }
+    EyeSpec { pair: true, rx: 45.0, ry: 53.0, lid: 0.08, lower: 0.0, gap_f: 1.0, r: 0.0, pupil: 0.0 }
+}
+
+@derive(Copy)
+pub struct EyeAnim {
+    pub closed: f64
+    pub upper: f64
+    pub lower: f64
+    pub dx: f64
+    pub dy: f64
+    pub scale: f64
+    pub droop: f64
+}
+
+fn eye_anim(state: u64, phase: u64, pulse: f64) -> EyeAnim {
+    let a = EyeAnim { closed: 0.0, upper: 0.0, lower: 0.0, dx: 0.0, dy: 0.0, scale: 1.0, droop: 0.0 }
+    let ph = phase % 8u64
+    let ang = ph.to_f64() * std.f64.TAU / 8.0
+    if state == S_IDLE {
+        if phase == 1u64 { a.closed = 0.46 }
+        if phase == 3u64 { a.closed = 0.38 }
+        if phase == 2u64 { a.closed = 1.0 }
+    } else if state == S_WORKING {
+        a.upper = 0.12
+        a.lower = 0.05
+        a.dy = 0.21
+        a.dx = 0.06 * std.f64.sin(ang)
+    } else if state == S_WAITING {
+        a.upper = -0.04
+        a.scale = 1.02 + 0.015 * pulse
+    } else if state == S_DONE {
+        a.upper = 0.03
+        a.lower = 0.14 + 0.012 * ph.to_f64()
+    } else if state == S_ERROR {
+        a.upper = 0.14
+        a.lower = 0.02
+        a.dy = 0.10
+        a.droop = 8.5
+        a.scale = 0.985
+    } else if state == S_ASLEEP {
+        a.closed = 1.0
+    }
+    a
+}
+
+fn eye_boost(points: f64) -> (f64, f64) {
+    if points <= 24.0 { return (1.46, 24.0) }
+    if points <= 34.0 { return (1.25, 14.0) }
+    if points <= 48.0 { return (1.08, 4.0) }
+    (1.0, 0.0)
+}
+
+fn liquid_mid_deep(l: Liquid, def: StyleDef) -> (Color, Color) {
+    let k = clamp01(0.5 + (def.body_contrast - 1.0) * 0.8)
+    let mid = mixc(l.mid, l.deep, clamp01((def.body_contrast - 1.0) * 0.7))
+    let deep = mixc(l.deep, l.darker, clamp01((def.body_contrast - 1.0) * 0.5))
+    let _ = k
+    (mid, deep)
+}
+
+fn liquid_paint(l: Liquid, info: BodyInfo, def: StyleDef) -> Paint {
+    let black = Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }
+    let md = liquid_mid_deep(l, def)
+    let mid = md.0
+    let deep = md.1
+    if def.flat_body {
+        let v: Vec<Stop> = [
+            stop(0.0, mixc(l.light, mid, 0.48)), stop(0.26, mid),
+            stop(0.60, mixc(mid, deep, 0.42)), stop(0.84, deep), stop(1.0, l.darker),
+        ]
+        return linear(info.cx - 0.34 * info.w, info.top + 40.0, info.cx + 0.36 * info.w, info.bottom, v)
+    }
+    let v: Vec<Stop> = [
+        stop(0.0, l.light), stop(0.12, mixc(l.light, mid, 0.36)), stop(0.36, mid),
+        stop(0.62, mixc(mid, deep, 0.66)), stop(0.84, deep), stop(0.96, l.darker),
+        stop(1.0, mixc(l.darker, black, 0.25)),
+    ]
+    linear(info.cx - 0.34 * info.w, info.top + 40.0, info.cx + 0.36 * info.w, info.bottom, v)
+}
+
+fn skin_theme(appearance: u64, dark_shadow: f64, light_shadow: f64) -> f64 {
+    if appearance == 1u64 { dark_shadow } else { light_shadow }
+}
+
+// pose keeps the base line fixed and only nudges weight.
+fn state_pose(info: BodyInfo, state: u64, phase: u64, pulse: f64) -> Pose {
+    let p = pose_id()
+    p.px = info.cx
+    p.py = info.bottom
+    let ph = phase % 8u64
+    let ang = ph.to_f64() * std.f64.TAU / 8.0
+    if state == S_WORKING {
+        p.rot = 1.1 * std.f64.sin(ang)
+        p.tx = 0.6 * std.f64.cos(ang)
+        p.ty = -1.5 + 1.2 * std.f64.sin(ang)
+    } else if state == S_WAITING {
+        let sc = 1.026 + 0.012 * pulse
+        p.sx = sc
+        p.sy = sc
+        p.ty = -3.0 - 2.0 * pulse
+    } else if state == S_DONE {
+        let syv: [f64] = [0.93, 1.035, 0.985, 1.006, 0.997, 1.001, 0.999, 1.0]
+        let sy = syv[ph]
+        p.sy = sy
+        p.sx = 1.0 + (1.0 - sy) * 0.5
+        p.ty = 0.0
+    } else if state == S_ERROR {
+        p.rot = -2.4 + 0.35 * std.f64.sin(ang)
+        p.sx = 1.012
+        p.sy = 0.984
+        p.tx = 0.7 * std.f64.cos(ang)
+        p.ty = 5.0 + 1.2 * std.f64.sin(ang)
+    } else if state == S_ASLEEP {
+        let b = std.f64.sin(ang)
+        p.sy = 1.0 + 0.012 * b
+        p.sx = 1.0 - 0.006 * b
+        p.tx = 0.7 * std.f64.cos(ang)
+    }
+    p
+}
+
+// ----- body -----
+
+fn add_body(mut b: Builder, info: BodyInfo, look: Look, lq: Liquid, def: StyleDef, lod: u64, points: f64, appearance: u64, state: u64, phase: u64) {
+    let bodyd = body_cmds(look.body)
+    let w = info.w
+    let h = info.bottom - info.top
+    let cx = info.cx
+    let full = lod >= 2u64
+    b_clip(mut b, bodyd.clone())
+    b_fill(mut b, bodyd.clone(), liquid_paint(lq, info, def))
+    if full {
+        let bl = def.bloom * (if def.flat_body { 0.42 } else { 1.0 })
+        let bloom = radial(info.fx - 0.14 * w, info.top + 0.44 * h, 0.50 * w, 0.34 * h, [stop(0.0, with_a(lq.pale, 0.62 * bl)), stop(0.55, with_a(lq.light, 0.22 * bl)), stop(1.0, with_a(lq.light, 0.0))])
+        b_fill_a(mut b, path_ellipse(info.fx - 0.14 * w, info.top + 0.44 * h, 0.50 * w, 0.34 * h), bloom, bl, if def.flat_body { BLEND_NORMAL } else { BLEND_SCREEN })
+        let gl = def.glow * (if def.flat_body { 0.65 } else { 1.0 })
+        let glow = radial(cx + 0.07 * w, info.bottom - 96.0, 0.44 * w, 180.0, [stop(0.0, with_a(lq.glow, 1.0 * gl)), stop(0.5, with_a(lq.light, 0.46 * gl)), stop(1.0, with_a(lq.light, 0.0))])
+        b_fill_a(mut b, path_ellipse(cx + 0.07 * w, info.bottom - 92.0, 0.42 * w, 175.0), glow, gl, BLEND_SCREEN)
+    }
+    // soft darker edge shade (no outline: form comes from light)
+    let edge_alpha = def.edge * (if full { 1.0 } else { 0.9 })
+    let edge = radial(cx - 0.02 * w, info.top + 0.40 * h, 0.58 * w, 0.62 * h, [
+        stop(0.0, with_a(lq.deep, 0.0)), stop(0.64, with_a(lq.deep, 0.0)),
+        stop(0.86, with_a(lq.deep, 0.24 * edge_alpha)), stop(0.96, with_a(lq.darker, 0.58 * edge_alpha)),
+        stop(1.0, with_a(lq.darker, 0.84 * edge_alpha)),
+    ])
+    b_fill(mut b, path_rect(0.0, 0.0, 1000.0, 1000.0), edge)
+    if full {
+        // transmitted rim light on the far (lower-right) side
+        b_clip(mut b, path_rect(cx - 0.04 * w, info.top - 40.0, w + 80.0, h + 120.0))
+        let rim_p = linear(cx - 0.1 * w, info.eye_y - 40.0, cx + 0.25 * w, info.bottom, [
+            stop(0.0, with_a(lq.pale, 0.0)), stop(0.32, with_a(lq.light, 0.38 * def.rim)),
+            stop(1.0, with_a(lq.pale, 0.94 * def.rim)),
+        ])
+        b_stroke(mut b, bodyd.clone(), 22.0, rim_p, 1.0, BLEND_NORMAL, true)
+        b_pop(mut b)
+        // inner dark thickness near the far edge
+        let inner = linear(cx - 0.2 * w, info.top, cx + 0.42 * w, info.bottom, [
+            stop(0.42, with_a(lq.darker, 0.0)), stop(0.78, with_a(lq.darker, 0.22 * def.inner_edge)),
+            stop(1.0, with_a(lq.darker, 0.56 * def.inner_edge)),
+        ])
+        b_fill(mut b, path_rect(0.0, 0.0, 1000.0, 1000.0), inner)
+    }
+    // deepest liquid at the bottom for weight
+    if full {
+        let botd = linear(0.0, info.bottom - 0.28 * h, 0.0, info.bottom, [stop(0.0, with_a(lq.darker, 0.0)), stop(1.0, with_a(lq.darker, 0.20))])
+        b_fill(mut b, path_rect(0.0, info.bottom - 0.34 * h, 1000.0, 0.36 * h), botd)
+    }
+    // cap shadow cast onto the liquid
+    if lod >= 1u64 {
+        let cap_top_shadow = radial(info.cap_cx, info.cap_bottom + 16.0, info.cap_w * 0.62, 40.0, [
+            stop(0.0, with_a(lq.darker, 0.62)), stop(0.55, with_a(lq.darker, 0.28)), stop(1.0, with_a(lq.darker, 0.0)),
+        ])
+        b_fill(mut b, path_ellipse(info.cap_cx, info.cap_bottom + 16.0, info.cap_w * 0.62, 40.0), cap_top_shadow)
+    }
+    // style C halftone screen (only on large sizes)
+    if def.screen && points >= def.screen_min_points {
+        add_body_screen(mut b, look, info, lq, def)
+    }
+    if full {
+        // bright transmitted caustic at the bottom
+        let cg = def.caustic
+        if cg > 0.01 {
+            let ca = radial(cx + 0.04 * w, info.bottom - 38.0, 0.26 * w, 18.0, [stop(0.0, with_a(lq.pale, 0.72 * cg)), stop(0.6, with_a(lq.glow, 0.36 * cg)), stop(1.0, with_a(lq.glow, 0.0))])
+            b_fill_a(mut b, path_ellipse(cx + 0.04 * w, info.bottom - 34.0, 0.23 * w, 16.0), ca, 1.0, BLEND_SCREEN)
+        }
+        if def.body_arc {
+            let arc: Vec<Cmd> = [pm(cx - 0.27 * w, info.bottom - 208.0), cu(cx - 0.1 * w, info.bottom - 170.0, cx + 0.1 * w, info.bottom - 170.0, cx + 0.27 * w, info.bottom - 208.0)]
+            b_stroke(mut b, arc, 10.0, flat(with_a(lq.pale, 0.26)), 1.0, BLEND_SCREEN, true)
+        }
+        // fine bubbles
+        if lod >= 3u64 {
+            let bx = info.fx + 0.10 * w
+            let by = info.bottom - 0.19 * h
+            b_stroke(mut b, path_ellipse(bx, by, 10.0, 10.0), 3.0, flat(with_a(lq.pale, 0.55)), 1.0, BLEND_NORMAL, true)
+            b_fill(mut b, path_ellipse(bx - 3.0, by - 3.0, 2.6, 2.6), flat(ca(0xffffff, 0.75)))
+            b_stroke(mut b, path_ellipse(bx + 34.0, by + 42.0, 5.5, 5.5), 2.2, flat(with_a(lq.pale, 0.45)), 1.0, BLEND_NORMAL, true)
+        }
+    }
+    // specular window highlight (soft leaf, crisp line, small dot)
+    let sp = def.spec * (if def.flat_body { 0.9 } else { 1.0 })
+    let spec_p = linear(info.fx - 0.30 * w, info.top + 80.0, info.fx + 0.03 * w, info.bottom - 110.0, [
+        stop(0.0, ca(0xffffff, 0.72 * sp)), stop(0.5, ca(0xffffff, 0.24 * sp)), stop(1.0, ca(0x020202, 0.02)),
+    ])
+    b_fill(mut b, spec_cmds(look.body), spec_p)
+    if lod >= 1u64 {
+        b_stroke(mut b, spec_crisp_cmds(look.body), if lod == 1u64 { 7.0 } else { 4.8 }, flat(ca(0xffffff, 0.60 * sp)), 1.0, BLEND_NORMAL, true)
+    }
+    let d = spec_dot(look.body)
+    let dot_c = if lod <= 1u64 { 1.22 } else { 1.0 }
+    b_fill(mut b, path_ellipse_rot(d.0, d.1, d.2 * dot_c, d.3 * dot_c, d.4), flat(ca(0xffffff, 0.88 * sp)))
+    // state liquid extras
+    if state == S_WORKING {
+        let ph = phase % 8u64
+        let ang = ph.to_f64() * std.f64.TAU / 8.0
+        let rx0 = 0.24 * w
+        let ry0 = 0.12 * h
+        for k in 0u64..2u64 {
+            let a = ang + k.to_f64() * std.f64.PI + 0.6
+            let ex = cx + std.f64.cos(a) * 0.17 * w
+            let ey = info.eye_y + 0.13 * h + std.f64.sin(a) * 0.11 * h
+            let e = radial(ex, ey, rx0, ry0 * 0.75, [stop(0.0, with_a(lq.pale, 0.50)), stop(0.55, with_a(lq.glow, 0.26)), stop(1.0, with_a(lq.glow, 0.0))])
+            b_fill_a(mut b, path_ellipse_rot(ex, ey, rx0, ry0 * 0.75, (a * 180.0 / std.f64.PI) * 0.5), e, 1.0, BLEND_SCREEN)
+        }
+    } else if state == S_ASLEEP {
+        // calm, level liquid line
+        let ly = info.top + 0.44 * h
+        let rx = 0.34 * w
+        let arc: Vec<Cmd> = [pm(cx - rx, ly), cu(cx - rx * 0.4, ly + 10.0, cx + rx * 0.4, ly + 10.0, cx + rx, ly)]
+        b_stroke(mut b, arc, 4.0, flat(with_a(lq.pale, 0.30)), 1.0, BLEND_NORMAL, true)
+        let arc2: Vec<Cmd> = [pm(cx - rx * 0.7, ly + 14.0), cu(cx - rx * 0.25, ly + 21.0, cx + rx * 0.25, ly + 21.0, cx + rx * 0.7, ly + 14.0)]
+        b_stroke(mut b, arc2, 2.4, flat(with_a(lq.pale, 0.20)), 1.0, BLEND_NORMAL, true)
+    }
+    add_eyes(mut b, info, look, lq, def, lod, points, state, phase)
+    b_pop(mut b)
+}
+
+// ----- eyes -----
+
+fn orb_paint(lq: Liquid, cx: f64, cy: f64, rx: f64, ry: f64) -> Paint {
+    radial(cx - rx * 0.18, cy - ry * 0.26, rx * 1.62, ry * 1.62, [
+        stop(0.0, c(0x26303e)), stop(0.40, c(0x101620)), stop(0.76, c(0x06080d)),
+        stop(1.0, mixc(lq.deep, c(0x2b3648), 0.6)),
+    ])
+}
+
+fn lid_paint(lq: Liquid, top: bool) -> Paint {
+    if top {
+        linear(0.0, 0.0, 0.0, 1.0, [stop(0.0, lq.light), stop(0.55, mixc(lq.light, lq.mid, 0.62)), stop(1.0, lq.mid)])
+    } else {
+        linear(0.0, 0.0, 0.0, 1.0, [stop(0.0, lq.mid), stop(0.55, mixc(lq.mid, lq.light, 0.55)), stop(1.0, lq.light)])
+    }
+}
+
+fn add_closed_eye(mut b: Builder, cx: f64, cy: f64, rx: f64, ry: f64, lq: Liquid, rot: f64, lod: u64) {
+    // two soft liquid lids pressed together; a curved seam and a faint highlight
+    let seam: Vec<Cmd> = [
+        pm(cx - rx * 0.76, cy + ry * 0.06),
+        cu(cx - rx * 0.36, cy + ry * 0.46, cx + rx * 0.36, cy + ry * 0.46, cx + rx * 0.76, cy + ry * 0.06),
+    ]
+    let seam_r = rotate_cmds(seam, cx, cy, rot)
+    // upper lid mound
+    let mound: Vec<Cmd> = [
+        pm(cx - rx * 1.0, cy + ry * 0.12),
+        cu(cx - rx * 0.9, cy - ry * 0.55, cx - rx * 0.3, cy - ry * 0.78, cx, cy - ry * 0.72),
+        cu(cx + rx * 0.3, cy - ry * 0.78, cx + rx * 0.9, cy - ry * 0.55, cx + rx * 1.0, cy + ry * 0.12),
+        cu(cx + rx * 0.5, cy + ry * 0.46, cx - rx * 0.5, cy + ry * 0.46, cx - rx * 1.0, cy + ry * 0.12),
+        Cmd.Z,
+    ]
+    b_fill(mut b, rotate_cmds(mound, cx, cy, rot), lid_paint(lq, true))
+    b_stroke(mut b, seam_r, if lod <= 1u64 { ry * 0.24 } else { ry * 0.20 }, flat(mixc(lq.darker, c(0x06080d), 0.55)), 0.9, BLEND_NORMAL, true)
+    let hi: Vec<Cmd> = [
+        pm(cx - rx * 0.55, cy - ry * 0.28),
+        cu(cx - rx * 0.25, cy - ry * 0.55, cx + rx * 0.05, cy - ry * 0.58, cx + rx * 0.30, cy - ry * 0.50),
+    ]
+    b_stroke(mut b, rotate_cmds(hi, cx, cy, rot), 3.0, flat(with_a(lq.pale, 0.55)), 0.8, BLEND_NORMAL, true)
+}
+
+fn add_pair_eye(mut b: Builder, cx: f64, cy: f64, rx: f64, ry: f64, spec: EyeSpec, an: EyeAnim, lq: Liquid, def: StyleDef, lod: u64, side: f64) {
+    let rot = if side < 0.0 { -an.droop } else { an.droop }
+    let upper = clamp01(spec.lid + an.upper + an.closed * 0.55)
+    let lower = clamp01(spec.lower + an.lower)
+    if an.closed >= 0.85 {
+        add_closed_eye(mut b, cx, cy, rx, ry, lq, rot, lod)
+        return
+    }
+    // socket shade in the liquid
+    if lod >= 2u64 {
+        let sock = radial(cx, cy + ry * 0.10, rx * 1.55, ry * 1.45, [stop(0.0, with_a(lq.darker, 0.30)), stop(0.65, with_a(lq.darker, 0.18)), stop(1.0, with_a(lq.darker, 0.0))])
+        b_fill(mut b, path_ellipse(cx, cy + ry * 0.10, rx * 1.55, ry * 1.45), sock)
+    }
+    let orb = path_ellipse(cx, cy, rx, ry)
+    b_fill(mut b, rotate_cmds(orb, cx, cy, rot), orb_paint(lq, cx, cy, rx, ry))
+    // interior light: reflection, glints, lower lid smile
+    b_clip(mut b, rotate_cmds(orb, cx, cy, rot))
+    let gx = cx + an.dx * rx;
+    let gy = cy + an.dy * ry;
+    let refl = radial(gx, cy + ry * 0.62, rx * 0.60, ry * 0.36, [stop(0.0, with_a(lq.glow, 0.55)), stop(0.7, with_a(lq.glow, 0.22)), stop(1.0, with_a(lq.glow, 0.0))])
+    b_fill(mut b, path_ellipse(gx, cy + ry * 0.58, rx * 0.60, ry * 0.34), refl)
+    b_fill(mut b, path_ellipse(gx - rx * 0.32, gy - ry * 0.34, rx * 0.27, ry * 0.24), flat(ca(0xffffff, 0.95)))
+    if lod >= 2u64 {
+        b_fill(mut b, path_ellipse(gx + rx * 0.30, gy + ry * 0.30, rx * 0.11, ry * 0.10), flat(with_a(lq.pale, 0.66)))
+    } else if lod == 1u64 {
+        b_fill(mut b, path_ellipse(gx + rx * 0.28, gy + ry * 0.28, rx * 0.14, ry * 0.12), flat(with_a(lq.pale, 0.55)))
+    }
+    if lower > 0.04 {
+        let yb = cy + ry - 2.0 * ry * lower
+        let lift = ry * (0.20 + 0.12 * (lower - spec.lower).max(0.0) * 3.0)
+        let lidlow: Vec<Cmd> = [
+            pm(cx - rx - 10.0, cy + ry + 10.0), l(cx + rx + 10.0, cy + ry + 10.0),
+            l(cx + rx + 10.0, yb - ry * 0.06),
+            cu(cx + rx * 0.4, yb - lift, cx - rx * 0.4, yb - lift, cx - rx - 10.0, yb - ry * 0.06),
+            Cmd.Z,
+        ]
+        b_fill(mut b, rotate_cmds(lidlow, cx, cy, rot), lid_paint(lq, false))
+        let edge: Vec<Cmd> = [pm(cx - rx * 0.82, yb - ry * 0.10), cu(cx - rx * 0.3, yb - lift, cx + rx * 0.3, yb - lift, cx + rx * 0.82, yb - ry * 0.10)]
+        b_stroke(mut b, rotate_cmds(edge, cx, cy, rot), 2.6, flat(with_a(lq.pale, 0.5)), 0.8, BLEND_NORMAL, true)
+    }
+    if upper > 0.01 {
+        let yb = cy - ry + 2.0 * ry * upper
+        let y_l = yb + ry * 0.06
+        let y_r = yb + ry * 0.06
+        if an.droop > 0.5 {
+            // outer corner drops for a sad droop; inner corner lifts slightly
+            if side < 0.0 { y_l = yb + ry * 0.30; y_r = yb - ry * 0.06 }
+            else { y_r = yb + ry * 0.30; y_l = yb - ry * 0.06 }
+        }
+        let dip = if an.droop > 0.5 { ry * 0.08 } else { ry * 0.12 }
+        let ctrl_y = (y_l + y_r) * 0.5 + dip
+        let lidt: Vec<Cmd> = [
+            pm(cx - rx - 10.0, cy - ry - 10.0), l(cx + rx + 10.0, cy - ry - 10.0),
+            l(cx + rx + 10.0, y_r),
+            cu(cx + rx * 0.38, ctrl_y, cx - rx * 0.38, ctrl_y, cx - rx - 10.0, y_l),
+            Cmd.Z,
+        ]
+        b_fill(mut b, rotate_cmds(lidt, cx, cy, rot), lid_paint(lq, true))
+        let edge: Vec<Cmd> = [pm(cx - rx * 0.86, y_l), cu(cx - rx * 0.38, ctrl_y, cx + rx * 0.38, ctrl_y, cx + rx * 0.86, y_r)]
+        b_stroke(mut b, rotate_cmds(edge, cx, cy, rot), 2.6, flat(with_a(lq.pale, 0.55)), 0.9, BLEND_NORMAL, true)
+    }
+    b_pop(mut b)
+}
+
+fn add_lens_eye(mut b: Builder, cx: f64, cy: f64, r0: f64, spec: EyeSpec, an: EyeAnim, lq: Liquid, look: Look, def: StyleDef, m: Metal, kind: u64, lod: u64) {
+    let r = r0 * an.scale
+    let rot = an.droop * 0.5
+    let upper = clamp01(spec.lid + an.upper + an.closed * 0.55)
+    let lower = clamp01(spec.lower + an.lower)
+    // socket shade
+    if lod >= 2u64 {
+        let sock = radial(cx, cy + r * 0.10, r * 1.38, r * 1.34, [stop(0.0, with_a(lq.darker, 0.34)), stop(0.68, with_a(lq.darker, 0.20)), stop(1.0, with_a(lq.darker, 0.0))])
+        b_fill(mut b, path_ellipse(cx, cy + r * 0.10, r * 1.38, r * 1.34), sock)
+    }
+    let lens = path_ellipse(cx, cy, r, r)
+    // glass base
+    let glass = if an.closed >= 0.85 {
+        lid_paint(lq, true)
+    } else {
+        radial(cx - r * 0.35, cy - r * 0.38, r * 1.6, r * 1.6, [
+            stop(0.0, with_a(lq.pale, 0.95)), stop(0.35, with_a(lq.light, 0.72)),
+            stop(0.7, with_a(lq.mid, 0.42)), stop(1.0, with_a(lq.deep, 0.62)),
+        ])
+    }
+    b_fill(mut b, lens.clone(), glass)
+    b_clip(mut b, lens.clone())
+    if an.closed >= 0.85 {
+        let seam: Vec<Cmd> = [pm(cx - r * 0.62, cy + r * 0.05), cu(cx - r * 0.3, cy + r * 0.36, cx + r * 0.3, cy + r * 0.36, cx + r * 0.62, cy + r * 0.05)]
+        b_stroke(mut b, seam, r * 0.14, flat(mixc(lq.darker, c(0x06080d), 0.5)), 0.9, BLEND_NORMAL, true)
+        let hi: Vec<Cmd> = [pm(cx - r * 0.45, cy - r * 0.24), cu(cx - r * 0.2, cy - r * 0.46, cx + r * 0.05, cy - r * 0.5, cx + r * 0.26, cy - r * 0.42)]
+        b_stroke(mut b, hi, r * 0.055, flat(with_a(lq.pale, 0.55)), 0.8, BLEND_NORMAL, true)
+    } else {
+        let gx = cx + an.dx * r;
+        let gy = cy + an.dy * r;
+        let pr = spec.pupil * (r / spec.r)
+        b_fill(mut b, rotate_cmds(path_ellipse(gx, gy + pr * 0.1, pr, pr), gx, gy, rot), orb_paint(lq, gx, gy, pr, pr))
+        b_clip(mut b, path_ellipse(gx, gy + pr * 0.1, pr, pr))
+        let refl = radial(gx, gy + pr * 0.66, pr * 0.6, pr * 0.36, [stop(0.0, with_a(lq.glow, 0.55)), stop(1.0, with_a(lq.glow, 0.0))])
+        b_fill(mut b, path_ellipse(gx, gy + pr * 0.6, pr * 0.62, pr * 0.34), refl)
+        b_fill(mut b, path_ellipse(gx - pr * 0.32, gy - pr * 0.34, pr * 0.27, pr * 0.24), flat(ca(0xffffff, 0.95)))
+        if lod >= 2u64 { b_fill(mut b, path_ellipse(gx + pr * 0.30, gy + pr * 0.30, pr * 0.11, pr * 0.10), flat(with_a(lq.pale, 0.62))) }
+        b_pop(mut b)
+        if lower > 0.04 {
+            let yb = cy + r - 2.0 * r * lower
+            let lift = r * (0.18 + 0.10 * (lower - spec.lower).max(0.0) * 3.0)
+            let lidlow: Vec<Cmd> = [
+                pm(cx - r - 8.0, cy + r + 8.0), l(cx + r + 8.0, cy + r + 8.0), l(cx + r + 8.0, yb - r * 0.05),
+                cu(cx + r * 0.4, yb - lift, cx - r * 0.4, yb - lift, cx - r - 8.0, yb - r * 0.05), Cmd.Z,
+            ]
+            b_fill(mut b, lidlow, lid_paint(lq, false))
+        }
+        if upper > 0.01 {
+            let yb = cy - r + 2.0 * r * upper
+            let ctrl_y = yb + r * (if an.droop > 0.5 { r * 0.0001 + 12.0 } else { 0.16 })
+            let lidt: Vec<Cmd> = [
+                pm(cx - r - 8.0, cy - r - 8.0), l(cx + r + 8.0, cy - r - 8.0), l(cx + r + 8.0, yb + r * 0.05),
+                cu(cx + r * 0.38, ctrl_y, cx - r * 0.38, ctrl_y, cx - r - 8.0, yb + r * 0.05), Cmd.Z,
+            ]
+            b_fill(mut b, lidt, lid_paint(lq, true))
+            let edge: Vec<Cmd> = [pm(cx - r * 0.86, yb + r * 0.05), cu(cx - r * 0.38, ctrl_y, cx + r * 0.38, ctrl_y, cx + r * 0.86, yb + r * 0.05)]
+            b_stroke(mut b, edge, 2.6, flat(with_a(lq.pale, 0.55)), 0.9, BLEND_NORMAL, true)
+        }
+        // glass inner reflections and edge thickness
+        let hi: Vec<Cmd> = [pm(cx - r * 0.78, cy - r * 0.42), cu(cx - r * 0.62, cy - r * 0.72, cx - r * 0.34, cy - r * 0.86, cx - r * 0.08, cy - r * 0.88)]
+        b_stroke(mut b, hi, if lod <= 1u64 { r * 0.09 } else { r * 0.07 }, flat(ca(0xffffff, 0.6)), 1.0, BLEND_NORMAL, true)
+        let edge_in = radial(cx, cy, r, r, [stop(0.0, with_a(lq.darker, 0.0)), stop(0.78, with_a(lq.darker, 0.0)), stop(1.0, with_a(lq.darker, 0.5))])
+        b_fill(mut b, path_ellipse(cx, cy, r, r), edge_in)
+    }
+    b_pop(mut b)
+    // metal bezel ring
+    let ring = path_ellipse(cx, cy, r + 6.0, r + 6.0)
+    b_stroke(mut b, ring.clone(), if lod >= 2u64 { 12.0 } else { 11.0 }, mh(m, kind, cx - r - 12.0, cx + r + 12.0), 1.0, BLEND_NORMAL, true)
+    b_stroke(mut b, path_ellipse(cx, cy, r + 12.4, r + 12.4), 2.0, flat(ca(0x000000, 0.36)), 0.8, BLEND_NORMAL, true)
+    b_stroke(mut b, path_ellipse(cx, cy, r + 0.4, r + 0.4), 2.0, flat(ca(0x000000, 0.42)), 0.8, BLEND_NORMAL, true)
+    let hi: Vec<Cmd> = [pm(cx - (r + 6.0) * 0.76, cy - (r + 6.0) * 0.58), cu(cx - r * 0.56, cy - r * 0.84, cx - r * 0.30, cy - r * 0.98, cx - r * 0.06, cy - r * 1.0)]
+    b_stroke(mut b, hi, 2.6, flat(ca(0xffffff, 0.8)), 1.0, BLEND_NORMAL, true)
+    let _ = (look, def)
+}
+
+fn add_eyes(mut b: Builder, info: BodyInfo, look: Look, lq: Liquid, def: StyleDef, lod: u64, points: f64, state: u64, phase: u64) {
+    let spec = eye_spec(look.eyes)
+    let ph = phase % 8u64
+    let ang = ph.to_f64() * std.f64.TAU / 8.0
+    let pulse = 0.5 + 0.5 * std.f64.sin(ang)
+    let an = eye_anim(state, phase, pulse)
+    let boost = eye_boost(points)
+    let es = boost.0
+    let off_y = boost.1
+    let fx = info.fx
+    let ey = info.eye_y + 6.0 + off_y
+    let m = metal_of(def, look.finish)
+    if spec.pair {
+        let gap = info.gap * spec.gap_f * (1.0 + (es - 1.0) * 0.5)
+        let rx = spec.rx * es * an.scale
+        let ry = spec.ry * es * an.scale
+        add_pair_eye(mut b, fx - gap, ey, rx, ry, spec, an, lq, def, lod, -1.0)
+        add_pair_eye(mut b, fx + gap, ey, rx, ry, spec, an, lq, def, lod, 1.0)
+    } else {
+        let r = spec.r * es * an.scale
+        add_lens_eye(mut b, fx, ey, r, spec, an, lq, look, def, m, def.stops_kind, lod)
+    }
+}
+
+// ----- halftone screen (style C) -----
+
+fn flatten_cmds(cmds: [Cmd]) -> Vec<f64> {
+    let pts: Vec<f64> = []
+    let cur_x = 0.0
+    let cur_y = 0.0
+    for cmd in cmds {
+        if cmd is .M { x, y } {
+            pts.push(x); pts.push(y); cur_x = x; cur_y = y
+        } else if cmd is .L { x, y } {
+            pts.push(x); pts.push(y); cur_x = x; cur_y = y
+        } else if cmd is .C { c1x, c1y, c2x, c2y, x, y } {
+            let p0x = cur_x; let p0y = cur_y
+            let n = 10u64
+            for k in 1u64..n + 1u64 {
+                let t = k.to_f64() / n.to_f64()
+                let u = 1.0 - t
+                let px = u*u*u*p0x + 3.0*u*u*t*c1x + 3.0*u*t*t*c2x + t*t*t*x
+                let py = u*u*u*p0y + 3.0*u*u*t*c1y + 3.0*u*t*t*c2y + t*t*t*y
+                pts.push(px); pts.push(py)
+            }
+            cur_x = x; cur_y = y
+        }
+    }
+    pts
+}
+
+fn poly_inside(poly: [f64], x: f64, y: f64) -> bool {
+    let n = poly.len() / 2u64
+    let inside = false
+    let j = n - 1u64
+    for i in 0u64..n {
+        let xi = poly[i * 2u64]; let yi = poly[i * 2u64 + 1u64]
+        let xj = poly[j * 2u64]; let yj = poly[j * 2u64 + 1u64]
+        if ((yi > y) != (yj > y)) && (x < (xj - xi) * (y - yi) / (yj - yi + 1e-12) + xi) {
+            inside = !inside
+        }
+        j = i
+    }
+    inside
+}
+
+fn add_diamond(mut cmds: Vec<Cmd>, x: f64, y: f64, r: f64) {
+    cmds.push(pm(x - r, y)); cmds.push(l(x, y - r)); cmds.push(l(x + r, y)); cmds.push(l(x, y + r)); cmds.push(Cmd.Z)
+}
+
+fn add_body_screen(mut b: Builder, look: Look, info: BodyInfo, lq: Liquid, def: StyleDef) {
+    let poly = flatten_cmds(body_cmds(look.body))
+    let step = def.screen_pitch
+    let dark: Vec<Cmd> = []
+    let light: Vec<Cmd> = []
+    let top = info.top
+    let bottom = info.bottom
+    let w = info.w
+    let cx = info.cx
+    let h = bottom - top
+    let y0 = top
+    let row = 0u64
+    while y0 <= bottom + 2.0 {
+        let xoff = if row % 2u64 == 1u64 { step * 0.5 } else { 0.0 }
+        let x0 = cx - w * 0.56 + xoff
+        let x = x0
+        while x <= cx + w * 0.56 {
+            if poly_inside(poly.view_of(), x, y0) {
+                let u = (x - cx) / (0.5 * w)
+                let v = (y0 - (top + bottom) * 0.5) / (0.5 * h)
+                let t = 0.60 * (-u) + 0.60 * (-v)
+                let e = std.f64.max(0.0, (u * u * 0.72 + v * v * 0.90) - 0.26)
+                let darkv = 0.52 + 0.64 * e - 0.68 * t
+                let d2 = darkv + (if y0 > bottom - 165.0 { 0.14 } else { 0.0 }) + (if y0 < top + 190.0 { 0.10 } else { 0.0 })
+                if d2 > 0.40 {
+                    let r = std.f64.min(4.0, (d2 - 0.34) * 7.0)
+                    if r > 0.4 { add_diamond(mut dark, x, y0, r) }
+                } else if t > 0.0 && e < 0.62 {
+                    let r = std.f64.min(2.9, (t + 0.22) * 3.2)
+                    if r > 0.4 { add_diamond(mut light, x, y0, r) }
+                }
+            }
+            x += step
+        }
+        y0 += step * 0.87
+        row += 1u64
+    }
+    if !dark.is_empty() {
+        b_fill_a(mut b, dark, flat(lq.darker), def.screen_dark, BLEND_NORMAL)
+    }
+    if !light.is_empty() {
+        b_fill_a(mut b, light, flat(lq.pale), def.screen_light, BLEND_NORMAL)
+    }
+}
+
+// ----- cradle (style B) -----
+
+fn cradle_of(i: u64) -> (f64, f64, f64, f64) {
+    if i == 1u64 { return (500.0, 178.0, 38.0, 816.0) }
+    if i == 2u64 { return (480.0, 316.0, 44.0, 806.0) }
+    if i == 3u64 { return (500.0, 324.0, 44.0, 800.0) }
+    if i == 4u64 { return (500.0, 350.0, 46.0, 806.0) }
+    if i == 5u64 { return (500.0, 292.0, 44.0, 808.0) }
+    if i == 6u64 { return (500.0, 322.0, 46.0, 792.0) }
+    if i == 7u64 { return (432.0, 272.0, 42.0, 804.0) }
+    (500.0, 320.0, 46.0, 806.0)
+}
+
+fn add_cradle_back(mut b: Builder, look: Look, def: StyleDef, m: Metal, kind: u64) {
+    let cr = cradle_of(look.body)
+    let cx = cr.0; let rx = cr.1; let ry = cr.2; let cy = cr.3
+    b_stroke(mut b, path_ellipse(cx, cy - 4.0, rx, ry), 28.0, flat(c(m.deep)), 0.9, BLEND_NORMAL, true)
+    b_stroke(mut b, path_ellipse(cx, cy - 6.0, rx, ry), 17.0, linear(cx - rx, 0.0, cx + rx, 0.0, metal_h_stops(m, kind)), 1.0, BLEND_NORMAL, true)
+    b_stroke(mut b, [pm(cx - rx, cy - 8.0), cu(cx - rx * 0.9, cy - ry * 0.8, cx - rx * 0.5, cy - ry * 1.05, cx - rx * 0.2, cy - ry * 1.02)], 2.6, flat(ca(0xffffff, 0.5)), 0.8, BLEND_NORMAL, true)
+    let _ = def
+}
+
+fn add_cradle_front(mut b: Builder, look: Look, info: BodyInfo, def: StyleDef, m: Metal, kind: u64, lod: u64) {
+    let cr = cradle_of(look.body)
+    let cx = cr.0; let rx = cr.1; let ry = cr.2; let cy = cr.3
+    let bottom = info.bottom
+    let x0 = cx - rx; let x1 = cx + rx
+    let base_y = bottom + 14.0
+    let k = 0.55228475
+    let face: Vec<Cmd> = [
+        pm(x0, cy),
+        cu(x0, cy + ry * k, cx - rx * k, cy + ry, cx, cy + ry),
+        cu(cx + rx * k, cy + ry, x1, cy + ry * k, x1, cy),
+        l(x1 - 10.0, base_y - 8.0), cu(x1 - 12.0, base_y, x1 - 16.0, base_y, x1 - 26.0, base_y),
+        l(x0 + 26.0, base_y), cu(x0 + 16.0, base_y, x0 + 12.0, base_y, x0 + 10.0, base_y - 8.0),
+        Cmd.Z,
+    ]
+    b_fill(mut b, face.clone(), mh(m, kind, x0, x1))
+    b_clip(mut b, face)
+    // vertical shading and dark underside
+    let shade = linear(0.0, cy, 0.0, base_y, [
+        stop(0.0, ca(0x000000, 0.16)), stop(0.22, ca(0x000000, 0.0)), stop(0.6, ca(0xffffff, 0.06)),
+        stop(0.86, ca(0x000000, 0.06)), stop(1.0, ca(0x000000, 0.34)),
+    ])
+    b_fill(mut b, path_rect(x0 - 4.0, cy - 10.0, rx * 2.0 + 8.0, base_y - cy + 12.0), shade)
+    // turned groove near the base
+    let gy = base_y - 24.0
+    b_fill(mut b, path_rect(x0, gy, rx * 2.0, 3.2), flat(ca(0x000000, 0.44)))
+    b_fill(mut b, path_rect(x0, gy + 4.0, rx * 2.0, 2.0), flat(ca(0xffffff, 0.28)))
+    if lod >= 3u64 {
+        // tick marks along the lip
+        let n = 18u64
+        for i in 1u64..n {
+            let t = i.to_f64() / n.to_f64()
+            let tx = x0 + (x1 - x0) * t
+            let yy = cy + ry * std.f64.sin(std.f64.PI * t)
+            b_fill(mut b, path_rect(tx - 1.1, yy + 8.0, 2.2, 14.0), flat(ca(0x000000, 0.30)))
+            b_fill(mut b, path_rect(tx + 1.1, yy + 8.0, 1.4, 14.0), flat(ca(0xffffff, 0.22)))
+        }
+    }
+    b_pop(mut b)
+    // bright lip and inner seam
+    let lip: Vec<Cmd> = [pm(x0, cy), cu(x0, cy + ry * k, cx - rx * k, cy + ry, cx, cy + ry), cu(cx + rx * k, cy + ry, x1, cy + ry * k, x1, cy)]
+    b_stroke(mut b, lip.clone(), 3.6, flat(ca(0xffffff, 0.72)), 1.0, BLEND_NORMAL, true)
+    let lip2: Vec<Cmd> = [pm(x0 + 4.0, cy + 8.0), cu(x0 + 4.0, cy + 8.0 + ry * k, cx - rx * k, cy + 8.0 + ry, cx, cy + 8.0 + ry), cu(cx + rx * k, cy + 8.0 + ry, x1 - 4.0, cy + 8.0 + ry * k, x1 - 4.0, cy + 8.0)]
+    b_stroke(mut b, lip2, 4.6, flat(ca(0x000000, 0.5)), 1.0, BLEND_NORMAL, true)
+    b_stroke(mut b, [pm(x0 + 10.0, base_y - 3.0), l(x1 - 10.0, base_y - 3.0)], 3.6, flat(ca(0x000000, 0.5)), 1.0, BLEND_NORMAL, true)
+    // bolts
+    if lod >= 3u64 {
+        let ts: [f64] = [0.2, 0.5, 0.8]
+        for t in ts {
+            let bx = x0 + (x1 - x0) * t
+            let by = cy + ry * std.f64.sin(std.f64.PI * t) + 50.0
+            b_fill(mut b, path_ellipse(bx, by, 10.0, 10.0), flat(ca(0x0d1015, 0.72)))
+            b_fill(mut b, path_ellipse(bx, by, 7.2, 7.2), mr(m, bx, by, 7.2))
+            b_stroke(mut b, [pm(bx - 4.0, by - 0.5), l(bx + 4.0, by - 0.5)], 2.2, flat(ca(0x000000, 0.6)), 0.8, BLEND_NORMAL, true)
+        }
+    } else {
+        let ts2: [f64] = [0.26, 0.74]
+        for t in ts2 {
+            let bx = x0 + (x1 - x0) * t
+            let by = cy + ry * std.f64.sin(std.f64.PI * t) + 44.0
+            b_fill(mut b, path_ellipse(bx, by, 6.5, 6.5), flat(ca(0x0d1015, 0.65)))
+        }
+    }
+    let _ = def
+}
+
+// ----- scene -----
+
+pub fn detail_top_extent(detail: u64) -> f64 {
+    if detail == 0u64 { return 96.0 }
+    if detail == 1u64 { return 118.0 }
+    if detail == 2u64 { return 121.0 }
+    if detail == 3u64 { return 120.0 }
+    if detail == 4u64 { return 118.0 }
+    if detail == 5u64 { return 108.0 }
+    if detail == 6u64 { return 84.0 }
+    108.0
+}
+
+// Waiting ring ellipse around the silhouette (not the shadow or global overlays).
+// Returned as (cx, cy, rx, ry); stroke sits outside this radius.
+pub fn waiting_ring_geom(look: Look, info: BodyInfo, lod: u64) -> (f64, f64, f64, f64) {
+    let bb = cmds_points_bounds(body_cmds(look.body).view_of())
+    let cap_l = info.cap_cx - info.cap_w * 0.5
+    let cap_r = info.cap_cx + info.cap_w * 0.5
+    let minx = std.f64.min(bb.minx, cap_l)
+    let maxx = std.f64.max(bb.maxx, cap_r)
+    let miny = std.f64.min(bb.miny, info.cap_bottom - detail_top_extent(look.detail))
+    let maxy = info.bottom
+    let margin = if lod <= 1u64 { 18.0 } else { 14.0 }
+    let cx = (minx + maxx) * 0.5
+    let cy = (miny + maxy) * 0.5
+    let rx = (maxx - minx) * 0.5 + margin
+    let ry = (maxy - miny) * 0.5 + margin
+    (cx, cy, rx, ry)
+}
+
+// Leans the waiting figure forward as far as the square allows, keeping the
+// whole silhouette and its outside ring inside the 1000 canvas.
+pub fn fit_wait_pose(look: Look, info: BodyInfo, lod: u64, pulse: f64, sw: f64, base: Pose) -> Pose {
+    let r = waiting_ring_geom(look, info, lod)
+    let ext = sw * 2.6 + 1.0
+    let x_min = r.0 - r.2 - ext
+    let x_max = r.0 + r.2 + ext
+    let y_min = r.1 - r.3 - ext
+    let y_max = r.1 + r.3 + ext
+    let px = base.px
+    let py = base.py
+    let ty = base.ty
+    let cap = 1.045
+    let fit_x = if x_min < px { std.f64.min(cap, (px - 4.0) / (px - x_min)) } else { cap }
+    let fit_x2 = if x_max > px { std.f64.min(fit_x, (996.0 - px) / (x_max - px)) } else { fit_x }
+    let fit_y = if y_min < py { std.f64.min(fit_x2, (py + ty - 4.0) / (py - y_min)) } else { fit_x2 }
+    let fit_y2 = if y_max > py { std.f64.min(fit_y, (996.0 - py - ty) / (y_max - py)) } else { fit_y }
+    let sc = std.f64.clamp(fit_y2, 0.85, 1.045)
+    Pose { px: px, py: py, tx: base.tx, ty: ty, rot: base.rot, sx: sc, sy: sc }
+}
+
+pub fn build_scene(look: Look, state: u64, phase0: u64, points0: f64, appearance: u64, style: u64) -> Scene {
+    let def = style_def(style)
+    let m = metal_of(def, look.finish)
+    let lq = liquid_of(look.color)
+    let info = body_info(look.body)
+    let points = if points0 < 1.0 { 1.0 } else { points0 }
+    let lod = lod_for(points)
+    let count = phase_count(state)
+    let phase = phase0 % count
+    let ph8 = phase % 8u64
+    let ang8 = ph8.to_f64() * std.f64.TAU / 8.0
+    let pulse = 0.5 + 0.35 * std.f64.sin(ang8) + 0.15 * std.f64.cos(ang8)
+    let b = builder_new()
+    // contact shadow
+    if lod >= 1u64 {
+        let sa = skin_theme(appearance, def.shadow_dark, def.shadow_light)
+        let sr = 0.40 * info.w
+        let sh = radial(info.cx, info.bottom + 12.0, sr, 20.0, [stop(0.0, ca(0x000000, sa)), stop(0.55, ca(0x000000, sa * 0.45)), stop(1.0, ca(0x000000, 0.0))])
+        b_fill(mut b, path_ellipse(info.cx, info.bottom + 12.0, sr, 20.0), sh)
+    }
+    let use_cradle = def.cradle && points >= def.cradle_min_points && lod >= 2u64
+    if use_cradle { add_cradle_back(mut b, look, def, m, def.stops_kind) }
+    add_body(mut b, info, look, lq, def, lod, points, appearance, state, phase)
+    if use_cradle { add_cradle_front(mut b, look, info, def, m, def.stops_kind, lod) }
+    // caps
+    let lamp_mode = if state == S_WAITING { 1u64 } else if state == S_ERROR { 2u64 } else { 0u64 }
+    if lod <= 1u64 {
+        cap_small_back(mut b, m, info.cap_cx, info.cap_bottom, info.cap_w, look.detail)
+        cap_small_front(mut b, m, info.cap_cx, info.cap_bottom, info.cap_w, look.detail, lamp_mode, pulse, lod)
+    } else {
+        cap_back(mut b, m, def.stops_kind, info.cap_cx, info.cap_bottom, info.cap_w, look.detail, lod)
+        let cap_screen = def.screen && points >= def.screen_min_points
+        cap_front(mut b, m, def.stops_kind, info.cap_cx, info.cap_bottom, info.cap_w, look.detail, lamp_mode, pulse, lod, cap_screen, def.cap_screen_pitch, def.cap_screen)
+    }
+    // waiting ring: strictly outside everything drawn so far (silhouette, cap and shadow)
+    let sw = if lod <= 1u64 { 22.0 } else { 12.0 }
+    if state == S_WAITING {
+        let r = waiting_ring_geom(look, info, lod)
+        let a = 0.55 + 0.35 * pulse
+        b_stroke(mut b, path_ellipse(r.0, r.1, r.2 + sw * 1.5, r.3 + sw * 1.5), sw * 2.2, flat(ca(0xf42a46, 0.16 + 0.12 * pulse)), 1.0, BLEND_NORMAL, true)
+        b_stroke(mut b, path_ellipse(r.0, r.1, r.2, r.3), sw, flat(ca(0xf42a46, a)), 1.0, BLEND_NORMAL, true)
+    }
+    let pose0 = state_pose(info, state, phase, pulse)
+    let pose = if state == S_WAITING {
+        fit_wait_pose(look, info, lod, pulse, sw, pose0)
+    } else { pose0 }
+    Scene { ops: b.ops, pose }
+}

@@ -205,15 +205,27 @@ fn mt_bin() -> str needs { std.sys.Fs, std.sys.Process } {
     bin
 }
 
-fn mt_curl(url: str) -> str needs { std.sys.Process } {
+fn mt_curl(url: str) -> str needs {std.sys.Clock,  NetworkNative, std.sys.Process, std.sys.Fs } {
+    let req = NetworkRequest {
+        method: "GET",
+        url: url.clone(),
+        headers: [],
+        body: Vec.new<u8>(),
+        upload_file: "",
+        timeout_ms: 2000u64,
+        max_bytes: 1_048_576u64,
+        follow_redirects: 0u32,
+        allow_plain_http_local: true,
+    }
     try {
-        run("/usr/bin/curl".clone(), ["-s".clone(), "--max-time".clone(), "2".clone(), url.clone()])?
+        network_send(req)?.body.into_str_lossy()
     } catch {
+        NetworkFailure { .. } => "".clone()
         std.sys.IoError { .. } => "".clone()
     }
 }
 
-fn mt_attempts(port: u16, key: str) -> u64 needs { std.sys.Process } {
+fn mt_attempts(port: u16, key: str) -> u64 needs {std.sys.Clock, std.sys.Fs, bloodyagent.NetworkNative,  std.sys.Process } {
     let text = mt_curl("http://127.0.0.1:${port}/__stats".clone())
     let doc = std.json.Doc.parse(text.clone()) ?? return 0u64
     let root = doc.root()
@@ -225,7 +237,7 @@ fn mt_attempts(port: u16, key: str) -> u64 needs { std.sys.Process } {
     0u64
 }
 
-fn mt_launch(tag: u64) -> (std.sys.IoChild, u16) needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+fn mt_launch(tag: u64) -> (std.sys.IoChild, u16) needs {bloodyagent.NetworkNative,  std.sys.Process, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
     let bin = mt_bin()
     let port: u16 = (21000u64 + (tag % 20000u64)).to_u16()
     let k: u64 = 0u64
@@ -258,12 +270,12 @@ fn mt_set_limits(home: str, call: u64, day: u64, bot: u64) needs { std.sys.Fs } 
     monid_config_save(home.clone(), cfg)?
 }
 
-fn mt_run(base: str, token: str, home: str, ep: str, input: str, bot: str, approve: bool, cap: u64, origin: str) -> MonidRunOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+fn mt_run(base: str, token: str, home: str, ep: str, input: str, bot: str, approve: bool, cap: u64, origin: str) -> MonidRunOutcome needs {bloodyagent.NetworkNative,  std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
     monid_run(base.clone(), token.clone(), home.clone(), "fake".clone(), ep.clone(), MonidRunOptions { bot: bot.clone(), input_json: input.clone(), approve, approve_cap_micros: cap, origin: origin.clone() })
 }
 
 test "monid: the key lives in MCP's secret store, never in a file of our own" {
-    provide { std.sys.Host, McpSecrets.Memory, SystemCrypto.Live, SystemCryptoOs, std.Unsafe } {
+    provide { std.sys.Host, McpSecrets.Memory, SystemCrypto.Live, SystemCryptoOs, std.Unsafe, NetworkNative} {
         let tmp = std.r#test.TempDir.with_prefix("bloodyagent-monid-key")?
         defer comp_test_cleanup(move tmp)
         let home = st_home(tmp.path())
@@ -285,7 +297,7 @@ test "monid: the key lives in MCP's secret store, never in a file of our own" {
 }
 
 test "monid: fake server covers 402, 408, 502, lost response, price change, huge result and hostile text" {
-    provide { std.sys.Host, McpSecrets.Memory } {
+    provide { std.sys.Host, McpSecrets.Memory, NetworkNative, std.Unsafe } {
         let tmp = std.r#test.TempDir.with_prefix("bloodyagent-monid-a")?
         defer comp_test_cleanup(move tmp)
         let home = st_home(tmp.path())
@@ -440,7 +452,7 @@ test "monid: fake server covers 402, 408, 502, lost response, price change, huge
 }
 
 test "monid: limits under two bots at once and full access through COMPUTER's access state" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, NetworkNative, std.Unsafe } {
         let tmp = std.r#test.TempDir.with_prefix("bloodyagent-monid-b")?
         defer comp_test_cleanup(move tmp)
         let home = st_home(tmp.path())
@@ -546,7 +558,7 @@ test "monid: limits under two bots at once and full access through COMPUTER's ac
 }
 
 test "monid: a ledger that cannot be saved is reported, never swallowed" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, NetworkNative, std.Unsafe } {
         let tmp = std.r#test.TempDir.with_prefix("bloodyagent-monid-ledger")?
         defer comp_test_cleanup(move tmp)
         let home = st_home(tmp.path())

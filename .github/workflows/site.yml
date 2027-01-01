@@ -1,0 +1,27 @@
+name: Site
+on:
+  workflow_call:
+permissions:
+  contents: read
+jobs:
+  check:
+    name: Site and docs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { fetch-depth: 0, persist-credentials: false } # the docs show when a page changed
+      - name: Links and JSON
+        run: |
+          bash .github/ci/links.sh
+          for f in site/*.json; do jq empty "$f"; done
+      - name: Docs are valid and up to date
+        run: |
+          v=$(jq -r .docs.version .github/ci/toolchain.json); sum=$(jq -r .docs.sha256 .github/ci/toolchain.json)
+          curl -fsSL --retry 3 -o docs.tgz "https://github.com/madster456/bloody/releases/download/v$v/bloody-$v-linux-x64.tar.gz"
+          echo "$sum  docs.tgz" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/docs" && tar -xzf docs.tgz -C "$RUNNER_TEMP/docs" && rm docs.tgz
+          tool=$(find "$RUNNER_TEMP/docs" -type f -name bloody | head -1)
+          (cd docs-site && "$tool" check --strict)
+          (cd docs-site && "$tool" build)
+          diff -rq docs-site/out/docs site/docs || { echo "::error::site/docs is out of date. Run make docs."; exit 1; }

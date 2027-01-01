@@ -44,6 +44,7 @@ struct McpServer {
     client_assertion_alg: str = "EdDSA",
     log_level: str = "",
     roots_json: str = "[]",
+    capabilities_json: str = "{}",
 }
 
 struct McpToolApproval {
@@ -84,7 +85,7 @@ fn mcp_with_root_name(root: str, name: str) -> str {
 fn mcp_server_path(root: str) -> str { mcp_with_root_name(root, "servers.json") }
 fn mcp_bots_path(root: str) -> str { mcp_with_root_name(root, "bots.json") }
 fn mcp_tokens_dir(root: str) -> str { mcp_with_root_name(root, "tokens") }
-fn mcp_secrets_dir(root: str) -> str { mcp_with_root_name(root, "secrets") }
+priv fn mcp_secrets_dir(root: str) -> str { mcp_with_root_name(root, "secrets") }
 fn mcp_locks_dir(root: str) -> str { mcp_with_root_name(root, "locks") }
 
 fn mcp_fs_exists(path: str) -> bool needs { std.sys.Fs } fails { McpFailure } {
@@ -235,14 +236,14 @@ struct McpSecretsMemoryState {
     entries: Vec<McpMemorySecret> = [],
 }
 
-fn mcp_memory_get(state: McpSecretsMemoryState, account: str) -> Option<str> {
+priv fn mcp_memory_get(state: McpSecretsMemoryState, account: str) -> Option<str> {
     for e in state.entries {
         if e.account == account { return .Some(e.value.clone()) }
     }
     .None
 }
 
-fn mcp_memory_set(mut state: McpSecretsMemoryState, account: str, secret: str) {
+priv fn mcp_memory_set(mut state: McpSecretsMemoryState, account: str, secret: str) {
     let i: u64 = 0
     while i < state.entries.len() {
         if state.entries[i].account == account {
@@ -254,7 +255,7 @@ fn mcp_memory_set(mut state: McpSecretsMemoryState, account: str, secret: str) {
     state.entries.push(McpMemorySecret { account: account.clone(), value: secret.clone() })
 }
 
-fn mcp_memory_delete(mut state: McpSecretsMemoryState, account: str) {
+priv fn mcp_memory_delete(mut state: McpSecretsMemoryState, account: str) {
     let out = Vec.new<McpMemorySecret>()
     for e in state.entries {
         if e.account != account { out.push(e.clone()) }
@@ -403,6 +404,8 @@ fn mcp_encode_server(s: McpServer) -> str {
     mcp_put_str(mut b, "logLevel", s.log_level)
     b.push_byte(44)
     mcp_put_str(mut b, "rootsJson", s.roots_json)
+    b.push_byte(44)
+    mcp_put_str(mut b, "serverCapabilities", s.capabilities_json)
     b.push_byte(125)
     b.to_str() ?? ""
 }
@@ -466,6 +469,7 @@ fn mcp_decode_server(node: std.json.DocNode) -> McpServer fails { McpFailure } {
         client_assertion_alg: mcp_json_object_field(node, "clientAssertionAlg") ?? "EdDSA",
         log_level: mcp_json_object_field(node, "logLevel") ?? "",
         roots_json: mcp_json_object_field(node, "rootsJson") ?? "[]",
+        capabilities_json: mcp_json_object_field(node, "serverCapabilities") ?? "{}",
     }
     if s.transport != "http" && s.transport != "stdio" {
         fail mcp_failure("MCP server ${id} has an unknown transport")
@@ -527,6 +531,11 @@ fn mcp_save_servers(root: str, servers: Vec<McpServer>) needs { std.sys.Fs } fai
     }
     b.push_str("]}\n")
     mcp_fs_write_private(mcp_server_path(root), b.to_str() ?? "", 384u32)?
+}
+
+fn mcp_net_policy_for_server(server: McpServer) -> McpNetPolicy {
+    if !server.allow_private { return McpNetPolicy {} }
+    mcp_net_policy_exact_url(server.url)
 }
 
 fn mcp_find_server(servers: Vec<McpServer>, id: str) -> Option<McpServer> {
@@ -692,13 +701,16 @@ fn mcp_set_bot_enabled(root: str, bot: str, server_id: str, enabled: bool) needs
 
 // ---- Remembered protocol and tool approvals --------------------------------
 
-fn mcp_remember_protocol(root: str, server_id: str, version: str, era: str) needs { std.sys.Fs } fails { McpFailure } {
+fn mcp_remember_protocol(root: str, server_id: str, version: str, era: str, capabilities_json: str) needs { std.sys.Fs } fails { McpFailure } {
     if !mcp_known_version(version) { return }
     let servers = mcp_load_servers(root)?
     let idx = mcp_server_index(servers, server_id) ?? return
     let s = servers[idx].clone()
     s.cached_version = version.clone()
     s.cached_era = era.clone()
+    if capabilities_json.len() <= 65_536u64 {
+        s.capabilities_json = capabilities_json.clone()
+    }
     servers[idx] = s
     mcp_save_servers(root, servers)?
 }
@@ -967,7 +979,7 @@ test "MCP file secret layer is owner-only and round trips" {
     provide { std.sys.Host } {
         let tmp = std.test.TempDir.with_prefix("mcp-secrets")?
         defer std.test.TempDir.close_quiet(move tmp)
-        provide { McpSecrets.File(std.test.TempDir.path(tmp)), SystemCrypto.Live, SystemCryptoOs, std.Unsafe } {
+        provide { McpSecrets.File(std.test.TempDir.path(tmp)), SystemCrypto.Live, SystemCryptoOs, std.Unsafe, NetworkNative} {
             McpSecrets.set("mcp:a:token", "value")?
             assert (McpSecrets.get("mcp:a:token")? ?? "") == "value"
             McpSecrets.delete("mcp:a:token")?

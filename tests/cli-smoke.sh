@@ -16,6 +16,12 @@ export BLOODYAGENT_BASE_URL=http://127.0.0.1:1 BLOODYAGENT_MODEL=invalid BLOODYA
 "$cli" chat ivy '/computer Read the highlighted paragraph'
 "$cli" approve 7
 if "$cli" approve 7; then exit 7; fi
+"$cli" agent look ivy '1-492*1' >/dev/null
+test "$("$cli" agent mascot ivy --svg --state waiting --size 32 | grep -c '<svg')" -eq 1
+test "$("$cli" agent mascot ivy --svg --state waiting --size 64 --style b --theme dark --phase 2 | grep -c '<svg')" -eq 1
+test "$("$cli" agent mascot ivy --svg --state working --size 64 --style c --phase 4 | grep -c '<svg')" -eq 1
+test "$("$cli" agent mascot ivy | grep -c 'look 1-492\*1')" -eq 1
+test "$("$cli" agent mascot ivy | grep -c 'style glassware')" -eq 1
 for n in $(seq 1 16); do "$cli" memory set ivy "n$n" "marker$n" >/dev/null & done
 wait
 test "$("$cli" memory list ivy | wc -l)" -eq 16

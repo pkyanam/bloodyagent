@@ -1,0 +1,131 @@
+namespace mascot_cg
+
+// Headless CoreGraphics rasterizer for the mascot display list.
+// Input: a mascot.Scene in 1000-space. Output: RGBA8 premultiplied sRGB pixels.
+// Uses only CoreGraphics bitmap contexts: safe on any worker thread, no window.
+
+pub struct Bitmap {
+    pub width: u64
+    pub height: u64
+    pub pixels: Vec<u8>   // RGBA, premultiplied sRGB, top-left origin
+}
+
+fn add_path(c: Ref, cmds: [mascot.Cmd]) needs { mascot_cg.CG } {
+    CG.begin(c)
+    for cmd in cmds {
+        if cmd is .M { x, y } { CG.path_move(c, x, y) }
+        else if cmd is .L { x, y } { CG.line(c, x, y) }
+        else if cmd is .C { c1x, c1y, c2x, c2y, x, y } { CG.curve(c, c1x, c1y, c2x, c2y, x, y) }
+        else { CG.close(c) }
+    }
+}
+
+fn gradient_of(space: Ref, stops: [mascot.Stop]) -> Ref needs { mascot_cg.CG } {
+    let comps: Vec<f64> = []
+    let locs: Vec<f64> = []
+    for s in stops {
+        locs.push(std.f64.clamp(s.off, 0.0, 1.0))
+        comps.push(s.col.r); comps.push(s.col.g); comps.push(s.col.b); comps.push(s.col.a)
+    }
+    CG.gradient_create(space, comps.view_of(), locs.view_of(), stops.len())
+}
+
+fn draw_paint(c: Ref, space: Ref, paint: mascot.Paint) needs { mascot_cg.CG } {
+    if paint is .Linear { x1, y1, x2, y2, stops } {
+        let g = gradient_of(space, stops.view_of())
+        CG.draw_linear(c, g, CGPoint { x: x1, y: y1 }, CGPoint { x: x2, y: y2 }, 3u32)
+        CG.gradient_release(g)
+    } else if paint is .Radial { cx, cy, rx, ry, stops } {
+        let g = gradient_of(space, stops.view_of())
+        let _ = g
+        CG.save(c)
+        CG.translate(c, cx, cy)
+        CG.scale(c, rx, ry)
+        CG.draw_radial(c, g, CGPoint { x: 0.0, y: 0.0 }, 0.0, CGPoint { x: 0.0, y: 0.0 }, 1.0, 3u32)
+        CG.restore(c)
+        CG.gradient_release(g)
+    } else if paint is .Flat { col } {
+        let _ = col
+    }
+}
+
+fn draw_ops(c: Ref, space: Ref, ops: [mascot.Op]) needs { mascot_cg.CG } {
+    for op in ops {
+        if op is .Fill { path, paint, alpha, blend } {
+            CG.save(c)
+            CG.set_alpha(c, alpha)
+            CG.set_blend(c, blend.to_u32())
+            if paint is .Flat { col } {
+                add_path(c, path.view_of())
+                CG.set_fill(c, col.r, col.g, col.b, col.a)
+                CG.fill_path(c)
+            } else {
+                add_path(c, path.view_of())
+                CG.clip(c)
+                draw_paint(c, space, paint)
+            }
+            CG.restore(c)
+        } else if op is .Stroke { path, width, paint, alpha, blend, round_cap } {
+            CG.save(c)
+            CG.set_alpha(c, alpha)
+            CG.set_blend(c, blend.to_u32())
+            add_path(c, path.view_of())
+            CG.line_width(c, width)
+            CG.line_cap(c, if round_cap { 1i32 } else { 0i32 })
+            CG.line_join(c, 1i32)
+            if paint is .Flat { col } {
+                CG.set_stroke(c, col.r, col.g, col.b, col.a)
+                CG.stroke_path(c)
+            } else {
+                CG.stroke_to_path(c)
+                CG.clip(c)
+                draw_paint(c, space, paint)
+            }
+            CG.restore(c)
+        } else if op is .PushClip { path } {
+            CG.save(c)
+            add_path(c, path.view_of())
+            CG.clip(c)
+        } else {
+            CG.restore(c)
+        }
+    }
+}
+
+pub fn rasterize(scene: mascot.Scene, width: u64, height: u64) -> Bitmap needs { mascot_cg.CG } {
+    let w = if width < 1u64 { 1u64 } else { width }
+    let h = if height < 1u64 { 1u64 } else { height }
+    let n = w * h * 4u64
+    let buf = std.bytes.Bytes.with_capacity(n)
+    buf.resize(n, 0u8)
+    let space = CG.rgb_space()
+    let ctx = CG.bitmap_create(mut buf.slice_mut(0u64, n), w, h, 8u64, w * 4u64, space, 1u32)
+    // design 1000 square, y down -> device y up from bottom
+    CG.translate(ctx, 0.0, h.to_f64())
+    CG.scale(ctx, w.to_f64() / 1000.0, -h.to_f64() / 1000.0)
+    let p = scene.pose
+    CG.translate(ctx, p.px + p.tx, p.py + p.ty)
+    if p.rot != 0.0 { CG.rotate(ctx, p.rot * std.f64.PI / 180.0) }
+    if p.sx != 1.0 || p.sy != 1.0 { CG.scale(ctx, p.sx, p.sy) }
+    CG.translate(ctx, -p.px, -p.py)
+    CG.antialias(ctx, true)
+    CG.quality(ctx, 3i32)
+    draw_ops(ctx, space, scene.ops.view_of())
+    CG.ctx_release(ctx)
+    CG.cf_release(space)
+    Bitmap { width: w, height: h, pixels: buf.into_vec() }
+}
+
+// Input: resolved look, state, size in points, scale (1 or 2), appearance (0 light, 1 dark),
+// animation phase and style. Pure function of those values; no window or main thread.
+pub fn render_look(look: mascot.Look, state: u64, size: f64, scale: f64, appearance: u64, phase: u64, style: u64) -> Bitmap needs { mascot_cg.CG } {
+    let s = if size < 1.0 { 1.0 } else { size }
+    let sc = if scale < 0.25 { 0.25 } else { scale }
+    let px = (s * sc + 0.5).to_i64().to_u64()
+    let scn = mascot.scene(look, state, phase, s, appearance, style)
+    rasterize(scn, px, px)
+}
+
+pub fn render_seed(seed: u64, code: str, state: u64, size: f64, scale: f64, appearance: u64, phase: u64, style: u64) -> Bitmap needs { mascot_cg.CG } {
+    render_look(mascot.look_for(seed, code), state, size, scale, appearance, phase, style)
+}

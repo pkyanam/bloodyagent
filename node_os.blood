@@ -1,0 +1,22 @@
+namespace bloodyagent
+
+// Minimal POSIX calls the node needs beyond std.sys: the effective user id
+// (never run as root) and process-group kill for cancelled commands. Both
+// exist on macOS and Linux; the node never runs on Windows.
+
+extern service NodeOs {
+    fn geteuid() -> u32 = "geteuid"
+    fn kill(pid: i32, sig: i32) -> i32 = "kill"
+}
+
+fn running_as_root() -> bool needs { NodeOs } {
+    NodeOs.geteuid() == 0u32
+}
+
+// Negative pid targets the whole process group of a child spawned with
+// own_group = true. SIGKILL is 9 on macOS and Linux.
+fn kill_process_group(pid: u32) -> bool needs { NodeOs } {
+    if pid == 0u32 || pid > 0x7fff_ffffu32 { return false }
+    let neg = 0i32 - pid.to_i32()
+    NodeOs.kill(neg, 9i32) == 0i32
+}
