@@ -164,6 +164,27 @@ Details that differ from macOS:
   `--vm bx_id` reuses a VM you already created; `--keep` leaves it; `--skip-tests`
   skips package tests.
 
+## What has been run
+
+- **Ubuntu 24.04 x86_64 (Boat VM, default size)**: bundled `bloodyagent` window on
+  X11 (Xorg + openbox) and on Wayland (headless sway 1.9 with pixman), software
+  Vulkan (lavapipe). Workspace `blood test` 345/345, secureform 2/2,
+  secureform/linux 4/4, benchmarks, fake_monid, monid race pass. `ui-tests.sh`
+  25/25 (matrix below).
+- **Arch Linux container (`archlinux:latest`, clang 23.1.7)**: `make linux`
+  builds the bundle with Arch's clang and libraries; workspace `blood test`
+  345/345 and secureform/linux 4/4 pass; the Arch-built bundle opens its
+  1280×820 window on X11 (`arch-x11-1280x820-dark-fonts.png`). A bare Arch
+  container has no fonts: with zero system fonts, symbol glyphs (chevrons,
+  bullets) render as tofu; installing `ttf-dejavu` (or `noto-fonts`, which
+  Omarchy desktops have) fixes it. Not tested: the Hyprland compositor session
+  (Omarchy's Wayland side) — Wayland itself was verified under sway on Ubuntu.
+- **ARM64**: cross-built with `make linux TARGET=arm64` (aarch64 ELF bundle,
+  RUNPATH `$ORIGIN/../lib`, NEEDED lists wayland/xcb/wgpu/harfbuzz/fontconfig/
+  freetype/libc). The ARM64 CLI runs under qemu-user; the ARM64 window was not
+  run to completion under qemu-user (too slow / no frame in 60 s), so ARM64
+  runtime is unverified on hardware.
+
 ## Limits found (also see docs/hosts.md)
 
 - pkg/ui 0.0.30 Linux: no screen-reader bridge (`UI_LINUX_A11Y_ENABLED = 0`),
@@ -182,10 +203,13 @@ Details that differ from macOS:
   parallel); visual issues seen at 900×640 (details drawer overlaying chat,
   header pill overlapping scrolled text, composer without bottom padding over
   the last card) are reported, not restyled here.
+- Symbol/emoji glyphs (chevrons, check, bullet) and any non-Latin script
+  depend on a system fallback font: the bundle's Inter and JetBrains Mono
+  cover UI and code text only. Desktops ship fonts; a bare Arch container
+  needs `ttf-dejavu` or `noto-fonts`.
 - Not tested: Hyprland/Omarchy compositor session on real hardware (Arch was
   tested in a container: build + tests + X11 window with Arch libraries);
-  ARM64 binaries were cross-built and inspected (ELF aarch64, rpath, NEEDED)
-  and the CLI runs under qemu-user, but the ARM64 window was not run/verified;
-  secure form on Wayland (only X11, where the warning appears); real HiDPI
-  monitors (fractional scaling verified via `BLOODYAGENT_UI_SCALE`); portals on
-  GNOME/KDE (appearance falls back to gsettings/GTK_THEME/env).
+  ARM64 runtime (build + CLI under qemu-user only); secure form on Wayland
+  (only X11, where the warning appears); real HiDPI monitors (fractional
+  scaling verified via `BLOODYAGENT_UI_SCALE`); portals on GNOME/KDE
+  (appearance falls back to gsettings/GTK_THEME/env).
