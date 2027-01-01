@@ -75,6 +75,14 @@ fn it_turn(home: str, agent: str, origin: str, prompt: str) -> str needs { std.s
     }
 }
 
+fn it_turn_allowed(home: str, agent: str, origin: str, prompt: str, allowed_ids: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let turn = Turn { parent: 7u64, agent: agent.clone(), prompt: prompt.clone(), direct: origin == "person", origin: origin.clone(), allowed_tool_ids: allowed_ids.clone() }
+    try { computer_agent_turn(home.clone(), turn)? } catch {
+        bagvision.Failure { message } => "FAIL: ${message}".clone()
+        std.sys.IoError { path, .. } => "IOERR: ${path}".clone()
+    }
+}
+
 fn it_model_requests_text(model_url: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
     let origin = if model_url.ends_with("/v1") { model_url[0..model_url.len() - 3u64].clone() } else { model_url.clone() }
     let c = CompClient { api_base: origin, token: "", tmp_dir: "/tmp", org: "" }
@@ -178,7 +186,7 @@ fn it_success_body(tmp_path: str) -> () needs { std.sys.Fs, std.sys.Clock, std.s
     let shot = comp_provider_screenshot(ref.clone(), "ivy")?
     assert shot.bytes > 0u64 && !shot.png_base64.is_empty() && shot.width == 1280u64 && shot.height == 720u64
     let clicked = comp_provider_input(ref.clone(), ScreenAction.Click { x: 10.0, y: 20.0, button: "left", count: 1u64 })?
-    assert clicked.ok && clicked.detail.contains("confirmed")
+    assert clicked.ok && clicked.detail.contains("unverifiable") && clicked.detail.contains("global_input")
     // stop, resume
     let _ = comp_stop_sandbox(c.clone(), r1.action.id.clone(), "{}")?
     let stopped = comp_wait_stopped(c.clone(), r1.action.id.clone(), 3000u64, 30u64)?
@@ -554,6 +562,35 @@ fn it_model_count(model_url: str) -> u64 needs { std.sys.Process, std.sys.Fs, st
     n
 }
 
+fn it_model_tools_text(model_url: str, index: u64) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let text = it_model_requests_text(model_url.clone())
+    let doc = try { std.json.Doc.parse(text)? } catch { std.json.Bad { .. } => return "" }
+    let reqs = match doc.root().get("requests") {
+        .Some(n) => n,
+        .None => return "",
+    }
+    if !reqs.is_array() {
+        return ""
+    }
+    let elems = reqs.elems()
+    let i = 0u64
+    loop {
+        let next = elems.next(reqs)
+        if next is .Some(item) {
+            if i == index {
+                if item.get("tools") is .Some(t) {
+                    return t.encode()
+                }
+                return ""
+            }
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    ""
+}
+
 fn it_entries_since(home: str, from: u64) -> Vec<Entry> needs { std.sys.Fs, std.sys.Clock } {
     let b = tools_test_book(home.clone())
     let out: Vec<Entry> = []
@@ -694,6 +731,9 @@ test "screen lease: screenshot, fenced click, person pause, hand-back needs fres
             }
             if rec.command.contains("get_desktop_state") {
                 gets3 += 1u64
+                // Live Cua Driver 0.23.2 accepts only session (and screenshot_out_file).
+                assert rec.command.contains("get_desktop_state '{\"session\":\"bloody\"}'")
+                assert !rec.command.contains("max_image_dimension")
             }
         }
         assert clicks3 == 1u64 && gets3 == 2u64
@@ -939,5 +979,111 @@ test "CLI JSON: status, view redaction and secret pipe, screenshot, lease take a
         std.sys.Stdio.CaptureControl.clear_stdout()
         assert back_json.contains("\"command\":\"hand-back\"") && back_json.contains("\"handedBack\":true")
         assert !comp_lease_peek(home.clone(), "boat").person
+
+        // live-test --confirm end to end against the loopback Boat server:
+        // creates one small sandbox, opens inbound for the viewer, runs every
+        // check, deletes and confirms gone. Secrets stay out of the output.
+        computer_cli(["computer", "live-test", "--confirm", "--json"])?
+        let live_json = std.sys.Stdio.Capture.stdout_text()?
+        std.sys.Stdio.CaptureControl.clear_stdout()
+        assert live_json.contains("\"command\":\"live-test\"") && live_json.contains("\"passed\":true")
+        assert live_json.contains("\"name\":\"viewer-network\",\"ok\":true")
+        assert live_json.contains("\"name\":\"viewer-desktop\",\"ok\":true")
+        assert live_json.contains("\"name\":\"screenshot\",\"ok\":true")
+        assert live_json.contains("\"name\":\"delete\",\"ok\":true")
+        assert !live_json.contains("SECRETDESKTOP") && !live_json.contains("SECRETBROWSER") && !live_json.contains("boat_ok")
+    }
+}
+
+
+test "skill allowed-tools hook: offered tools are narrowed and a hidden call is refused even under Full access" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Signals.Live, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Tty.Live, std.sys.Random.Live, std.sys.TlsRoots.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodyagent-it")?
+        defer comp_test_cleanup(move tmp)
+        let home = "${tmp.path()}/home"
+        let _ = journal_path(home.clone())?
+        let (srv, boat, model) = it_fake_start(tmp.path())?
+        defer std.sys.IoChild.abort(move srv)
+        std.sys.Env.Test.set("HOME", "${tmp.path()}/fakehome")
+        std.sys.Env.Test.set("BLOODYAGENT_HOME", home.clone())
+        std.sys.Env.Test.set("BOAT_API_KEY", "boat_ok")
+        std.sys.Env.Test.set("BOAT_API_URL", "${boat}/api/v1")
+        std.sys.Env.Test.set("BLOODYAGENT_BASE_URL", model.clone())
+        std.sys.Env.Test.set("BLOODYAGENT_API_KEY", "dummy-model-key")
+        it_setup_workspace(home.clone(), boat.clone(), "boat")?
+        // Full access is ON: narrowing still applies (it is not a permission check).
+        let state0 = access_load(home.clone())?
+        let on = access_turn_on(state0, "workspace", "", "off", "", false, comp_unix_now())?
+        access_save(home.clone(), on)?
+        assert access_load(home.clone())?.workspace.full
+        let sid = comp_boat_ref_optional_sandbox_id(it_ref(home.clone(), "boat"))?
+        let fake_ok = it_client(boat.clone(), "boat_ok", tmp.path())
+
+        // 1. Allowed list = list_files only. The fake model offers list_files
+        // and also names the hidden run_command.
+        std.sys.Env.Test.set("BLOODYAGENT_MODEL", "loop-hidden")
+        it_model_reset(model.clone())
+        let mark1 = tools_test_book(home.clone()).entries.len()
+        let allowed1: Vec<str> = []
+        allowed1.push("computer/list_files")
+        let reply1 = it_turn_allowed(home.clone(), "ivy", "person", "List and run.", allowed1)
+        assert reply1 == "Final: hidden tool refused."
+        // Offered tools seen by the model contain only list_files.
+        let tools1 = it_model_tools_text(model.clone(), 0u64)
+        assert tools1.contains("\"list_files\"")
+        assert !tools1.contains("\"run_command\"") && !tools1.contains("\"write_file\"") && !tools1.contains("\"screenshot\"")
+        let reqs1 = it_model_requests_text(model.clone())
+        let allowance_note = it_count(reqs1.clone(), "This turn may use only these tools: computer/list_files.")
+        assert allowance_note >= 1u64
+        // Journal: list_files ran under Full access; the hidden call is denied
+        // as a turn event, and no run_command tool event exists.
+        let new1 = it_entries_since(home.clone(), mark1)
+        let listed_ok = 0u64
+        let denied = 0u64
+        for e in new1 {
+            assert e.tool != "computer/run_command"
+            if e.kind == "tool" && e.tool == "computer/list_files" && e.status == "ok" {
+                assert e.full_access
+                listed_ok += 1u64
+            }
+            if e.kind == "tool" && e.tool == "computer/turn" && e.status == "denied" {
+                assert e.text.contains("outside the allowed tools") && e.text.contains("computer/run_command")
+                assert !e.full_access
+                denied += 1u64
+            }
+        }
+        assert listed_ok == 1u64 && denied == 1u64
+        assert it_count_requests(home.clone(), "request") == 0u64
+        // Nothing reached the sandbox: the hidden command never ran.
+        let hist = comp_command_history(fake_ok.clone(), sid.clone(), 100u64, "", "", "")?
+        for rec in hist.commands {
+            assert !rec.command.contains("hidden-ran")
+        }
+
+        // 2. An allowed list that names no offered tool never widens: nothing is
+        // offered and a named call is refused even though Full access is on.
+        std.sys.Env.Test.set("BLOODYAGENT_MODEL", "loop-exec")
+        it_model_reset(model.clone())
+        let mark2 = tools_test_book(home.clone()).entries.len()
+        let allowed2: Vec<str> = []
+        allowed2.push("computer/not_a_tool")
+        let reply2 = it_turn_allowed(home.clone(), "ivy", "person", "Run it.", allowed2)
+        assert reply2 == "Final: missing output."
+        let tools2 = it_model_tools_text(model.clone(), 0u64)
+        assert !tools2.contains("\"run_command\"")
+        let new2 = it_entries_since(home.clone(), mark2)
+        let denied2 = 0u64
+        for e in new2 {
+            assert e.tool != "computer/run_command"
+            if e.kind == "tool" && e.tool == "computer/turn" && e.status == "denied" {
+                assert e.text.contains("outside the allowed tools")
+                denied2 += 1u64
+            }
+        }
+        assert denied2 == 1u64
+        let hist2 = comp_command_history(fake_ok.clone(), sid.clone(), 100u64, "", "", "")?
+        for rec in hist2.commands {
+            assert !rec.command.contains("echo hi-from-sandbox") && !rec.command.contains("hidden-ran")
+        }
     }
 }

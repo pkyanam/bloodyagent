@@ -2238,7 +2238,7 @@ fn comp_live_checks_json(checks: Vec<CompLiveCheck>) -> str {
 }
 
 fn comp_live_steps_text(snapshots: bool) -> str {
-    let base = "create one small sandbox (ttlSeconds 600) · wait ready · exec echo · files put/get/list · detached command + logs · stop + resume · port open/list/close · desktop viewer session · delete + poll deletion + confirm GET 404"
+    let base = "create one small sandbox (ttlSeconds 600) · wait ready · exec echo · files put/get/list · detached command + logs · stop + resume · port open/list/close · open inbound (the viewer needs it) · desktop viewer session · cua-driver screenshot · delete + poll deletion + confirm GET 404"
     if snapshots { "${base} · snapshot save/list/show/rm" } else { base }
 }
 
@@ -2257,6 +2257,12 @@ fn comp_live_run(env: CompAuthEnv, dir: str, g: CompGlobals, snapshots: bool) ->
     }
     let sbx = action.id.clone()
     comp_live_note(mut checks, "create", true, "${sbx} · status ${action.status}")
+    // Provider screen checks resolve the sandbox id from <home>/computers/<id>/state.json.
+    let state_saved = try { comp_state_record(dir.clone(), "live-test", sbx.clone(), "ready")? }
+    match state_saved {
+        .Ok(_) => {}
+        .Err(e) => comp_live_note(mut checks, "state", false, e.message),
+    }
     let mut_ok = true
     let ready = try { comp_wait_running_soft(c.clone(), sbx.clone(), 180000u64, 1500u64)? }
     match ready {
@@ -2347,9 +2353,19 @@ fn comp_live_run(env: CompAuthEnv, dir: str, g: CompGlobals, snapshots: bool) ->
             }
             .Err(e) => comp_live_note(mut checks, "port-host", false, e.message),
         }
+        // Boat turns the viewer routes off while inbound is boat-only (403
+        // inbound_closed). This throwaway sandbox opens inbound only for the
+        // viewer check; the default config for real computers stays boat-only.
+        let net_open = try { comp_set_network(c.clone(), sbx.clone(), "{\"mode\":\"open\",\"inbound\":\"open\"}")? }
+        match net_open {
+            .Ok(p) => comp_live_note(mut checks, "viewer-network", p.inbound == "open", "inbound ${p.inbound} for the viewer check"),
+            .Err(e) => comp_live_note(mut checks, "viewer-network", false, e.message),
+        }
         // desktop viewer session (URL never recorded)
-        let entry = ComputerEntry { id: "live", kind: "boat", name: "live" }
-        let ref = ProviderRef { home: std.path.parent(dir.clone()) ?? ".", computer: entry, api_url: g.api_url.clone(), org: g.org.clone() }
+        let entry = ComputerEntry { id: "_live", kind: "boat", name: "live test" }
+        // Provider refs resolve state at <team home>/computers/<id>; dir is <team home>/computers/_live.
+        let team_home = std.path.parent(std.path.parent(dir.clone()) ?? "") ?? "."
+        let ref = ProviderRef { home: team_home, computer: entry, api_url: g.api_url.clone(), org: g.org.clone() }
         let viewer = try { comp_provider_viewer(ref.clone(), "desktop")? }
         match viewer {
             .Ok(v) => comp_live_note(mut checks, "viewer-desktop", v.url.starts_with("https://") && v.url.len() > 20u64 && v.expires_at >= v.issued_at, "mode ${v.mode} · url received (${v.url.len()} chars, redacted) · ttl ${v.expires_at - v.issued_at} s"),
@@ -2419,6 +2435,9 @@ fn comp_live_run(env: CompAuthEnv, dir: str, g: CompGlobals, snapshots: bool) ->
             }
         }
     }
+    // Best effort: the throwaway _live state file is not read once the test is
+    // over; comp_try_remove reports the outcome and nothing needs to fail here.
+    let _ = comp_try_remove(comp_state_path(dir.clone()))
     checks
 }
 

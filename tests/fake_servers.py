@@ -546,10 +546,12 @@ class Handler(BaseHTTPRequestHandler):
             return ("H" * 300000 + "\n", "", 0)
         if "EXIT7" in command:
             return ("seven\n", "", 7)
+        # Match the live Cua Driver 0.23.2 in Boat's sandbox image: flat JSON
+        # results (no MCP content wrapper), as observed on 2027-01-01.
         if "get_desktop_state" in command:
-            return (json.dumps({"content": [{"type": "image", "data": PNG_B64, "mimeType": "image/png"}, {"type": "text", "text": "desktop 1280x720"}], "structuredContent": {"screenshot_width": 1280, "screenshot_height": 720, "display_id": "primary"}, "isError": False}), "", 0)
+            return (json.dumps({"display": "primary", "platform": "linux", "scale_factor": 1.0, "screen_width": 1280, "screen_height": 720, "screenshot_width": 1280, "screenshot_height": 720, "screenshot_mime_type": "image/png", "screenshot_png_b64": PNG_B64}), "", 0)
         if "cua-driver" in command and "call " in command:
-            return (json.dumps({"content": [{"type": "text", "text": "done"}], "structuredContent": {"effect": "confirmed", "path": "x11_pixel"}, "isError": False}), "", 0)
+            return (json.dumps({"delivery": {"mode": "not_applicable"}, "effect": "unverifiable", "route": "global_input"}), "", 0)
         m = re.match(r"^echo (.*)$", command)
         if m:
             return (m.group(1) + "\n", "", 0)
@@ -924,6 +926,11 @@ class ModelHandler(BaseHTTPRequestHandler):
             if tool_count == 0:
                 return {"tool_calls": [call("call_1", "run_command", {"command": "HUGE"})]}
             return "Final: huge output handled."
+        if model == "loop-hidden":
+            # Ignores the offered tool list: calls one allowed and one hidden tool.
+            if tool_count == 0:
+                return {"tool_calls": [call("a1", "list_files", {}), call("a2", "run_command", {"command": "echo hidden-ran"})]}
+            return "Final: hidden tool refused."
         return "Plain reply from the fake model."
 
 

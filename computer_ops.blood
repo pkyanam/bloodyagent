@@ -122,6 +122,18 @@ fn comp_empty_status(process_id: u64) -> CompProcessStatus {
 // per-command timeout, an optional turn deadline and the workspace cancel
 // marker, killing the remote process through DELETE /commands/{processId}.
 // Returns an outcome instead of failing so the caller can report it.
+// Best effort on purpose: the run is already ending (lost contact, cancel or
+// timeout) and its outcome is reported to the caller. A failed remote kill
+// must not replace that outcome or hide it behind a provider error. Returns
+// whether the provider confirmed the kill.
+fn comp_kill_best_effort(c: CompClient, sandbox_id: str, process_id: u64) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let res = try { comp_command_kill(c, sandbox_id, process_id)? }
+    match res {
+        .Ok(killed) => killed,
+        .Err(_) => false,
+    }
+}
+
 fn comp_run_detached(c: CompClient, dir: str, sandbox_id: str, command: str, opts: CompRunOptions) -> CompRunOutcome needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
     comp_ensure_dir(dir) ?? ()
     // Terminal work is not leased: commands run in parallel across bots and
@@ -161,11 +173,7 @@ fn comp_run_detached(c: CompClient, dir: str, sandbox_id: str, command: str, opt
         }
         let duration = (std.sys.Clock.now() - start) / 1_000_000u64
         if poll_failed {
-            let killed = try { comp_command_kill(c, sandbox_id, process_id)? }
-            match killed {
-                .Ok(_) => {}
-                .Err(_) => {}
-            }
+            let _ = comp_kill_best_effort(c, sandbox_id, process_id)
             return CompRunOutcome {
                 reason: "failed",
                 process_id,
@@ -232,11 +240,7 @@ fn comp_run_detached(c: CompClient, dir: str, sandbox_id: str, command: str, opt
         }
         let now = std.sys.Clock.now()
         if comp_cancel_matches(dir, opts.agent, opts.cancel_from_ns) || comp_stop_active_near(dir, opts.cancel_from_ns) {
-            let killed = try { comp_command_kill(c, sandbox_id, process_id)? }
-            match killed {
-                .Ok(_) => {}
-                .Err(_) => {}
-            }
+            let _ = comp_kill_best_effort(c, sandbox_id, process_id)
             comp_clear_cancel_for(dir, opts.agent)
             return CompRunOutcome {
                 reason: "cancelled",
@@ -253,11 +257,7 @@ fn comp_run_detached(c: CompClient, dir: str, sandbox_id: str, command: str, opt
             }
         }
         if now >= deadline {
-            let killed = try { comp_command_kill(c, sandbox_id, process_id)? }
-            match killed {
-                .Ok(_) => {}
-                .Err(_) => {}
-            }
+            let _ = comp_kill_best_effort(c, sandbox_id, process_id)
             return CompRunOutcome {
                 reason: "timeout",
                 process_id,

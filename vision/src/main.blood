@@ -50,8 +50,13 @@ fn transport_body(req: Request, max_time:u64) -> str needs { std.sys.Process } f
     let split = std.text.rfind(out.stdout,"\n") ?? fail failure("missing HTTP status")
     let code = std.num.parse_u64(out.stdout[split+1..]) ?? fail failure("invalid HTTP status")
     if code < 200 || code >= 300 {
-        let _ = try { parse_api_response(req.api, code.to_u16(), out.stdout[0..split].clone())? }
-        fail failure("provider returned HTTP ${code}")
+        // Reuse the provider's own error parsing so HTTP failures keep their
+        // message (for example 429 with Retry-After detail) instead of a bare code.
+        let parsed = try { parse_api_response(req.api, code.to_u16(), out.stdout[0..split].clone())? }
+        match parsed {
+            .Ok(_) => fail failure("provider returned HTTP ${code}"),
+            .Err(e) => fail Failure { message: e.message.clone() },
+        }
     }
     out.stdout[0..split].clone()
 }

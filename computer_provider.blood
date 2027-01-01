@@ -236,6 +236,9 @@ fn comp_provider_write_file(ref: ProviderRef, path: str, content: str, encoding:
     let written = comp_file_write(c, id, temp_path.clone(), content, encoding)?
     let moved = try { comp_file_move(c, id, temp_path.clone(), path.clone(), true)? } catch {
         CompFailure { message, status, code } => {
+            // Best effort: remove the hidden temp file so a failed move leaves no
+            // clutter. The move error below is what the caller must see; if the
+            // cleanup fails too, a later write uses a fresh random temp name.
             let cleaned = try { comp_file_delete(c, id, temp_path.clone(), false)? }
             match cleaned {
                 .Ok(_) => {}
@@ -267,6 +270,16 @@ fn comp_provider_mkdir(ref: ProviderRef, path: str) -> str needs { std.sys.Env, 
 
 // ---- Screen: viewer session, screenshot, input ----
 
+// Boat answers 403 inbound_closed for viewer routes while the sandbox stops
+// direct inbound traffic (inbound: boat-only). Explain how to open it; screenshots
+// through the Cua Driver inside the sandbox keep working either way.
+fn comp_viewer_failure(e: CompFailure) -> CompFailure {
+    if e.status == 403u16 && e.code == "inbound_closed" {
+        return comp_fail("the Boat viewer is off while this sandbox's inbound is boat-only (403 inbound_closed). To watch the screen live, open inbound for this computer: bloody computer network set --inbound open (or set network.inbound to open in its config for new sandboxes). Screenshots still work.", e.status, e.code.clone())
+    }
+    CompFailure { message: e.message.clone(), status: e.status, code: e.code.clone() }
+}
+
 fn comp_provider_viewer(ref: ProviderRef, kind: str) -> ViewerSession needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CompFailure } {
     if ref.computer.kind != "boat" {
         fail comp_provider_unavailable(ref.computer.kind)
@@ -275,17 +288,29 @@ fn comp_provider_viewer(ref: ProviderRef, kind: str) -> ViewerSession needs { st
     let id = comp_boat_ref_sandbox_id(ref)?
     let now = comp_unix_now()
     if kind == "browser" {
-        let url = comp_browser(c, id)?
+        let bres = try { comp_browser(c, id)? }
+        let url = match bres {
+            .Ok(u) => u,
+            .Err(e) => fail comp_viewer_failure(e),
+        }
         return ViewerSession { kind: "browser", url, issued_at: now, expires_at: now + COMP_VIEWER_TTL_S, mode: "webrtc" }
     }
     if kind != "desktop" && kind != "vnc" {
         fail comp_fail("viewer kind must be desktop or browser", 0, "usage")
     }
-    let desktop = comp_desktop(c, id, true)?
+    let dres = try { comp_desktop(c, id, true)? }
+    let desktop = match dres {
+        .Ok(d) => d,
+        .Err(e) => fail comp_viewer_failure(e),
+    }
     let tries: u64 = 1u64
     while desktop.url.is_empty() && desktop.provisioning && tries < 10u64 {
         comp_sleep_ms(1000u64)
-        desktop = comp_desktop(c, id, true)?
+        let retry = try { comp_desktop(c, id, true)? }
+        desktop = match retry {
+            .Ok(d) => d,
+            .Err(e) => fail comp_viewer_failure(e),
+        }
         tries += 1u64
     }
     if desktop.url.is_empty() {
@@ -296,6 +321,8 @@ fn comp_provider_viewer(ref: ProviderRef, kind: str) -> ViewerSession needs { st
 }
 
 fn comp_b64_decode(text: str) -> Vec<u8> {
+    // Malformed base64 is reported by callers as "invalid image"; an empty
+    // vector is the explicit "not decodable" marker they check.
     try { std.enc.base64_decode_vec(text, std.enc.Base64.Standard)? } catch {
         std.Malformed { .. } => []
     }
@@ -351,35 +378,55 @@ fn comp_provider_screenshot(ref: ProviderRef, agent: str) -> ScreenShot needs { 
     }
     let c = comp_boat_ref_client(ref)?
     let id = comp_boat_ref_sandbox_id(ref)?
-    // The screenshot is returned as base64 image content on stdout. No file is
-    // written on the sandbox, the Mac, the journal or anywhere else.
-    let args = "{\"screenshot_format\":\"png\",\"max_image_dimension\":${COMP_SCREENSHOT_MAX_DIM},\"session\":\"${COMP_CUA_SESSION}\"}"
+    // Verified live against the Cua Driver in Boat's sandbox image (0.23.2):
+    // get_desktop_state takes only `session` and `screenshot_out_file`, and
+    // returns a flat object with screenshot_png_b64 plus the PNG's pixel size.
+    // The image stays in memory: no file on the sandbox, the Mac or the journal.
+    let args = "{\"session\":\"${COMP_CUA_SESSION}\"}"
     let command = comp_cua_command("get_desktop_state", args)
     let res = comp_exec_sync(c, id, CompCommandRequest { command, timeout_s: 25u64 })?
     if res.exit_code is .None || res.exit_code != .Some(0) {
-        fail comp_fail("screenshot tool failed (exit ${comp_opt_i64_text(res.exit_code)}): ${boat_sanitize_inline(res.stderr, 200)}", 0, "screen_failed")
+        let detail = if res.stderr.trim().is_empty() { res.stdout.clone() } else { res.stderr.clone() }
+        fail comp_fail("screenshot tool failed (exit ${comp_opt_i64_text(res.exit_code)}): ${boat_sanitize_inline(detail, 200)}", 0, "screen_failed")
     }
     let doc = try { std.json.Doc.parse(res.stdout)? } catch {
-        std.json.Bad { .. } => fail comp_fail("screenshot tool returned invalid JSON", 0, "screen_failed")
+        std.json.Bad { .. } => fail comp_fail("screenshot tool failed: ${boat_sanitize_inline(res.stdout, 200)}", 0, "screen_failed")
     }
     let root = doc.root()
+    let err_code = comp_doc_str(root, "code") ?? ""
+    if !err_code.is_empty() {
+        let detail = comp_doc_str(root, "detail") ?? ""
+        let msg = if detail.is_empty() { err_code } else { detail }
+        fail comp_fail("screenshot failed: ${boat_sanitize_inline(msg, 300)}", 0, "screen_failed")
+    }
     if comp_doc_bool(root, "isError", false) {
         fail comp_fail("screenshot failed: ${comp_cua_text_result(doc)}", 0, "screen_failed")
     }
-    let png = ""
-    if root.get("content") is .Some(content) {
-        if content.is_array() {
-            let elems = content.elems()
-            loop {
-                let next = elems.next(content)
-                if next is .Some(item) {
-                    if (comp_doc_str(item, "type") ?? "") == "image" {
-                        png = comp_doc_str(item, "data") ?? ""
+    let png = comp_doc_str(root, "screenshot_png_b64") ?? ""
+    let width = comp_doc_u64_or(root, "screenshot_width", 0u64)
+    let height = comp_doc_u64_or(root, "screenshot_height", 0u64)
+    if png.is_empty() {
+        // Compatibility with an MCP CallTool.Result shaped response.
+        if root.get("content") is .Some(content) {
+            if content.is_array() {
+                let elems = content.elems()
+                loop {
+                    let next = elems.next(content)
+                    if next is .Some(item) {
+                        if (comp_doc_str(item, "type") ?? "") == "image" {
+                            png = comp_doc_str(item, "data") ?? ""
+                            break
+                        }
+                    } else {
                         break
                     }
-                } else {
-                    break
                 }
+            }
+        }
+        if root.get("structuredContent") is .Some(st) {
+            if st.is_object() {
+                width = comp_doc_u64_or(st, "screenshot_width", comp_doc_u64_or(st, "width", 0u64))
+                height = comp_doc_u64_or(st, "screenshot_height", comp_doc_u64_or(st, "height", 0u64))
             }
         }
     }
@@ -389,14 +436,6 @@ fn comp_provider_screenshot(ref: ProviderRef, agent: str) -> ScreenShot needs { 
     let bytes = comp_b64_decode(png)
     if bytes.is_empty() {
         fail comp_fail("screenshot tool returned an invalid image", 0, "screen_failed")
-    }
-    let width = 0u64
-    let height = 0u64
-    if root.get("structuredContent") is .Some(st) {
-        if st.is_object() {
-            width = comp_doc_u64_or(st, "screenshot_width", comp_doc_u64_or(st, "width", 0u64))
-            height = comp_doc_u64_or(st, "screenshot_height", comp_doc_u64_or(st, "height", 0u64))
-        }
     }
     ScreenShot { png_base64: png, width, height, bytes: bytes.len(), display: "primary" }
 }
@@ -454,19 +493,38 @@ fn comp_provider_input(ref: ProviderRef, action: ScreenAction) -> ScreenResult n
     let command = comp_cua_command(pair.0, pair.1)
     let res = comp_exec_sync(c, id, CompCommandRequest { command, timeout_s: 25u64 })?
     if res.exit_code is .None || res.exit_code != .Some(0) {
-        return ScreenResult { ok: false, message: "input tool failed: ${boat_sanitize_inline(res.stderr, 200)}", detail: "" }
+        let detail = if res.stderr.trim().is_empty() { res.stdout.clone() } else { res.stderr.clone() }
+        return ScreenResult { ok: false, message: "input tool failed: ${boat_sanitize_inline(detail, 200)}", detail: "" }
     }
     let parsed = try { std.json.Doc.parse(res.stdout)? } catch {
-        std.json.Bad { .. } => return ScreenResult { ok: false, message: "input tool returned invalid JSON", detail: "" }
+        // 0.23.2 prints argument errors as plain text on stdout with exit 0.
+        std.json.Bad { .. } => return ScreenResult { ok: false, message: "input tool failed: ${boat_sanitize_inline(res.stdout, 200)}", detail: "" }
     }
     let root = parsed.root()
     if comp_doc_bool(root, "isError", false) {
         return ScreenResult { ok: false, message: comp_cua_text_result(parsed), detail: "" }
     }
+    let err_code = comp_doc_str(root, "code") ?? ""
+    if !err_code.is_empty() {
+        let detail = comp_doc_str(root, "detail") ?? ""
+        let msg = if detail.is_empty() { err_code } else { detail }
+        return ScreenResult { ok: false, message: "input failed: ${boat_sanitize_inline(msg, 300)}", detail: "" }
+    }
+    // Verified live on 0.23.2: desktop input returns {delivery, effect, route}.
     let detail = ""
-    if root.get("structuredContent") is .Some(st) {
-        if st.is_object() {
-            detail = boat_sanitize_inline(st.encode(), 400)
+    let effect = comp_doc_str(root, "effect") ?? ""
+    let route = comp_doc_str(root, "route") ?? ""
+    if !effect.is_empty() {
+        detail = "effect ${effect}"
+        if !route.is_empty() {
+            detail = "${detail} · ${route}"
+        }
+    }
+    if detail.is_empty() {
+        if root.get("structuredContent") is .Some(st) {
+            if st.is_object() {
+                detail = boat_sanitize_inline(st.encode(), 400)
+            }
         }
     }
     if detail.is_empty() {
@@ -474,8 +532,6 @@ fn comp_provider_input(ref: ProviderRef, action: ScreenAction) -> ScreenResult n
     }
     ScreenResult { ok: true, message: "sent", detail }
 }
-
-// ---- Cost (documented usage endpoint) ----
 
 fn comp_provider_cost_today(ref: ProviderRef, day_start_epoch: u64) -> CostSample needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CompFailure } {
     if ref.computer.kind != "boat" {

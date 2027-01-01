@@ -81,6 +81,31 @@ fn comp_agent_tools() -> Vec<bagvision.ToolSpec> {
     tools_computer_specs()
 }
 
+// Tool-narrowing hook for the turn. `allowed_ids` is empty when nothing is
+// narrowed. A non-empty list is an intersection only: it can hide tools the
+// loop would otherwise offer, and can never add a tool or bypass a permission
+// check. The harness (skills) computes the list; the loop enforces it both on
+// the tools offered to the model and again on every call the model names.
+fn comp_agent_tool_allowed(allowed_ids: Vec<str>, name: str) -> bool {
+    if allowed_ids.is_empty() {
+        return true
+    }
+    allowed_ids.contains("computer/${name}")
+}
+
+fn comp_agent_tools_offered(allowed_ids: Vec<str>) -> Vec<bagvision.ToolSpec> {
+    if allowed_ids.is_empty() {
+        return comp_agent_tools()
+    }
+    let out: Vec<bagvision.ToolSpec> = []
+    for t in comp_agent_tools() {
+        if comp_agent_tool_allowed(allowed_ids, t.name) {
+            out.push(t.clone())
+        }
+    }
+    out
+}
+
 fn comp_tool_is_screen_input(name: str) -> bool {
     name == "click" || name == "type_text" || name == "press_key" || name == "scroll"
 }
@@ -734,9 +759,11 @@ pub fn computer_agent_turn(home: str, turn: Turn) -> str needs { std.sys.Env, st
     }
     let full_info = access_full_info(access_state.clone(), agent.clone(), origin.clone(), comp_unix_now(), run_id.clone())
     let full_note = if full_info.active { "Full access (no prompts) is ON for this work: nothing asks, but limits still stop and a person can still take control or press Stop everything." } else { "Full access is off: prompts and approvals work normally." }
-    let system = "${COMP_AGENT_SYSTEM}\n\nComputer: \"${comp_id}\" (${entry.kind}). You are @${agent}. Your working folder: ${comp_bot_workdir(agent)} (relative paths resolve here). Permission level: ${perm_name(ceiling)}. Request origin: ${origin}. ${full_note}"
+    let allowed_ids = turn.allowed_tool_ids.clone()
+    let narrow_note = if allowed_ids.is_empty() { "" } else { " This turn may use only these tools: ${std.text.join(allowed_ids.clone(), ", ")}. Calling any other tool is refused." }
+    let system = "${COMP_AGENT_SYSTEM}\n\nComputer: \"${comp_id}\" (${entry.kind}). You are @${agent}. Your working folder: ${comp_bot_workdir(agent)} (relative paths resolve here). Permission level: ${perm_name(ceiling)}. Request origin: ${origin}. ${full_note}${narrow_note}"
     let msgs: Vec<bagvision.AgentMsg> = [bagvision.AgentMsg { role: "user", text: turn.prompt.clone() }]
-    let tools = comp_agent_tools()
+    let tools = comp_agent_tools_offered(allowed_ids)
     let steps: u64 = 0u64
     let budget: u64 = if limits.output_none { 67_108_864u64 } else { limits.output_bytes }
     let screenshots: u64 = 0u64
@@ -805,8 +832,20 @@ pub fn computer_agent_turn(home: str, turn: Turn) -> str needs { std.sys.Env, st
             }
             steps += 1u64
             let call_started = std.sys.Clock.now()
-            let mut_req = comp_parse_tool_call(agent, call.clone())
             let tool_name = call.name.clone()
+            // Re-check the turn's tool narrowing before anything else (before
+            // leases, approvals, Full access or the provider): a hidden tool the
+            // model names anyway is refused and nothing runs.
+            if !comp_agent_tool_allowed(allowed_ids, call.name) {
+                let wanted = boat_sanitize_inline(call.name, 40)
+                let text = "Tool computer/${wanted} is not allowed for this turn: it is outside the allowed tools (${std.text.join(allowed_ids, ", ")}). Nothing ran. Use only the tools offered."
+                comp_note_simple(home, agent, turn.parent, comp_id, "turn", "denied", text, "")
+                let fit = comp_fit_text(text.clone(), budget)
+                budget -= fit.1
+                msgs.push(bagvision.AgentMsg { role: "tool", text: fit.0, call_id: call.id.clone(), name: tool_name.clone() })
+                continue
+            }
+            let mut_req = comp_parse_tool_call(agent, call.clone())
             if !mut_req.error.is_empty() {
                 let text = "Invalid tool call: ${mut_req.error}".clone()
                 comp_note_simple(home, agent, turn.parent, comp_id, boat_sanitize_inline(tool_name.clone(), 40), "error", text.clone(), "")
