@@ -91,7 +91,11 @@ fn cli() needs { std.sys.Poll, NetworkNative, std.sys.Env, std.sys.Process, std.
     }
     let mode = args.get_cloned(0).unwrap_or("--help")
     if core_user_marked(core_env_caller()) && !person_bot_may_run(args) {
-        std.sys.Stdio.eprintln(PERSON_BOT_REFUSAL)
+        if args.contains("--json") {
+            std.sys.Stdio.write_out("{\"ok\":false,\"error\":{\"code\":\"forbidden\",\"message\":${std.json.encode(PERSON_BOT_REFUSAL)}}}\n")?
+        } else {
+            std.sys.Stdio.eprintln(PERSON_BOT_REFUSAL)
+        }
         std.sys.Process.exit(1)
     }
     if mode=="--help" || mode=="help" || mode=="-h" { std.sys.Stdio.write_out(TEAM_HELP)?; return }
@@ -124,6 +128,7 @@ fn cli() needs { std.sys.Poll, NetworkNative, std.sys.Env, std.sys.Process, std.
         return
     }
     if mode=="access" { access_cli(args)?; return }
+    if mode=="provider" { provider_cli(args)?; return }
     if mode=="secret" || mode=="secrets" { secret_cli(args)?; return }
     if mode=="skill" { skill_cli(args)?; return }
     if mode=="monid" { monid_cli(args)?; return }
@@ -141,7 +146,8 @@ fn cli() needs { std.sys.Poll, NetworkNative, std.sys.Env, std.sys.Process, std.
         return
     }
     if mode=="act" {
-        try { bagvision.invoke()? } catch {
+        let settings = provider_vars(team_home() ?? "")
+        try { provide { ProviderEnv(settings) } { bagvision.invoke()? } } catch {
             bagvision.Failure { message } => {
                 let request_mode=args.get_cloned(7).unwrap_or("")
                 if request_mode=="mimo-video" || request_mode=="go-frame" {

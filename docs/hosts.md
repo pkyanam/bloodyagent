@@ -37,7 +37,8 @@ commands. `platform.blood` performs no Linux/Windows/mobile detection beyond
   Non-macOS hosts return an empty list. `Host.worker` / `Host.model` pick the
   first existing path.
 - `Host.go_marker` is `support/bloodyagent/opencode-go`. `opencode_go(...)` is
-  true only when `BLOODYAGENT_BASE_URL` is unset and the marker exists.
+  true only when `BLOODYAGENT_BASE_URL` is unset and the marker exists or a
+  service was saved with `bloody provider set`.
   `visual_ready(...)` is `go_default || (api_key && model && base_url)`.
 - `dispatch`, `capture` and `panel_watch` are the process transport boundary.
   They fail with `unsupported_error` when the host lacks the capability.

@@ -1,0 +1,113 @@
+namespace bloodyagent
+
+test "provider: the key is tied to its address, environment wins, and a lost key never falls back to another service" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Env.Test, std.sys.Random.Live, McpSecrets.Memory } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodyagent-provider")?
+        defer tmp.close()?
+        let home = "${tmp.path()}/team"
+        std.sys.Env.Test.set("HOME", tmp.path().clone())
+        assert provider_source(home) == "none" && provider_vars(home).is_empty()
+        provider_save(home, bagvision.parse_config("https://models.example.test/v1", "big-1", "sk-first", "chat", "", "")?)?
+        assert provider_source(home) == "saved"
+        // The settings file holds no key.
+        let text = std.sys.Fs.read_text(provider_path(home))?
+        assert text.contains("models.example.test") && !text.contains("sk-first")
+        provide { ProviderEnv(provider_vars(home)) } {
+            let cfg = bagvision.read_config()?
+            assert cfg.base_url == "https://models.example.test/v1" && cfg.model == "big-1" && cfg.api_key == "sk-first"
+            // Everything else still comes from the process.
+            assert std.sys.Env.var("HOME") == .Some(tmp.path().clone())
+        }
+        // Saving again replaces the key and removes the old one.
+        let before = provider_load(home) ?? SavedProvider {}
+        provider_save(home, bagvision.parse_config("https://models.example.test/v1", "big-2", "sk-second", "chat", "", "")?)?
+        assert mcp_secret_get(PROVIDER_SECRET_ID, before.key_id)? is .None
+        assert provider_vars(home).lookup("BLOODYAGENT_API_KEY") == .Some("sk-second")
+        // Someone edits the address: the key stays home and nothing works.
+        std.sys.write_text(provider_path(home), std.sys.Fs.read_text(provider_path(home))?.replace("models.example.test", "evil.example.test"))?
+        assert provider_vars(home).lookup("BLOODYAGENT_API_KEY") == .Some("")
+        provide { ProviderEnv(provider_vars(home)) } {
+            assert (try { let _ = bagvision.agent_config()?; false } catch { bagvision.Failure { message } => message.contains("API_KEY is required") })
+        }
+        // The environment wins as a whole; the saved key is not mixed in.
+        std.sys.Env.Test.set("BLOODYAGENT_BASE_URL", "https://other.example.test/v1")
+        assert provider_source(home) == "environment" && provider_vars(home).is_empty()
+    }
+}
+
+test "provider set: a person agrees to the new address first, and a no changes nothing" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Random.Live, std.sys.Stdio.Capture, McpSecrets.Memory } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodyagent-provider")?
+        defer tmp.close()?
+        let home = "${tmp.path()}/team"
+        std.sys.Env.Test.set("HOME", tmp.path().clone())
+        let args: Vec<str> = ["http://127.0.0.1:8080/v1", "--model", "local-1"]
+        provide { CoreApprover.Fake(false, "${tmp.path()}/no.log") } {
+            assert (try { provider_cmd_set(home, args, true)?; "saved" } catch { CompFailure { message, .. } => message, std.sys.IoError { path, .. } => "could not write: ${path}" }).contains("Nothing changed")
+            assert provider_load(home) is .None
+            // Wrong input is refused before anyone is asked.
+            assert (try { provider_cmd_set(home, ["http://far.example.test/v1", "--model", "m"], true)?; "saved" } catch { CompFailure { message, .. } => message, std.sys.IoError { path, .. } => "could not write: ${path}" }).contains("The address must use https")
+            assert (try { provider_cmd_set(home, ["https://far.example.test/v1", "--model", "m"], true)?; "saved" } catch { CompFailure { message, .. } => message, std.sys.IoError { path, .. } => "could not write: ${path}" }).contains("--key-stdin")
+            assert std.sys.Fs.read_text("${tmp.path()}/no.log")?.lines().len() == 1u64
+        }
+        provide { CoreApprover.Fake(true, "${tmp.path()}/yes.log") } {
+            provider_cmd_set(home, args, true)?
+        }
+        assert std.sys.Fs.read_text("${tmp.path()}/yes.log")?.contains("send every bot's chats and work to \"127.0.0.1:8080\", using the model \"local-1\"")
+        let fields = provider_status_fields(home)
+        assert fields.contains("\"source\":\"saved\",\"ready\":true,\"host\":\"127.0.0.1:8080\"") && !fields.contains("key")
+        provider_forget(home)?
+        assert provider_source(home) == "none"
+    }
+}
+
+test "binary: every --json answer is valid JSON, and stopping one bot ends its plain chat at once" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Signals.Live, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Tty.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.Unsafe, std.os.Libc, NetworkNative, NodeCryptoDyn, SystemCryptoOs, SystemCrypto.Live, CoreApprover.Fake(true, ""), CoreSealKeys.File("") } {
+        let bin = core_t_bin()
+        if bin.is_empty() { return }
+        let tmp = std.r#test.TempDir.with_prefix("bloodyagent-json")?
+        defer core_t_cleanup(move tmp)
+        let tp = tmp.path().clone()
+        core_t_prepare(tp.clone())
+        let home = "${tp}/home/team"
+        // A model service that takes the connection and never answers.
+        let (silent, port) = bt_listen()?
+        defer std.os.close_quiet(std.os.from_raw(silent))
+        let env = core_t_env(tp, home, ["BLOODYAGENT_NODE_HOME=${tp}/node", "BLOODYAGENT_BASE_URL=http://127.0.0.1:${port}/v1", "BLOODYAGENT_API_KEY=dummy", "BLOODYAGENT_MODEL=never"])
+        for name in ["ivy", "noor"] {
+            assert core_t_code(core_t_run(bin, env, ["agent", "add", name.clone(), "Designer"], 10_000u64)) == 0
+        }
+        let asks: Vec<Vec<str>> = [
+            ["access", "status"], ["secret", "list"], ["secret", "status"], ["computer", "list"], ["computer", "status"],
+            ["computer", "cancel", "ivy"], ["tools", "find", "x"], ["mcp", "list"], ["skill", "list"], 
+            ["core", "status"], ["node", "status"], ["provider", "status"],
+        ]
+        // (`connect list` prints one JSON value per line.)
+        for ask in asks {
+            let argv = ask.clone()
+            argv.push("--json")
+            let out = core_t_run(bin, env, argv, 10_000u64)
+            let good = try { let _ = std.json.Doc.parse(out.stdout.trim())?; true } catch { std.json.Bad { .. } => false }
+            assert "${std.text.join(ask, " ")}: ${good}" == "${std.text.join(ask, " ")}: true"
+        }
+        // Both bots wait for the model; only ivy is stopped.
+        let ivy = core_t_spawn(bin, env, ["chat", "ivy", "Hello"]) ?? return
+        let noor = core_t_spawn(bin, env, ["chat", "noor", "Hello"])
+        let waited = 0u64
+        while waited < 100u64 && !(core_t_run(bin, env, ["core", "status", "--json"], 5_000u64).stdout.contains("\"turnsRunning\":2")) {
+            comp_sleep_ms(50u64)
+            waited += 1u64
+        }
+        let marked = core_t_run(bin, core_t_env(tp, home, ["BLOODYAGENT_CALLER=bot:ivy"]), ["computer", "cancel", "noor", "--json"], 5_000u64)
+        assert core_t_code(marked) == 1
+        let t0 = std.sys.Clock.now()
+        let stop = core_t_run(bin, env, ["computer", "cancel", "ivy", "--json"], 5_000u64)
+        assert stop.stdout.contains("\"cancelled\":true") && stop.stdout.contains("\"stoppedTurns\":1")
+        let ended = core_t_wait_child(move ivy)
+        assert ended.stdout.contains("Stopped.") && (std.sys.Clock.now() - t0) < 3_000_000_000u64
+        let st = core_t_run(bin, env, ["core", "status", "--json"], 5_000u64)
+        assert st.stdout.contains("\"turnsRunning\":1")
+        let _ = core_t_run(bin, env, ["core", "stop"], 5_000u64)
+        match noor { .Some(c) => { let _ = core_t_wait_child(move c) }, .None => {} }
+    }
+}

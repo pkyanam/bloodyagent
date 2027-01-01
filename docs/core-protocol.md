@@ -54,6 +54,7 @@ version gets `unknown_op` naming the op. Invalid JSON is `bad_json`.
 | `daemon.start` | – | marks this connection as a daemon client; the core starts due routines and queued turns in workers, rows arrive as `journal` events |
 | `turn.finish` | `token`, `job`, `kind` (`reply`|`error`), `text` | worker → core only: ends the running turn with this token; the core redacts, splits any generated interface, appends the reply/error row, answers the waiting `cli` client and starts the next waiting turn |
 | `daemon.stop` | – | clears that mark |
+| `turn.cancel` | `agent` (`*` for all) | a person ends the running or waiting turns of bots that have no shared computer, at once; each gets one `Stopped.` row; returns `stopped`. A turn on a computer stops through its cancel marker instead, after its remote command. Refused for bot-marked callers |
 | `hold` | – | keeps the core alive while the connection is open (secret form) |
 | `lease` | `computer`, `event` (`request`, `renew`, `input`, `screenshot`, `release`, `tick`, `person_take`, `person_handback`, `stop_all`), `bot`, `fence`, `reason` | `accepted, code, state` from the lease engine |
 | `leases` | – | computer ids that have a lease |
@@ -194,6 +195,10 @@ as the same user. Run bots as another user there.
 Programs started for a bot (commands on a node, local MCP servers) carry
 `BLOODYAGENT_CALLER=bot:...`. With that mark `bloody` only prints help, runs
 `verify` and serves `bloody mcp serve`.
+
+`bloody provider set` asks too: it decides where every chat is sent. The key
+is stored in the Keychain with the address it was entered for, and is not used
+if the saved address no longer matches.
 
 ## What the core does not do yet
 

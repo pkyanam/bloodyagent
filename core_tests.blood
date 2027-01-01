@@ -417,17 +417,15 @@ test "crash recovery: torn journal tail repaired, old workspace copied once, unf
 // These drive the built `bloody` over its real socket. They run when
 // BLOODYAGENT_TEST_BIN points at a build, or .build/core-dev/bloody exists.
 
+// The path is read from the real process: these tests provide an empty test
+// environment, and looking there once made all of them pass without running.
+// A path that is set but missing is returned as is, so the tests fail.
 fn core_t_bin() -> str needs { std.sys.Env, std.sys.Fs } {
-    if std.sys.Env.var_non_empty("BLOODYAGENT_TEST_BIN") is .Some(v) {
-        if std.sys.Fs.exists(v.clone()) ?? false {
-            return v
-        }
+    provide { std.sys.SystemEnv } {
+        if std.sys.Env.var_non_empty("BLOODYAGENT_TEST_BIN") is .Some(v) { return v }
     }
     let local = ".build/core-dev/bloody"
-    if std.sys.Fs.exists(local.clone()) ?? false {
-        return local.clone()
-    }
-    ""
+    if std.sys.Fs.exists(local.clone()) ?? false { local.clone() } else { "" }
 }
 
 fn core_t_env(tmp: str, home: str, extra: Vec<str>) -> Vec<str> {
@@ -739,10 +737,10 @@ test "binary: folded secrets, protocol versions, bot-marked refusal through a sh
         // A bot-marked process cannot raise power, directly or through a shell.
         let bot_env = core_t_env(tp.clone(), home.clone(), ["BLOODYAGENT_CALLER=bot:ivy".clone()])
         let direct = core_t_run(bin.clone(), bot_env.clone(), ["access".clone(), "full".clone(), "--workspace".clone(), "--until".clone(), "off".clone(), "--confirm".clone(), "--json".clone()], 10_000u64)
-        assert core_t_code(direct.clone()) == 1 && (direct.stderr.contains("bot-started process cannot raise power") || direct.stdout.contains("bot-started process cannot raise power"))
+        assert core_t_code(direct.clone()) == 1 && direct.stdout.contains("\"ok\":false") && direct.stdout.contains("A bot started this command")
         assert !(std.sys.Fs.exists(std.path.join(home.clone(), "access.json")) ?? false)
         let via_shell = core_t_run("/bin/sh".clone(), bot_env.clone(), ["-c".clone(), "${bin} access full --workspace --until off --confirm --json".clone()], 10_000u64)
-        assert core_t_code(via_shell.clone()) == 1 && (via_shell.stderr.contains("bot-started process cannot raise power") || via_shell.stdout.contains("bot-started process cannot raise power"))
+        assert core_t_code(via_shell.clone()) == 1 && via_shell.stdout.contains("\"ok\":false") && via_shell.stdout.contains("A bot started this command")
         assert !(std.sys.Fs.exists(std.path.join(home.clone(), "access.json")) ?? false)
         // Writing the workspace file directly is void: the core resets it.
         std.sys.write_text(std.path.join(home.clone(), "access.json"), "{\"version\":1,\"workspace\":{\"full\":true,\"until\":\"off\",\"expiresAt\":0,\"includeOthers\":false,\"limits\":{\"daily\":null,\"computers\":null,\"steps\":null,\"turnSeconds\":null,\"outputBytes\":null,\"callDollars\":null}},\"bots\":{}}".clone())?

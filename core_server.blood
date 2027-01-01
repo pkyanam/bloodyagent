@@ -781,25 +781,48 @@ fn core_reap_workers(mut srv: CoreSrv) needs { std.sys.Process } {
 // with their process groups; each turn becomes one `unknown` row.
 fn core_abort_all_turns(mut srv: CoreSrv, text: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     while !srv.turns.is_empty() {
-        let t = srv.turns[0].clone()
-        if t.running && t.pid > 0u32 {
-            core_kill_worker(t.pid)
-        }
-        let _ = srv.turns.remove(0u64) ?? break
-        let _ = secrets_try_remove(core_turn_file(srv.home.clone(), t.token.clone()))
-        core_refresh(mut srv)
-        let u = event("unknown", t.agent.clone(), text.clone())
-        u.parent = t.job
-        u.status = "stopped"
-        let row = if core_append(mut srv, move u) {
-            let e = srv.book.entries[srv.book.entries.len() - 1u64]
-            core_row_line(e.row())
-        } else {
-            core_row_line(Row { id: 0u64, kind: "error", agent: t.agent.clone(), text: text.clone(), at: 0u64 })
-        }
-        core_notify_waiter(mut srv, t.job, row, 1u64)
+        core_end_turn(mut srv, 0u64, text)
     }
     core_reap_workers(mut srv)
+}
+
+// A person stops one bot ("*": every bot). Only turns without a shared
+// computer end here: a turn on a computer sees its own cancel note and first
+// stops the command it started there. Returns how many turns ended.
+fn core_cancel_turns(mut srv: CoreSrv, agent: str) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let ended = 0u64
+    let i = 0u64
+    while i < srv.turns.len() {
+        let t = srv.turns[i].clone()
+        if (agent != "*" && t.agent != agent) || computer_agent_handles(srv.home, t.agent) {
+            i += 1u64
+            continue
+        }
+        core_end_turn(mut srv, i, "Stopped.")
+        ended += 1u64
+    }
+    ended
+}
+
+// Kills one turn's worker and writes its single closing row.
+fn core_end_turn(mut srv: CoreSrv, at: u64, text: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let t = srv.turns[at].clone()
+    if t.running && t.pid > 0u32 {
+        core_kill_worker(t.pid)
+    }
+    let _ = srv.turns.remove(at) ?? return
+    let _ = secrets_try_remove(core_turn_file(srv.home.clone(), t.token.clone()))
+    core_refresh(mut srv)
+    let u = event("unknown", t.agent.clone(), text.clone())
+    u.parent = t.job
+    u.status = "stopped"
+    let row = if core_append(mut srv, move u) {
+        let e = srv.book.entries[srv.book.entries.len() - 1u64]
+        core_row_line(e.row())
+    } else {
+        core_row_line(Row { id: 0u64, kind: "error", agent: t.agent.clone(), text: text.clone(), at: 0u64 })
+    }
+    core_notify_waiter(mut srv, t.job, row, 1u64)
 }
 
 // One daemon step: append due routines, then start queued jobs for bots that
@@ -866,7 +889,13 @@ fn core_cli_dispatch(mut srv: CoreSrv, argv: Vec<str>, stdin_text: str) -> CoreC
         a = ["chat".clone(), a[2].clone(), a[3].clone()]
     }
     if a == ["provider"] {
-        let line = core_row_line(Row { id: 0u64, kind: "provider", agent: "workspace", text: bagvision.provider_summary(), at: 0u64 })
+        // The core names the service; only a turn's own process loads the key.
+        let summary = if provider_source(srv.home) == "saved" && provider_load(srv.home) is .Some(p) {
+            bagvision.describe_provider(p.base_url, p.model, p.api)
+        } else {
+            bagvision.provider_summary()
+        }
+        let line = core_row_line(Row { id: 0u64, kind: "provider", agent: "workspace", text: summary, at: 0u64 })
         return CoreCliOut { out: line, code: 0u64 }
     }
     core_refresh(mut srv)
@@ -1127,6 +1156,16 @@ fn core_dispatch(mut srv: CoreSrv, idx: u64, line: str) needs { NetworkNative, N
     }
     if op == "hold" {
         let _ = core_conn_send(mut srv.conns[idx], core_result_line(id_raw, "{\"held\":true}"))
+        return
+    }
+    if op == "turn.cancel" {
+        if marked {
+            let _ = core_conn_send(mut srv.conns[idx], core_error_line(id_raw, "forbidden", "A bot-started process cannot stop a turn."))
+            return
+        }
+        let who = match args { .Some(a) => comp_doc_str(a, "agent") ?? "", .None => "" }
+        let n = core_cancel_turns(mut srv, who)
+        let _ = core_conn_send(mut srv.conns[idx], core_result_line(id_raw, "{\"stopped\":${n}}"))
         return
     }
     if op == "stop" {

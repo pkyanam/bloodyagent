@@ -57,16 +57,25 @@ For stable permission grants, move the built app into Applications before your f
 
 Hex processes audio locally. A model server is optional for local commands. With a provider configured, other requests can send the transcript, recent actions and a JPEG of the main display. Without screen permission the model can answer, ask a follow-up or propose opening an app. In Control, keep private material off the main display. Practice stays local.
 
-For [OpenCode Go](https://opencode.ai/docs/console/go/), sign in using the OpenCode CLI at `~/.opencode/bin/opencode` and opt in with an empty marker file. Restart bloodyagent.
+For [OpenCode Go](https://opencode.ai/docs/console/go/), sign in using the OpenCode CLI at `~/.opencode/bin/opencode`, then:
 
 ```sh
-mkdir -p "$HOME/Library/Application Support/bloodyagent"
-touch "$HOME/Library/Application Support/bloodyagent/opencode-go"
+bloody provider use opencode-go
 ```
 
-The adapter reads the active Go key through the CLI for each request and uses the official OpenAI-compatible Go endpoint with `deepseek-v4.1-flash`. Remove the marker to opt out.
+The adapter reads the active Go key through the CLI for each request and uses the official OpenAI-compatible Go endpoint with `deepseek-v4.1-flash`.
 
-For another provider, set these environment variables and launch `.build/release/bloodyagent.app/Contents/MacOS/bloodyagent` from that shell. An explicit URL overrides Go. Keep secrets outside the repository.
+For any other service that speaks the OpenAI or Anthropic format, give the key on standard input:
+
+```sh
+pbpaste | bloody provider set https://HOST/v1 --model NAME --key-stdin
+bloody provider status
+bloody provider remove
+```
+
+macOS asks for Touch ID or your password first, because this decides where every bot's chats go. The key is kept in the Keychain together with that address and is never sent to another one.
+
+Environment variables win over a saved service. Keep secrets outside the repository.
 
 | Variable | Meaning |
 | --- | --- |
