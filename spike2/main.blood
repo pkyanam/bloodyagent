@@ -1,0 +1,1197 @@
+namespace ui2spike
+
+@derive(std.Json)
+struct Entry {
+    id: u64 = 0
+    kind: str = ""
+    agent: str = ""
+    text: str = ""
+    at: u64 = 0
+}
+
+struct Row {
+    kind: str
+    agent: str
+    text: str
+    at: u64
+}
+
+struct Chat {
+    title: str
+    agent: str
+    preview: str
+}
+
+struct Prefs {
+    width: f32 = 248.0
+    collapsed: bool = false
+    details: bool = true
+    dark: bool = true
+    contrast: bool = false
+    solid: bool = false
+    reduced_motion: bool = false
+}
+
+pub struct State {
+    rows: Vec<Row>
+    chats: Vec<Chat>
+    selected: u64 = 0
+    prefs: Prefs
+    sidebar_w: f32 = 248.0
+    drag_w: f32 = 248.0
+    dragging: bool = false
+    detail_page: u64 = 0
+    chrome: ui.TitlebarInsets
+    mascot: ui.ImageId
+    feed_count: u64 = 0
+    rects_ready: bool = false
+    // Built once in run(); the closure state owns the document + pane authority.
+    doc: ui.SharedDocument
+    owner: ui.authority.Owner
+    delta: Option<ui.doc.EditDelta> = .None
+    needs_theme_sync: bool = true
+    prefs_dirty: bool = false
+    sent: u64 = 0
+    quit: bool = false
+    theme_flash: u64 = 0
+}
+
+pub enum Msg {
+    Select(u64)
+    ToggleSidebar
+    Collapse(bool)
+    DragW(f32)
+    DragEnd
+    ResetWidth
+    ToggleDetails
+    OpenDetail(u64)
+    BackDetail
+    CloseDetails
+    Send
+    Edit(ui.EditorChange)
+    ToggleTheme
+    ToggleContrast
+    ToggleTransparency
+    ToggleMotion
+    Quit,
+}
+
+priv fn rgb(hex: u32, a: f32) -> ui.Color {
+    ui.Color.from_rgb(hex, a)
+}
+
+pub struct Pal {
+    canvas: ui.Color
+    raised: ui.Color
+    sunken: ui.Color
+    field: ui.Color
+    selected: ui.Color
+    border: ui.Color
+    strong: ui.Color
+    text: ui.Color
+    secondary: ui.Color
+    tertiary: ui.Color
+    accent: ui.Color
+    bubble_user: ui.Color
+    bubble_agent: ui.Color
+    glass_tint: ui.Color
+    glass_backing: ui.Color
+}
+
+fn pal(dark: bool, contrast: bool, solid: bool) -> Pal {
+    let a: f32 = if solid { 0.98 } else { 0.78 }
+    if dark {
+        Pal {
+            canvas: rgb(0x151517u32, 1.0)
+            raised: rgb(0x1C1C1Fu32, 1.0)
+            sunken: rgb(0x1F1F23u32, 1.0)
+            field: rgb(0x232326u32, if solid { 1.0 } else { 0.72 })
+            selected: rgb(0x242427u32, 1.0)
+            border: if contrast { rgb(0xFFFFFFu32, 0.34) } else { rgb(0xFFFFFFu32, 0.14) }
+            strong: if contrast { rgb(0xFFFFFFu32, 0.46) } else { rgb(0xFFFFFFu32, 0.22) }
+            text: if contrast { rgb(0xFFFFFFu32, 1.0) } else { rgb(0xF2F2F7u32, 1.0) }
+            secondary: if contrast { rgb(0xECECF2u32, 1.0) } else { rgb(0xA3A3AAu32, 1.0) }
+            tertiary: if contrast { rgb(0xD6D6DEu32, 1.0) } else { rgb(0x8A8A91u32, 1.0) }
+            accent: rgb(0xD81E3Cu32, 1.0)
+            bubble_user: rgb(0x242427u32, 1.0)
+            bubble_agent: rgb(0x1C1C1Fu32, 1.0)
+            glass_tint: rgb(0x101012u32, 0.55)
+            glass_backing: if solid { rgb(0x1C1C1Fu32, 1.0) } else { rgb(0x101012u32, 0.72) }
+        }
+    } else {
+        Pal {
+            canvas: rgb(0xFFFFFFu32, 1.0)
+            raised: rgb(0xF7F7F5u32, 1.0)
+            sunken: rgb(0xF0F0EEu32, 1.0)
+            field: rgb(0xF4F4F2u32, if solid { 1.0 } else { 0.78 })
+            selected: rgb(0xECECE9u32, 1.0)
+            border: if contrast { rgb(0x000000u32, 0.34) } else { rgb(0x000000u32, 0.09) }
+            strong: if contrast { rgb(0x000000u32, 0.5) } else { rgb(0xADADA8u32, 1.0) }
+            text: if contrast { rgb(0x000000u32, 1.0) } else { rgb(0x1B1B1Du32, 1.0) }
+            secondary: if contrast { rgb(0x2A2A2Eu32, 1.0) } else { rgb(0x6E6E73u32, 1.0) }
+            tertiary: if contrast { rgb(0x3A3A40u32, 1.0) } else { rgb(0x737378u32, 1.0) }
+            accent: rgb(0xD81E3Cu32, 1.0)
+            bubble_user: rgb(0xECECE9u32, 1.0)
+            bubble_agent: rgb(0xF7F7F5u32, 1.0)
+            glass_tint: rgb(0xFFFFFFu32, 0.6)
+            glass_backing: if solid { rgb(0xF7F7F5u32, 1.0) } else { rgb(0xFFFFFFu32, 0.72) }
+        }
+    }
+}
+
+fn text_style(mut v: ui.View<Msg>, p: Pal, pt: f32, face: u8, c: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { font: ui.Font.sized(pt, face), color: .Some(c) })
+}
+
+fn font_color(f: ui.Font, c: ui.Color) -> ui.Style {
+    ui.Style { font: f, color: .Some(c) }
+}
+
+fn sample_row(i: u64) -> Row {
+    let kind = if i % 2u64 == 0u64 { "user" } else { "reply" }
+    let agent = if i % 5u64 == 0u64 { "ivy" } else { "atlas" }
+    let body = if i % 7u64 == 3u64 {
+        "Could you check the launch notes and summarize the owners, the clear copy, and the remaining risks?\nAlso list what needs to happen before Friday."
+    } else if i % 4u64 == 1u64 {
+        "Let me check the journal and come back with a short update."
+    } else {
+        "Message ${i}: here is a sample line from the fallback transcript so the spike still runs without sample data."
+    }
+    Row { kind: kind.clone(), agent: agent.clone(), text: body.clone(), at: 1798763328u64 + i * 30u64 }
+}
+
+fn load_sample(path: str) -> Vec<Row> needs { std.sys.Fs } {
+    let rows: Vec<Row> = []
+    let raw = try { std.sys.Fs.read_text(path)? } catch { _ => "" }
+    if raw.len() > 0u64 {
+        for line in raw.lines() {
+            if line.len() == 0u64 { continue }
+            let e = std.json.decode<Entry>(line) ?? continue
+            if e.kind == "agent" || e.text.len() == 0u64 { continue }
+            if rows.len() >= 200u64 { break }
+            rows.push(Row { kind: e.kind.clone(), agent: e.agent.clone(), text: e.text.clone(), at: e.at })
+        }
+    }
+    while rows.len() < 200u64 {
+        rows.push(sample_row(rows.len()))
+    }
+    rows
+}
+
+fn default_chats() -> Vec<Chat> {
+    let cs: Vec<Chat> = []
+    cs.push(Chat { title: "Launch plan", agent: "atlas", preview: "Can you look at the launch plan…" })
+    cs.push(Chat { title: "Glass controls", agent: "ivy", preview: "Contrast on the new glass controls" })
+    cs.push(Chat { title: "Design review", agent: "ivy", preview: "Handed off to ivy for review" })
+    cs.push(Chat { title: "Routines", agent: "atlas", preview: "Morning brief and calendar" })
+    cs.push(Chat { title: "Tools and access", agent: "atlas", preview: "Full access expires at 6 PM" })
+    cs.push(Chat { title: "Model", agent: "atlas", preview: "Trade-offs on the next release" })
+    cs.push(Chat { title: "Computers", agent: "ivy", preview: "Mac mini is online" })
+    cs.push(Chat { title: "Secrets", agent: "atlas", preview: "Keychain on this Mac" })
+    cs.push(Chat { title: "Teammates", agent: "ivy", preview: "Who is working on what" })
+    cs.push(Chat { title: "Activity", agent: "atlas", preview: "Journal events from today" })
+    cs
+}
+
+fn read_prefs(path: str) -> Prefs needs { std.sys.Fs } {
+    let p = Prefs {}
+    let raw = try { std.sys.Fs.read_text(path)? } catch { _ => "" }
+    for line in raw.lines() {
+        if line.starts_with("width=") {
+            let w = std.num.parse_f64(line[6u64..line.len()]) ?? 248.0
+            let wf = w.to_f32()
+            if wf >= 200.0 && wf <= 360.0 { p.width = wf }
+        } else if line.starts_with("collapsed=") {
+            p.collapsed = line[10u64..line.len()] == "1"
+        } else if line.starts_with("details=") {
+            p.details = !(line[8u64..line.len()] == "0")
+        } else if line.starts_with("dark=") {
+            p.dark = !(line[5u64..line.len()] == "0")
+        } else if line.starts_with("contrast=") {
+            p.contrast = line[9u64..line.len()] == "1"
+        } else if line.starts_with("solid=") {
+            p.solid = line[6u64..line.len()] == "1"
+        } else if line.starts_with("motion=") {
+            p.reduced_motion = line[7u64..line.len()] == "1"
+        }
+    }
+    p
+}
+
+fn write_prefs(path: str, p: Prefs) -> bool needs { std.sys.Fs } {
+    let width = std.text.show(p.width)
+    let text = "width=${width}\ncollapsed=${if p.collapsed { "1" } else { "0" }}\ndetails=${if p.details { "1" } else { "0" }}\ndark=${if p.dark { "1" } else { "0" }}\ncontrast=${if p.contrast { "1" } else { "0" }}\nsolid=${if p.solid { "1" } else { "0" }}\nmotion=${if p.reduced_motion { "1" } else { "0" }}\n"
+    let bytes = std.bytes.of_str(text)
+    try { std.sys.Fs.write(path, bytes)?; true } catch { _ => false }
+}
+
+fn home_dir() -> str needs { std.sys.Env } {
+    let env = std.sys.Env.var("BLOODYAGENT_HOME")
+    if env is .Some(v) && v.len() > 0u64 { return v.clone() }
+    let h = std.sys.Env.var("HOME").unwrap_or(".")
+    "${h}/.bloodyagent"
+}
+
+fn upload_mascot(mut sh: ui.Window, kind: u64) -> ui.ImageId needs { ui.WindowHost } {
+    let w: u64 = 24u64
+    let h: u64 = 24u64
+    let px: Vec<u8> = Vec.with_capacity(w * h * 4u64)
+    let base_r: u8 = if kind == 0u64 { 200u8 } else { 52u8 }
+    let base_g: u8 = if kind == 0u64 { 30u8 } else { 120u8 }
+    let base_b: u8 = if kind == 0u64 { 60u8 } else { 178u8 }
+    for y in 0..h {
+        for x in 0..w {
+            let dx = x.to_f32() - 11.5
+            let dy = y.to_f32() - 11.5
+            let d = dx * dx + dy * dy
+            if d <= 110.0 {
+                let hi = if dy < -2.0 { 40u8 } else { 0u8 }
+                px.push(base_r + hi)
+                px.push(base_g + hi)
+                px.push(base_b + hi)
+                px.push(255u8)
+            } else if d <= 132.0 {
+                px.push(255u8); px.push(255u8); px.push(255u8); px.push(56u8)
+            } else {
+                px.push(0u8); px.push(0u8); px.push(0u8); px.push(0u8)
+            }
+        }
+    }
+    sh.upload_image(px.view_of(), w, h)
+}
+
+fn detail_title(page: u64) -> str {
+    match page {
+        1u64 => "Memory",
+        2u64 => "Routines",
+        3u64 => "Tools",
+        4u64 => "Access",
+        5u64 => "Activity",
+        6u64 => "Model",
+        _ => "Details"
+    }
+}
+
+fn detail_body(page: u64) -> str {
+    match page {
+        1u64 => "Long-term memory\n\n• Launch plan owners are Atlas and Ivy.\n• The window spec asks for a 200–360 pt sidebar.\n• Glass controls pass 4.5:1 in both themes.",
+        2u64 => "Routines\n\n• Morning brief · weekdays at 8:00\n• Weekly launch review · Fridays at 14:00\n• Watch inbox · paused",
+        3u64 => "Tools\n\n• Terminal · read and write in the workspace\n• Browser · signed in to the product site\n• Files · limited to ~/Projects",
+        4u64 => "Access\n\nFull access is off.\nEveryday approvals are clicks in this window.\nRaise power with Touch ID or the login password.",
+        5u64 => "Activity\n\n• 14:02 — Atlas summarized the launch plan\n• 14:05 — Ivy reviewed the glass controls\n• 14:07 — You asked for a design review",
+        _ => "Model\n\nCurrent model: Bloody 1 · balanced\nContext window: 128k\nTemperature: 0.2"
+    }
+}
+
+fn chat_bubble_style(mut v: ui.View<Msg>, p: Pal, user: bool, solid: bool) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(if user { p.bubble_user } else { p.bubble_agent })
+        radius: 16.0
+        pad: ui.Insets.xy(14.0, 9.0)
+        border_w: 0.8
+        border: .Some(if solid { p.strong } else { p.border })
+    })
+}
+
+fn fmt_clock(at: u64) -> str {
+    let secs = at % 86400u64
+    let hh = secs / 3600u64
+    let mm = (secs % 3600u64) / 60u64
+    let h2 = if hh < 10u64 { "0${hh}" } else { "${hh}" }
+    let m2 = if mm < 10u64 { "0${mm}" } else { "${mm}" }
+    "${h2}:${m2}"
+}
+
+fn draw_sidebar_rows(mut v: ui.View<Msg>, s: State, p: Pal, mascot: ui.ImageId, rail: bool, sbw: f32) {
+    if rail {
+        v.col("rail_list", ui.Box { w: .Fill, h: .Fill, gap: 6.0, align: .Center }) { mut v =>
+            for i in 0..s.chats.len() {
+                if i >= 9u64 { break }
+                let sel = i == s.selected
+                let st = v.style(ui.Style {
+                    bg: .Some(if sel { p.selected } else { ui.Color.clear() })
+                    radius: 12.0
+                    pad: ui.Insets.all(6.0)
+                })
+                v.stack_ix(i, ui.Box { style: st, w: .Fixed { pt: 42.0 }, h: .Fixed { pt: 42.0 } }) { mut v =>
+                    v.on_click(.Select(i))
+                    v.image("m", ui.Size { w: 24.0, h: 24.0 }, mascot)
+                    v.describe_click_label("Open ${s.chats[i].title}")
+                }
+            }
+        }
+        return
+    }
+    let row_title = text_style(mut v, p, 13.0, ui.FACE_MEDIUM, p.text)
+    let row_agent = text_style(mut v, p, 11.0, ui.FACE_SEMIBOLD, p.tertiary)
+    let row_preview = text_style(mut v, p, 11.5, ui.FACE_REGULAR, p.secondary)
+    v.scroll("chat_list", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.xy(8.0, 4.0), gap: 2.0 }) { mut v =>
+        for i in 0..s.chats.len() {
+            let sel = i == s.selected
+            let row_st = v.style(ui.Style {
+                bg: .Some(if sel { p.selected } else { ui.Color.clear() })
+                hover_bg: .Some(rgb(if s.prefs.dark { 0xFFFFFFu32 } else { 0x000000u32 }, 0.06))
+                pressed_bg: .Some(rgb(if s.prefs.dark { 0xFFFFFFu32 } else { 0x000000u32 }, 0.1))
+                radius: 12.0
+                clip_children: true
+                pad: ui.Insets.xy(9.0, 8.0)
+            })
+            v.row_ix(i, ui.Box { style: row_st, w: .Fill, h: .Hug, align: .Center, gap: 9.0 }) { mut v =>
+                v.on_click(.Select(i))
+                v.image("mascot", ui.Size { w: 24.0, h: 24.0 }, mascot)
+                v.col("text", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                    v.row("top", ui.Box { w: .Fill, h: .Fixed { pt: 17.0 }, align: .Center, gap: 6.0, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                        v.text_box("title", s.chats[i].title, .Fill, .Fixed { pt: 17.0 }, row_title)
+                        v.text_box("who", s.chats[i].agent, .Hug, .Fixed { pt: 14.0 }, row_agent)
+                    }
+                    v.text_box("preview", s.chats[i].preview, .Fill, .Fixed { pt: 16.0 }, row_preview)
+                }
+            }
+        }
+    }
+}
+
+fn draw_sidebar(mut v: ui.View<Msg>, s: State, p: Pal, mascot: ui.ImageId, rail: bool, sbw: f32, h: f32) {
+    let top = s.chrome.top
+    let left = 12.0
+    if rail {
+        let mark = text_style(mut v, p, 9.0, ui.FACE_SEMIBOLD, p.tertiary)
+        v.col("sidebar_rail", ui.Box { w: .Fixed { pt: sbw }, h: .Fill, gap: 4.0, align: .Center, style: v.style(ui.Style { pad: ui.Insets { left: 0.0, top: top, right: 0.0, bottom: 10.0 } }) }) { mut v =>
+            v.text("rail_mark", "AG", mark)
+            draw_sidebar_rows(mut v, s, p, mascot, true, sbw)
+            v.spacer("flex", .Fill, .Fill)
+            v.text("rail_ver", "v2", mark)
+        }
+        return
+    }
+    let brand = text_style(mut v, p, 14.0, ui.FACE_SEMIBOLD, p.text)
+    let small = text_style(mut v, p, 10.5, ui.FACE_MEDIUM, p.secondary)
+    let dot = v.style(ui.Style { bg: .Some(p.accent), corners: .Circle })
+    v.col("sidebar", ui.Box { w: .Fixed { pt: sbw }, h: .Fill, style: v.style(ui.Style { pad: ui.Insets { left: left, top: top, right: 10.0, bottom: 10.0 } }) }) { mut v =>
+        v.row("brand_row", ui.Box { w: .Fill, h: .Fixed { pt: 34.0 }, align: .Center, gap: 8.0 }) { mut v =>
+            v.rect("brand_dot", ui.Box { style: dot, w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 } })
+            v.text("brand", "bloodyagent", brand)
+        }
+        draw_sidebar_rows(mut v, s, p, mascot, false, sbw)
+        v.rect("sidebar_rule", ui.Box { style: v.style(ui.Style { bg: .Some(p.border) }), w: .Fill, h: .Fixed { pt: 0.6 } })
+        // View controls: theme, contrast, transparency, motion.
+        v.row("switches", ui.Box { w: .Fill, h: .Fixed { pt: 38.0 }, align: .Center, gap: 4.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+            let chip = v.style(ui.Style {
+                bg: .Some(p.sunken)
+                hover_bg: .Some(if s.prefs.dark { p.selected } else { rgb(0xE2E2DFu32, 1.0) })
+                radius: 8.0
+                border_w: 0.7
+                border: .Some(p.border)
+                pad: ui.Insets.xy(7.0, 4.0)
+                font: ui.Font.sized(10.0, ui.FACE_MEDIUM)
+                color: .Some(p.secondary)
+            })
+            v.button_box("theme_btn", if s.prefs.dark { "Dark" } else { "Light" }, .Hug, .Fixed { pt: 24.0 }, chip, .ToggleTheme)
+            v.button_box("contrast_btn", if s.prefs.contrast { "Hi-C" } else { "Std-C" }, .Hug, .Fixed { pt: 24.0 }, chip, .ToggleContrast)
+            v.button_box("glass_btn", if s.prefs.solid { "Solid" } else { "Glass" }, .Hug, .Fixed { pt: 24.0 }, chip, .ToggleTransparency)
+            v.button_box("motion_btn", if s.prefs.reduced_motion { "Calm" } else { "Motion" }, .Hug, .Fixed { pt: 24.0 }, chip, .ToggleMotion)
+        }
+    }
+}
+
+fn draw_header(mut v: ui.View<Msg>, s: State, p: Pal, sbw: f32, rail: bool, details_inline: bool) {
+    let top = s.chrome.top
+    let left = if rail { 10.0 } else { 12.0 }
+    let hover = rgb(if s.prefs.dark { 0xFFFFFFu32 } else { 0x000000u32 }, 0.07)
+    let icon_btn = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(hover)
+        pressed_bg: .Some(rgb(if s.prefs.dark { 0xFFFFFFu32 } else { 0x000000u32 }, 0.12))
+        radius: 8.0
+        pad: ui.Insets.xy(8.0, 5.0)
+        border_w: 0.7
+        border: .Some(ui.Color.clear())
+        color: .Some(p.secondary)
+        font: ui.Font.sized(12.5, ui.FACE_MEDIUM)
+    })
+    let title_st = text_style(mut v, p, 14.5, ui.FACE_SEMIBOLD, p.text)
+    let sub_st = text_style(mut v, p, 11.5, ui.FACE_REGULAR, p.secondary)
+    // Header floats on a frosted pill only when glass is available; falls back to solid style.
+    let header_style = if s.prefs.solid {
+        v.style(ui.Style { bg: .Some(p.raised), pad: ui.Insets { left: left, top: top + 8.0, right: 14.0, bottom: 8.0 }, radius: 14.0, border_w: 0.7, border: .Some(p.border) })
+    } else {
+        v.style(ui.Style { bg: .Some(p.glass_backing), pad: ui.Insets { left: left, top: top + 8.0, right: 14.0, bottom: 8.0 }, radius: 14.0, border_w: 0.8, border: .Some(p.border), frost: 0.92, glass: ui.Glass.Surface })
+    }
+    v.row("header", ui.Box { style: header_style, w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+        // Toggle sits just past the sidebar divider and moves with it.
+        v.button_box("sidebar_toggle", if rail { "»" } else { "«" }, .Fixed { pt: 30.0 }, .Fixed { pt: 26.0 }, icon_btn, .ToggleSidebar)
+        v.describe_label(if rail { "Show sidebar" } else { "Collapse sidebar" })
+        v.col("titles", ui.Box { w: .Hug, h: .Hug, gap: 1.0 }) { mut v =>
+            v.text("chat_title", if s.selected < s.chats.len() { s.chats[s.selected].title } else { "Launch plan" }, title_st)
+            v.text("chat_sub", "${s.rows.len()} messages · ${s.rows[0].agent} · local core", sub_st)
+        }
+        v.spacer("flex", .Fill, .Hug)
+        v.text("draft_state", if s.doc.is_empty() { "No draft" } else { "Draft kept" }, sub_st)
+        if !details_inline {
+            v.button_box("details_toggle", if s.prefs.details { "Hide details" } else { "Details" }, .Hug, .Fixed { pt: 26.0 }, icon_btn, .ToggleDetails)
+        }
+    }
+}
+
+fn draw_transcript(mut v: ui.View<Msg>, s: State, p: Pal, bubble_w: f32) {
+    let body = text_style(mut v, p, 14.0, ui.FACE_REGULAR, p.text)
+    let meta = text_style(mut v, p, 10.5, ui.FACE_MEDIUM, p.tertiary)
+    let user = text_style(mut v, p, 13.0, ui.FACE_MEDIUM, p.secondary)
+    let bubble_user = chat_bubble_style(mut v, p, true, s.prefs.solid)
+    let bubble_agent = chat_bubble_style(mut v, p, false, s.prefs.solid)
+    let sc_st = v.style(ui.Style { pad: ui.Insets { left: 18.0, top: 6.0, right: 18.0, bottom: 8.0 } })
+    v.scroll("transcript", ui.Box { w: .Fill, h: .Fill, style: sc_st, gap: 10.0 }) { mut v =>
+        for i in 0..s.rows.len() {
+            let row = s.rows[i]
+            let is_user = row.kind == "user"
+            let row_box = ui.Box { w: .Fill, h: .Hug, gap: 0.0 }
+            if is_user {
+                v.row_ix(i, row_box) { mut v =>
+                    v.spacer("l", .Fill, .Hug)
+                    v.col("b", ui.Box { style: bubble_user, w: ui.Sizing.Fixed { pt: bubble_w }, h: .Hug, gap: 3.0 }) { mut v =>
+                        v.row("m", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                            v.text("who", "You", user)
+                            v.spacer("f", .Fill, .Hug)
+                            v.text("t", fmt_clock(row.at), meta)
+                        }
+                        v.text("body", row.text, body)
+                    }
+                    v.spacer("r", .Fixed { pt: 28.0 }, .Hug)
+                }
+            } else {
+                v.row_ix(i, row_box) { mut v =>
+                    v.spacer("l", .Fixed { pt: 4.0 }, .Hug)
+                    v.col("b", ui.Box { style: bubble_agent, w: ui.Sizing.Fixed { pt: bubble_w }, h: .Hug, gap: 3.0 }) { mut v =>
+                        v.row("m", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                            v.text("who", row.agent, user)
+                            v.text("kind", "reply", meta)
+                            v.spacer("f", .Fill, .Hug)
+                            v.text("t", fmt_clock(row.at), meta)
+                        }
+                        v.text("body", row.text, body)
+                    }
+                    v.spacer("r", .Fill, .Hug)
+                }
+            }
+        }
+        v.rect("tail", ui.Box { w: .Fill, h: .Fixed { pt: 8.0 }, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) })
+    }
+}
+
+fn draw_composer(mut v: ui.View<Msg>, s: State, p: Pal) {
+    let composer_st = if s.prefs.solid {
+        v.style(ui.Style {
+            bg: .Some(p.raised)
+            radius: 18.0
+            border_w: 0.8
+            border: .Some(p.strong)
+            pad: ui.Insets.xy(12.0, 8.0)
+            shadow_blur: 0.0
+            shadow_dy: 0.0
+            shadow_alpha: 0.0
+        })
+    } else {
+        v.style(ui.Style {
+            bg: .Some(p.glass_backing)
+            radius: 18.0
+            border_w: 0.9
+            border: .Some(p.strong)
+            pad: ui.Insets.xy(12.0, 8.0)
+            frost: 0.94
+            glass: ui.Glass.Surface
+            shadow_blur: 18.0
+            shadow_dy: 5.0
+            shadow_alpha: 0.22
+        })
+    }
+    let editor_st = v.style(ui.Style {
+        bg: .Some(if s.prefs.solid { p.field } else { rgb(if s.prefs.dark { 0x09090Au32 } else { 0xFFFFFFu32 }, 0.35) })
+        color: .Some(p.text)
+        font: ui.Font.sized(14.0, ui.FACE_REGULAR)
+        radius: 10.0
+        pad: ui.Insets.xy(8.0, 6.0)
+    })
+    let send_st = v.style(ui.Style {
+        bg: .Some(p.accent)
+        hover_bg: .Some(rgb(0xE62A45u32, 1.0))
+        pressed_bg: .Some(rgb(0xC61834u32, 1.0))
+        radius: 12.0
+        pad: ui.Insets.xy(14.0, 8.0)
+        color: .Some(rgb(0xFFFFFFu32, 1.0))
+        font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD)
+    })
+    let hint = text_style(mut v, p, 10.5, ui.FACE_REGULAR, p.tertiary)
+    v.row("composer_row", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 16.0, top: 4.0, right: 16.0, bottom: 12.0 } }) { mut v =>
+        v.col("composer", ui.Box { style: composer_st, w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+            v.editor("composer_input", "Message", s.doc, s.owner, ui.EditorSpec {
+                w: .Fill
+                h: ui.Sizing.Fixed { pt: 56.0 }
+                style: editor_st
+                font: .Some(ui.Font.sized(14.0, ui.FACE_REGULAR))
+            }, { move c => .Edit(move c) })
+            v.row("composer_foot", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                v.text("hint", "Enter sends · Shift+Enter for a new line · IME ready · ${s.doc.line_count()} lines", hint)
+                v.spacer("flex", .Fill, .Hug)
+                v.text("draft", if s.doc.is_empty() { "empty" } else { "${s.doc.len()} bytes" }, hint)
+                v.button_box("send", "Send", .Fixed { pt: 62.0 }, .Fixed { pt: 28.0 }, send_st, .Send)
+            }
+        }
+    }
+}
+
+fn draw_details(mut v: ui.View<Msg>, s: State, p: Pal, overlay: bool) {
+    let panel_st = v.style(ui.Style {
+        bg: .Some(p.raised)
+        border_w: 0.8
+        border: .Some(p.border)
+        radius: if overlay { 16.0 } else { 0.0 }
+        pad: ui.Insets.all(14.0)
+        shadow_blur: if overlay { 26.0 } else { 0.0 }
+        shadow_dy: if overlay { 8.0 } else { 0.0 }
+        shadow_alpha: if overlay { 0.30 } else { 0.0 }
+        overlay
+        frost: if overlay && !s.prefs.solid { 0.8 } else { 0.0 }
+    })
+    let title_st = text_style(mut v, p, 15.0, ui.FACE_SEMIBOLD, p.text)
+    let row_title = text_style(mut v, p, 13.5, ui.FACE_MEDIUM, p.text)
+    let sub_st = text_style(mut v, p, 11.5, ui.FACE_REGULAR, p.secondary)
+    let body_st = text_style(mut v, p, 12.5, ui.FACE_REGULAR, p.text)
+    let hover = rgb(if s.prefs.dark { 0xFFFFFFu32 } else { 0x000000u32 }, 0.06)
+    let btn = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(hover)
+        radius: 8.0
+        pad: ui.Insets.xy(8.0, 5.0)
+        color: .Some(p.secondary)
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+    })
+    let row_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(hover)
+        pressed_bg: .Some(rgb(if s.prefs.dark { 0xFFFFFFu32 } else { 0x000000u32 }, 0.1))
+        radius: 10.0
+        pad: ui.Insets.xy(10.0, 8.0)
+    })
+    v.col("details", ui.Box { style: panel_st, w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
+        v.row("details_head", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+            if s.detail_page > 0u64 {
+                v.button_box("back", "‹ Back", .Hug, .Fixed { pt: 26.0 }, btn, .BackDetail)
+            }
+            v.text("details_title", if s.detail_page == 0u64 { "Details" } else { detail_title(s.detail_page) }, title_st)
+            v.spacer("flex", .Fill, .Hug)
+            v.button_box("details_close", "×", .Fixed { pt: 26.0 }, .Fixed { pt: 26.0 }, btn, .CloseDetails)
+        }
+        if s.detail_page == 0u64 {
+            v.col("detail_list", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                for i in 0..6u64 {
+                    let pg = i + 1u64
+                    v.col_ix(i, ui.Box { style: row_st, w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                        v.on_click(.OpenDetail(pg))
+                        v.row("r", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+                            v.text("t", detail_title(pg), row_title)
+                            v.spacer("f", .Fill, .Hug)
+                            v.text("chev", "›", sub_st)
+                        }
+                        v.text("d", if pg == 1u64 { "What Atlas remembers about this chat" } else if pg == 2u64 { "Scheduled work" } else if pg == 3u64 { "Connected helpers and tools" } else if pg == 4u64 { "Permissions and limits" } else if pg == 5u64 { "Recent events" } else { "Reasoning and context" }, sub_st)
+                    }
+                }
+            }
+        } else {
+            v.col("detail_page", ui.Box { w: .Fill, h: .Fill, gap: 10.0 }) { mut v =>
+                v.text("detail_body", detail_body(s.detail_page), body_st)
+                if s.detail_page == 1u64 {
+                    let stat = v.style(ui.Style { bg: .Some(p.sunken), radius: 10.0, border_w: 0.7, border: .Some(p.border), pad: ui.Insets.all(10.0), font: ui.Font.sized(11.5, ui.FACE_REGULAR), color: .Some(p.secondary) })
+                    v.text("note", "Memory is stored in the workspace journal and never leaves this Mac unless a tool asks.", stat)
+                }
+            }
+        }
+        v.spacer("flex", .Fill, .Fill)
+        v.text("details_foot", "Esc: back / close · ⌘⌃S: sidebar · ⌘I: details", text_style(mut v, p, 10.0, ui.FACE_REGULAR, p.tertiary))
+    }
+}
+
+fn draw(s: State, mut v: ui.View<Msg>) {
+    let p = pal(s.prefs.dark, s.prefs.contrast, s.prefs.solid)
+    let vp = v.vp()
+    let wide = vp.w >= 1040.0
+    let rail = s.prefs.collapsed || vp.w < 720.0
+    let sbw = if rail { 64.0 } else { s.sidebar_w }
+    let details_inline = s.prefs.details && wide
+    let details_overlay = s.prefs.details && !wide
+    let draw_rail = rail
+    let chat_avail = vp.w - sbw - 6.0 - (if details_inline { 304.0 } else { 0.0 })
+    let bubble_w = std.num.clamp(chat_avail * 0.74, 200.0, 470.0)
+    // Global shortcuts.
+    v.key(ui.KeyIn.Char { ch: 115u32 }, ui.Mods { cmd: true, ctrl: true }, .ToggleSidebar)
+    v.key(ui.KeyIn.Char { ch: 105u32 }, ui.Mods { cmd: true }, .ToggleDetails)
+    v.key(ui.KeyIn.Char { ch: 116u32 }, ui.Mods { cmd: true, shift: true }, .ToggleTheme)
+    v.key(ui.KeyIn.Char { ch: 99u32 }, ui.Mods { cmd: true, shift: true }, .ToggleContrast)
+    v.key(ui.KeyIn.Char { ch: 114u32 }, ui.Mods { cmd: true, shift: true }, .ToggleTransparency)
+    v.key(ui.KeyIn.Char { ch: 109u32 }, ui.Mods { cmd: true, shift: true }, .ToggleMotion)
+    v.key(ui.KeyIn.Escape, ui.Mods {}, .CloseDetails)
+    // Root is a row: sidebar / divider / main. Its own bg only paints the content area (right of
+    // sidebar) when sidebar vibrancy is on; NSVisualEffectView shows through on the left.
+    v.stack("root", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.row("columns", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            // Sidebar is transparent so the native NSVisualEffectView shows through.
+            let sb = if s.prefs.solid { v.style(ui.Style { bg: .Some(p.raised) }) } else { v.style(ui.Style { bg: .Some(ui.Color.clear()) }) }
+            v.col("sidebar_slot", ui.Box { style: sb, w: .Fixed { pt: sbw }, h: .Fill }) { mut v =>
+                draw_sidebar(mut v, s, p, s.mascot, draw_rail, sbw, vp.h)
+            }
+            // Divider: drag to resize, drag past minimum to collapse, double-click to reset.
+            let div_st = v.style(ui.Style {
+                bg: .Some(p.border)
+                hover_bg: .Some(p.accent)
+                radius: 1.0
+                overlay: false
+                pad: ui.Insets.zero()
+            })
+            let divider_hit_st = v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(rgb(0xFFFFFFu32, 0.05)) })
+            v.stack("divider", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fill }) { mut v =>
+                v.row("divider_center", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    v.spacer("a", .Fill, .Fill)
+                    v.rect("divider_line", ui.Box { style: div_st, w: .Fixed { pt: 0.6 }, h: .Fill })
+                    v.spacer("b", .Fill, .Fill)
+                }
+                v.rect("divider_hit", ui.Box { style: divider_hit_st, w: .Fill, h: .Fill })
+                v.on_input { move ev =>
+                    match ev.kind {
+                        .Down { button, clicks } => {
+                            if button is .Left && clicks >= 2u32 { .Send(.ResetWidth) } else { .Pass }
+                        }
+                        _ => .Pass
+                    }
+                }
+                v.on_drag { ev =>
+                    match ev.kind {
+                        .Start => .Some(.DragW(if draw_rail { 200.0 } else { ev.x }))
+                        .Move => .Some(.DragW(ev.x))
+                        .End => .Some(.DragEnd)
+                        .Cancel => .Some(.DragEnd)
+                    }
+                }
+            }
+            // Main column: paints an opaque canvas, with a column of header, transcript, composer.
+            v.col("main", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(p.canvas) }) }) { mut v =>
+                v.row("main_inner", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    v.col("chat_col", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                        draw_header(mut v, s, p, sbw, draw_rail, details_inline)
+                        draw_transcript(mut v, s, p, bubble_w)
+                        draw_composer(mut v, s, p)
+                    }
+                    if details_inline {
+                        v.col("details_col", ui.Box { w: .Fixed { pt: 304.0 }, h: .Fill }) { mut v =>
+                            draw_details(mut v, s, p, false)
+                        }
+                    }
+                }
+            }
+        }
+        if details_overlay {
+            // Slides over the chat at medium width (720..1040) as a right-side overlay panel.
+            v.row("details_overlay_slot", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+                v.spacer("l", .Fill, .Fill)
+                v.col("details_overlay", ui.Box { w: .Fixed { pt: 312.0 }, h: .Fill, style: v.style(ui.Style { overlay: true, pad: ui.Insets { left: 0.0, top: s.chrome.top + 6.0, right: 10.0, bottom: 10.0 } }) }) { mut v =>
+                    draw_details(mut v, s, p, true)
+                }
+            }
+        }
+    }
+}
+
+fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        .Select(i) => { s.selected = i }
+        .ToggleSidebar => { s.prefs.collapsed = !s.prefs.collapsed; s.prefs_dirty = true }
+        .Collapse(v) => { s.prefs.collapsed = v; s.prefs_dirty = true }
+        .DragW(x) => {
+            if !s.dragging { s.dragging = true; s.drag_w = x }
+            if x < 140.0 {
+                s.dragging = false
+                s.prefs.collapsed = true
+                s.prefs_dirty = true
+            } else {
+                let w = std.num.clamp(x, 200.0, 360.0)
+                s.sidebar_w = w
+                s.prefs.width = w
+                s.prefs.collapsed = false
+                s.prefs_dirty = true
+            }
+        }
+        .DragEnd => {
+            s.dragging = false
+            s.prefs_dirty = true
+        }
+        .ResetWidth => { s.sidebar_w = 248.0; s.prefs.width = 248.0; s.prefs.collapsed = false; s.prefs_dirty = true }
+        .ToggleDetails => { s.prefs.details = !s.prefs.details; s.prefs_dirty = true }
+        .OpenDetail(pg) => { s.detail_page = pg }
+        .BackDetail => { if s.detail_page > 0u64 { s.detail_page -= 1u64 } }
+        .CloseDetails => {
+            if s.prefs.details {
+                if s.detail_page > 0u64 { s.detail_page = 0u64 } else { s.prefs.details = false; s.prefs_dirty = true }
+            }
+        }
+        .Send => {
+            if !s.doc.is_empty() { s.sent += 1u64 }
+        }
+        .Edit(c) => {
+            if s.doc.apply_change(c) is .Some(d) { s.delta = .Some(d) }
+        }
+        .ToggleTheme => { s.prefs.dark = !s.prefs.dark; s.prefs_dirty = true; s.needs_theme_sync = true }
+        .ToggleContrast => { s.prefs.contrast = !s.prefs.contrast; s.prefs_dirty = true }
+        .ToggleTransparency => { s.prefs.solid = !s.prefs.solid; s.prefs_dirty = true; s.needs_theme_sync = true }
+        .ToggleMotion => { s.prefs.reduced_motion = !s.prefs.reduced_motion; s.prefs_dirty = true }
+        .Quit => { s.quit = true; cmds.quit() }
+    }
+    move cmds
+}
+
+fn viewport(sbw: f32) -> f32 { sbw }
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, std.sys.Host } { run_app() }
+}
+
+fn arg_value(args: Vec<str>, name: str) -> Option<str> {
+    let i = 0u64
+    while i + 1u64 < args.len() {
+        if args[i] == name { return .Some(args[i + 1u64].clone()) }
+        i += 1u64
+    }
+    .None
+}
+
+fn has_arg(args: Vec<str>, name: str) -> bool {
+    for a in args { if a == name { return true } }
+    false
+}
+
+fn find_sample(home: str) -> str needs { std.sys.Fs } {
+    let candidates: Vec<str> = [
+        "${home}/events.jsonl",
+        "spike2/sample/events.jsonl",
+        "sample/events.jsonl",
+        "../spike2/sample/events.jsonl",
+    ]
+    for c in candidates {
+        let exists = try { std.sys.Fs.exists(c)? } catch { _ => false }
+        if exists { return c.clone() }
+    }
+    ""
+}
+
+fn run_app() -> u8 needs { ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let args = std.os.args()
+    let home = home_dir()
+    let prefs_path = "${home}/ui2-prefs.txt"
+    let make_dir = try { std.sys.Fs.make_dir_all(home)?; true } catch { _ => false }
+    let _ = make_dir
+    let prefs = read_prefs(prefs_path)
+    if has_arg(args, "--light") { prefs.dark = false }
+    if has_arg(args, "--dark") { prefs.dark = true }
+    if has_arg(args, "--contrast") { prefs.contrast = true }
+    if has_arg(args, "--solid") { prefs.solid = true }
+    if has_arg(args, "--no-details") { prefs.details = false }
+    if has_arg(args, "--details") { prefs.details = true }
+    if has_arg(args, "--reduced-motion") { prefs.reduced_motion = true }
+    if has_arg(args, "--collapsed") { prefs.collapsed = true }
+    if std.sys.Env.var("UI2_THEME") is .Some(v) {
+        if v == "light" { prefs.dark = false } else if v == "dark" { prefs.dark = true }
+    }
+    if std.sys.Env.var("UI2_CONTRAST") is .Some(v) { prefs.contrast = v == "1" }
+    if std.sys.Env.var("UI2_SOLID") is .Some(v) { prefs.solid = v == "1" }
+    if std.sys.Env.var("UI2_MOTION") is .Some(v) { prefs.reduced_motion = v == "reduced" }
+    let window_glass = std.sys.Env.var("UI2_WINDOW_GLASS").unwrap_or("") == "1" || has_arg(args, "--window-glass")
+    let shot_path = arg_value(args, "--screenshot").unwrap_or("")
+    let duration_ms: u64 = 0u64
+    if arg_value(args, "--duration") is .Some(v) { duration_ms = (std.num.parse_u64(v) ?? 0u64) * 1000u64 }
+    let bench = has_arg(args, "--bench")
+        let duration_s = arg_value(args, "--duration")
+
+    let sample = find_sample(home)
+    let rows = load_sample(sample)
+    let chats = default_chats()
+    let .Some(doc) = ui.SharedDocument.new(ui.key("composer"), "Draft: review the launch plan with ivy\nSecond line for multiline editing and IME.", ui.doc.HistoryLimit {}, 2u64) else {
+        std.sys.Stdio.eprintln("ui2spike: could not create document")
+        return 3u8
+    }
+    let .Some(owner) = doc.mount(ui.key("composer_pane"), 1u64) else { return 4u8 }
+    let start_w: f32 = 1180.0
+    let start_h: f32 = 760.0
+    let arg_w = arg_value(args, "--width").unwrap_or("")
+    let arg_h = arg_value(args, "--height").unwrap_or("")
+    let req_w: f32 = if arg_w.len() > 0u64 { (std.num.parse_u64(arg_w) ?? 1180u64).to_f32() } else { start_w }
+    let req_h: f32 = if arg_h.len() > 0u64 { (std.num.parse_u64(arg_h) ?? 760u64).to_f32() } else { start_h }
+    let mode = ui.SurfaceMode.Standard { unified_toolbar: true, min_w_pt: 640.0, min_h_pt: 480.0 }
+    let theme = if prefs.dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
+    let sh = ui.Window.open(req_w, req_h, "bloodyagent", theme, mode)
+    if !sh.is_open() {
+        std.sys.Stdio.eprintln("ui2spike: window did not open")
+        return 2u8
+    }
+    let mascot = upload_mascot(mut sh, 0u64)
+    let _ = sh.set_traffic_light_inset(.None)
+    let init_w = prefs.width
+    let init_collapsed = prefs.collapsed
+    let init_reduced = prefs.reduced_motion
+    let state = State {
+        rows: move rows
+        chats: move chats
+        selected: 0u64
+        sidebar_w: init_w
+        drag_w: init_w
+        dragging: false
+        detail_page: 0u64
+        chrome: sh.titlebar_insets()
+        mascot: mascot
+        doc: move doc
+        owner: owner
+        delta: .None
+        needs_theme_sync: true
+        prefs_dirty: false
+        sent: 0u64
+        quit: false
+        theme_flash: 0u64
+        prefs: prefs
+    }
+    if arg_value(args, "--page") is .Some(v) { state.detail_page = std.num.parse_u64(v) ?? 0u64 }
+    if init_collapsed { state.sidebar_w = init_w }
+    let w = ui.Scene.open<Msg>(4096u64, req_w, req_h)
+    if init_reduced { w.prefer(.Reduced) }
+    let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(32u64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+    let text = ui.OutlineText {}
+    let initial_chrome = sh.titlebar_insets()
+    std.sys.Stdio.eprintln("ui2spike: chrome top=${initial_chrome.top} left=${initial_chrome.left} right=${initial_chrome.right} caps=${sh.has_cap(ui.CAP_GLASS)} glass=${sh.has_cap(ui.CAP_QUAD_FROST)} a11y=${sh.has_cap(ui.CAP_A11Y)} ime=${sh.has_cap(ui.CAP_IME)}")
+
+    // Initial frame.
+    let kind = w.step_host_with(state, mut sh, draw)
+    if !(kind is ui.engine.FrameKind.Idle) {
+        let _ = sh.present(mut w, kind, w.wants_frame())
+    }
+    // Focus the composer on open so typing and IME work immediately.
+    w.input_with(mut state, .Focus(ui.key("root").child("columns").child("main").child("main_inner").child("chat_col").child("composer_row").child("composer").child("composer_input")), draw, on)
+    let kind = w.step_host_with(state, mut sh, draw)
+    if !(kind is ui.engine.FrameKind.Idle) {
+        let _ = sh.present(mut w, kind, w.wants_frame())
+    }
+
+    let composer_id = ui.key("root").child("columns").child("main").child("main_inner").child("chat_col").child("composer_row").child("composer").child("composer_input")
+    let transcript_id = ui.key("root").child("columns").child("main").child("main_inner").child("chat_col").child("transcript")
+    let bench_ok = true
+    if bench {
+        std.sys.Stdio.eprintln("ui2spike: BENCH scene nodes=${w.node_count()} a11y=${w.a11y_count()}")
+        std.sys.Stdio.eprintln("ui2spike: BENCH focus=${w.focused() == composer_id} start_w=${ui.Scene.vp(w).w}")
+        // Seed a known draft marker and scroll the transcript.
+        w.input_with(mut state, .Commit { text: " [bench]", composed: false }, draw, on)
+        if state.delta is .Some(d) { w.reconcile_document(state.doc, d); state.delta = .None }
+        let kind = w.step_host_with(state, mut sh, draw)
+        if !(kind is ui.engine.FrameKind.Idle) { let _ = sh.present(mut w, kind, w.wants_frame()) }
+        let marker_ok = state.doc.text().contains("[bench]")
+        for _w in 0..3u64 {
+            w.input_with(mut state, .Wheel { x: 320.0, y: 320.0, dy: 260.0 }, draw, on)
+            if state.delta is .Some(d) { w.reconcile_document(state.doc, d); state.delta = .None }
+            let k = w.step_host_with(state, mut sh, draw)
+            if !(k is ui.engine.FrameKind.Idle) { let _ = sh.present(mut w, k, w.wants_frame()) }
+        }
+        let scroll0 = w.scroll_of(transcript_id)
+        std.sys.Stdio.eprintln("ui2spike: BENCH seed marker=${marker_ok} scroll=${scroll0}")
+
+        // Phase 1: walk from current width to 720, Phase 2: 720 -> 1600, Phase 3: 1600 -> 720.
+        let samples: Vec<u64> = []
+        let step_samples: Vec<u64> = []
+        let present_samples: Vec<u64> = []
+        let cur_w = (ui.Scene.vp(w).w.to_u64())
+        let targets: [u64; 3] = [720u64, 1600u64, 720u64]
+        let prev_w = cur_w
+        let phase = 0u64
+        for target in targets {
+            samples.clear(); step_samples.clear(); present_samples.clear()
+            let delta_steps = target.to_i64() - prev_w.to_i64()
+            let n_steps: u64 = if delta_steps < 0 { ((-delta_steps) / 20i64 + 1i64).to_u64() } else { (delta_steps / 40i64 + 1i64).to_u64() }
+            for s_i in 1u64..(n_steps + 1u64) {
+                let frac = s_i.to_f32() / n_steps.to_f32()
+                let nw = prev_w.to_f32() + (target.to_f32() - prev_w.to_f32()) * frac
+                let nwu = nw.to_u64()
+                sh.set_logical_size(nwu.to_u32(), req_h.to_u32())
+                let prev_vp_w = ui.Scene.vp(w).w
+                w.input_with(mut state, .Resize { width: nwu.to_f32(), height: req_h }, draw, on)
+                let new_vp_w = ui.Scene.vp(w).w
+                let crossed = (prev_vp_w < 720.0) != (new_vp_w < 720.0) || (prev_vp_w < 1040.0) != (new_vp_w < 1040.0)
+                if crossed { w.invalidate() }
+                let t0 = std.perf.now_ns()
+                let ok = {
+                    let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 32u64)
+                    sh.poll_inputs_with(2u64, mut into, mut w, mut state, text, draw, on)
+                }
+                let t1 = std.perf.now_ns()
+                if !ok { bench_ok = false; break }
+                if state.delta is .Some(d) { w.reconcile_document(state.doc, d); state.delta = .None }
+                let chrome = sh.titlebar_insets()
+                if chrome.top != state.chrome.top || chrome.left != state.chrome.left || chrome.right != state.chrome.right {
+                    state.chrome = chrome
+                    w.invalidate()
+                }
+                let sz = ui.Scene.vp(w)
+                let rail = state.prefs.collapsed || sz.w < 720.0
+                let eff_w = if rail { 64.0 } else { state.sidebar_w }
+                if sh.core.sidebar_w != eff_w { sh.core.sidebar_w = eff_w }
+                let kind = w.step_host_with(state, mut sh, draw)
+                let t2 = std.perf.now_ns()
+                if !(kind is ui.engine.FrameKind.Idle) {
+                    let _ = sh.present(mut w, kind, w.wants_frame())
+                }
+                let t3 = std.perf.now_ns()
+                samples.push(t3 - t0)
+                step_samples.push(t2 - t1)
+                present_samples.push(t3 - t2)
+            }
+            // settle frames and verify state after reaching the target size
+            for _f in 0..4u64 {
+                let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 32u64)
+                let alive = sh.poll_inputs_with(4u64, mut into, mut w, mut state, text, draw, on)
+                if !alive { bench_ok = false; break }
+                let kind = w.step_host_with(state, mut sh, draw)
+                if !(kind is ui.engine.FrameKind.Idle) { let _ = sh.present(mut w, kind, w.wants_frame()) }
+            }
+            samples.sort(); step_samples.sort(); present_samples.sort()
+            let n = samples.len()
+            let median = if n > 0 { samples[n / 2u64] } else { 0u64 }
+            let p95 = if n > 0 { samples[(n * 95u64) / 100u64] } else { 0u64 }
+            let maxv = if n > 0 { samples[n - 1u64] } else { 0u64 }
+            let smed = if n > 0 { step_samples[n / 2u64] } else { 0u64 }
+            let pmed = if n > 0 { present_samples[n / 2u64] } else { 0u64 }
+            let scroll_now = w.scroll_of(transcript_id)
+            let focus_now = w.focused() == composer_id
+            let draft_now = state.doc.text().contains("[bench]")
+            let vp_now = ui.Scene.vp(w)
+            std.sys.Stdio.eprintln("ui2spike: BENCH phase=${phase} target=${target} frames=${n} frame_p50_us=${median / 1000u64} p95_us=${p95 / 1000u64} max_us=${maxv / 1000u64} step_p50_us=${smed / 1000u64} present_p50_us=${pmed / 1000u64} vw=${vp_now.w} scroll=${scroll_now} focus=${focus_now} draft=${draft_now}")
+            if scroll_now <= 0.0 || !focus_now || !draft_now || vp_now.w < target.to_f32() - 2.0 { bench_ok = false }
+            prev_w = target
+            phase += 1u64
+        }
+        std.sys.Stdio.eprintln("ui2spike: BENCH result ok=${bench_ok} SENT=${state.sent}")
+        if bench_ok { state.quit = true; duration_ms = 0u64 } else { state.quit = true }
+    }
+    let started = std.perf.now_ns()
+    w.invalidate()
+    let last_vp_w = ui.Scene.vp(w).w
+    let shot_done = false
+    let last_frame = std.perf.now_ns()
+    let frames: u64 = 0u64
+    while !state.quit && sh.is_open() {
+        // Apply theme / glass changes requested by state (env toggles or keyboard).
+        if state.needs_theme_sync {
+            state.needs_theme_sync = false
+            let theme_now = if state.prefs.dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
+            let _ = sh.set_theme(theme_now)
+            let glass = if window_glass && !state.prefs.solid {
+                let k = ui.GlassKnobs.glass(ui.GlassStyle.Regular, 0.0)
+                k.appearance = if state.prefs.dark { ui.GlassAppearance.Dark } else { ui.GlassAppearance.Light }
+                if state.prefs.contrast { k.tint_alpha = 0.25; k.tint_rgb = if state.prefs.dark { 0x000000u32 } else { 0xFFFFFFu32 } }
+                k
+            } else {
+                ui.GlassKnobs.off()
+            }
+            let _ = sh.set_glass(glass)
+            w.invalidate()
+        }
+        let chrome = sh.titlebar_insets()
+        if chrome.top != state.chrome.top || chrome.left != state.chrome.left || chrome.right != state.chrome.right {
+            state.chrome = chrome
+            w.invalidate()
+        }
+        let sz = ui.Scene.vp(w)
+        let rail = state.prefs.collapsed || sz.w < 720.0
+        let eff_w = if rail { 64.0 } else { state.sidebar_w }
+        if sh.core.sidebar_w != eff_w { sh.core.sidebar_w = eff_w }
+        if state.prefs.reduced_motion { w.prefer(.Reduced) } else if w.motion.pref is .Reduced { w.prefer(.Full) }
+
+        let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 32u64)
+        let wait_ms: u64 = if duration_ms > 0u64 { 16u64 } else { 1000u64 }
+        let alive = sh.poll_inputs_with(wait_ms, mut into, mut w, mut state, text, draw, on)
+        if !alive { break }
+        if state.delta is .Some(d) { w.reconcile_document(state.doc, d); state.delta = .None }
+        let vp_now_w = ui.Scene.vp(w).w
+        if (last_vp_w < 720.0) != (vp_now_w < 720.0) || (last_vp_w < 1040.0) != (vp_now_w < 1040.0) {
+            w.invalidate()
+        }
+        last_vp_w = vp_now_w
+        if state.prefs_dirty {
+            state.prefs_dirty = false
+            let _ = write_prefs(prefs_path, state.prefs)
+        }
+        let kind = w.step_host_with(state, mut sh, draw)
+        if !(kind is ui.engine.FrameKind.Idle) {
+            let _ = sh.present(mut w, kind, w.wants_frame())
+            frames += 1u64
+            last_frame = std.perf.now_ns()
+        }
+        let elapsed_ns = std.perf.now_ns() - started
+        // Let the first frames paint before taking the screenshot.
+        if !shot_done && shot_path.len() > 0u64 && frames >= 1u64 {
+            let ok = sh.screenshot(shot_path)
+            std.sys.Stdio.eprintln("ui2spike: screenshot ${shot_path} ok=${ok}")
+            shot_done = true
+        }
+        if duration_ms > 0u64 && elapsed_ns >= duration_ms * 1_000_000u64 { break }
+    }
+    let _ = duration_s
+    std.sys.Stdio.eprintln("ui2spike: exit frames=${frames} elapsed_ms=${(std.perf.now_ns() - started) / 1_000_000u64} sent=${state.sent} open=${sh.is_open()}")
+    sh.close()
+    0u8
+}
+
+fn test_state(move text: str) -> Option<State> {
+    let .Some(doc) = ui.SharedDocument.new(ui.key("tcomposer"), move text, ui.doc.HistoryLimit {}, 2u64) else { return .None }
+    let .Some(owner) = doc.mount(ui.key("tcomposer_pane"), 1u64) else { return .None }
+    let rows: Vec<Row> = []
+    for i in 0..200u64 { rows.push(sample_row(i)) }
+    .Some(State {
+        rows: move rows
+        chats: default_chats()
+        selected: 0u64
+        sidebar_w: 248.0
+        drag_w: 248.0
+        dragging: false
+        detail_page: 0u64
+        chrome: ui.TitlebarInsets {}
+        mascot: ui.ImageId.none()
+        doc: move doc
+        owner: owner
+        delta: .None
+        needs_theme_sync: true
+        prefs_dirty: false
+        sent: 0u64
+        quit: false
+        theme_flash: 0u64
+        prefs: Prefs {}
+    })
+}
+
+test "spike: layout, a11y, shortcuts, IME, copy and resize state" {
+    let .Some(state) = test_state("Hello world") else { assert false; return }
+    let w = ui.Scene.open<Msg>(4096u64, 1180.0, 760.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(state, mut sh, ui.OutlineText {}, draw)
+    assert w.node_count() > 1000u64
+    assert w.a11y_count() > 100u64
+    let title_id = ui.key("root").child("columns").child("main").child("main_inner").child("chat_col").child("header").child("titles").child("chat_title")
+    let .Some(title_r) = w.rect_of(title_id) else { assert false; return }
+    assert title_r.w > 20.0
+
+    // Sidebar toggle keyboard shortcut.
+    w.input_with(mut state, .Key { key: ui.KeyIn.Char { ch: 115u32 }, mods: ui.Mods { cmd: true, ctrl: true } }, draw, on)
+    assert state.prefs.collapsed
+    w.input_with(mut state, .Key { key: ui.KeyIn.Char { ch: 115u32 }, mods: ui.Mods { cmd: true, ctrl: true } }, draw, on)
+    assert !state.prefs.collapsed
+
+    // Details shortcut, push a page and go back, then Escape closes.
+    w.input_with(mut state, .Key { key: ui.KeyIn.Char { ch: 105u32 }, mods: ui.Mods { cmd: true } }, draw, on)
+    assert !state.prefs.details
+    w.input_with(mut state, .Key { key: ui.KeyIn.Char { ch: 105u32 }, mods: ui.Mods { cmd: true } }, draw, on)
+    assert state.prefs.details
+    w.input_with(mut state, .Activate { id: ui.key("details_none") }, draw, on)
+    state.detail_page = 2u64
+    state.prefs.details = true
+    let _ = w.step_with(state, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut state, .Key { key: ui.KeyIn.Escape, mods: ui.Mods {} }, draw, on)
+    assert state.detail_page == 0u64
+    assert state.prefs.details
+    w.input_with(mut state, .Key { key: ui.KeyIn.Escape, mods: ui.Mods {} }, draw, on)
+    assert !state.prefs.details
+
+    // Theme/contrast/transparency/motion shortcuts flip their state.
+    w.input_with(mut state, .Key { key: ui.KeyIn.Char { ch: 116u32 }, mods: ui.Mods { cmd: true, shift: true } }, draw, on)
+    assert !state.prefs.dark
+    w.input_with(mut state, .Key { key: ui.KeyIn.Char { ch: 99u32 }, mods: ui.Mods { cmd: true, shift: true } }, draw, on)
+    assert state.prefs.contrast
+    w.input_with(mut state, .Key { key: ui.KeyIn.Char { ch: 114u32 }, mods: ui.Mods { cmd: true, shift: true } }, draw, on)
+    assert state.prefs.solid
+    w.input_with(mut state, .Key { key: ui.KeyIn.Char { ch: 109u32 }, mods: ui.Mods { cmd: true, shift: true } }, draw, on)
+    assert state.prefs.reduced_motion
+
+    // Multiline composer: focus, IME commit, Enter adds newline, select-all + copy.
+    let composer_id = ui.key("root").child("columns").child("main").child("main_inner").child("chat_col").child("composer_row").child("composer").child("composer_input")
+    w.input_with(mut state, .Focus { id: composer_id }, draw, on)
+    let _ = w.step_with(state, mut sh, ui.OutlineText {}, draw)
+    assert w.focused() == composer_id
+    w.input_with(mut state, .Commit { text: " 你好", composed: true }, draw, on)
+    if state.delta is .Some(d) { w.reconcile_document(state.doc, d); state.delta = .None }
+    assert state.doc.text().contains("你好")
+    let _ = w.step_with(state, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut state, .Key { key: ui.KeyIn.Enter, mods: ui.Mods { shift: true } }, draw, on)
+    if state.delta is .Some(d) { w.reconcile_document(state.doc, d); state.delta = .None }
+    assert state.doc.line_count() >= 2u64
+    let _ = w.step_with(state, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut state, .Key { key: ui.KeyIn.Char { ch: 97u32 }, mods: ui.Mods { cmd: true } }, draw, on)
+    let _ = w.step_with(state, mut sh, ui.OutlineText {}, draw)
+    w.input_with(mut state, .Key { key: ui.KeyIn.Char { ch: 99u32 }, mods: ui.Mods { cmd: true } }, draw, on)
+    assert w.clipboard.contains("你好")
+
+    // Resize to medium (overlay details) and narrow (rail).
+    state.prefs.details = true
+    w.input_with(mut state, .Resize { width: 900.0, height: 680.0 }, draw, on)
+    w.invalidate()
+    let _ = w.step_with(state, mut sh, ui.OutlineText {}, draw)
+    assert w.rect_of(ui.key("root").child("details_overlay_slot").child("details_overlay").child("details")).is_some()
+    assert w.rect_of(ui.key("root").child("columns").child("main").child("main_inner").child("details_col")).is_none()
+    w.input_with(mut state, .Resize { width: 700.0, height: 680.0 }, draw, on)
+    state.prefs.collapsed = false
+    w.invalidate()
+    let _ = w.step_with(state, mut sh, ui.OutlineText {}, draw)
+    let .Some(slot_r) = w.rect_of(ui.key("root").child("columns").child("sidebar_slot")) else { assert false; return }
+    assert slot_r.w == 64.0
+}
+
+test "spike: divider drag resizes and collapse persists state" {
+    let .Some(state) = test_state("Drag") else { assert false; return }
+    let w = ui.Scene.open<Msg>(4096u64, 1180.0, 760.0)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(state, mut sh, ui.OutlineText {}, draw)
+    let div_id = ui.key("root").child("columns").child("divider")
+    let .Some(r) = w.rect_of(div_id) else { assert false; return }
+    w.input_with(mut state, .Down { x: r.x + 2.0, y: 300.0 }, draw, on)
+    w.input_with(mut state, .Move { x: 340.0, y: 300.0 }, draw, on)
+    w.input_with(mut state, .Up { x: 340.0, y: 300.0 }, draw, on)
+    assert state.sidebar_w == 340.0
+    assert state.prefs.width == 340.0
+    assert state.prefs_dirty
+    let _ = w.step_with(state, mut sh, ui.OutlineText {}, draw)
+    let .Some(r2) = w.rect_of(div_id) else { assert false; return }
+    assert r2.x == 340.0
+    // Drag past the minimum collapses to the rail.
+    w.input_with(mut state, .Down { x: r2.x + 2.0, y: 300.0 }, draw, on)
+    w.input_with(mut state, .Move { x: 80.0, y: 300.0 }, draw, on)
+    w.input_with(mut state, .Up { x: 80.0, y: 300.0 }, draw, on)
+    assert state.prefs.collapsed
+    let _ = w.step_with(state, mut sh, ui.OutlineText {}, draw)
+    let _ = w.step_with(state, mut sh, ui.OutlineText {}, draw)
+    let .Some(r3) = w.rect_of(div_id) else { assert false; return }
+    assert r3.x == 64.0
+    // Double-click resets to the default width.
+    w.input_with(mut state, .Down { x: r3.x + 2.0, y: 300.0 }, draw, on)
+    w.input_with(mut state, .Up { x: r3.x + 2.0, y: 300.0 }, draw, on)
+    w.input_with(mut state, .Down { x: r3.x + 2.0, y: 300.0 }, draw, on)
+    w.input_with(mut state, .Up { x: r3.x + 2.0, y: 300.0 }, draw, on)
+    assert state.sidebar_w == 248.0
+    assert !state.prefs.collapsed
+}
+
+
+test "spike: prefs roundtrip remembers sidebar and accessibility switches" {
+    provide { std.sys.Host } {
+        let path = "/tmp/ui2-prefs-test.txt"
+        let p = Prefs { width: 312.0, collapsed: true, details: false, dark: false, contrast: true, solid: true, reduced_motion: true }
+        assert write_prefs(path, p)
+        let q = read_prefs(path)
+        assert q.width == 312.0
+        assert q.collapsed
+        assert !q.details
+        assert !q.dark
+        assert q.contrast
+        assert q.solid
+        assert q.reduced_motion
+    }
+}
