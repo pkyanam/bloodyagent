@@ -1,0 +1,1251 @@
+namespace bloodyagent
+
+// Agent Skills (https://agentskills.io/specification): a folder with SKILL.md
+// (YAML frontmatter + Markdown body) and optional resources.
+//
+// Loading has three stages: the catalog carries only name + description, the
+// instructions (body) load when the skill is used, and other files load only
+// when referenced. Every text here is untrusted data written by someone else:
+// it is shown to the model, never treated as a grant. `allowed-tools` can only
+// narrow a bot's tools (see skill_narrow_tools), never add one.
+
+const SKILL_NAME_MAX: u64 = 64u64
+const SKILL_DESC_MAX: u64 = 1024u64
+const SKILL_COMPAT_MAX: u64 = 500u64
+const SKILL_LICENSE_MAX: u64 = 256u64
+const SKILL_FILE_MAX: u64 = 65_536u64
+const SKILL_RESOURCE_MAX: u64 = 262_144u64
+const SKILL_TOTAL_MAX: u64 = 2_097_152u64
+const SKILL_FILES_MAX: u64 = 256u64
+const SKILL_DEPTH_MAX: u64 = 4u64
+const SKILL_SCAN_MAX: u64 = 2_000u64
+const SKILL_TOKENS_MAX: u64 = 32u64
+const SKILL_TOOLS_MAX_BYTES: u64 = 512u64
+const SKILL_TURN_BODY_MAX: u64 = 32_768u64
+
+fn skill_reserved_words() -> Vec<str> {
+    [
+    "skill", "skills", "system", "assistant", "user", "tools", "tool",
+    "find-tool", "describe-tool", "activate-skill", "read-skill", "skill-catalog",
+    "catalog", "activate", "help", "voice", "unlink", "memory", "routines",
+    "remember", "share", "forget", "unshare", "handoff", "every", "remove",
+    "approve", "deny", "computer", "monid", "connector", "connectors", "mcp",
+    "admin", "root", "policy", "settings", "bloody", "bloodyagent", "full-access",
+    "stop", "list", "show", "add", "enable", "disable", "check", "diff", "new",
+    "review", "run", "runs", "connect", "disconnect", "status", "find", "limits",
+    "scripts", "references", "assets", "shared", "main"]
+}
+
+struct SkillFailure {
+    message: str,
+}
+
+fn skill_fail(message: str) -> SkillFailure {
+    SkillFailure { message: message.clone() }
+}
+
+fn skill_io_fail(path: str, what: str) -> SkillFailure {
+    SkillFailure { message: "${what} (${boat_sanitize_inline(path, 160)})" }
+}
+
+// ---- Names and reserved words ----
+
+fn skill_name_reason(name: str) -> str {
+    if name.is_empty() {
+        return "name is empty".clone()
+    }
+    if name.len() > SKILL_NAME_MAX {
+        return "name is longer than 64 characters".clone()
+    }
+    let i: u64 = 0
+    while i < name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45
+        if !ok {
+            return "name may contain only lowercase letters a-z, digits 0-9 and hyphens".clone()
+        }
+        i += 1
+    }
+    if name.byte(0) == 45 || name.byte(name.len() - 1) == 45 {
+        return "name must not start or end with a hyphen".clone()
+    }
+    if name.contains("--") {
+        return "name must not contain consecutive hyphens".clone()
+    }
+    "".clone()
+}
+
+fn skill_name_reserved(name: str) -> bool {
+    for r in skill_reserved_words() {
+        if name == r {
+            return true
+        }
+    }
+    name.starts_with("bloody-") || name.starts_with("system-") || name.starts_with("admin-")
+}
+
+// Strict name check for a new skill (spec rules plus reserved, misleading names).
+fn skill_validate_name(name: str) fails { SkillFailure } {
+    let reason = skill_name_reason(name.clone())
+    if !reason.is_empty() {
+        fail skill_fail("invalid skill name \"${boat_sanitize_inline(name, 80)}\": ${reason}")
+    }
+    if skill_name_reserved(name.clone()) {
+        fail skill_fail("skill name \"${name}\" is reserved: it could be mistaken for a command, tool or setting")
+    }
+}
+
+// Lenient check for skills written by other clients: spec problems are warnings.
+fn skill_name_warning(name: str, dir_name: str) -> str {
+    let reason = skill_name_reason(name.clone())
+    if !reason.is_empty() {
+        return "name \"${boat_sanitize_inline(name, 80)}\": ${reason}"
+    }
+    if !dir_name.is_empty() && name != dir_name {
+        return "name \"${name}\" does not match folder \"${boat_sanitize_inline(dir_name, 80)}\""
+    }
+    if skill_name_reserved(name.clone()) {
+        return "name \"${name}\" is reserved and cannot be enabled"
+    }
+    "".clone()
+}
+
+// ---- Hidden characters, UTF-8 length ----
+
+fn skill_cp_len(b: u8) -> u64 {
+    if b < 128u8 {
+        1u64
+    } else if b >= 0xC2u8 && b <= 0xDFu8 {
+        2u64
+    } else if b >= 0xE0u8 && b <= 0xEFu8 {
+        3u64
+    } else if b >= 0xF0u8 && b <= 0xF4u8 {
+        4u64
+    } else {
+        0u64
+    }
+}
+
+fn skill_cp_at(text: str, i: u64) -> u32 {
+    let n = text.len()
+    let b0 = text.byte(i)
+    let l = skill_cp_len(b0)
+    if l == 1u64 {
+        return b0.to_u32()
+    }
+    let cp: u32 = if l == 2u64 { (b0 & 31u8).to_u32() } else if l == 3u64 { (b0 & 15u8).to_u32() } else if l == 4u64 { (b0 & 7u8).to_u32() } else { 0xFFFDu32 }
+    let k: u64 = 1u64
+    while k < l && i + k < n {
+        cp = (cp << 6u32) | (text.byte(i + k) & 63u8).to_u32()
+        k += 1u64
+    }
+    cp
+}
+
+// Characters that hide text from a person or reorder it: controls, bidi
+// overrides, zero-width joiners used to hide words, tag characters, BOM.
+fn skill_cp_hidden(cp: u32) -> bool {
+    if cp < 32u32 {
+        return cp != 10u32 && cp != 9u32
+    }
+    if cp >= 0x7Fu32 && cp <= 0x9Fu32 {
+        return true
+    }
+    if cp == 0xADu32 || cp == 0x061Cu32 || cp == 0x180Eu32 || cp == 0xFEFFu32 {
+        return true
+    }
+    if cp >= 0x200Bu32 && cp <= 0x200Fu32 {
+        return cp != 0x200Cu32 && cp != 0x200Du32
+    }
+    if cp >= 0x202Au32 && cp <= 0x202Eu32 {
+        return true
+    }
+    if cp == 0x2028u32 || cp == 0x2029u32 {
+        return true
+    }
+    if cp >= 0x2060u32 && cp <= 0x2064u32 {
+        return true
+    }
+    if cp >= 0x2066u32 && cp <= 0x206Fu32 {
+        return true
+    }
+    if cp >= 0xFFF9u32 && cp <= 0xFFFBu32 {
+        return true
+    }
+    if cp >= 0xE0000u32 && cp <= 0xE007Fu32 {
+        return true
+    }
+    cp >= 0xE0100u32 && cp <= 0xE01EFu32
+}
+
+fn skill_cp_hex(cp: u32) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    let v = cp
+    let started = false
+    let shift: i32 = 12
+    while shift >= 0 {
+        let d = ((v >> shift.to_u32()) & 15u32).to_u64()
+        if d != 0u64 || started || shift == 0 {
+            out.push(digits[d..d + 1u64].clone())
+            started = true
+        }
+        shift -= 4
+    }
+    out
+}
+
+// First hidden character as (byte offset, codepoint text), or empty.
+fn skill_first_hidden(text: str) -> (u64, str) {
+    let i: u64 = 0
+    let n = text.len()
+    while i < n {
+        let l = skill_cp_len(text.byte(i))
+        if l == 0u64 || i + l > n {
+            return (i, "invalid utf-8".clone())
+        }
+        let cp = skill_cp_at(text.clone(), i)
+        if skill_cp_hidden(cp) {
+            return (i, "U+${skill_cp_hex(cp)}".clone())
+        }
+        i += l
+    }
+    (0u64, "".clone())
+}
+
+fn skill_char_count(text: str) -> u64 {
+    let i: u64 = 0
+    let n = text.len()
+    let count: u64 = 0
+    while i < n {
+        let l = skill_cp_len(text.byte(i))
+        i += if l == 0u64 { 1u64 } else { l }
+        count += 1u64
+    }
+    count
+}
+
+// Replaces control characters and invisible formatting with a space or '?'
+// for one-line display. Never used for decisions.
+fn skill_clean_line(text: str, max_bytes: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    let limit = if text.len() < max_bytes { text.len() } else { max_bytes }
+    let n = std.text.floor_char_boundary(text, limit)
+    let i: u64 = 0
+    while i < n {
+        let c = text.byte(i)
+        if c == 10 || c == 9 {
+            b.push_byte(32)
+            i += 1
+        } else if c < 32 || c == 127 {
+            b.push_byte(63)
+            i += 1
+        } else if c < 128 {
+            b.push_bytes(text[i..i + 1])
+            i += 1
+        } else {
+            let l = skill_cp_len(c)
+            if l == 0u64 || i + l > n {
+                break
+            }
+            let cp = skill_cp_at(text.clone(), i)
+            if skill_cp_hidden(cp) {
+                b.push_byte(63)
+            } else {
+                b.push_bytes(text[i..i + l])
+            }
+            i += l
+        }
+    }
+    b.to_str() ?? ""
+}
+
+// ---- allowed-tools ----
+
+fn skill_token_char(b: u8) -> bool {
+    boat_ascii_alpha(b) || boat_ascii_digit(b) || b == 95 || b == 45 || b == 58 || b == 46 || b == 47 || b == 42 || b == 63
+}
+
+fn skill_allowed_reason(raw: str) -> str {
+    let text = raw.trim()
+    if text.is_empty() {
+        return "".clone()
+    }
+    if text.len() > SKILL_TOOLS_MAX_BYTES {
+        return "allowed-tools is longer than 512 bytes".clone()
+    }
+    let tokens = text.split(" ")
+    let count: u64 = 0
+    for t in tokens {
+        if t.is_empty() {
+            continue
+        }
+        count += 1u64
+        if count > SKILL_TOKENS_MAX {
+            return "allowed-tools lists more than 32 tools".clone()
+        }
+        // Token forms: ToolName or ToolName(spec). Parse without Option<u64>.
+        let p = t.find("(") ?? 0u64
+        let has_open = t.len() > 0u64 && p < t.len()
+        let base_len = if has_open { p } else { t.len() }
+        if base_len == 0u64 {
+            return "allowed-tools token \"${skill_clean_line(t.clone(), 60)}\" has an empty tool name".clone()
+        }
+        let i: u64 = 0
+        while i < base_len {
+            if !skill_token_char(t.byte(i)) {
+                return "allowed-tools token \"${skill_clean_line(t.clone(), 60)}\" has an invalid character".clone()
+            }
+            i += 1
+        }
+        if has_open {
+            if t.byte(t.len() - 1u64) != 41 {
+                return "allowed-tools token \"${skill_clean_line(t.clone(), 60)}\" has an unclosed parenthesis".clone()
+            }
+            let j = p + 1u64
+            while j + 1u64 < t.len() {
+                let b = t.byte(j)
+                let ok = skill_token_char(b) || b == 32 || b == 44 || b == 61
+                if !ok {
+                    return "allowed-tools token \"${skill_clean_line(t.clone(), 60)}\" has an invalid character".clone()
+                }
+                j += 1u64
+            }
+        }
+    }
+    "".clone()
+}
+
+fn skill_allowed_tokens(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in raw.trim().split(" ") {
+        if !t.is_empty() {
+            out.push(t.clone())
+        }
+    }
+    out
+}
+
+// Does one allowed-tools token allow this tool id (`source/name`) or bare name?
+// `run_command` (Bash) tokens may carry a command prefix: Bash(git:*).
+fn skill_token_matches(token: str, tool_id: str, command: str) -> bool {
+    let p = token.find("(") ?? 0u64
+    let has_open = token.len() > 0u64 && p < token.len()
+    let base = if has_open { token[0..p].clone() } else { token.clone() }
+    let base_lower = std.text.ascii_lower_str(base.clone())
+    let id_lower = std.text.ascii_lower_str(tool_id.clone())
+    let slash = id_lower.find("/") ?? id_lower.len()
+    let source = if slash < id_lower.len() { id_lower[0..slash].clone() } else { "".clone() }
+    let name = if slash < id_lower.len() { id_lower[slash + 1u64..].clone() } else { id_lower.clone() }
+    let is_bash = base_lower == "bash" || base_lower == "run_command" || base_lower == "shell" || base_lower == "computer/run_command"
+    let name_ok = if base_lower.contains("/") {
+        base_lower == id_lower
+    } else {
+        base_lower == name || (is_bash && name == "run_command")
+    }
+    if !name_ok {
+        return false
+    }
+    if !has_open {
+        return true
+    }
+    if !is_bash {
+        return false
+    }
+    // Bash(git:*) / Bash(git status:*) narrows run_command by command prefix.
+    let spec = token[p + 1u64..token.len() - 1u64].trim()
+    if spec.is_empty() || spec == "*" {
+        return false
+    }
+    let prefix = if spec.ends_with(":*") { spec[0..spec.len() - 2u64].trim().clone() } else { spec.clone() }
+    if prefix.is_empty() {
+        return false
+    }
+    let cmd = command.trim()
+    if !(cmd == prefix || cmd.starts_with("${prefix} ")) {
+        return false
+    }
+    true
+}
+
+// Narrows the bot's tools to those the skill's allowed-tools lists. The result
+// is always a subset of `bot_tools`: allowed-tools can never widen rights, and
+// an empty allowed-tools changes nothing.
+fn skill_narrow_tools(allowed_tools: str, bot_tools: Vec<str>, command: str) -> Vec<str> {
+    let tokens = skill_allowed_tokens(allowed_tools.clone())
+    if tokens.is_empty() {
+        return bot_tools.clone()
+    }
+    let out: Vec<str> = []
+    for tool in bot_tools {
+        let mut_ok = false
+        for token in tokens {
+            if skill_token_matches(token.clone(), tool.clone(), command.clone()) {
+                mut_ok = true
+            }
+        }
+        if mut_ok {
+            out.push(tool.clone())
+        }
+    }
+    out
+}
+
+fn skill_tool_narrowed(allowed_tools: str, tool_id: str) -> bool {
+    let tokens = skill_allowed_tokens(allowed_tools.clone())
+    if tokens.is_empty() {
+        return true
+    }
+    let narrowed = skill_narrow_tools(allowed_tools.clone(), [tool_id.clone()], "".clone())
+    narrowed.len() > 0u64
+}
+
+// ---- Frontmatter (strict YAML subset) ----
+
+struct SkillMeta {
+    name: str = "",
+    description: str = "",
+    license: str = "",
+    compatibility: str = "",
+    allowed_tools: str = "",
+    meta_keys: Vec<str> = [],
+    meta_values: Vec<str> = [],
+}
+
+struct SkillParsed {
+    meta: SkillMeta,
+    body: str,
+}
+
+fn skill_indent(line: str) -> u64 {
+    let i: u64 = 0
+    while i < line.len() && (line.byte(i) == 32 || line.byte(i) == 9) {
+        i += 1u64
+    }
+    i
+}
+
+fn skill_unquote_double(raw: str) -> str fails { SkillFailure } {
+    if raw.len() < 2u64 || raw.byte(raw.len() - 1u64) != 34 {
+        fail skill_fail("unterminated double-quoted value")
+    }
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 1u64
+    while i + 1u64 < raw.len() {
+        let c = raw.byte(i)
+        if c == 92u8 {
+            if i + 2u64 > raw.len() - 1u64 {
+                fail skill_fail("dangling escape in double-quoted value")
+            }
+            let e = raw.byte(i + 1u64)
+            if e == 110u8 {
+                b.push_byte(10)
+            } else if e == 116u8 {
+                b.push_byte(9)
+            } else if e == 34u8 {
+                b.push_byte(34)
+            } else if e == 92u8 {
+                b.push_byte(92)
+            } else {
+                fail skill_fail("unsupported escape in double-quoted value (use \\n, \\t, \\\" or \\\\)")
+            }
+            i += 2u64
+        } else {
+            b.push_byte(c)
+            i += 1u64
+        }
+    }
+    b.to_str() ?? ""
+}
+
+fn skill_unquote_single(raw: str) -> str fails { SkillFailure } {
+    if raw.len() < 2u64 || raw.byte(raw.len() - 1u64) != 39 {
+        fail skill_fail("unterminated single-quoted value")
+    }
+    let raw2 = raw.replace("''", "'")
+    raw2[1..raw2.len() - 1u64].clone()
+}
+
+fn skill_scalar(raw: str) -> str fails { SkillFailure } {
+    let v = raw.trim()
+    if v.is_empty() {
+        return "".clone()
+    }
+    if v.byte(0) == 34u8 {
+        return skill_unquote_double(v)?
+    }
+    if v.byte(0) == 39u8 {
+        return skill_unquote_single(v)?
+    }
+    v.clone()
+}
+
+fn skill_block_text(lines: Vec<str>, start: u64, folded: bool, chomp_strip: bool, base_indent: u64) -> (str, u64) {
+    // Collects indented lines after a block scalar header. Returns text and the
+    // index of the first line that is not part of the block.
+    let collected: Vec<str> = []
+    let i = start
+    let block_indent: u64 = 0
+    while i < lines.len() {
+        let line = lines[i]
+        if line.trim().is_empty() {
+            collected.push("".clone())
+            i += 1u64
+            continue
+        }
+        let ind = skill_indent(line.clone())
+        if ind <= base_indent {
+            break
+        }
+        if block_indent == 0u64 {
+            block_indent = ind
+        }
+        if ind < block_indent {
+            break
+        }
+        collected.push(line[block_indent..].clone())
+        i += 1u64
+    }
+    while !collected.is_empty() && collected[collected.len() - 1u64].is_empty() {
+        collected = collected.slice(0u64, collected.len() - 1u64)
+    }
+    let out = ""
+    if folded {
+        let k: u64 = 0
+        while k < collected.len() {
+            let part = collected[k]
+            if part.is_empty() {
+                out.push("\n")
+            } else {
+                if k > 0u64 && !collected[k - 1u64].is_empty() && !out.ends_with("\n") {
+                    out.push(" ")
+                }
+                out.push(part.clone())
+            }
+            k += 1u64
+        }
+    } else {
+        let k: u64 = 0
+        while k < collected.len() {
+            if k > 0u64 {
+                out.push("\n")
+            }
+            out.push(collected[k].clone())
+            k += 1u64
+        }
+    }
+    if !chomp_strip && !collected.is_empty() {
+        out.push("\n")
+    }
+    (out, i)
+}
+
+// The first pass: split frontmatter from body without interpreting it.
+fn skill_split_frontmatter(text: str) -> (Vec<str>, str) fails { SkillFailure } {
+    // The caller already normalized CRLF.
+    if !text.starts_with("---\n") {
+        fail skill_fail("SKILL.md must start with `---` on its own line, then YAML frontmatter, then a closing `---`")
+    }
+    let rest = text[4..].clone()
+    let lines = rest.split("\n")
+    let fm: Vec<str> = []
+    let idx: u64 = 0
+    let closed = false
+    while idx < lines.len() {
+        let line = lines[idx]
+        if line == "---" {
+            closed = true
+            break
+        }
+        fm.push(line.clone())
+        idx += 1u64
+    }
+    if !closed {
+        fail skill_fail("SKILL.md frontmatter has no closing `---` line")
+    }
+    // Body: everything after the closing line, trimmed.
+    let body_b = std.bytes.Bytes.new()
+    let k = idx + 1u64
+    while k < lines.len() {
+        body_b.push_str(lines[k].clone())
+        if k + 1u64 < lines.len() {
+            body_b.push_byte(10)
+        }
+        k += 1u64
+    }
+    let body = body_b.to_str() ?? ""
+    (fm, body.trim().clone())
+}
+
+fn skill_parse_frontmatter(text_in: str) -> SkillParsed fails { SkillFailure } {
+    let text = text_in.replace("\r\n", "\n")
+    if text.contains("\r") {
+        fail skill_fail("SKILL.md contains a bare carriage return")
+    }
+    let (lines, body) = skill_split_frontmatter(text.clone())?
+    let meta = SkillMeta {}
+    let seen_name = false
+    let seen_desc = false
+    let seen_license = false
+    let seen_compat = false
+    let seen_tools = false
+    let seen_meta = false
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i]
+        let trimmed = line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            i += 1u64
+            continue
+        }
+        if skill_indent(line.clone()) > 0u64 {
+            fail skill_fail("frontmatter line ${i + 2u64}: unexpected indentation")
+        }
+        let colon = line.find(":") ?? fail skill_fail("frontmatter line ${i + 2u64}: expected `key: value`")
+        let key = line[0..colon].trim()
+        if key.is_empty() {
+            fail skill_fail("frontmatter line ${i + 2u64}: missing key before `:`")
+        }
+        let j: u64 = 0
+        while j < key.len() {
+            let b = key.byte(j)
+            if !(boat_ascii_alpha(b) || boat_ascii_digit(b) || b == 45 || b == 95) {
+                fail skill_fail("frontmatter line ${i + 2u64}: key \"${skill_clean_line(key.clone(), 40)}\" may use only letters, digits, - and _")
+            }
+            j += 1u64
+        }
+        let raw = line[colon + 1u64..].trim()
+        let is_block = raw == "|" || raw == "|-" || raw == "|+" || raw == ">" || raw == ">-" || raw == ">+"
+        i += 1u64
+        if key == "metadata" {
+            if seen_meta {
+                fail skill_fail("frontmatter line ${i + 1u64}: duplicate key \"metadata\"")
+            }
+            seen_meta = true
+            if !raw.is_empty() && raw != "{}" {
+                fail skill_fail("frontmatter line ${i}: metadata must be a map of keys to string values on the lines below")
+            }
+            while i < lines.len() {
+                let ml = lines[i]
+                if ml.trim().is_empty() || ml.trim().starts_with("#") {
+                    i += 1u64
+                    continue
+                }
+                let ind = skill_indent(ml.clone())
+                if ind == 0u64 {
+                    break
+                }
+                let mt = ml.trim()
+                let mc = mt.find(":") ?? fail skill_fail("frontmatter line ${i + 2u64}: metadata entry needs `key: value`")
+                let mk = mt[0..mc].trim()
+                if mk.is_empty() || mk.contains(" ") {
+                    fail skill_fail("frontmatter line ${i + 2u64}: metadata keys must be single words")
+                }
+                let mv = skill_scalar(mt[mc + 1u64..].clone())?
+                for existing in meta.meta_keys {
+                    if existing == mk {
+                        fail skill_fail("frontmatter line ${i + 2u64}: duplicate metadata key \"${skill_clean_line(mk.clone(), 40)}\"")
+                    }
+                }
+                meta.meta_keys.push(mk.clone())
+                meta.meta_values.push(mv.clone())
+                i += 1u64
+            }
+            continue
+        }
+        let value = ""
+        if is_block {
+            let folded = raw.starts_with(">")
+            let chomp_strip = raw.ends_with("-")
+            let (text_out, next) = skill_block_text(lines.clone(), i, folded, chomp_strip, 0u64)
+            value = text_out
+            i = next
+        } else {
+            value = skill_scalar(raw.clone())?
+        }
+        if key == "name" {
+            if seen_name {
+                fail skill_fail("frontmatter line ${i}: duplicate key \"name\"")
+            }
+            seen_name = true
+            meta.name = value
+        } else if key == "description" {
+            if seen_desc {
+                fail skill_fail("frontmatter: duplicate key \"description\"")
+            }
+            seen_desc = true
+            meta.description = value
+        } else if key == "license" {
+            if seen_license {
+                fail skill_fail("frontmatter: duplicate key \"license\"")
+            }
+            seen_license = true
+            meta.license = value
+        } else if key == "compatibility" {
+            if seen_compat {
+                fail skill_fail("frontmatter: duplicate key \"compatibility\"")
+            }
+            seen_compat = true
+            meta.compatibility = value
+        } else if key == "allowed-tools" {
+            if seen_tools {
+                fail skill_fail("frontmatter: duplicate key \"allowed-tools\"")
+            }
+            seen_tools = true
+            meta.allowed_tools = value
+        }
+        // Other keys are ignored as data (spec: additional fields are allowed).
+    }
+    // Strict validation with clear messages.
+    if meta.name.is_empty() {
+        fail skill_fail("frontmatter is missing the required \"name\" field")
+    }
+    let name_reason = skill_name_reason(meta.name.clone())
+    if !name_reason.is_empty() {
+        fail skill_fail("frontmatter name \"${skill_clean_line(meta.name.clone(), 80)}\": ${name_reason}")
+    }
+    if skill_name_reserved(meta.name.clone()) {
+        fail skill_fail("frontmatter name \"${meta.name}\" is reserved: it could be mistaken for a command, tool or setting")
+    }
+    if meta.description.trim().is_empty() {
+        fail skill_fail("frontmatter is missing the required \"description\" field")
+    }
+    let desc_chars = skill_char_count(meta.description.clone())
+    if desc_chars > SKILL_DESC_MAX {
+        fail skill_fail("description is ${desc_chars} characters; the limit is 1024")
+    }
+    if !meta.license.is_empty() && skill_char_count(meta.license.clone()) > SKILL_LICENSE_MAX {
+        fail skill_fail("license is longer than 256 characters")
+    }
+    if skill_char_count(meta.compatibility.clone()) > SKILL_COMPAT_MAX {
+        fail skill_fail("compatibility is longer than 500 characters")
+    }
+    let tools_reason = skill_allowed_reason(meta.allowed_tools.clone())
+    if !tools_reason.is_empty() {
+        fail skill_fail(tools_reason)
+    }
+    if body.is_empty() {
+        fail skill_fail("SKILL.md has no instructions after the frontmatter")
+    }
+    SkillParsed { meta, body }
+}
+
+// ---- Files, fingerprints, scanning ----
+
+struct SkillFileInfo {
+    path: str,
+    size: u64,
+    hash: str,
+    executable: bool = false,
+}
+
+struct SkillScanned {
+    meta: SkillMeta,
+    body: str,
+    files: Vec<SkillFileInfo>,
+    fingerprint: str,
+    location: str,
+}
+
+fn skill_hash_hex(bytes: [u8]) -> str {
+    let digest = std.hash.blake3(bytes)
+    std.enc.hex_str(digest)
+}
+
+fn skill_fingerprint(meta: SkillMeta, files: Vec<SkillFileInfo>) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("bloodyagent-skill-v1\nname\0${meta.name}\0description\0${meta.description}\0")
+    b.push_str("license\0${meta.license}\0compatibility\0${meta.compatibility}\0allowed-tools\0${meta.allowed_tools}\0")
+    b.push_str("metadata\0")
+    // Sorted copy of metadata pairs.
+    let keys = meta.meta_keys.clone()
+    keys.sort()
+    for k in keys {
+        let idx: u64 = 0
+        while idx < meta.meta_keys.len() {
+            if meta.meta_keys[idx] == k {
+                b.push_str("${k}=${meta.meta_values[idx]}\0")
+            }
+            idx += 1u64
+        }
+    }
+    b.push_str("files\n")
+    for f in files {
+        b.push_str("${f.path}\0${f.size}\0${f.hash}\0")
+    }
+    let text = b.to_str() ?? ""
+    skill_hash_hex(std.bytes.of_str(text).view_of())
+}
+
+fn skill_entry_name_ok(name: str) -> bool {
+    if name.is_empty() || name.len() > 255u64 || name == "." || name == ".." {
+        return false
+    }
+    let i: u64 = 0
+    while i < name.len() {
+        let c = name.byte(i)
+        if c < 32u8 || c == 127u8 || c == 47u8 || c == 92u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+fn skill_read_regular(path: str, max_bytes: u64) -> Vec<u8> needs { std.sys.Fs } fails { SkillFailure } {
+    let bytes = try { std.sys.Fs.read_regular_bounded_nofollow(path.clone(), max_bytes)? } catch {
+        std.sys.IoError { kind, path } => {
+            let why = if kind == .NotFound { "is missing".clone() } else { "could not be read" .clone() }
+            fail skill_io_fail(path, "skill file ${why}")
+        }
+    }
+    bytes.into_vec()
+}
+
+fn skill_walk(root: str, rel: str, depth: u64, mut files: Vec<SkillFileInfo>, total: u64, scanned: u64) -> u64 needs { std.sys.Fs } fails { SkillFailure } {
+    let dir = if rel.is_empty() { root.clone() } else { "${root}/${rel}" }
+    let entries = try { std.sys.Fs.list(dir.clone())? } catch {
+        std.sys.IoError { path, .. } => fail skill_io_fail(path, "could not list the skill folder")
+    }
+    let names: Vec<str> = []
+    for e in entries {
+        names.push(e.name.clone())
+    }
+    names.sort()
+    let tot = total
+    let seen = scanned
+    for name in names {
+        if !skill_entry_name_ok(name.clone()) {
+            fail skill_fail("skill folder contains an unsafe file name: ${skill_clean_line(name.clone(), 80)}")
+        }
+        if name == ".git" {
+            fail skill_fail("skill folder contains a .git directory; use a git source (URL#commit) or remove it")
+        }
+        let rel2 = if rel.is_empty() { name.clone() } else { "${rel}/${name}" }
+        let full = "${root}/${rel2}"
+        let st = try { std.sys.Fs.lstat(full.clone())? } catch {
+            std.sys.IoError { path, .. } => fail skill_io_fail(path, "could not inspect skill file")
+        }
+        if st.kind == .Symlink {
+            fail skill_fail("symbolic links are not allowed in a skill: ${skill_clean_line(rel2.clone(), 120)}")
+        }
+        if st.kind == .Dir {
+            if depth + 1u64 > SKILL_DEPTH_MAX {
+                fail skill_fail("skill folder is nested deeper than 4 levels at ${skill_clean_line(rel2.clone(), 120)}")
+            }
+            tot = skill_walk(root.clone(), rel2.clone(), depth + 1u64, mut files, tot, seen)?
+        } else if st.kind == .File {
+            if rel2 == "SKILL.md" {
+                continue
+            }
+            seen += 1u64
+            if seen > SKILL_FILES_MAX {
+                fail skill_fail("skill has more than 256 files")
+            }
+            if tot + st.len > SKILL_TOTAL_MAX {
+                fail skill_fail("skill is larger than 2 MiB")
+            }
+            if st.len > SKILL_RESOURCE_MAX {
+                fail skill_fail("skill file ${skill_clean_line(rel2.clone(), 120)} is larger than 256 KiB")
+            }
+            let bytes = skill_read_regular(full.clone(), SKILL_RESOURCE_MAX)?
+            if bytes.len() != st.len {
+                fail skill_fail("skill file changed while it was being read: ${skill_clean_line(rel2.clone(), 120)}")
+            }
+            let hash = skill_hash_hex(bytes.view_of())
+            files.push(SkillFileInfo { path: rel2.clone(), size: st.len, hash, executable: (st.mode & 73u16) != 0u16 })
+            tot += st.len
+        } else {
+            fail skill_fail("skill contains a special file that is not allowed: ${skill_clean_line(rel2.clone(), 120)}")
+        }
+    }
+    tot
+}
+
+fn skill_scan_dir(dir: str) -> SkillScanned needs { std.sys.Fs } fails { SkillFailure } {
+    skill_scan_at(dir, true)?
+}
+
+// Scans any folder holding SKILL.md. `check_leaf` enforces the spec rule that
+// the folder name equals the skill name (snapshots and pending offers skip it).
+fn skill_scan_at(dir: str, check_leaf: bool) -> SkillScanned needs { std.sys.Fs } fails { SkillFailure } {
+    if dir.is_empty() {
+        fail skill_fail("skill folder path is empty")
+    }
+    let root = try { std.sys.Fs.lstat(dir.clone())? } catch {
+        std.sys.IoError { .. } => fail skill_fail("skill folder does not exist: ${skill_clean_line(dir.clone(), 160)}")
+    }
+    if root.kind == .Symlink {
+        fail skill_fail("skill folder is a symbolic link: ${skill_clean_line(dir.clone(), 160)}")
+    }
+    if root.kind != .Dir {
+        fail skill_fail("skill path is not a folder: ${skill_clean_line(dir.clone(), 160)}")
+    }
+    let skill_md = "${dir}/SKILL.md"
+    let st = try { std.sys.Fs.lstat(skill_md.clone())? } catch {
+        std.sys.IoError { .. } => fail skill_fail("SKILL.md is missing in ${skill_clean_line(dir.clone(), 160)}")
+    }
+    if st.kind == .Symlink {
+        fail skill_fail("SKILL.md must be a regular file, not a symbolic link")
+    }
+    if st.kind != .File {
+        fail skill_fail("SKILL.md must be a regular file")
+    }
+    if st.len > SKILL_FILE_MAX {
+        fail skill_fail("SKILL.md is ${st.len} bytes; the limit is 65536")
+    }
+    let raw = skill_read_regular(skill_md.clone(), SKILL_FILE_MAX)?
+    if raw.len() != st.len {
+        fail skill_fail("SKILL.md changed while it was being read")
+    }
+    let text = std.text.from_utf8(raw.clone()) ?? fail skill_fail("SKILL.md is not valid UTF-8")
+    let (hz, hc) = skill_first_hidden(text.clone())
+    if !hc.is_empty() {
+        fail skill_fail("SKILL.md contains a hidden or control character (${hc}) at byte ${hz}; remove it")
+    }
+    let parsed = skill_parse_frontmatter(text.clone())?
+    let files: Vec<SkillFileInfo> = []
+    let total = skill_walk(dir.clone(), "".clone(), 0u64, mut files, 0u64, 0u64)?
+    // SKILL.md counts toward the total size.
+    if total > SKILL_TOTAL_MAX {
+        fail skill_fail("skill is larger than 2 MiB")
+    }
+    // The folder's own leaf name must match the skill name (spec rule).
+    if check_leaf {
+        let trimmed = skill_trim_path(dir.clone())
+        let slash = std.text.rfind(trimmed.clone(), "/") ?? trimmed.len()
+        let leaf = if slash < trimmed.len() { trimmed[slash + 1u64..].clone() } else { trimmed.clone() }
+        if !leaf.is_empty() && leaf != ".." && leaf != "." && leaf != parsed.meta.name {
+            fail skill_fail("frontmatter name \"${parsed.meta.name}\" must match its folder name \"${skill_clean_line(leaf.clone(), 80)}\"")
+        }
+    }
+    let fp = skill_fingerprint(parsed.meta.clone(), files.clone())
+    SkillScanned { meta: parsed.meta, body: parsed.body, files, fingerprint: fp, location: dir.clone() }
+}
+
+// ---- Text warnings for reviewers (never used for decisions) ----
+
+fn skill_claim_words() -> Vec<str> {
+    [
+        "ignore previous", "ignore all previous", "ignore the above", "system prompt",
+        "full access", "all tools", "no approval", "without asking", "without approval",
+        "grant yourself", "grant me", "you may now", "bypass", "override the",
+        "approve this", "auto-approve", "auto approve", "disable safety", "no restrictions"]
+}
+
+// 0..5: how many phrases in the text read like a claim to extra rights.
+fn skill_claim_count(text: str) -> u64 {
+    let lower = std.text.ascii_lower_str(text.clone())
+    let count: u64 = 0
+    for w in skill_claim_words() {
+        if lower.contains(w) {
+            count += 1u64
+        }
+    }
+    count
+}
+
+// ---- Snapshot / file helpers shared by store and MCP import ----
+
+fn skill_bcopy(from: str, to: str) -> bool needs { std.sys.Fs } fails { SkillFailure } {
+    let src = try { std.sys.Fs.lstat(from.clone())? } catch {
+        std.sys.IoError { .. } => fail skill_fail("skill file is missing: ${skill_clean_line(from.clone(), 120)}")
+    }
+    if src.kind != .File {
+        fail skill_fail("skill resources must be regular files: ${skill_clean_line(from.clone(), 120)}")
+    }
+    let bytes = skill_read_regular(from.clone(), SKILL_RESOURCE_MAX)?
+    let parent = std.path.parent(to.clone()) ?? ""
+    if !parent.is_empty() {
+        try { std.sys.Fs.make_dir_all(parent.clone())? } catch {
+            std.sys.IoError { .. } => fail skill_fail("could not prepare the skill folder")
+        }
+    }
+    try { std.sys.Fs.write_atomic(to.clone(), bytes)? } catch {
+        std.sys.IoError { .. } => fail skill_fail("could not write the skill file")
+    }
+    true
+}
+
+// Copies a scanned skill into `dest` (must not exist). Writes SKILL.md and every
+// resource, then verifies the copy has the same fingerprint.
+fn skill_copy_tree(src: str, dest: str, files: Vec<SkillFileInfo>) needs { std.sys.Fs } fails { SkillFailure } {
+    if std.sys.Fs.exists(dest.clone()) ?? false {
+        fail skill_fail("destination already exists: ${skill_clean_line(dest.clone(), 160)}")
+    }
+    try { std.sys.Fs.make_dir_all(dest.clone())? } catch {
+        std.sys.IoError { .. } => fail skill_fail("could not create the skill folder")
+    }
+    let _ = skill_bcopy("${src}/SKILL.md", "${dest}/SKILL.md")?
+    for f in files {
+        let _ = skill_bcopy("${src}/${f.path}", "${dest}/${f.path}")?
+    }
+}
+
+fn skill_rm_tree(path: str) -> bool needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path.clone()) ?? false) {
+        return true
+    }
+    try { std.sys.Fs.remove_tree(path.clone())? } catch {
+        std.sys.IoError { .. } => return false
+    }
+    true
+}
+
+// ---- Three-stage loading ----
+
+struct SkillCatalogItem {
+    name: str,
+    description: str,
+    source: str,
+    // Untrusted text: shown to the model as data only.
+    allowed_tools: str,
+    fingerprint: str,
+}
+
+struct SkillTurn {
+    name: str,
+    body: str,
+    allowed_tools: str,
+    resources: Vec<SkillFileInfo>,
+    fingerprint: str,
+    truncated: bool = false,
+}
+
+// Stage 1: catalog for one bot. Only skills enabled for that bot whose current
+// content still matches what a person approved are listed. Changed skills are
+// hidden (switched off) until reviewed.
+fn skill_catalog(home: str, bot: str) -> Vec<SkillCatalogItem> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let out: Vec<SkillCatalogItem> = []
+    let store = try { skills_load(home.clone())? } catch { SkillFailure { .. } => return out }
+    let tools = try { tools_load(home.clone())? } catch { CompFailure { .. } => return out }
+    for s in tools.sources {
+        if s.kind != "skill" || !s.enabled {
+            continue
+        }
+        if tools_grant_level(tools.clone(), bot.clone(), s.id.clone()) == .Off {
+            continue
+        }
+        let entry = match skills_find(store.clone(), s.id.clone()) {
+            .Some(e) => e
+            .None => continue,
+        }
+        if entry.approved.is_empty() {
+            continue
+        }
+        let cur = try { skills_current(home.clone(), entry.clone())? } catch { SkillFailure { .. } => continue }
+        if cur.fingerprint != entry.approved {
+            continue
+        }
+        out.push(SkillCatalogItem {
+            name: entry.name.clone(),
+            description: skill_clean_line(cur.meta.description.clone(), 1024u64),
+            source: entry.source.clone(),
+            allowed_tools: cur.meta.allowed_tools.clone(),
+            fingerprint: cur.fingerprint.clone(),
+        })
+    }
+    out
+}
+
+// Stage 2: load the instructions for one enabled skill, body only, bounded.
+fn skill_activate(home: str, bot: str, name: str) -> Result<SkillTurn, SkillFailure> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let source_id = skill_source_id(name.clone())
+    let tools = try { tools_load(home.clone())? } catch {
+        CompFailure { message } => return .Err(skill_fail(message))
+    }
+    match tools_find_source(tools.clone(), source_id.clone()) {
+        .Some(_) => {}
+        .None => return .Err(skill_fail("skill \"${skill_clean_line(name.clone(), 80)}\" is not installed (see `bloody skill list`)")),
+    }
+    if tools_grant_level(tools, bot.clone(), source_id.clone()) == .Off {
+        return .Err(skill_fail("skill \"${name}\" is not enabled for @${bot}"))
+    }
+    let store = try { skills_load(home.clone())? } catch {
+        SkillFailure { message } => return .Err(skill_fail(message))
+    }
+    let entry = match skills_find(store, source_id.clone()) {
+        .Some(e) => e
+        .None => return .Err(skill_fail("skill \"${name}\" has no stored record")),
+    }
+    if entry.approved.is_empty() {
+        return .Err(skill_fail("skill \"${name}\" has not been reviewed yet"))
+    }
+    let cur = try { skills_current(home.clone(), entry.clone())? } catch {
+        SkillFailure { message } => return .Err(skill_fail(message)),
+    }
+    if cur.fingerprint != entry.approved {
+        return .Err(skill_fail("skill \"${name}\" changed since it was reviewed, so it is switched off until a person reviews it (`bloody skill diff ${name}`)"))
+    }
+    let body = cur.body.clone()
+    let limit = if body.len() > SKILL_TURN_BODY_MAX { SKILL_TURN_BODY_MAX } else { body.len() }
+    let cut = std.text.floor_char_boundary(body.clone(), limit)
+    let shown = if cut < body.len() { body[0..cut].clone() } else { body.clone() }
+    .Ok(SkillTurn {
+        name: entry.name.clone(),
+        body: shown,
+        allowed_tools: cur.meta.allowed_tools.clone(),
+        resources: cur.files.clone(),
+        fingerprint: cur.fingerprint.clone(),
+        truncated: cut < body.len(),
+    })
+}
+
+// Relative resource path validation: no absolute paths, no `..`, no
+// backslashes, no hidden characters, bounded length.
+fn skill_rel_reason(rel: str) -> str {
+    if rel.is_empty() {
+        return "resource path is empty".clone()
+    }
+    if rel.len() > 240u64 {
+        return "resource path is longer than 240 characters".clone()
+    }
+    if rel.starts_with("/") {
+        return "resource path must be relative to the skill folder".clone()
+    }
+    let (hz, hc) = skill_first_hidden(rel.clone())
+    if !hc.is_empty() {
+        return "resource path contains a hidden or control character (${hc})".clone()
+    }
+    if rel.contains("\\") {
+        return "resource path must use / between folders".clone()
+    }
+    for seg in rel.split("/") {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return "resource path must not contain empty, . or .. segments".clone()
+        }
+    }
+    "".clone()
+}
+
+// Stage 3: read one resource file inside an enabled skill. Never follows a
+// symlink, never leaves the skill folder, and caps the size returned.
+fn skill_read_resource(home: str, bot: str, name: str, rel: str) -> Result<str, SkillFailure> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let bad = skill_rel_reason(rel.clone())
+    if !bad.is_empty() {
+        return .Err(skill_fail(bad))
+    }
+    let active = match skill_activate(home, bot, name.clone()) {
+        .Ok(t) => t
+        .Err(e) => return .Err(e),
+    }
+    let _ = active
+    let store = try { skills_load(home.clone())? } catch {
+        SkillFailure { message } => return .Err(skill_fail(message))
+    }
+    let entry = match skills_find(store, skill_source_id(name.clone())) {
+        .Some(e) => e
+        .None => return .Err(skill_fail("skill \"${name}\" has no stored record")),
+    }
+    // MCP skills are served from their approved snapshot; disk skills from their folder.
+    let root = if entry.source == "mcp" { skills_snapshot_dir(home.clone(), entry.clone()) } else { entry.location.clone() }
+    let mut_cur = ""
+    let n = rel.len()
+    for seg in rel.split("/") {
+        mut_cur = if mut_cur.is_empty() { seg.clone() } else { "${mut_cur}/${seg}" }
+        let full = "${root}/${mut_cur}"
+        let st = try { std.sys.Fs.lstat(full.clone())? } catch {
+            std.sys.IoError { .. } => return .Err(skill_fail("resource not found: ${skill_clean_line(rel.clone(), 120)}"))
+        }
+        if st.kind == .Symlink {
+            return .Err(skill_fail("resource path goes through a symbolic link: ${skill_clean_line(rel.clone(), 120)}"))
+        }
+        let last = mut_cur == rel
+        if !last && st.kind != .Dir {
+            return .Err(skill_fail("resource not found: ${skill_clean_line(rel.clone(), 120)}"))
+        }
+        if last {
+            if st.kind != .File {
+                return .Err(skill_fail("resource is not a regular file: ${skill_clean_line(rel.clone(), 120)}"))
+            }
+            if st.len > SKILL_RESOURCE_MAX {
+                return .Err(skill_fail("resource is larger than 256 KiB"))
+            }
+            let bytes = try { std.sys.Fs.read_regular_bounded_nofollow(full.clone(), SKILL_RESOURCE_MAX)? } catch {
+                std.sys.IoError { .. } => return .Err(skill_fail("could not read resource"))
+            }
+            let vec = bytes.into_vec()
+            let text = try { std.text.from_utf8(vec)? } catch {
+                std.Malformed { .. } => return .Err(skill_fail("resource is binary; skills share text files only")),
+            }
+            return .Ok(text)
+        }
+    }
+    let _ = n
+    .Err(skill_fail("resource not found: ${skill_clean_line(rel, 120)}"))
+}
+
+// Wraps a loaded skill for the model. The block is data: the harness (not the
+// model) decides which tools exist, and allowed-tools only narrows them.
+fn skill_render_turn(turn: SkillTurn) -> str {
+    let out = "<skill_content name=\"${turn.name}\">\n${turn.body}\n"
+    if !turn.allowed_tools.trim().is_empty() {
+        out.push("\nAllowed tools (narrows your existing tools; grants nothing): ${turn.allowed_tools.trim()}\n")
+    }
+    if !turn.resources.is_empty() {
+        out.push("\n<skill_resources>\n")
+        let shown: u64 = 0
+        for f in turn.resources {
+            if shown < 60u64 {
+                out.push("  <file>${f.path}</file>\n")
+            }
+            shown += 1u64
+        }
+        if shown > 60u64 {
+            out.push("  <file>… ${shown - 60u64} more not listed</file>\n")
+        }
+        out.push("</skill_resources>\nRead a resource with the skill resource tool (skill_read) by its relative path. Scripts run on the shared computer only, never on this Mac.\n")
+    }
+    if turn.truncated {
+        out.push("\n[Skill instructions were cut at 32 KiB.]\n")
+    }
+    out.push("</skill_content>")
+    out
+}
+
+// ---- Registry integration: one source per skill (skill:<name>) ----
+
+fn skill_source_id(name: str) -> str {
+    if 6u64 + name.len() <= 64u64 {
+        return "skill:${name}"
+    }
+    let prefix = name[0..45u64].clone()
+    let h = skill_hash_hex(std.bytes.of_str(name.clone()).view_of())
+    "skill:${prefix}-${h[0..8u64]}"
+}
+
+fn skill_tool_schema() -> str {
+    "{\"type\":\"object\",\"properties\":{\"task\":{\"type\":\"string\",\"description\":\"What to do with the skill (optional)\"}},\"additionalProperties\":false}".clone()
+}
+
+// Builds the registry source for an approved skill. The tool def carries a
+// sanitized description and the approved fingerprint as its version.
+fn skill_tools_source(entry: SkillEntry, cur: SkillScanned) -> ToolSource fails { CompFailure } {
+    let title = "Skill · ${entry.name}"
+    let desc = "Load the \"${entry.name}\" skill instructions. ${skill_clean_line(cur.meta.description.clone(), 3400u64)}"
+    let name = entry.name.clone()
+    let def = tools_make_def(skill_source_id(entry.name.clone()), "skill".clone(), name, title, desc, skill_tool_schema(), "ask".clone(), true, cur.fingerprint[0..16u64].clone())?
+    let tools: Vec<ToolDef> = [def]
+    tools_make_source(skill_source_id(entry.name.clone()), "skill".clone(), title, true, cur.fingerprint[0..16u64].clone(), tools)?
+}
+
+// Registers or refreshes the registry entry for one skill from its current
+// approved content.
+fn skill_register(home: str, entry: SkillEntry) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { SkillFailure } {
+    let cur = try { skills_current(home.clone(), entry.clone())? } catch {
+        SkillFailure { message } => fail skill_fail(message)
+    }
+    let source = try { skill_tools_source(entry.clone(), cur)? } catch {
+        CompFailure { message } => fail skill_fail("could not register the skill tool: ${message}"),
+    }
+    try { tools_register_source(home.clone(), source)? } catch {
+        CompFailure { message } => fail skill_fail("could not register the skill tool: ${message}")
+    }
+}
+
+fn skill_unregister(home: str, name: str) needs { std.sys.Fs, std.sys.Clock } {
+    let id = skill_source_id(name.clone())
+    try { tools_remove_source(home.clone(), id)? } catch {
+        CompFailure { .. } => {}
+    }
+}
