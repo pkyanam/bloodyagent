@@ -83,6 +83,10 @@ struct NodeRuntime {
     status_device: str = ""
     // True when this node's OpenSSH offers ssh-mldsa44-ed25519 device keys.
     pq_signatures: bool = false
+    // The node's Ed25519 host public key when OpenSSH also has ML-DSA host
+    // keys; reported to an older (Ed25519) device during pairing so it pins
+    // the host key SSH actually verified for it.
+    legacy_host_pub: str = ""
 }
 
 fn rt_log(s: str) needs { std.sys.Stdio } {
@@ -1060,26 +1064,59 @@ fn handle_pair_request(fd: std.os.Fd, mut ch: Channel, mut rt: NodeRuntime, peer
         return ch.send(fd, MSG_PAIR_RESULT, 0u64, encode_pair_result(bad).view_of())
     }
     let kind = ssh_pubkey_type(m.client_pub.clone())
+    // The host key the workspace verified for this connection: an Ed25519
+    // device (an older OpenSSH, or `pair --older`) verified the node's Ed25519
+    // host key; an ML-DSA device verified the primary ML-DSA host key.
+    let host_pub = if kind == "ssh-ed25519" && !rt.legacy_host_pub.is_empty() { rt.legacy_host_pub.clone() } else { rt.node_host_pub.clone() }
+    let node_id = ssh_pubkey_id(host_pub.clone()) ?? rt.node_id.clone()
     let id_opt = ssh_pubkey_id(m.client_pub.clone())
     if !ssh_pubkey_type_allowed(kind) || id_opt is .None || (id_opt ?? "") != peer_id || peer_id.is_empty() {
         // The public key in the request must be the exact key sshd authenticated.
-        let bad = PairResult { status: PAIR_BAD_CODE, detail: "pairing key does not match the SSH key of this connection".clone(), node_host_pub: rt.node_host_pub.clone(), node_id: rt.node_id.clone(), phrase: "".clone() }
+        let bad = PairResult { status: PAIR_BAD_CODE, detail: "pairing key does not match the SSH key of this connection".clone(), node_host_pub: host_pub.clone(), node_id: node_id.clone(), phrase: "".clone() }
+        return ch.send(fd, MSG_PAIR_RESULT, 0u64, encode_pair_result(bad).view_of())
+    }
+    // Mixed-Mac rules. Key exchange is always mlkem768x25519. An ML-DSA node
+    // accepts an Ed25519 device only while the owner explicitly opened the
+    // older-device window (`bloody node pair --older`); an older node can only
+    // take Ed25519. The refusal happens before the code is consumed.
+    let older_ok = pairing_older_allowed(rt.home.clone())
+    let verdict = pair_key_verdict(kind.clone(), rt.pq_signatures, older_ok)
+    if verdict == PAIR_KEY_UNSUPPORTED {
+        let detail = if rt.pq_signatures {
+            "this node's OpenSSH is post-quantum; this device key type (${kind}) cannot pair with it".clone()
+        } else {
+            "this node's OpenSSH does not offer ssh-mldsa44-ed25519; use an Ed25519 workspace key".clone()
+        }
+        let bad = PairResult { status: PAIR_UNSUPPORTED, detail, node_host_pub: host_pub.clone(), node_id: node_id.clone(), phrase: "".clone() }
+        return ch.send(fd, MSG_PAIR_RESULT, 0u64, encode_pair_result(bad).view_of())
+    }
+    if verdict == PAIR_KEY_NEEDS_OLDER {
+        let detail = "this node uses ML-DSA sign-in: an Ed25519 device key is not post-quantum and was refused. If this machine's OpenSSH cannot do ML-DSA yet, the node owner can open the older-device window with: bloody node pair --older (then pair again with the new code). That Ed25519 key will be replaced once this machine is updated".clone()
+        rt_log("pairing refused: an Ed25519 workspace tried to pair without the older-device window; run `bloody node pair --older` on the node to allow it")
+        let bad = PairResult { status: PAIR_OLDER_REQUIRED, detail, node_host_pub: host_pub.clone(), node_id: node_id.clone(), phrase: "".clone() }
         return ch.send(fd, MSG_PAIR_RESULT, 0u64, encode_pair_result(bad).view_of())
     }
     let norm_opt = pairing_code_normalize(m.code.clone())
+    let used_older = kind == "ssh-ed25519" && rt.pq_signatures
     let status = pairing_consume(rt.home, m.code.clone(), now)
     if status == PAIR_PENDING_DEVICE && norm_opt is .Some {
-        let phrase = pairing_phrase(m.client_pub.clone(), rt.node_host_pub.clone())
+        let phrase = pairing_phrase(m.client_pub.clone(), host_pub.clone())
         let ident = rt.peer_identity
         let reg = device_register_pair(rt.home, peer_id.clone(), m.client_pub.clone(), phrase.clone(), m.device_name.clone(), m.requested_caps, ident.stable_id.clone(), ident.login.clone(), now)
         if reg is .None {
-            let res = PairResult { status: PAIR_UNSUPPORTED, detail: "could not save the device request".clone(), node_host_pub: rt.node_host_pub.clone(), node_id: rt.node_id.clone(), phrase: "".clone() }
+            let res = PairResult { status: PAIR_UNSUPPORTED, detail: "could not save the device request".clone(), node_host_pub: host_pub.clone(), node_id: node_id.clone(), phrase: "".clone() }
             return ch.send(fd, MSG_PAIR_RESULT, 0u64, encode_pair_result(res).view_of())
         }
         let _ = ssh_sync_authorized_keys(rt.home.clone())
-        let res = PairResult { status: PAIR_PENDING_DEVICE, detail: "device registered; compare the phrase, then approve it locally on the node".clone(), node_host_pub: rt.node_host_pub.clone(), node_id: rt.node_id.clone(), phrase: phrase.clone() }
+        let detail = if used_older {
+            "device registered through the older-device window: this Ed25519 sign-in is NOT YET READY for post-quantum policy and will be replaced by an ML-DSA key once that machine is updated. Compare the phrase and approve it locally on the node".clone()
+        } else {
+            "device registered; compare the phrase, then approve it locally on the node".clone()
+        }
+        let res = PairResult { status: PAIR_PENDING_DEVICE, detail, node_host_pub: host_pub.clone(), node_id: node_id.clone(), phrase: phrase.clone() }
         rt_log("pairing request from ${m.device_name} (${device_id_short(peer_id.clone())}) wanting ${cap_names(m.requested_caps)}")
         rt_log("  compare this phrase on the workspace screen: ${phrase}")
+        if used_older { rt_log("  older-device window: this Ed25519 sign-in is NOT post-quantum and will be replaced once that machine gets ML-DSA") }
         rt_log("  then approve: bloody node approve ${device_id_short(peer_id.clone())} --caps ${cap_names(m.requested_caps)}")
         return ch.send(fd, MSG_PAIR_RESULT, 0u64, encode_pair_result(res).view_of())
     }
@@ -1088,7 +1125,7 @@ fn handle_pair_request(fd: std.os.Fd, mut ch: Channel, mut rt: NodeRuntime, peer
         else if status == PAIR_PENDING_DEVICE { "that is not a valid pairing code" }
         else { "pairing code is wrong or was already used" }
     let out_status = if status == PAIR_PENDING_DEVICE { PAIR_BAD_CODE } else { status }
-    let res = PairResult { status: out_status, detail: detail.clone(), node_host_pub: rt.node_host_pub.clone(), node_id: rt.node_id.clone(), phrase: "".clone() }
+    let res = PairResult { status: out_status, detail: detail.clone(), node_host_pub: host_pub.clone(), node_id: node_id.clone(), phrase: "".clone() }
     ch.send(fd, MSG_PAIR_RESULT, 0u64, encode_pair_result(res).view_of())
 }
 

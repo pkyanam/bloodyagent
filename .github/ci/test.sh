@@ -19,7 +19,8 @@ for p in "$@"; do
   cd "$root/$p" || exit 1; check=ok; lint=ok; tests=-; why=
   if [ "$p" = . ]; then
     # Tests that start the real program share one build instead of making their own.
-    blood build --release -o "$logs/../bloody-test" > "$logs/core-build.txt" 2>&1 && export BLOODYAGENT_CLI="$(cd "$logs/.." && pwd)/bloody-test"
+    shared="${RUNNER_TEMP:-/tmp}/bloody-test"
+    if blood build --release -o "$shared" > "$logs/core-build.txt" 2>&1; then export BLOODYAGENT_CLI="$shared"; fi
   fi
   [ "$p" = tests/fake_monid ] && blood build -o fake-monid > "$logs/$name-build.txt" 2>&1
   # Testing the root also tests every package listed in workspace.blood.
