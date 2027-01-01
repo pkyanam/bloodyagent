@@ -16,7 +16,7 @@ Allow **Accessibility** in System Settings → Privacy & Security, then restart 
 Spell the app name as it appears in Applications, and keep the app there. Without a provider, a partial phrase is not treated as a launch command.
 
 ::item[Scroll or clicks land in the wrong place.]
-Update to 0.2.2. Releases since 0.2.0 correct scroll and click targeting.
+Update to 0.3.0. Releases since 0.2.0 correct scroll and click targeting.
 :::
 
 ## Speech and models

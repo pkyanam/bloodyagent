@@ -22,7 +22,7 @@ flowchart TB
 
 ## Start
 
-- [Install](https://bloodyagent.com/docs/install.md): Get the Mac app 0.2.2 or the standalone CLI.
+- [Install](https://bloodyagent.com/docs/install.md): Get the Mac app 0.3.0 or the standalone CLI.
 - [First five minutes](https://bloodyagent.com/docs/first-five-minutes.md): Start control, allow permissions and run one request.
 - [Voice](https://bloodyagent.com/docs/voice.md): Local speech, clear commands and timing.
 - [Sight](https://bloodyagent.com/docs/sight.md): Video mode with MiMo and DeepSeek.
@@ -35,7 +35,7 @@ flowchart TB
 
 | Platform | Status |
 | --- | --- |
-| Mac app | Apple silicon, macOS 15 or newer. Signed and notarized 0.2.2. |
+| Mac app | Apple silicon, macOS 15 or newer. Signed and notarized 0.3.0. |
 | CLI on macOS | Teammates, routines, daemon and the Boat client. |
 | CLI on Linux | Headless only: teammates, routines, daemon. See [Linux](https://bloodyagent.com/docs/linux.md). |
 | Windows, iOS, Android | Unsupported. |

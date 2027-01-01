@@ -93,11 +93,11 @@ catch {getSelection().selectAllChildren(code);$('#copy').textContent ='⌘ C'}
 setTimeout(()=>{$('#copy').textContent ='Copy'},1800)
 }
 choices('#threads',i =>{
-const path = i ?'/assets/mention.png':'/assets/ivy.png'
+const path = i ?'/assets/app-advanced.png':'/assets/app-simple.png'
 $('#fullChat').href = path
 $('#chat').src = path
-$('#chat').alt = i ?'Atlas replies to the mention with 14,409.45 ft.':'Ivy proposes Notes from Mount Rainier and adds a subtitle with the elevation.'
-$('#timing').textContent = i ?'atlas · 1.51 s':'ivy · 1.31 s'
+$('#chat').alt = i ?'The same chat in advanced mode, with a memory panel open beside it.':'The teammate window in simple mode: bots on the left, one chat, an approval card and a message box.'
+$('#timing').textContent = i ?'Advanced · Command E':'Simple · default'
 })
 const readings =[
 ['2.13 ms','Warm history read · median of 20 runs'],

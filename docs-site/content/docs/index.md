@@ -22,7 +22,7 @@ flowchart TB
 
 :::cards
 ::card[Install](./install.md){icon=download}
-Get the Mac app 0.2.2 or the standalone CLI.
+Get the Mac app 0.3.0 or the standalone CLI.
 ::card[First five minutes](./first-five-minutes.md){icon=rocket}
 Start control, allow permissions and run one request.
 ::card[Voice](./voice.md){icon=play}
@@ -43,7 +43,7 @@ OpenCode Go, your own endpoint or a SkyCUA server.
 
 | Platform | Status |
 | --- | --- |
-| Mac app | Apple silicon, macOS 15 or newer. Signed and notarized 0.2.2. |
+| Mac app | Apple silicon, macOS 15 or newer. Signed and notarized 0.3.0. |
 | CLI on macOS | Teammates, routines, daemon and the Boat client. |
 | CLI on Linux | Headless only: teammates, routines, daemon. See [Linux](./linux.md). |
 | Windows, iOS, Android | Unsupported. |

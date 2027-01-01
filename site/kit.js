@@ -80,7 +80,7 @@ return `
 </div>
 <div class="foot-base">
 <span>Early alpha. macOS app, Linux CLI headless.</span>
-<span><a href="https://github.com/pkyanam/bloodyagent/releases/tag/v0.2.2" rel="noopener">Mac 0.2.2</a> · <a href="https://github.com/pkyanam/bloodyagent/releases/tag/v0.2.2" rel="noopener">Mac CLI 0.2.2</a> · <a href="https://github.com/pkyanam/bloodyagent/releases/tag/v0.2.0" rel="noopener">Linux CLI 0.2.0</a></span>
+<span><a href="https://github.com/pkyanam/bloodyagent/releases/tag/v0.3.0" rel="noopener">Mac 0.3.0</a> · <a href="https://github.com/pkyanam/bloodyagent/releases/tag/v0.3.0" rel="noopener">Mac CLI 0.3.0</a> · <a href="https://github.com/pkyanam/bloodyagent/releases/tag/v0.2.0" rel="noopener">Linux CLI 0.2.0</a></span>
 </div>
 </footer>`
 }

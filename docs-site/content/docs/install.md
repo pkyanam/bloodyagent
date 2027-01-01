@@ -1,6 +1,6 @@
 ---
 title: Install
-description: Get the Mac app 0.2.2 or the standalone bloody CLI.
+description: Get the Mac app 0.3.0 or the standalone bloody CLI.
 icon: download
 ---
 
@@ -12,12 +12,12 @@ Releases since 0.2.0 correct scroll and click targeting. Update before using des
 
 :::steps
 ### Download and move it to Applications
-Get the signed and notarized 0.2.2 build for Apple silicon, macOS 15 or newer. It includes the Hex worker and the English Parakeet speech model. Move the extracted app to Applications.
+Get the signed and notarized 0.3.0 build for Apple silicon, macOS 15 or newer. It includes the Hex worker and the English Parakeet speech model. Move the extracted app to Applications.
 ### Open it
 Open bloodyagent. The microphone stays off until you start control. [First five minutes](./first-five-minutes.md) covers permissions.
 :::
 
-[Download for Mac 0.2.2](https://github.com/pkyanam/bloodyagent/releases/download/v0.2.2/bloodyagent-macOS-arm64.zip) · [0.2.2 release notes](https://github.com/pkyanam/bloodyagent/releases/tag/v0.2.2)
+[Download for Mac 0.3.0](https://github.com/pkyanam/bloodyagent/releases/download/v0.3.0/bloodyagent-macOS-arm64.zip) · [0.3.0 release notes](https://github.com/pkyanam/bloodyagent/releases/tag/v0.3.0)
 
 ## CLI
 
@@ -25,11 +25,11 @@ The standalone `bloody` runs teammates and the daemon. Download a binary, verify
 
 | Binary | Version | Download |
 | --- | --- | --- |
-| Mac arm64 | 0.2.2 | [bloody-macOS-arm64](https://github.com/pkyanam/bloodyagent/releases/download/v0.2.2/bloody-macOS-arm64) |
+| Mac arm64 | 0.3.0 | [bloody-macOS-arm64](https://github.com/pkyanam/bloodyagent/releases/download/v0.3.0/bloody-macOS-arm64) |
 | Linux x86_64 | 0.2.0 | [bloody-linux-x86_64](https://github.com/pkyanam/bloodyagent/releases/download/v0.2.0/bloody-linux-x86_64) |
 | Linux arm64 | 0.2.0 | [bloody-linux-arm64](https://github.com/pkyanam/bloodyagent/releases/download/v0.2.0/bloody-linux-arm64) |
 
-SHA-256: [0.2.2](https://github.com/pkyanam/bloodyagent/releases/download/v0.2.2/SHA256SUMS) · [0.2.0 for Linux](https://github.com/pkyanam/bloodyagent/releases/download/v0.2.0/SHA256SUMS). [Linux is headless only](./linux.md).
+SHA-256: [0.3.0](https://github.com/pkyanam/bloodyagent/releases/download/v0.3.0/SHA256SUMS) · [0.2.0 for Linux](https://github.com/pkyanam/bloodyagent/releases/download/v0.2.0/SHA256SUMS). [Linux is headless only](./linux.md).
 
 From a source checkout, `make install-cli` builds `dist/bloody` and installs it to `~/.local/bin`, backing up an existing command. See [Build from source](./build.md).
 

@@ -19,7 +19,7 @@ Spell the app name as it appears in Applications, and keep the app there. Withou
 
 **Scroll or clicks land in the wrong place.**
 
-Update to 0.2.2. Releases since 0.2.0 correct scroll and click targeting.
+Update to 0.3.0. Releases since 0.2.0 correct scroll and click targeting.
 
 ## Speech and models
 

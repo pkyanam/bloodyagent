@@ -18,6 +18,12 @@ bloody chat ivy 'Suggest three section titles'
 
 The default teammate is atlas. `bloody agent list` shows them. In the Mac app, the speech-bubble button opens chat without a microphone, and the plus button creates a teammate.
 
+## Simple and advanced
+
+The window opens in simple mode: your bots, one chat and approval cards. Press **Command–E**, or use the button at the top right, for advanced mode. It adds panels for memory, routines, approvals, activity, handoffs and the model in use. The app remembers your choice.
+
+Click a bot's name to change its name, role or description. Renaming a bot cancels its pending approvals.
+
 ## How notes travel
 
 Address someone with `@name`:
