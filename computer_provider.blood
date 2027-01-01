@@ -78,7 +78,7 @@ fn comp_boat_ref_optional_sandbox_id(ref: ProviderRef) -> str needs { std.sys.Fs
     let state = comp_load_state(dir)?
     match state {
         .Some(s) => s.sandbox_id.clone(),
-        .None => "".clone(),
+        .None => "",
     }
 }
 
@@ -106,7 +106,7 @@ fn comp_provider_status(ref: ProviderRef) -> ProviderStatus needs { std.sys.Env,
     }
     let env = try { comp_auth_env(ref.api_url, ref.org)? } catch {
         CompFailure { message, code, .. } => {
-            return ProviderStatus { state: if code == "auth" || code == "not_signed_in" { "signedOut".clone() } else { "offline".clone() }, detail: message, sandbox_id: sbx_id, running: false }
+            return ProviderStatus { state: if code == "auth" || code == "not_signed_in" { "signedOut" } else { "offline" }, detail: message, sandbox_id: sbx_id, running: false }
         }
     }
     if env.auth is .None {
@@ -126,15 +126,15 @@ fn comp_provider_status(ref: ProviderRef) -> ProviderStatus needs { std.sys.Env,
         }
     }
     let mapped = if got.state == "ready" || got.state == "idle" || got.state == "running" {
-        "running".clone()
+        "running"
     } else if got.state == "archived" {
-        "stopped".clone()
+        "stopped"
     } else if got.state == "archiving" {
-        "stopping".clone()
+        "stopping"
     } else if got.state == "error" || got.state == "cancelled" {
-        "error".clone()
+        "error"
     } else {
-        "starting".clone()
+        "starting"
     }
     // Remember the last observed state; best effort.
     let rec = try { comp_state_record(dir, comp_workspace_id(ref.home), sbx_id.clone(), got.state.clone())? }
@@ -144,7 +144,7 @@ fn comp_provider_status(ref: ProviderRef) -> ProviderStatus needs { std.sys.Env,
     }
     ProviderStatus {
         state: mapped.clone(),
-        detail: if mapped == "running" { "Ready".clone() } else { "Boat state ${got.state}".clone() },
+        detail: if mapped == "running" { "Ready" } else { "Boat state ${got.state}".clone() },
         sandbox_id: sbx_id,
         name: got.name.clone(),
         type_name: got.type_name.clone(),
@@ -202,7 +202,7 @@ fn comp_provider_exec(
         deadline_ns,
         cancel_from_ns,
         poll_ms: 120u64,
-        tool: "run_command".clone(),
+        tool: "run_command",
     })
     outcome
 }
@@ -227,7 +227,7 @@ fn comp_provider_write_file(ref: ProviderRef, path: str, content: str, encoding:
     // Atomic replace: write a hidden sibling temp file, then rename over the
     // destination. Readers see the old file or the new one, never a partial.
     let slash = std.text.rfind(path, "/") ?? 0u64
-    let dir_path = if slash > 0u64 { path[0..slash].clone() } else { ".".clone() }
+    let dir_path = if slash > 0u64 { path[0..slash].clone() } else { "." }
     let base = if slash > 0u64 { path[slash + 1u64..].clone() } else { path.clone() }
     if base.is_empty() {
         fail comp_fail("cannot write to a folder path: ${boat_sanitize_inline(path, 120)}", 0, "invalid_path")
@@ -236,7 +236,11 @@ fn comp_provider_write_file(ref: ProviderRef, path: str, content: str, encoding:
     let written = comp_file_write(c, id, temp_path.clone(), content, encoding)?
     let moved = try { comp_file_move(c, id, temp_path.clone(), path.clone(), true)? } catch {
         CompFailure { message, status, code } => {
-            try { let _ = comp_file_delete(c, id, temp_path.clone(), false)? } catch { CompFailure { .. } => {} }
+            let cleaned = try { comp_file_delete(c, id, temp_path.clone(), false)? }
+            match cleaned {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
             fail CompFailure { message, status, code }
         }
     }
@@ -272,7 +276,7 @@ fn comp_provider_viewer(ref: ProviderRef, kind: str) -> ViewerSession needs { st
     let now = comp_unix_now()
     if kind == "browser" {
         let url = comp_browser(c, id)?
-        return ViewerSession { kind: "browser".clone(), url, issued_at: now, expires_at: now + COMP_VIEWER_TTL_S, mode: "webrtc".clone() }
+        return ViewerSession { kind: "browser", url, issued_at: now, expires_at: now + COMP_VIEWER_TTL_S, mode: "webrtc" }
     }
     if kind != "desktop" && kind != "vnc" {
         fail comp_fail("viewer kind must be desktop or browser", 0, "usage")
@@ -285,10 +289,10 @@ fn comp_provider_viewer(ref: ProviderRef, kind: str) -> ViewerSession needs { st
         tries += 1u64
     }
     if desktop.url.is_empty() {
-        let why = if desktop.message.is_empty() { "the desktop is not ready yet; try again shortly".clone() } else { boat_sanitize_inline(desktop.message, 200) }
+        let why = if desktop.message.is_empty() { "the desktop is not ready yet; try again shortly" } else { boat_sanitize_inline(desktop.message, 200) }
         fail comp_fail("desktop viewer URL unavailable: ${why}", 0, "not_ready")
     }
-    ViewerSession { kind: "desktop".clone(), url: desktop.url, issued_at: now, expires_at: now + COMP_VIEWER_TTL_S, mode: "webrtc".clone() }
+    ViewerSession { kind: "desktop", url: desktop.url, issued_at: now, expires_at: now + COMP_VIEWER_TTL_S, mode: "webrtc" }
 }
 
 fn comp_b64_decode(text: str) -> Vec<u8> {
@@ -394,13 +398,13 @@ fn comp_provider_screenshot(ref: ProviderRef, agent: str) -> ScreenShot needs { 
             height = comp_doc_u64_or(st, "screenshot_height", comp_doc_u64_or(st, "height", 0u64))
         }
     }
-    ScreenShot { png_base64: png, width, height, bytes: bytes.len(), display: "primary".clone() }
+    ScreenShot { png_base64: png, width, height, bytes: bytes.len(), display: "primary" }
 }
 
 fn comp_opt_i64_text(value: Option<i64>) -> str {
     match value {
         .Some(n) => "${n}"
-        .None => "signal".clone()
+        .None => "signal"
     }
 }
 
@@ -414,10 +418,10 @@ fn comp_screen_action_args(action: ScreenAction) -> (str, str) {
                 b.push_str(",\"button\":${std.json.encode(button)}")
             }
             b.push_str(",\"session\":\"${COMP_CUA_SESSION}\"}")
-            ("click".clone(), b.to_str() ?? "")
+            ("click", b.to_str() ?? "")
         }
         ScreenAction.TypeText { text } => {
-            ("type_text".clone(), "{\"scope\":\"desktop\",\"text\":${std.json.encode(text)},\"session\":\"${COMP_CUA_SESSION}\"}")
+            ("type_text", "{\"scope\":\"desktop\",\"text\":${std.json.encode(text)},\"session\":\"${COMP_CUA_SESSION}\"}")
         }
         ScreenAction.PressKey { key, modifiers } => {
             let b = std.bytes.Bytes.new()
@@ -426,7 +430,7 @@ fn comp_screen_action_args(action: ScreenAction) -> (str, str) {
                 b.push_str(",\"modifiers\":${comp_string_array_json(modifiers)}")
             }
             b.push_str(",\"session\":\"${COMP_CUA_SESSION}\"}")
-            ("press_key".clone(), b.to_str() ?? "")
+            ("press_key", b.to_str() ?? "")
         }
         ScreenAction.Scroll { direction, amount, x, y, has_point } => {
             let b = std.bytes.Bytes.new()
@@ -435,7 +439,7 @@ fn comp_screen_action_args(action: ScreenAction) -> (str, str) {
                 b.push_str(",\"x\":${x},\"y\":${y}")
             }
             b.push_str(",\"session\":\"${COMP_CUA_SESSION}\"}")
-            ("scroll".clone(), b.to_str() ?? "")
+            ("scroll", b.to_str() ?? "")
         }
     }
 }
@@ -475,11 +479,11 @@ fn comp_provider_input(ref: ProviderRef, action: ScreenAction) -> ScreenResult n
 
 fn comp_provider_cost_today(ref: ProviderRef, day_start_epoch: u64) -> CostSample needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CompFailure } {
     if ref.computer.kind != "boat" {
-        return CostSample { ok: true, dollars_micros: 0u64, seconds: 0u64, detail: "no cloud cost".clone() }
+        return CostSample { ok: true, dollars_micros: 0u64, seconds: 0u64, detail: "no cloud cost" }
     }
     let sbx_id = comp_boat_ref_optional_sandbox_id(ref)?
     if sbx_id.is_empty() {
-        return CostSample { ok: true, dollars_micros: 0u64, seconds: 0u64, detail: "no sandbox".clone() }
+        return CostSample { ok: true, dollars_micros: 0u64, seconds: 0u64, detail: "no sandbox" }
     }
     let c = comp_boat_ref_client(ref)?
     let res = try { comp_sandbox_usage(c, sbx_id, day_start_epoch)? }
@@ -487,7 +491,7 @@ fn comp_provider_cost_today(ref: ProviderRef, day_start_epoch: u64) -> CostSampl
         .Ok(usage) => CostSample { ok: true, dollars_micros: usage.dollars_micros, seconds: usage.seconds, detail: "" }
         .Err(e) => {
             if e.status == 404u16 {
-                return CostSample { ok: true, dollars_micros: 0u64, seconds: 0u64, detail: "sandbox deleted".clone() }
+                return CostSample { ok: true, dollars_micros: 0u64, seconds: 0u64, detail: "sandbox deleted" }
             }
             CostSample { ok: false, detail: e.message }
         }

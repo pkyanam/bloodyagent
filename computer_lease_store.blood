@@ -171,9 +171,9 @@ fn comp_journal_append_lease(home: str, computer_id: str, notes: Vec<LeaseNote>)
         std.sys.IoError { path: p, .. } => fail comp_fail("cannot read the workspace journal: ${boat_sanitize_inline(p, 160)}", 0, "journal")
     }
     for note in notes {
-        let e = event("lease", if note.bot == "person" || note.bot.is_empty() { "user".clone() } else { note.bot.clone() }, boat_sanitize_inline(note.text, 400))
+        let e = event("lease", if note.bot == "person" || note.bot.is_empty() { "user" } else { note.bot.clone() }, boat_sanitize_inline(note.text, 400))
         e.computer = computer_id.clone()
-        e.tool = "lease".clone()
+        e.tool = "lease"
         e.status = note.kind.clone()
         e.fence = note.fence
         try { b.append(path, move e)? } catch {
@@ -223,9 +223,11 @@ fn comp_lease_stop_all(home: str, registry: ComputerRegistry, now_ms: u64) needs
     }
 }
 
-fn comp_test_cleanup(move tmp: std.r#test.TempDir) needs { std.sys.Fs } {
-    try { tmp.close()? } catch {
-        std.sys.IoError { .. } => {}
+priv fn comp_test_cleanup(move tmp: std.r#test.TempDir) needs { std.sys.Fs } {
+    let res = try { tmp.close()? }
+    match res {
+        .Ok(_) => {}
+        .Err(_) => {}
     }
 }
 
@@ -234,7 +236,7 @@ test "lease store: dispatch persists state and journals lease events" {
         let tmp = std.r#test.TempDir.with_prefix("bloodyagent-lease")?
         defer comp_test_cleanup(move tmp)
         let home = tmp.path()
-        let step = comp_lease_dispatch(home, "boat", LeaseEvent.Request { bot: "ivy".clone(), reason: "browser".clone() }, 1_000u64)?
+        let step = comp_lease_dispatch(home, "boat", LeaseEvent.Request { bot: "ivy", reason: "browser" }, 1_000u64)?
         assert step.accepted && step.state.holder == "ivy" && step.state.fence == 1u64
         let peeked = comp_lease_peek(home, "boat")
         assert peeked.holder == "ivy" && peeked.fence == 1u64 && peeked.expires_ms == 301_000u64
@@ -242,7 +244,7 @@ test "lease store: dispatch persists state and journals lease events" {
         assert taken.state.person && taken.state.holder.is_empty() && taken.state.paused == ["ivy"]
         let peeked2 = comp_lease_peek(home, "boat")
         assert peeked2.person && peeked2.paused == ["ivy"]
-        let back = comp_lease_dispatch(home, "boat", LeaseEvent.PersonHandBack { bot: "".clone() }, 3_000u64)?
+        let back = comp_lease_dispatch(home, "boat", LeaseEvent.PersonHandBack { bot: "" }, 3_000u64)?
         assert back.state.holder == "ivy" && back.state.needs_screenshot && back.state.fence == 3u64
         // Journal has lease events explaining who was driving.
         let path = journal_path(home)?
