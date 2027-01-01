@@ -29,11 +29,8 @@ layer CoreApprover.Fake(move allow: bool, move log_path: str): CoreApprover need
         // An empty path means the test names it in BLOODYAGENT_TEST_APPROVAL_LOG.
         let path = if log_path.is_empty() { std.sys.Env.var_non_empty("BLOODYAGENT_TEST_APPROVAL_LOG") ?? "" } else { log_path.clone() }
         if !path.is_empty() {
-            let old = try { std.sys.Fs.read_text(path.clone())? } catch {
-                std.sys.IoError { .. } => "",
-                std.Malformed { .. } => "",
-            }
-            let _ = try { std.sys.write_text(path.clone(), "${old}${digest}\n".clone())? } catch { std.sys.IoError { .. } => () }
+            let old = std.sys.Fs.read_text(path.clone()) ?? ""
+            let _ = std.sys.write_text(path.clone(), "${old}${digest}\n".clone()) ?? ()
         }
         if allow {
             return CoreApproval { ok: true, method: "fake".clone() }
@@ -149,7 +146,7 @@ fn core_seal_path(home: str, file_name: str) -> str {
     std.path.join(home.clone(), "${file_name}.seal")
 }
 
-fn core_seal_text(home: str, file_name: str, content: str) -> Option<str> needs { CoreSealKeys, SystemCrypto, std.sys.Fs } {
+fn core_seal_text(home: str, file_name: str, content: str) -> Option<str> needs { CoreSealKeys, SystemCrypto } {
     let key = CoreSealKeys.key() ?? return .None
     let bytes = std.bytes.of_str(content.clone())
     let mac = core_seal_mac_hex(key, file_name.clone(), bytes.view_of()) ?? return .None

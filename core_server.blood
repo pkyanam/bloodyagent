@@ -207,16 +207,12 @@ fn core_recover_claims(mut srv: CoreSrv) -> () needs { std.sys.Fs, std.sys.Clock
         u.status = "unknown"
         u.key = c.key.clone()
         u.description = job_text
-        let done = try { srv.book.append(srv.path.clone(), move u)? } catch {
-            std.sys.IoError { .. } => { let _ = 0u64 }
-        }
+        let _ = srv.book.append(srv.path.clone(), move u) ?? ()
     }
 }
 
 fn core_refresh(mut srv: CoreSrv) -> () needs { std.sys.Fs } {
-    let res = try { srv.book.refresh(srv.path.clone())? } catch {
-        std.sys.IoError { .. } => { let _ = 0u64 }
-    }
+    let _ = srv.book.refresh(srv.path.clone()) ?? ()
 }
 
 fn core_socket_live(sock: str) -> bool needs { std.sys.Fs, std.sys.Unix, std.os.Libc } {
@@ -372,9 +368,7 @@ fn core_finish(mut srv: CoreSrv, job: Turn, kind: str, reply: str, elapsed: u64)
     let response = event(kind, job.agent.clone(), secrets_redact(srv.home.clone(), vcfg, reply))
     response.parent = job.parent
     response.elapsed_ms = elapsed
-    let done = try { srv.book.append(srv.path.clone(), move response)? } catch {
-        std.sys.IoError { .. } => return core_error_row("The workspace journal could not be written."),
-    }
+    let _ = srv.book.append(srv.path.clone(), move response) ?? return core_error_row("The workspace journal could not be written.")
     let e = srv.book.entries[srv.book.entries.len() - 1u64]
     CoreCliOut { out: core_row_line(e.row()), code: 0u64, worked: true }
 }
@@ -387,9 +381,7 @@ fn core_run_turn(mut srv: CoreSrv, work_in: Turn, vendor: str) -> CoreCliOut nee
     // never repeats, for direct chats as well as queued work.
     let claim = event("claim", work.agent.clone(), "provider")
     claim.parent = work.parent
-    let claimed = try { srv.book.append(srv.path.clone(), move claim)? } catch {
-        std.sys.IoError { .. } => return core_error_row("The workspace journal could not be written."),
-    }
+    let _ = srv.book.append(srv.path.clone(), move claim) ?? return core_error_row("The workspace journal could not be written.")
     if !work.skill.is_empty() {
         let loaded: Result<SkillTurn, SkillFailure> = skill_activate(srv.home.clone(), work.agent.clone(), work.skill.clone())
         match loaded {
@@ -465,9 +457,7 @@ fn core_cli_dispatch(mut srv: CoreSrv, argv: Vec<str>, stdin_text: str) -> CoreC
         let jobs = srv.book.due(core_wall_s(), if worker { "" } else { a[1].clone() })
         let out = ""
         for job in jobs {
-            let done = try { srv.book.append(srv.path.clone(), job.clone())? } catch {
-                std.sys.IoError { .. } => return core_error_row("The workspace journal could not be written."),
-            }
+            let _ = srv.book.append(srv.path.clone(), job.clone()) ?? return core_error_row("The workspace journal could not be written.")
             if !worker {
                 let e = srv.book.entries[srv.book.entries.len() - 1u64]
                 out.push(core_row_line(e.row()))
@@ -496,10 +486,7 @@ fn core_cli_dispatch(mut srv: CoreSrv, argv: Vec<str>, stdin_text: str) -> CoreC
     let next = try { srv.book.change(a.clone(), core_wall_s())? } catch {
         std.sys.IoError { path: why, .. } => return core_error_row(why),
     }
-    let appended = try { srv.book.append(srv.path.clone(), move next)? } catch {
-        std.sys.IoError { .. } => return CoreCliOut { out: core_error_row("The workspace journal could not be written.").out, code: 1u64 },
-    }
-    let _ = appended
+    let _ = srv.book.append(srv.path.clone(), move next) ?? return CoreCliOut { out: core_error_row("The workspace journal could not be written.").out, code: 1u64 }
     let e = srv.book.entries[srv.book.entries.len() - 1u64]
     if e.kind == "user" || e.kind == "skill" {
         let turn = srv.book.turn(e.clone(), srv.home.clone())
@@ -577,7 +564,7 @@ fn core_legacy_secret(mut srv: CoreSrv, conn_idx: u64, line: str) needs { std.sy
 
 // --- Dispatch ------------------------------------------------------------
 
-fn core_dispatch(mut srv: CoreSrv, idx: u64, line: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.Stdio, std.Unsafe, std.sys.Unix, std.os.Libc, SystemCryptoOs, SystemCrypto, CoreSealKeys, CoreApprover } {
+fn core_dispatch(mut srv: CoreSrv, idx: u64, line: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.Stdio, std.Unsafe, std.os.Libc, SystemCryptoOs, SystemCrypto, CoreSealKeys, CoreApprover } {
     let now = core_now_ms()
     srv.now_ms = now
     srv.conns[idx].requests += 1u64
@@ -742,7 +729,7 @@ fn core_dispatch(mut srv: CoreSrv, idx: u64, line: str) needs { std.sys.Fs, std.
         let _ = core_conn_send(mut srv.conns[idx], core_result_line(id_raw, "{\"expired\":${n}}"))
         return
     }
-    if op == "power" || op.starts_with("power.") {
+    if core_op_is_raising(op) {
         let refused = core_power_refusal(marked)
         if !refused.is_empty() {
             let _ = core_conn_send(mut srv.conns[idx], core_error_line(id_raw, "forbidden", refused))
@@ -913,7 +900,7 @@ fn core_conn_read(mut conn: CoreConn) needs { std.os.Libc } {
 
 // Reads complete lines from one connection and dispatches up to a bounded
 // number per tick, so a flooding client cannot starve the others.
-fn core_conn_lines(mut srv: CoreSrv, idx: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.Stdio, std.Unsafe, std.sys.Unix, std.os.Libc, SystemCryptoOs, SystemCrypto, CoreSealKeys, CoreApprover } {
+fn core_conn_lines(mut srv: CoreSrv, idx: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.Stdio, std.Unsafe, std.os.Libc, SystemCryptoOs, SystemCrypto, CoreSealKeys, CoreApprover } {
     let processed = 0u64
     while processed < CORE_LINES_PER_TICK && !srv.conns[idx].closing {
         let start = srv.conns[idx].in_off
@@ -985,7 +972,7 @@ fn core_daemon_clients(srv: CoreSrv) -> u64 {
     n
 }
 
-fn core_tick_timers(mut srv: CoreSrv) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Stdio, std.Unsafe, std.sys.Unix, std.os.Libc, SystemCryptoOs, SystemCrypto, CoreSealKeys, CoreApprover } {
+fn core_tick_timers(mut srv: CoreSrv) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random, std.Unsafe, std.os.Libc, SystemCryptoOs, SystemCrypto, CoreSealKeys } {
     let now = srv.now_ms
     if now < srv.last_timer_ms || now - srv.last_timer_ms < CORE_TIMER_MS {
         return
@@ -1008,7 +995,7 @@ fn core_tick_timers(mut srv: CoreSrv) needs { std.sys.Fs, std.sys.Clock, std.sys
 
 // --- Main loop -----------------------------------------------------------
 
-fn core_accept_pending(mut srv: CoreSrv, my_uid: u32) needs { std.sys.Fs, std.sys.Unix, std.sys.Clock, std.os.Libc } {
+fn core_accept_pending(mut srv: CoreSrv, my_uid: u32) needs { std.sys.Unix, std.os.Libc } {
     let accepted_count = 0u64
     while accepted_count < 16u64 && srv.conns.len() < CORE_CONNECTIONS_MAX {
         let lfd = std.os.from_raw(srv.listener_raw)
@@ -1034,8 +1021,7 @@ fn core_accept_pending(mut srv: CoreSrv, my_uid: u32) needs { std.sys.Fs, std.sy
                     continue
                 }
                 let afd = std.os.from_raw(raw)
-                let nb = try { std.os.set_nonblocking(afd)? } catch { std.os.Errno { .. } => () }
-                let _ = nb
+                let _ = std.os.set_nonblocking(afd) ?? ()
                 let rraw = std.os.into_raw(move afd)
                 srv.conns.push_linear(CoreConn { raw: rraw, opened_ms: srv.now_ms })
                 accepted_count += 1u64
@@ -1074,14 +1060,12 @@ pub fn core_serve(home: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.En
         }
     }
     let book = fresh_book()
-    let replayed = try { book.replay(data)? } catch {
-        std.sys.IoError { path: why, .. } => {
-            std.sys.Stdio.eprintln("bloody core: ${why}")
-            return 1u8
-        }
+    let replayed: Result<(), std.sys.IoError> = try { book.replay(data)? }
+    if replayed is .Err {
+        std.sys.Stdio.eprintln("bloody core: the workspace journal is not valid; preserve it and repair before retrying.")
+        return 1u8
     }
     let sock = core_sock_path(home.clone())
-    let state: Option<CoreSrv> = .None
     let mut_srv = CoreSrv {
         home: home.clone(),
         path: path.clone(),
@@ -1115,7 +1099,7 @@ pub fn core_serve(home: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.En
     }
     mut_srv.listener_raw = std.os.into_raw(move listener)
     let lfd = std.os.from_raw(mut_srv.listener_raw)
-    let _ = try { std.os.set_nonblocking(lfd)? } catch { std.os.Errno { .. } => () }
+    let _ = std.os.set_nonblocking(lfd) ?? ()
     mut_srv.listener_raw = std.os.into_raw(move lfd)
     mut_srv.pid = std.sys.Process.pid()
     mut_srv.now_ms = core_now_ms()

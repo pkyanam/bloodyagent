@@ -1,10 +1,45 @@
 namespace panel
 
+/// Events made by software (another process as source, or our own driver's
+/// BAGDESK tag) never reach the app: approval and permission buttons answer
+/// hardware input only. A synthetic CGEventPost from a bot or helper has a
+/// non-zero source pid, and every event our driver posts carries the tag.
+const EVENT_SOURCE_PID: u32 = 41u32
+const EVENT_SOURCE_USER_DATA: u32 = 42u32
+const BAGDESK_TAG: i64 = 0x4241474445534B31i64
+
+fn event_from_software(source_pid: i64, user_data: i64) -> bool {
+    source_pid != 0i64 || user_data == BAGDESK_TAG
+}
+
+fn software_event(ev: Id) -> bool needs { Mac } {
+    let et = Mac.event_type(ev)
+    let interactive = et == 1u64 || et == 2u64 || et == 3u64 || et == 4u64 || et == 5u64 || et == 6u64 || et == 7u64
+        || et == 10u64 || et == 11u64 || et == 12u64 || et == 22u64 || et == 25u64 || et == 26u64 || et == 27u64
+    if !interactive {
+        return false
+    }
+    match Mac.event_cg(ev) {
+        .Some(cg) => event_from_software(Mac.cg_field(cg, EVENT_SOURCE_PID), Mac.cg_field(cg, EVENT_SOURCE_USER_DATA)),
+        .None => false,
+    }
+}
+
 fn events(app: Id, delay:f64) needs { Mac } {
     if Mac.next_event(app,std.u64.MAX,Mac.until(Mac.date(),delay),ns("kCFRunLoopDefaultMode"),true) is .Some(ev) {
-        Mac.send(app,ev)
+        if !software_event(ev) {
+            Mac.send(app,ev)
+        }
     }
     Mac.update(app)
+}
+
+test "approval and permission clicks made by software are ignored, hardware is kept" {
+    assert event_from_software(123i64, 0i64)
+    assert event_from_software(0i64, 0x4241474445534B31i64)
+    assert event_from_software(123i64, 0x4241474445534B31i64)
+    assert !event_from_software(0i64, 0i64)
+    assert event_from_software(-1i64, 7i64)
 }
 
 fn run(p:Panel,app:Id) needs { Mac,std.sys.Process,std.sys.Clock } fails { std.sys.IoError } {
@@ -152,7 +187,7 @@ fn run(p:Panel,app:Id) needs { Mac,std.sys.Process,std.sys.Clock } fails { std.s
 }
 
 pub fn main() {
-    provide { Mac, std.sys.Host } {
+    provide { Mac, std.sys.Host, std.os.Libc } {
         let args = std.os.args()
         if args.len() > 0u64 && args[0] == "chat" {
             let _ = chat_main()

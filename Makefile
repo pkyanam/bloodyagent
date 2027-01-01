@@ -45,7 +45,9 @@ check:
 
 test:
 	(cd tests/fake_monid && blood build -o fake-monid)
-	for part in . voice desktop ui benchmarks secureform tests/fake_monid; do (cd "$$part" && blood test) || exit 1; done
+	blood build -o .build/bloody-test
+	BLOODYAGENT_TEST_BIN="$(CURDIR)/.build/bloody-test" blood test
+	for part in voice desktop ui benchmarks secureform tests/fake_monid; do (cd "$$part" && blood test) || exit 1; done
 	bash tests/monid-race.sh
 
 bench:

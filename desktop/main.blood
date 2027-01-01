@@ -34,13 +34,17 @@ fn do_check() -> u8 needs { Cg, std.sys.Stdio } {
     }
 }
 
-fn do_scroll(raw: str) -> u8 needs { Cg, std.sys.Stdio } {
+fn do_scroll(raw: str) -> u8 needs { Cg, Apps, Libc, std.sys.Stdio } {
     let .Some(value) = parse_signed_i64(raw) else {
         return fail_usage("scroll expects a signed integer")
     }
     let clamped = clamp_i32(value)
     if clamped == 0i32 {
         return 0u8
+    }
+    let refusal = input_refusal(false, CGPoint { x: 0.0, y: 0.0 }, Libc.getpid().to_i64())
+    if !refusal.is_empty() {
+        return fail_runtime(refusal)
     }
     match post_scroll(clamped) {
         ScrollOutcome.Posted => 0u8,
@@ -50,9 +54,13 @@ fn do_scroll(raw: str) -> u8 needs { Cg, std.sys.Stdio } {
     }
 }
 
-fn do_key(raw: str) -> u8 needs { Cg, std.sys.Stdio } {
+fn do_key(raw: str) -> u8 needs { Cg, Apps, Libc, std.sys.Stdio } {
     let .Some(chord) = parse_key(raw) else {
         return fail_usage("unknown key name")
+    }
+    let refusal = input_refusal(false, CGPoint { x: 0.0, y: 0.0 }, Libc.getpid().to_i64())
+    if !refusal.is_empty() {
+        return fail_runtime(refusal)
     }
     if post_key(chord) {
         0u8
@@ -61,12 +69,22 @@ fn do_key(raw: str) -> u8 needs { Cg, std.sys.Stdio } {
     }
 }
 
-fn do_click(x_raw: str, y_raw: str) -> u8 needs { Cg, std.sys.Stdio } {
+fn do_click(x_raw: str, y_raw: str) -> u8 needs { Cg, Apps, Libc, std.sys.Stdio } {
     let .Some(x) = parse_coord(x_raw) else {
         return fail_usage("click coordinates must be integers in 0..1000")
     }
     let .Some(y) = parse_coord(y_raw) else {
         return fail_usage("click coordinates must be integers in 0..1000")
+    }
+    let display = Cg.main_display_id()
+    let bounds = Cg.display_bounds(display)
+    let point = CGPoint {
+        x: map_coordinate(x, bounds.origin.x, bounds.size.width),
+        y: map_coordinate(y, bounds.origin.y, bounds.size.height),
+    }
+    let refusal = input_refusal(true, point, Libc.getpid().to_i64())
+    if !refusal.is_empty() {
+        return fail_runtime(refusal)
     }
     if post_click(x, y) {
         0u8
@@ -75,10 +93,14 @@ fn do_click(x_raw: str, y_raw: str) -> u8 needs { Cg, std.sys.Stdio } {
     }
 }
 
-fn do_type(parts: [str]) -> u8 needs { Cg, std.sys.Stdio } {
+fn do_type(parts: [str]) -> u8 needs { Cg, Apps, Libc, std.sys.Stdio } {
     let text = join_type_args(parts)
     if text.is_empty() {
         return 0u8
+    }
+    let refusal = input_refusal(false, CGPoint { x: 0.0, y: 0.0 }, Libc.getpid().to_i64())
+    if !refusal.is_empty() {
+        return fail_runtime(refusal)
     }
     if post_text(text) {
         0u8
@@ -122,7 +144,7 @@ fn do_open(name: str) -> u8 needs { std.sys.Process, std.sys.Stdio } {
     0u8
 }
 
-fn dispatch() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Process, Cg, Libc } {
+fn dispatch() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Process, Cg, Apps, Libc } {
     let args = std.os.args()
     if args.len() == 0u64 {
         return fail_usage("missing command")
@@ -190,7 +212,7 @@ fn dispatch() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Process, Cg, Lib
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, Cg, Libc } {
+    provide { std.sys.Host, Cg, Libc, Apps } {
         dispatch()
     }
 }

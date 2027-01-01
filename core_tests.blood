@@ -430,8 +430,8 @@ fn core_t_env(tmp: str, home: str, extra: Vec<str>) -> Vec<str> {
 }
 
 fn core_t_prepare(tmp: str) -> () needs { std.sys.Fs } {
-    let _ = try { std.sys.Fs.make_dir_all("${tmp}/home")? } catch { std.sys.IoError { .. } => () }
-    let _ = try { std.sys.Fs.make_dir_all("${tmp}/tmp")? } catch { std.sys.IoError { .. } => () }
+    let _ = std.sys.Fs.make_dir_all("${tmp}/home") ?? ()
+    let _ = std.sys.Fs.make_dir_all("${tmp}/tmp") ?? ()
 }
 
 fn core_t_run(bin: str, env: Vec<str>, args: Vec<str>, timeout_ms: u64) -> std.sys.Output needs { std.sys.Process } {
@@ -499,10 +499,7 @@ fn core_t_count(hay: str, needle: str) -> u64 {
 fn core_t_wait_file(path: str, needle: str, timeout_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
     let t0 = std.sys.Clock.now()
     while (std.sys.Clock.now() - t0) / 1_000_000u64 < timeout_ms {
-        let text = try { std.sys.Fs.read_text(path.clone())? } catch {
-            std.sys.IoError { .. } => "",
-            std.Malformed { .. } => "",
-        }
+        let text = std.sys.Fs.read_text(path.clone()) ?? ""
         if !needle.is_empty() && text.contains(needle.clone()) {
             return true
         }
@@ -806,7 +803,7 @@ test "binary: model call and tool call run in the core; kill -9 mid tool call, m
         // 3. kill -9 in the middle of a model call (a vendor CLI that hangs):
         // the claim becomes unknown once and the vendor is not started again.
         let bin_dir = "${tp}/home/.local/bin"
-        let _ = try { std.sys.Fs.make_dir_all(bin_dir.clone())? } catch { std.sys.IoError { .. } => () }
+        let _ = std.sys.Fs.make_dir_all(bin_dir.clone()) ?? ()
         let count_file = "${tp}/codex-count.txt"
         let script = "#!/bin/sh\ncat >/dev/null\necho ran >> ${count_file}\nsleep 5\necho late-reply\n"
         std.sys.write_text("${bin_dir}/codex", script.clone())?

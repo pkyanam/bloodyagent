@@ -783,3 +783,53 @@ pub fn scroll_target(windows: [WindowGeometry], displays: [RectGeometry]) -> Opt
     }
     .None
 }
+
+/// Apps and panels Mac Control must never send input to: bloodyagent itself,
+/// its secure form, System Settings privacy pages, password and Touch ID
+/// panels, and the login window. Names and bundle ids are compared in lower
+/// case; unknown apps are allowed.
+pub fn protected_app(bundle_id: str, name: str) -> bool {
+    let b = std.text.ascii_lower_str(bundle_id.trim())
+    let n = std.text.ascii_lower_str(name.trim())
+    if b.starts_with("com.bloodyagent") {
+        return true
+    }
+    if n.contains("bloodyagent") || n.contains("secureform") {
+        return true
+    }
+    for id in [
+        "com.apple.systempreferences",
+        "com.apple.preferences",
+        "com.apple.securityagent",
+        "com.apple.loginwindow",
+        "com.apple.coreauthui",
+        "com.apple.localauthentication.uiaagent",
+        "com.apple.passwords",
+        "com.apple.authorizationservicesui",
+    ] {
+        if b == id {
+            return true
+        }
+    }
+    if n == "system settings" || n == "system preferences" || n == "securityagent" || n == "coreauthui" || n == "loginwindow" || n == "passwords" {
+        return true
+    }
+    if n.contains("touch id") || n.contains("localauthentication") || n.contains("authorization services") {
+        return true
+    }
+    false
+}
+
+/// True when a window at a point may receive Mac Control input. A missing
+/// owner pid, our own process, or a protected owner is refused.
+pub fn click_target_allowed(owner_pid: i64, own_pid: i64, owner_protected: bool) -> bool {
+    owner_pid > 0i64 && owner_pid != own_pid && !owner_protected
+}
+
+/// Whether a window's rectangle contains a point in global display coordinates.
+pub fn rect_contains(rect: RectGeometry, x: f64, y: f64) -> bool {
+    x >= rect.x && x <= rect.x + rect.width && y >= rect.y && y <= rect.y + rect.height
+}
+
+/// Fixed message when Mac Control refuses a protected target.
+pub const PROTECTED_REFUSAL: str = "refused: Mac Control never sends input to bloodyagent, System Settings privacy pages, password or Touch ID panels, or the secure form"
