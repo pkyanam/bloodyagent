@@ -538,7 +538,11 @@ is X11 with XShm capture and XTest input plus takeover and overlay, and
 Wayland through the RemoteDesktop and ScreenCast portals with PipeWire
 (Hyprland's portal first); neither is wired in this branch, so nothing here
 claims or fakes them. The macOS `bagdesktop` capture/input helper remains the
-only screen/input backend.
+only screen/input backend. On a real Ubuntu 24.04 VM (Blood 0.0.28 with
+OpenSSH 10.0p1 built beside the distribution's older ssh), a Mac workspace
+paired with a node over an SSH tunnel, matched the six-word phrase, ran
+commands with env/stdin, and wrote, read and listed files; the distribution's
+OpenSSH 9.6 was refused with the upgrade instruction above.
 
 ## 11. Out of scope for v1
 
