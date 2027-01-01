@@ -8,7 +8,14 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$ROOT"
 
-WGPU_PREFIX="${WGPU_PREFIX:-$HOME/.local/wgpu-native}"
+# wgpu-native prefix: $WGPU_PREFIX, or the parent of $BLOOD_CC's bin/ (the
+# pkg/ui wrapper convention), or ~/.local/wgpu-native.
+if [ -z "${WGPU_PREFIX:-}" ]; then
+  if [ -n "${BLOOD_CC:-}" ] && [ -x "$BLOOD_CC" ]; then
+    WGPU_PREFIX="$(cd "$(dirname "$BLOOD_CC")/.." 2>/dev/null && pwd)"
+  fi
+  WGPU_PREFIX="${WGPU_PREFIX:-$HOME/.local/wgpu-native}"
+fi
 HOST_ARCH="$(uname -m)"
 case "$HOST_ARCH" in x86_64|amd64) HOST_ARCH=x86_64 ;; aarch64|arm64) HOST_ARCH=arm64 ;; *) echo "unsupported machine $HOST_ARCH" >&2; exit 1 ;; esac
 TARGET_ARCH="$HOST_ARCH"
