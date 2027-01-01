@@ -11,6 +11,10 @@ A bot calls `request_secret` with a label, a reason, a lifetime (60 s to 24 h,
 default 24 h), an optional `single_use` (default: true for one field, false for
 several) and 1-8 fields. Each field declares **where it may be used**:
 
+Bots are offered `command_env` and `command_stdin` today. The other kinds are
+checked by the vault but no tool uses them yet, so requests for them are refused
+before the person is asked.
+
 | `dest` | Fields | Meaning |
 | --- | --- | --- |
 | `http_header` | `host`, `header`, `prefix` (e.g. `Bearer `) | one exact host, one header, a literal prefix before the reference |
