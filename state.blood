@@ -19,6 +19,7 @@ struct Controller {
     batch_epoch: u64 = 0
     batch_at: u64 = 0
     batch_deadline: u64 = 0
+    full_access: bool = false
 }
 
 const BATCH_GAP_NS: u64 = 200_000_000
@@ -137,7 +138,7 @@ fn Controller.propose(mut c: Controller, a: Action, remote: bool, now: u64) -> O
     if c.paused || !permitted(a, remote) { c.clear_work(); return .None }
     c.pending = .None
     c.deadline = 0
-    if review(a, remote) {
+    if review_under(a, remote, c.full_access) {
         c.pending = .Some(a.clone())
         c.deadline = now + 15_000_000_000
         return .None
@@ -202,9 +203,14 @@ fn Controller.response(mut c: Controller, epoch: u64, a: Action, now: u64) -> Op
     }
     if a.kind=="done" || a.kind=="ask" || a.kind=="answer" { c.clear_work(); return .None }
     if a.kind=="open" && safe_app_name(a.value) {
-        c.pending=.Some(a.clone())
-        c.deadline=now+15_000_000_000
-        return .None
+        if !c.full_access {
+            c.pending=.Some(a.clone())
+            c.deadline=now+15_000_000_000
+            return .None
+        }
+        c.pending=.None
+        c.deadline=0
+        return .Some(a.clone())
     }
     c.propose(a, true, now)
 }

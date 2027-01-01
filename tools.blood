@@ -905,6 +905,27 @@ fn tools_journal(
     fence: u64,
     computer: str,
 ) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    tools_journal_access(home, bot, parent, source, tool_id, status, text, command, description, elapsed_ms, action_hash, fence, computer, false)
+}
+
+// Same journal event, marked `fullAccess: true` when the call was done while
+// Full access (no prompts) was active for the bot. Replay shows the mark.
+fn tools_journal_access(
+    home: str,
+    bot: str,
+    parent: u64,
+    source: str,
+    tool_id: str,
+    status: str,
+    text: str,
+    command: str,
+    description: str,
+    elapsed_ms: u64,
+    action_hash: str,
+    fence: u64,
+    computer: str,
+    full_access: bool,
+) -> bool needs { std.sys.Fs, std.sys.Clock } {
     let path = try { journal_path(home)? } catch { std.sys.IoError { .. } => return false }
     let b = fresh_book()
     let lock = try { std.sys.Fs.lock_path(path)? } catch { std.sys.IoError { .. } => return false }
@@ -926,6 +947,7 @@ fn tools_journal(
     e.elapsed_ms = elapsed_ms
     e.action_hash = action_hash.clone()
     e.fence = fence
+    e.full_access = full_access
     let appended = try { b.append(path, e)? }
     match appended {
         .Ok(_) => true
