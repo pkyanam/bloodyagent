@@ -424,8 +424,9 @@ fn comp_note_tool(
     elapsed_ms: u64,
     action_hash: str,
     fence: u64,
+    full_access: bool,
 ) needs { std.sys.Fs, std.sys.Clock } {
-    let _ = tools_journal(home, agent, parent, "computer".clone(), "computer/${tool}", status, text, command_text, desc, elapsed_ms, action_hash, fence, comp_id);
+    let _ = tools_journal_access(home, agent, parent, "computer".clone(), "computer/${tool}", status, text, command_text, desc, elapsed_ms, action_hash, fence, comp_id, full_access);
 }
 
 fn comp_note_simple(home: str, agent: str, parent: u64, comp_id: str, tool: str, status: str, text: str, desc: str) needs { std.sys.Fs, std.sys.Clock } {
@@ -447,7 +448,7 @@ fn comp_turn_cancel_reason(home: str, comp_dir: str, agent: str, start_ns: u64) 
 
 fn comp_fit_text(text: str, remaining: u64) -> (str, u64) {
     if remaining == 0u64 {
-        return ("Tool output budget exhausted for this turn (48 KiB). Do not call more tools; summarize.".clone(), 0u64)
+        return ("Tool output budget exhausted for this turn. Do not call more tools; summarize.".clone(), 0u64)
     }
     if text.len() <= remaining {
         return (text.clone(), text.len())
@@ -670,7 +671,8 @@ fn computer_agent_handles(home: str, agent: str) -> bool needs { std.sys.Fs } {
 // plain text reply when the computer is stopped, unavailable or Off.
 pub fn computer_agent_turn(home: str, turn: Turn) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { bagvision.Failure, std.sys.IoError } {
     let agent = turn.agent.clone()
-    let direct = turn.direct
+    let origin = access_origin_normalize(turn.origin.clone())
+    let direct = origin == "person"
     let reg = try { comp_registry_load(home)? } catch { CompFailure { message, .. } => fail comp_io_error("computer: ${message}") }
     let comp_id = comp_bot_computer_id(reg, agent.clone())
     let entry = match comp_find_computer(reg, comp_id.clone()) {
@@ -694,8 +696,18 @@ pub fn computer_agent_turn(home: str, turn: Turn) -> str needs { std.sys.Env, st
         }
         return bagvision.teammate("${turn.prompt}\n\n[${note}]")?
     }
-    // Daily spend guard.
+    // Full access state and effective limits (off by default). Read fresh at
+    // the start of every action so turning it off is immediate.
+    let access_state = match (try { access_load(home.clone())? }) {
+        .Ok(a) => a
+        .Err(_) => access_default(),
+    }
+    let run_id = access_current_run_id(home.clone())
+    let limits = access_limits_effective(access_state.clone(), reg.clone(), agent.clone())
+    // Daily spend guard (uses the effective daily limit from access.json).
     let spend = comp_spend_status(home.clone(), reg.clone(), "".clone(), "".clone(), COMP_SPEND_CACHE_S)
+    spend.has_limit = !limits.daily_none
+    spend.limit_micros = limits.daily_micros
     if spend.has_limit && spend.dollars_micros >= spend.limit_micros {
         let reason = comp_budget_reason(spend.clone(), 0u64)
         comp_note_simple(home.clone(), agent.clone(), turn.parent, comp_id.clone(), "limit".clone(), "limit".clone(), "turn stopped: ${reason}", "")
@@ -709,7 +721,9 @@ pub fn computer_agent_turn(home: str, turn: Turn) -> str needs { std.sys.Env, st
         .Err(e) => fail comp_io_error("computer: ${e.message}")
     }
     let start_ns = std.sys.Clock.now()
-    let mut_deadline_ns = start_ns + COMP_TURN_MS * 1_000_000u64
+    let turn_seconds = if limits.seconds_none { 86_400u64 } else { limits.turn_seconds }
+    let max_steps = if limits.steps_none { 100_000u64 } else { limits.steps }
+    let mut_deadline_ns = start_ns + turn_seconds * 1_000_000u64
     let ctx = comp_perm_context(reg.clone(), agent.clone(), comp_id.clone(), direct)
     let ceiling = perm_strictest(perm_strictest(ctx.workspace, ctx.grant), ctx.provider)
     let cfg = bagvision.agent_config()?
@@ -718,11 +732,13 @@ pub fn computer_agent_turn(home: str, turn: Turn) -> str needs { std.sys.Env, st
         .Ok(f) => f
         .Err(_) => tools_default(),
     }
-    let system = "${COMP_AGENT_SYSTEM}\n\nComputer: \"${comp_id}\" (${entry.kind}). You are @${agent}. Your working folder: ${comp_bot_workdir(agent)} (relative paths resolve here). Permission level: ${perm_name(ceiling)}. Request origin: ${if direct { "direct user request" } else { "routine, handoff or external work; saved direct-only rules do not apply" }}."
+    let full_info = access_full_info(access_state.clone(), agent.clone(), origin.clone(), comp_unix_now(), run_id.clone())
+    let full_note = if full_info.active { "Full access (no prompts) is ON for this work: nothing asks, but limits still stop and a person can still take control or press Stop everything." } else { "Full access is off: prompts and approvals work normally." }
+    let system = "${COMP_AGENT_SYSTEM}\n\nComputer: \"${comp_id}\" (${entry.kind}). You are @${agent}. Your working folder: ${comp_bot_workdir(agent)} (relative paths resolve here). Permission level: ${perm_name(ceiling)}. Request origin: ${origin}. ${full_note}"
     let msgs: Vec<bagvision.AgentMsg> = [bagvision.AgentMsg { role: "user".clone(), text: turn.prompt.clone() }]
     let tools = comp_agent_tools()
     let steps: u64 = 0u64
-    let budget: u64 = COMP_TURN_RESULT_BYTES
+    let budget: u64 = if limits.output_none { 67_108_864u64 } else { limits.output_bytes }
     let screenshots: u64 = 0u64
     let limit_reason = ""
     let final_text = ""
@@ -736,11 +752,11 @@ pub fn computer_agent_turn(home: str, turn: Turn) -> str needs { std.sys.Env, st
             break
         }
         if std.sys.Clock.now() >= mut_deadline_ns {
-            limit_reason = "time limit (120 s)".clone()
+            limit_reason = "time limit (${turn_seconds} s)".clone()
             break
         }
         if budget == 0u64 {
-            limit_reason = "output limit (48 KiB)".clone()
+            limit_reason = "output limit (${budget} bytes)".clone()
             break
         }
         let reply = bagvision.agent_complete(cfg.clone(), system.clone(), msgs.clone(), tools.clone())?
@@ -769,20 +785,20 @@ pub fn computer_agent_turn(home: str, turn: Turn) -> str needs { std.sys.Env, st
                 msgs.push(bagvision.AgentMsg { role: "tool".clone(), text: "Not executed: ${cancelled_in_batch}".clone(), call_id: call.id.clone(), name: call.name.clone() })
                 continue
             }
-            if steps >= COMP_MAX_STEPS {
-                batch_limit = "step limit reached (8 tool calls per turn)".clone()
+            if steps >= max_steps {
+                batch_limit = "step limit reached (${max_steps} tool calls per turn)".clone()
                 limit_reason = batch_limit.clone()
                 msgs.push(bagvision.AgentMsg { role: "tool".clone(), text: "Not executed: ${batch_limit}".clone(), call_id: call.id.clone(), name: call.name.clone() })
                 continue
             }
             if std.sys.Clock.now() >= mut_deadline_ns {
-                batch_limit = "time limit reached (120 s)".clone()
+                batch_limit = "time limit reached (${turn_seconds} s)".clone()
                 limit_reason = batch_limit.clone()
                 msgs.push(bagvision.AgentMsg { role: "tool".clone(), text: "Not executed: ${batch_limit}".clone(), call_id: call.id.clone(), name: call.name.clone() })
                 continue
             }
             if budget == 0u64 {
-                batch_limit = "output limit reached (48 KiB)".clone()
+                batch_limit = "output limit reached".clone()
                 limit_reason = batch_limit.clone()
                 msgs.push(bagvision.AgentMsg { role: "tool".clone(), text: "Not executed: ${batch_limit}".clone(), call_id: call.id.clone(), name: call.name.clone() })
                 continue
@@ -843,7 +859,7 @@ pub fn computer_agent_turn(home: str, turn: Turn) -> str needs { std.sys.Env, st
                 mut_req.hash = tools_action_hash(mut_def, mut_req.canonical.clone(), extra_binding)
             }
             if !mut_skip_reason.is_empty() {
-                comp_note_tool(home.clone(), agent.clone(), turn.parent, comp_id.clone(), mut_req.name.clone(), mut_req.human.clone(), mut_skip_status.clone(), "${mut_req.name}: ${mut_skip_status}".clone(), "", (std.sys.Clock.now() - call_started) / 1_000_000u64, mut_req.hash.clone(), mut_req.fence)
+                comp_note_tool(home.clone(), agent.clone(), turn.parent, comp_id.clone(), mut_req.name.clone(), mut_req.human.clone(), mut_skip_status.clone(), "${mut_req.name}: ${mut_skip_status}".clone(), "", (std.sys.Clock.now() - call_started) / 1_000_000u64, mut_req.hash.clone(), mut_req.fence.clone(), false)
                 let fit = comp_fit_text(mut_skip_reason.clone(), budget)
                 budget -= fit.1
                 msgs.push(bagvision.AgentMsg { role: "tool".clone(), text: fit.0, call_id: call.id.clone(), name: tool_name })
@@ -854,15 +870,40 @@ pub fn computer_agent_turn(home: str, turn: Turn) -> str needs { std.sys.Env, st
             // registry check are both applied; the stricter answer wins.
             let comp_decision = perm_evaluate(ctx.clone(), agent.clone(), comp_id.clone(), mut_req.name.clone(), mut_req.command.clone())
             let reg_decision = try { tools_check(tools_file.clone(), agent.clone(), "computer/${mut_req.name}", mut_req.command.clone(), direct, ceiling)? }
-            let decision = match reg_decision {
+            let normal_decision = match reg_decision {
                 .Ok(rd) => tools_combine_decisions(comp_decision, rd)
                 .Err(e) => perm_decision("deny", e.message),
+            }
+            // The one function every source calls: Full access promotes any
+            // granted source to Full for this bot and origin; Off stays Off.
+            // Read access.json fresh so turning it off applies before this action.
+            let access_now = match (try { access_load(home.clone())? }) {
+                .Ok(a) => a
+                .Err(_) => access_default(),
+            }
+            let fresh_reg_res = try { comp_registry_load(home.clone())? }
+            let reg_now = match fresh_reg_res {
+                .Ok(r) => r
+                .Err(_) => reg.clone(),
+            }
+            let tool_def_for_level = match tools_find_in(tools_default(), "computer/${mut_req.name}") {
+                .Some(d) => d
+                .None => return "Unknown computer tool.".clone(),
+            }
+            let reg_ceiling = perm_strictest(perm_strictest(comp_perm_from_name(tools_file.policy.clone()), comp_perm_from_name(tool_def_for_level.level.clone())), tools_grant_level(tools_file.clone(), agent.clone(), "computer".clone()))
+            let normal_level = perm_strictest(ceiling, reg_ceiling)
+            let access_level = access_effective(access_now.clone(), reg_now, agent.clone(), origin.clone(), normal_level, comp_provider_allows_full(entry.kind.clone()), comp_unix_now(), access_current_run_id(home.clone()))
+            let decision = normal_decision
+            let mut_call_full = false
+            if access_level.full && access_level.level == .Full {
+                decision = perm_decision("allow", access_level.reason.clone())
+                mut_call_full = true
             }
             let approved_by_person = false
             let mut_ask_result = ""
             if decision.kind == "deny" {
                 let text = "Denied: ${decision.reason}".clone()
-                comp_note_tool(home.clone(), agent.clone(), turn.parent, comp_id.clone(), mut_req.name.clone(), mut_req.human.clone(), "denied".clone(), "${mut_req.name} denied: ${decision.reason}".clone(), mut_req.canonical.clone(), (std.sys.Clock.now() - call_started) / 1_000_000u64, mut_req.hash.clone(), mut_req.fence)
+                comp_note_tool(home.clone(), agent.clone(), turn.parent, comp_id.clone(), mut_req.name.clone(), mut_req.human.clone(), "denied".clone(), "${mut_req.name} denied: ${decision.reason}".clone(), mut_req.canonical.clone(), (std.sys.Clock.now() - call_started) / 1_000_000u64, mut_req.hash.clone(), mut_req.fence.clone(), false)
                 let fit = comp_fit_text(text.clone(), budget)
                 budget -= fit.1
                 msgs.push(bagvision.AgentMsg { role: "tool".clone(), text: fit.0, call_id: call.id.clone(), name: tool_name })
@@ -924,11 +965,24 @@ pub fn computer_agent_turn(home: str, turn: Turn) -> str needs { std.sys.Env, st
                     .Ok(f) => f
                     .Err(_) => tools_default(),
                 }
-                let fresh_comp = perm_evaluate(fresh_ctx, agent.clone(), comp_id.clone(), mut_req.name.clone(), mut_req.command.clone())
-                let fresh_reg_dec = try { tools_check(fresh_tools, agent.clone(), "computer/${mut_req.name}", mut_req.command.clone(), direct, fresh_ceiling)? }
+                let fresh_comp = perm_evaluate(fresh_ctx.clone(), agent.clone(), comp_id.clone(), mut_req.name.clone(), mut_req.command.clone())
+                let fresh_reg_dec = try { tools_check(fresh_tools.clone(), agent.clone(), "computer/${mut_req.name}", mut_req.command.clone(), direct, fresh_ceiling)? }
                 let fresh_decision = match fresh_reg_dec {
                     .Ok(rd) => tools_combine_decisions(fresh_comp, rd)
                     .Err(e) => perm_decision("deny", e.message),
+                }
+                let mut_def_now = match tools_find_in(tools_default(), "computer/${mut_req.name}") {
+                    .Some(d) => d
+                    .None => return "Unknown computer tool.".clone(),
+                }
+                let reg_ceil2 = perm_strictest(perm_strictest(comp_perm_from_name(fresh_tools.policy.clone()), comp_perm_from_name(mut_def_now.level.clone())), tools_grant_level(fresh_tools.clone(), agent.clone(), "computer".clone()))
+                let fresh_access = match (try { access_load(home.clone())? }) {
+                    .Ok(a) => a
+                    .Err(_) => access_default(),
+                }
+                let fresh_level = access_effective(fresh_access, fresh_reg.clone(), agent.clone(), origin.clone(), perm_strictest(fresh_ceiling, reg_ceil2), comp_provider_allows_full(entry.kind.clone()), comp_unix_now(), access_current_run_id(home.clone()))
+                if fresh_level.full && fresh_level.level == .Full && fresh_decision.kind != "deny" {
+                    fresh_decision = perm_decision("allow", fresh_level.reason.clone())
                 }
                 let mut_def_ok = false
                 if tools_find_in(tools_default(), "computer/${mut_req.name}") is .Some(cur_def) {
@@ -953,7 +1007,7 @@ pub fn computer_agent_turn(home: str, turn: Turn) -> str needs { std.sys.Env, st
                     "Could not request approval. Nothing ran.".clone()
                 }
                 let st = if mut_ask_result == "expired" { "timeout".clone() } else if mut_ask_result == "cancelled" { "cancelled".clone() } else { "denied".clone() }
-                comp_note_tool(home.clone(), agent.clone(), turn.parent, comp_id.clone(), mut_req.name.clone(), mut_req.human.clone(), st, "${mut_req.name} not executed: ${mut_ask_result}".clone(), mut_req.canonical.clone(), (std.sys.Clock.now() - call_started) / 1_000_000u64, mut_req.hash.clone(), mut_req.fence)
+                comp_note_tool(home.clone(), agent.clone(), turn.parent, comp_id.clone(), mut_req.name.clone(), mut_req.human.clone(), st, "${mut_req.name} not executed: ${mut_ask_result}".clone(), mut_req.canonical.clone(), (std.sys.Clock.now() - call_started) / 1_000_000u64, mut_req.hash.clone(), mut_req.fence.clone(), false)
                 let fit = comp_fit_text(text.clone(), budget)
                 budget -= fit.1
                 msgs.push(bagvision.AgentMsg { role: "tool".clone(), text: fit.0, call_id: call.id.clone(), name: tool_name })
@@ -1045,7 +1099,7 @@ pub fn computer_agent_turn(home: str, turn: Turn) -> str needs { std.sys.Env, st
                 "${mut_req.name} ${mut_result.status} · ${elapsed_ms} ms".clone()
             }
             let desc = if mut_result.image_b64.is_empty() { mut_req.canonical.clone() } else { "{\"tool\":\"screenshot\",\"imageBytes\":${mut_result.image_b64.len()}}".clone() }
-            comp_note_tool(home.clone(), agent.clone(), turn.parent, comp_id.clone(), mut_req.name.clone(), mut_req.human.clone(), mut_result.status.clone(), summary, desc, elapsed_ms, mut_req.hash.clone(), mut_req.fence)
+            comp_note_tool(home.clone(), agent.clone(), turn.parent, comp_id.clone(), mut_req.name.clone(), mut_req.human.clone(), mut_result.status.clone(), summary, desc, elapsed_ms, mut_req.hash.clone(), mut_req.fence.clone(), mut_call_full)
             if !cancelled_in_batch.is_empty() {
                 // Stop the turn promptly after cancellation.
                 let fit = comp_fit_text(mut_result.text.clone(), budget)
