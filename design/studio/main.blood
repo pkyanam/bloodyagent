@@ -1,0 +1,139 @@
+/// The app's real window over a folder of made-up bots and messages, for looking at and testing.
+namespace studio
+
+@derive(std.Json)
+struct BotRow { id: str, name: str, mascot: str, role: str, about: str, computer: str }
+
+@derive(std.Json)
+struct EventRow { id: u64, kind: str, agent: str, text: str, title: Option<str> = .None }
+
+struct Desk {
+    bots: Vec<BotRow>
+    events: Vec<EventRow>
+    answers: Map<u64, kit.Answer>
+    open: str
+    /// When the pretend reply arrives; 0 when nobody is working.
+    due: u64 = 0u64
+}
+
+fn flag(args: Vec<str>, name: str) -> Option<str> {
+    for i in 0u64..args.len() {
+        if args[i] == name { return .Some(if i + 1u64 < args.len() { args[i + 1u64].clone() } else { "" }) }
+    }
+    .None
+}
+
+fn number(args: Vec<str>, name: str, other: f32) -> f32 {
+    let .Some(t) = flag(args, name) else { return other }
+    (std.num.parse_f64(t) ?? other.to_f64()).to_f32()
+}
+
+fn load(home: str) -> Desk needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+    let bots: Vec<BotRow> = []
+    for l in std.sys.Fs.read_text(std.path.join(home, "bots.jsonl"))?.lines() {
+        if !l.is_empty() { bots.push(std.json.decode<BotRow>(l)?) }
+    }
+    let events: Vec<EventRow> = []
+    for l in std.sys.Fs.read_text(std.path.join(home, "events.jsonl"))?.lines() {
+        if !l.is_empty() { events.push(std.json.decode<EventRow>(l)?) }
+    }
+    let open = if bots.is_empty() { "" } else { bots[0u64].id.clone() }
+    Desk { bots: move bots, events: move events, answers: Map.new<u64, kit.Answer>(), open }
+}
+
+fn Desk.screen(d: Desk) -> kit.Screen {
+    let bots: Vec<kit.Bot> = []
+    let role = ""
+    let details: Vec<kit.Group> = []
+    for b in d.bots {
+        let waiting = false
+        for e in d.events { if e.agent == b.id && e.kind == "approval" && d.answers.lookup(e.id) is .None { waiting = true } }
+        let mascot = if b.mascot == "cobalt" { kit.Mascot.Cobalt } else if b.mascot == "emerald" { kit.Mascot.Emerald } else if b.mascot == "amber" { kit.Mascot.Amber } else { kit.Mascot.Red }
+        bots.push(kit.Bot { id: b.id.clone(), name: b.name.clone(), mascot, waiting })
+        if b.id != d.open { continue }
+        role = b.role.clone()
+        details.push(kit.Group { title: "About", items: [kit.Item.Text(b.about.clone())] })
+        details.push(kit.Group { title: "Computer", items: [kit.Item.Computer { name: "${b.name}’s computer", state: b.computer.clone() }] })
+        details.push(kit.Group { items: [
+            kit.Item.Link { label: "Routines", page: .Routines }
+            kit.Item.Link { label: "Memory", page: .Memory }
+            kit.Item.Link { label: "Tools", page: .Tools }
+            kit.Item.Link { label: "Activity", page: .Activity }
+        ] })
+    }
+    let chat: Vec<kit.Entry> = []
+    for e in d.events {
+        if e.agent != d.open { continue }
+        if e.kind == "message" { chat.push(.Mine { text: e.text.clone() }) }
+        else if e.kind == "approval" { chat.push(.Ask { id: e.id, title: e.title.clone() ?? "", exact: e.text.clone(), command: false, answer: d.answers.lookup(e.id) ?? kit.Answer.Open }) }
+        else { chat.push(.Reply { text: e.text.clone() }) }
+    }
+    kit.Screen { bots: move bots, open: d.open.clone(), role, chat: move chat, working: d.due > 0u64, details: move details }
+}
+
+fn Desk.add(mut d: Desk, kind: str, text: str) {
+    d.events.push(EventRow { id: d.events.len() + 1u64, kind: kind.clone(), agent: d.open.clone(), text: text.clone() })
+}
+
+/// True when the screen changed.
+fn Desk.take(mut d: Desk, move a: kit.Action) -> bool {
+    match move a {
+        .OpenBot(id) => { d.open = id; true }
+        .Send(text) => { d.add("message", text); d.due = std.perf.now_ns() + 1_600_000_000u64; true }
+        .Allow(id) => { d.answers.insert(id, .Allowed); true }
+        .Deny(id) => { d.answers.insert(id, .Denied); true }
+        _ => false
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, ui.WindowHost, kit.Desktop, kit.Live } {
+        let born = std.perf.now_ns()
+        let args = std.os.args()
+        let home = std.sys.Env.var("BLOODYAGENT_HOME") ?? "sample"
+        let desk = try { load(home)? } catch { _ => {
+            std.sys.Stdio.eprintln("studio: no sample data in ${home}")
+            return 2u8
+        } }
+        if flag(args, "--bot") is .Some(b) { desk.open = b }
+        for i in 0u64..number(args, "--many", 0.0).to_u64() {
+            let e = desk.events[i % 6u64]
+            desk.add(e.kind.clone(), e.text.clone())
+        }
+        let look: Option<kit.Look> = if flag(args, "--dark") is .Some(_) { .Some(.Dark) } else if flag(args, "--light") is .Some(_) { .Some(.Light) } else { .None }
+        let opened = kit.Window.open(kit.Start {
+            w: number(args, "--width", 1280.0)
+            h: number(args, "--height", 820.0)
+            look
+            material: if flag(args, "--solid") is .Some(_) { .Some(kit.Material.Solid) } else { .None }
+            rail: flag(args, "--rail") is .Some(_)
+            details: flag(args, "--details") is .Some(_)
+            art: flag(args, "--art") ?? "kit/art"
+        }, desk.screen())
+        let .Some(w) = move opened else { return 3u8 }
+        std.sys.Stdio.eprintln("open in ${(std.perf.now_ns() - born) / 1000u64} us")
+        while w.turn(if desk.due > 0u64 || flag(args, "--picture") is .Some(_) { 60u64 } else { 1000u64 }) is .Some(asked) {
+            let changed = false
+            for a in move asked { if desk.take(move a) { changed = true } }
+            if desk.due > 0u64 && std.perf.now_ns() > desk.due {
+                desk.due = 0u64
+                desk.add("result", "Done. I will keep an eye on it.")
+                changed = true
+            }
+            if changed { w.show(desk.screen()) }
+            // For tests: a file named `ask` beside the sample asks for a picture at the path inside it.
+            if (std.sys.Fs.exists(std.path.join(home, "ask")) ?? false) {
+                let path = (try { std.sys.Fs.read_text(std.path.join(home, "ask"))? } catch { _ => "" }).trim().clone()
+                let _ = w.picture(path)
+                std.sys.Stdio.eprintln("slowest frame ${w.slowest()} us")
+                try { std.sys.Fs.remove(std.path.join(home, "ask"))? } catch { _ => () }
+            }
+            if flag(args, "--picture") is .Some(path) && std.perf.now_ns() - born > 900_000_000u64 {
+                let _ = w.picture(path)
+                break
+            }
+        }
+        w.close()
+    }
+    0u8
+}

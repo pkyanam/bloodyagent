@@ -1,0 +1,116 @@
+/// The window's behaviour, driven through the same routing the real one uses.
+namespace kit
+
+priv struct Bench { scene: ui.Scene<Msg>, state: State, sh: ui.Window }
+
+priv fn bench(w: f32, h: f32, move chat: Vec<Entry>) -> Option<Bench> needs { ui.WindowHost } {
+    let doc = ui.SharedDocument.new(ui.key("draft"), "", ui.doc.HistoryLimit {}, 2u64)?
+    let pane = doc.mount(ui.key("draft pane"), 1u64)?
+    let screen = Screen {
+        bots: [Bot { id: "a", name: "Atlas", mascot: .Red }, Bot { id: "b", name: "Ivy", mascot: .Cobalt, waiting: true }]
+        open: "a", chat: move chat
+        details: [Group { title: "About", items: [Item.Text("Plans trips.")] }]
+    }
+    let b = Bench {
+        scene: ui.Scene.open<Msg>(4096u64, w, h)
+        sh: ui.Window.headless(.Dark)
+        state: State { screen: move screen, look: .Dark, material: .Solid, ruler: Ruler.new(), art: [], out: [], placed: [], about: Prose {}, aim: [], doc: move doc, pane, drafts: Map.new<str, str>() }
+    }
+    b.step()
+    .Some(move b)
+}
+
+fn Bench.step(mut b: Bench) needs { ui.WindowHost } {
+    for _ in 0u64..3u64 {
+        b.state.scroll = b.scene.scroll_of(chat_id())
+        let size = b.scene.vp()
+        if b.state.settle(size.w, size.h) {
+            b.scene.invalidate()
+            let _ = b.scene.set_host_scroll(chat_id(), b.state.scroll, .Settled, 0u64)
+        }
+        let _ = b.scene.step_host_with(b.state, mut b.sh, draw)
+    }
+}
+
+fn Bench.does(mut b: Bench, ev: ui.Input) needs { ui.WindowHost } {
+    b.scene.input_with(mut b.state, ev, draw, on)
+    b.step()
+}
+
+priv fn long_chat(n: u64) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    for i in 0u64..n {
+        if i % 2u64 == 0u64 { out.push(.Mine { text: "Question ${i}, and a few more words." }) }
+        else { out.push(.Reply { text: "Here is **answer ${i}**.\n\n- One thing that is long enough to need more than a single line when the window is small\n- Another thing" }) }
+    }
+    out
+}
+
+/// A point inside the words of entry `i`.
+fn Bench.spot(b: Bench, i: u64, x: f32, y: f32) -> (f32, f32) {
+    let room = b.state.w - b.state.side_target() - INSET
+    let column = std.num.min(room - COLUMN_EDGE * 2.0, COLUMN)
+    let left = b.state.side_target() + (room - column) * 0.5 + BUBBLE_X
+    (left + x, INSET + b.state.placed[i].top - b.state.scroll + BUBBLE_Y + y)
+}
+
+test "dragging over a reply selects its words, and Cmd C copies exactly those" {
+    provide { ui.WindowHost } {
+        let .Some(b) = bench(1280.0, 820.0, [Entry.Reply { text: "Take the **first** one.\n\nIt has a balcony." }]) else { assert false; return }
+        assert b.state.placed[0u64].text.plain == "Take the first one.\nIt has a balcony."
+        let (x, y) = b.spot(0u64, 0.0, 12.0)
+        b.does(.Down { x, y })
+        b.does(.Move { x: x + 2000.0, y })
+        b.does(.Up { x: x + 2000.0, y })
+        assert b.state.picked_text() == "Take the first one."
+        b.does(.Key { key: .Char { ch: 99u32 }, mods: ui.Mods { cmd: true } })
+        assert b.state.clip == "Take the first one."
+        // Across paragraphs, and everything.
+        b.does(.Down { x, y })
+        b.does(.Move { x: x + 2000.0, y: y + 37.0 })
+        b.does(.Up { x: x + 2000.0, y: y + 37.0 })
+        assert b.state.picked_text() == "Take the first one.\nIt has a balcony."
+        b.does(.Key { key: .Escape, mods: ui.Mods {} })
+        assert b.state.pick is .None
+    }
+}
+
+test "a chat opens at its end, and the line being read stays put when the window narrows" {
+    provide { ui.WindowHost } {
+        let .Some(b) = bench(1280.0, 820.0, long_chat(200u64)) else { assert false; return }
+        assert b.state.end == 200u64 && b.state.end - b.state.first < 20u64
+        let _ = b.scene.set_host_scroll(chat_id(), b.state.placed[101u64].top, .Settled, 0u64)
+        b.step()
+        assert b.state.placed[101u64].top == b.state.scroll
+        b.does(.Resize { width: 700.0, height: 600.0 })
+        let off = b.state.placed[101u64].top - b.state.scroll
+        assert off < 1.0 && off > -40.0
+    }
+}
+
+test "details and the rail open and close; a narrow window always has the rail" {
+    provide { ui.WindowHost } {
+        let .Some(b) = bench(1280.0, 820.0, long_chat(2u64)) else { assert false; return }
+        b.does(.Key { key: .Char { ch: 105u32 }, mods: ui.Mods { cmd: true } })
+        assert b.state.details && !b.state.details_over
+        b.does(.Resize { width: 900.0, height: 640.0 })
+        assert b.state.details_over && b.state.side_target() == SIDE
+        b.does(.Key { key: .Escape, mods: ui.Mods {} })
+        assert !b.state.details
+        b.does(.Resize { width: 700.0, height: 640.0 })
+        assert b.state.side_target() == RAIL
+    }
+}
+
+test "a frame of a 200 message chat is quick at every width" {
+    provide { ui.WindowHost } {
+        let .Some(b) = bench(1280.0, 820.0, long_chat(200u64)) else { assert false; return }
+        let worst = 0u64
+        for i in 0u64..40u64 {
+            let t = std.perf.now_ns()
+            b.does(.Resize { width: 1280.0 - i.to_f32() * 14.0, height: 820.0 })
+            worst = std.num.max(worst, std.perf.now_ns() - t)
+        }
+        assert worst < 200_000_000u64
+    }
+}
