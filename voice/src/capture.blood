@@ -50,6 +50,9 @@ pub shareable extern service Capture {
     @c_symbol("bagvoice_capture")
     fn capture_proc() -> std.ffi.CFn<fn(u64, u64, u64, u64, u32, u64)>
 
+    @c_symbol("bagvoice_mic_answer")
+    fn answer_proc() -> std.ffi.CFn<fn(u64, u64)>
+
     fn memcpy(dst: u64, src: u64, len: u64) -> u64 = "memcpy"
     fn copy_to_raw(dst: u64, @ptr src: [u8], len: u64) -> u64 = "memcpy"
     fn copy_from_raw(@ptr mut dst: [u8], src: u64, len: u64) -> u64 = "memcpy"
@@ -70,6 +73,7 @@ pub shareable extern service Capture {
 
     @indirect fn msg_send_i64(fp: u64, receiver: u64, selector: u64, arg: u64) -> i64
     @indirect fn msg_send_u64(fp: u64, receiver: u64, selector: u64, arg: u64) -> u64
+    @indirect fn msg_send_two(fp: u64, receiver: u64, selector: u64, a: u64, b: u64) -> u64
 }
 
 pub const RING_CAPACITY: u64 = 65536u64
@@ -302,6 +306,35 @@ fn audio_media_type(send: u64) -> u64 needs { Capture, std.Unsafe } {
     }
     let sel = Capture.sel_registerName(c"stringWithUTF8String:")
     Capture.msg_send_u64(send, cls, sel, std.ffi.CStr.as_ptr(c"public.audio"))
+}
+
+/// What macOS calls with the person's answer. The answer is read from the
+/// authorization status instead, so there is nothing to do here.
+@c_fn("bagvoice_mic_answer")
+pub fn mic_answer(_block: u64, _granted: u64) {}
+
+/// Shows macOS's own question about the microphone, once in an app's life.
+/// Opening the microphone used to do this by itself; current systems only refuse
+/// it in silence. The answer comes later, see `microphone_authorization`.
+pub fn request_microphone() -> bool needs { Capture, std.Unsafe } {
+    let cls = Capture.objc_getClass(c"AVCaptureDevice")
+    let send = Capture.dlsym(RTLD_DEFAULT, c"objc_msgSend")
+    let isa = Capture.dlsym(RTLD_DEFAULT, c"_NSConcreteGlobalBlock")
+    if cls == 0u64 || send == 0u64 || isa == 0u64 { return false }
+    let media = audio_media_type(send)
+    // A block that captures nothing: isa, flags (global), invoke, descriptor,
+    // then the descriptor itself. Kept for the life of this process.
+    let raw = Capture.calloc(1u64, 64u64)
+    if media == 0u64 || raw == 0u64 { return false }
+    let b = std.ffi.MutPtr<u64>.from_raw(raw)
+    b.write_at(0u64, isa)
+    b.write_at(1u64, 0x1000_0000u64)
+    b.write_at(2u64, Capture.answer_proc().raw())
+    b.write_at(3u64, raw + 32u64)
+    b.write_at(4u64, 0u64)
+    b.write_at(5u64, 32u64)
+    let _ = Capture.msg_send_two(send, cls, Capture.sel_registerName(c"requestAccessForMediaType:completionHandler:"), media, raw)
+    true
 }
 
 /// AVAuthorizationStatus without prompting: 0 not determined, 1 restricted,

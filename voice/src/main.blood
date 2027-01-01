@@ -108,56 +108,42 @@ fn sleep_ms(ms: i64) needs { std.sys.Clock } {
     std.sys.Clock.sleep(std.time.millis(ms))
 }
 
+/// Opens the microphone, after asking the person for it when macOS never has.
 fn open_when_ready(parent: i32) -> Result<Mic, VoiceError> needs { Capture, std.Unsafe, std.sys.Stdio, std.sys.Clock } {
     let status = microphone_authorization()
-    if permission_error(status) is .Some(e) {
-        return .Err(e)
-    }
     if status == AUTH_NOT_DETERMINED {
         std.sys.Stdio.eprintln("bagvoice: waiting for microphone permission")
+        status = wait_for_answer(parent)
+        if !parent_alive(parent) { return .Err(.ParentGone) }
+        if status == AUTH_NOT_DETERMINED { return .Err(.PermissionTimeout) }
     }
-    match try { capture_open()? } {
-        .Ok(m) => return .Ok(m),
-        .Err(e) => {
-            if status != AUTH_NOT_DETERMINED {
-                return .Err(e)
-            }
-        }
-    }
-    // The system prompt may have been raised by the failed start attempt.
+    if permission_error(status) is .Some(e) { return .Err(e) }
+    try { capture_open()? }
+}
+
+const ANSWER_MS: u64 = 120_000u64
+/// Waits for the answer whoever started this.
+const NO_PARENT: i32 = 0i32
+
+/// The status once the person has answered, or still "not determined".
+fn wait_for_answer(parent: i32) -> i32 needs { Capture, std.Unsafe, std.sys.Clock } {
+    let _ = request_microphone()
     let waited: u64 = 0u64
-    while waited < 300u64 {
-        if !parent_alive(parent) {
-            return .Err(.ParentGone)
-        }
+    while waited < ANSWER_MS && (parent == NO_PARENT || parent_alive(parent)) {
+        let now = microphone_authorization()
+        if now != AUTH_NOT_DETERMINED { return now }
         sleep_ms(100)
-        waited += 1u64
-        let s = microphone_authorization()
-        if permission_error(s) is .Some(e) {
-            return .Err(e)
-        }
-        if s == AUTH_AUTHORIZED || s == -1i32 {
-            return try { capture_open()? }
-        }
+        waited += 100u64
     }
-    .Err(.PermissionTimeout)
+    AUTH_NOT_DETERMINED
 }
 
 /// macOS lists an app under Microphone only after it has asked, and there is no
-/// button to add one by hand. Opening the microphone once makes it ask. Nothing
-/// that is heard here is kept or passed on.
+/// button to add one by hand. This asks and nothing more: it never listens.
 fn run_ask() -> u8 needs { Capture, std.Unsafe, std.sys.Stdio, std.sys.Clock } {
     let now = microphone_authorization()
-    if now == 0i32 {
-        let opened = try { capture_open()? }
-        let until = std.sys.Clock.now() + 120_000_000_000u64
-        while now == 0i32 && std.sys.Clock.now() < until {
-            std.sys.Clock.sleep(std.time.millis(250i64))
-            now = microphone_authorization()
-        }
-        match opened { .Ok(m) => close_mic(m), .Err(_) => {} }
-    }
-    let _ = write_packet("microphone=${if now == 3i32 { 1i32 } else { 0i32 }}\n")
+    if now == AUTH_NOT_DETERMINED { now = wait_for_answer(NO_PARENT) }
+    let _ = write_packet("microphone=${if now == AUTH_AUTHORIZED { 1u64 } else { 0u64 }}\n")
     0u8
 }
 
