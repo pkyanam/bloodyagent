@@ -1,0 +1,36 @@
+#!/bin/sh
+# bloodyagent launcher for the Linux bundle (folder or AppImage-style).
+# Runs the pkg/ui window from this folder with its own wgpu-native and fonts.
+# Nothing here needs root; it writes only a small fontconfig file under
+# $XDG_RUNTIME_DIR (or $TMPDIR).
+APPDIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)"
+case "$APPDIR" in
+  */libexec) APPDIR="${APPDIR%/libexec}" ;;
+esac
+
+# wgpu-native v29 ships in ./lib next to this script (the binary also carries
+# an $ORIGIN/../lib run path when built by scripts/linux/build-bundle.sh).
+LD_LIBRARY_PATH="$APPDIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export LD_LIBRARY_PATH
+
+# Fonts: Inter (UI) and JetBrains Mono (code), both SIL OFL 1.1, from
+# ./share/fonts; system fonts stay reachable through /etc/fonts/fonts.conf.
+# Set BLOODYAGENT_KEEP_FONTCONFIG=1 to use your own Fontconfig setup instead.
+if [ -z "${BLOODYAGENT_KEEP_FONTCONFIG:-}" ] && [ -f "$APPDIR/etc/fonts.conf.in" ]; then
+  fcbase="${XDG_RUNTIME_DIR:-${TMPDIR:-/tmp}}"
+  fcdir="$fcbase/bloodyagent-$(id -u)"
+  (umask 077 && mkdir -p "$fcdir" 2>/dev/null) || true
+  if [ -d "$fcdir" ] && [ -w "$fcdir" ]; then
+    fcconf="$fcdir/fonts.conf"
+    if [ ! -f "$fcconf" ] || [ "$APPDIR/etc/fonts.conf.in" -nt "$fcconf" ]; then
+      sed "s|@APPDIR@|$APPDIR|g" "$APPDIR/etc/fonts.conf.in" > "$fcconf.tmp.$$" 2>/dev/null &&
+        mv -f "$fcconf.tmp.$$" "$fcconf" 2>/dev/null || rm -f "$fcconf.tmp.$$" 2>/dev/null
+    fi
+    if [ -f "$fcconf" ]; then
+      FONTCONFIG_FILE="$fcconf"
+      export FONTCONFIG_FILE
+    fi
+  fi
+fi
+
+exec "$APPDIR/libexec/bloodyagent" "$@"

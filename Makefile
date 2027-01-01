@@ -51,6 +51,20 @@ test:
 bench:
 	blood run --release -- bench
 
+# Linux window bundle (folder, AppImage-style): ./bloodyagent runs the pkg/ui
+# window with bundled wgpu-native and fonts. Needs Blood 0.0.30, clang 19+, the
+# pkg/ui Linux packages and wgpu-native v29; scripts/linux/vm-provision.sh sets
+# those up and scripts/linux/ci.sh drives the whole Boat VM check.
+.PHONY: linux linux-check linux-ci
+linux:
+	bash scripts/linux/build-bundle.sh
+
+linux-check:
+	(cd ui && blood check && blood lint && blood test)
+
+linux-ci:
+	bash scripts/linux/ci.sh
+
 setup: hex speech
 
 # The private copy never replaces /Applications/Hex.app (which may be Hex 3).
