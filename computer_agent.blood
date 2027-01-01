@@ -723,7 +723,7 @@ pub fn computer_agent_turn(home: str, turn: Turn) -> str needs { std.sys.Env, st
     let start_ns = std.sys.Clock.now()
     let turn_seconds = if limits.seconds_none { 86_400u64 } else { limits.turn_seconds }
     let max_steps = if limits.steps_none { 100_000u64 } else { limits.steps }
-    let mut_deadline_ns = start_ns + turn_seconds * 1_000_000u64
+    let mut_deadline_ns = start_ns + turn_seconds * 1_000_000_000u64
     let ctx = comp_perm_context(reg.clone(), agent.clone(), comp_id.clone(), direct)
     let ceiling = perm_strictest(perm_strictest(ctx.workspace, ctx.grant), ctx.provider)
     let cfg = bagvision.agent_config()?
@@ -1100,6 +1100,13 @@ pub fn computer_agent_turn(home: str, turn: Turn) -> str needs { std.sys.Env, st
             }
             let desc = if mut_result.image_b64.is_empty() { mut_req.canonical.clone() } else { "{\"tool\":\"screenshot\",\"imageBytes\":${mut_result.image_b64.len()}}".clone() }
             comp_note_tool(home.clone(), agent.clone(), turn.parent, comp_id.clone(), mut_req.name.clone(), mut_req.human.clone(), mut_result.status.clone(), summary, desc, elapsed_ms, mut_req.hash.clone(), mut_req.fence.clone(), mut_call_full)
+            // A command stopped by Cancel or Stop everything ends the turn here:
+            // the per-command cancel marker is already cleared, so the top-of-loop
+            // check alone would otherwise call the model again.
+            if mut_result.status == "cancelled" {
+                let why = comp_turn_cancel_reason(home.clone(), comp_dir.clone(), agent.clone(), start_ns)
+                cancelled_in_batch = if why.is_empty() { "cancelled".clone() } else { why }
+            }
             if !cancelled_in_batch.is_empty() {
                 // Stop the turn promptly after cancellation.
                 let fit = comp_fit_text(mut_result.text.clone(), budget)
