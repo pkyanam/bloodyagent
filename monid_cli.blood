@@ -28,6 +28,10 @@ const MONID_CLI_HELP: str = r#"bloody monid · the user's own Monid account (htt
   limits [--call AMOUNT|none] [--day AMOUNT|none] [--bot-default AMOUNT|none]
          [--bot-limit NAME=AMOUNT|none ...] [--json]
                                       defaults: $0.05 per call, $1.00 per day, $1.00 per bot
+  enable BOT [BOT...] | disable BOT [BOT...]
+                                      grant or remove the Monid source (discover, inspect, run,
+                                      runs, stop, balance) for named bots; starts at Ask
+  runs --forget KEY                   a person: release an unknown run after lookup found nothing
   disconnect [--json]                 forget the stored key
 Exit codes: 0 done, 2 error, 3 needs a person, 4 stopped by a limit or unclear outcome.
 "#
@@ -220,10 +224,56 @@ fn monid_cli_connect(home: str, rest: Vec<str>, json: bool) needs { std.sys.Fs, 
         monid_cli_err(json, "could not store the key")?
         std.sys.Process.exit(2)
     }
+    // Register the Monid tools (discover, inspect, run, runs, stop, balance) at Ask.
+    // Nothing is granted to any bot yet.
+    try { monid_register_source(home.clone())? } catch {
+        MonidFailure { message, .. } => {
+            monid_cli_err(json, "key stored, but the Monid tools could not be registered: ${message}")?
+            std.sys.Process.exit(2)
+            return
+        }
+    }
     if json {
         monid_cli_out("{\"command\":\"monid.connect\",\"ok\":true,\"method\":\"key\",\"workspace\":${monid_cli_json_str(who.workspace_name)},\"email\":${monid_cli_json_str(who.email)},\"credential\":${monid_cli_json_str(who.credential_kind)}}\n")?
     } else {
         monid_cli_out("Connected to Monid as ${if who.email.is_empty() { "(no email)" } else { who.email }} · workspace ${who.workspace_name} · key stored (never printed).\n")?
+    }
+}
+
+fn monid_cli_grant(home: str, pos: Vec<str>, enable: bool, json: bool) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    if pos.is_empty() {
+        monid_cli_out(if json { "{\"ok\":false,\"error\":\"usage: bloody monid enable|disable BOT [BOT...]\"}\n" } else { "error: usage: bloody monid enable|disable BOT [BOT...]\n" })?
+        std.sys.Process.exit(2)
+    }
+    if enable {
+        try { monid_register_source(home.clone())? } catch {
+            MonidFailure { message, .. } => {
+                monid_cli_err(json, message)?
+                std.sys.Process.exit(2)
+                return
+            }
+        }
+    }
+    let done: Vec<str> = []
+    for bot in pos {
+        if !name_ok(bot.clone()) || bot == "shared" {
+            monid_cli_err(json, "invalid bot name \"${skill_clean_line(bot.clone(), 40)}\"")?
+            std.sys.Process.exit(2)
+        }
+        let res = try { tools_set_grant(home.clone(), bot.clone(), "monid".clone(), if enable { "ask".clone() } else { "off".clone() })? } catch {
+            CompFailure { message } => {
+                monid_cli_err(json, message)?
+                std.sys.Process.exit(2)
+                return
+            }
+        }
+        let _ = res
+        done.push(bot.clone())
+    }
+    if json {
+        monid_cli_out("{\"command\":\"monid.grant\",\"ok\":true,\"enabled\":${monid_cli_bool(enable)},\"bots\":${skill_bots_json(done)}}\n")?
+    } else {
+        monid_cli_out(if enable { "Monid tools are at Ask for: ${std.text.join(done, ", ")}. Limits still apply; Full access removes prompts.\n" } else { "Monid tools are off for: ${std.text.join(done, ", ")}.\n" })?
     }
 }
 
@@ -429,6 +479,23 @@ fn monid_record_json(r: MonidRunRecord) -> str {
 fn monid_cli_runs(home: str, base: str, token: str, rest: Vec<str>, json: bool) needs { std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
     let want_refresh = monid_cli_flag(rest.clone(), "--refresh")
     let want_api = monid_cli_flag(rest.clone(), "--api")
+    let forget_key = monid_cli_value(rest.clone(), "--forget")
+    if !forget_key.is_empty() {
+        match monid_forget_unknown(home.clone(), forget_key.clone()) {
+            .Ok(r) => {
+                if json {
+                    monid_cli_out("{\"command\":\"monid.runs.forget\",\"ok\":true,\"record\":${monid_record_json(r.clone())}}\n")?
+                } else {
+                    monid_cli_out("Forgot ${r.key}: the held amount is released and the run is marked failed. It was not re-sent.\n")?
+                }
+            }
+            .Err(MonidFailure { message, .. }) => {
+                monid_cli_err(json, message)?
+                std.sys.Process.exit(2)
+            }
+        }
+        return
+    }
     let limit_text = monid_cli_value(rest.clone(), "--limit")
     let limit = if limit_text.is_empty() { 20u64 } else { std.num.parse_u64(limit_text.clone()) ?? 20u64 }
     if want_refresh {
@@ -683,6 +750,11 @@ fn monid_cli(args: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std
         }
         if sub == "disconnect" {
             monid_cli_disconnect(home, json)?
+            return
+        }
+        if sub == "enable" || sub == "disable" {
+            let pos = monid_cli_positional(rest.clone(), Vec.new<str>())
+            monid_cli_grant(home, pos, sub == "enable", json)?
             return
         }
         if sub == "status" {

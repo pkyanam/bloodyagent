@@ -1,0 +1,485 @@
+namespace bloodyagent
+
+// Context economy: when a bot has many tools it sees find_tool and
+// describe_tool instead of every schema (docs/tools.md). This file is the
+// local ranking behind find_tool, plus the two tool specs and token estimates.
+// It never calls a model or the network: ranking is local text matching over
+// the tool's own name, title, description and id.
+
+const TOOLFIND_DESC_MAX: u64 = 600u64
+
+fn toolfind_stopwords() -> Vec<str> {
+    ["a", "an", "the", "to", "for", "of", "in", "on", "at", "by", "with", "from", "and", "or", "my", "me",
+     "i", "we", "you", "your", "it", "this", "that", "is", "are", "be", "can", "could", "would", "should",
+     "please", "tool", "tools", "use", "using", "do", "does", "how", "want", "need", "get", "some", "any"]
+}
+
+// Groups of interchangeable words. A query word matches any word in its group
+// at a lower weight than an exact match.
+fn toolfind_syn_groups() -> Vec<Vec<str>> {
+    [
+        ["search", "find", "lookup", "query", "discover"].to_vec(),
+        ["read", "get", "fetch", "open", "load", "view", "show"].to_vec(),
+        ["create", "add", "new", "make", "post", "write", "open", "submit", "file"].to_vec(),
+        ["update", "edit", "change", "modify", "patch", "set", "rename"].to_vec(),
+        ["delete", "remove", "close", "archive", "drop", "destroy"].to_vec(),
+        ["list", "index", "browse", "all", "directory"].to_vec(),
+        ["send", "message", "post", "notify", "email", "mail", "reply"].to_vec(),
+        ["message", "chat", "dm", "channel", "slack", "conversation"].to_vec(),
+        ["email", "mail", "gmail", "inbox"].to_vec(),
+        ["issue", "ticket", "bug", "task", "item"].to_vec(),
+        ["pull", "merge", "pr", "review"].to_vec(),
+        ["repository", "repo", "code", "project"].to_vec(),
+        ["document", "doc", "page", "docs", "wiki", "note", "notes"].to_vec(),
+        ["file", "files", "folder", "path", "directory"].to_vec(),
+        ["run", "execute", "exec", "command", "shell", "terminal", "script"].to_vec(),
+        ["screenshot", "screen", "capture", "display", "image"].to_vec(),
+        ["click", "tap", "press", "button"].to_vec(),
+        ["type", "text", "write", "input"].to_vec(),
+        ["scroll", "page", "down", "up"].to_vec(),
+        ["payment", "charge", "invoice", "billing", "stripe", "price", "cost"].to_vec(),
+        ["customer", "user", "account", "client"].to_vec(),
+        ["deploy", "deployment", "release", "build", "ship"].to_vec(),
+        ["log", "logs", "error", "errors", "crash", "trace", "event"].to_vec(),
+        ["analytics", "metrics", "insight", "stats", "tracking", "events"].to_vec(),
+        ["database", "db", "sql", "table", "rows", "schema"].to_vec(),
+        ["design", "figma", "frame", "layout", "component", "canvas"].to_vec(),
+        ["dns", "zone", "domain", "worker", "workers", "cloudflare"].to_vec(),
+        ["model", "models", "dataset", "datasets", "space", "spaces", "huggingface"].to_vec(),
+        ["web", "internet", "online", "url", "site", "page"].to_vec(),
+        ["weather", "forecast", "temperature"].to_vec(),
+        ["stock", "stocks", "market", "ticker", "finance"].to_vec(),
+        ["translation", "translate", "language"].to_vec(),
+        ["image", "photo", "picture", "picture", "generate", "draw"].to_vec(),
+        ["video", "clip", "movie", "film"].to_vec(),
+        ["audio", "speech", "voice", "sound", "transcribe"].to_vec(),
+        ["calendar", "event", "meeting", "schedule"].to_vec(),
+        ["call", "phone", "dial", "voice"].to_vec(),
+    ]
+}
+
+fn toolfind_alnum(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8)
+}
+
+// Splits text into lowercase words on non-alphanumerics and camelCase.
+fn toolfind_words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let n = text.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b = text.byte(i)
+        if toolfind_alnum(b.clone()) {
+            if b >= 65u8 && b <= 90u8 && cur.len() > 0u64 {
+                // camelCase boundary
+                let prev = text.byte(i - 1u64)
+                if prev >= 97u8 && prev <= 122u8 {
+                    out.push(cur.to_str() ?? "")
+                    cur.clear()
+                }
+            }
+            let lower = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+            cur.push_byte(lower)
+        } else {
+            if cur.len() > 0u64 {
+                out.push(cur.to_str() ?? "")
+                cur.clear()
+            }
+        }
+        i += 1u64
+    }
+    if cur.len() > 0u64 {
+        out.push(cur.to_str() ?? "")
+    }
+    out
+}
+
+fn toolfind_singular(w: str) -> str {
+    if w.len() > 4u64 && w.ends_with("ies") {
+        return "${w[0..w.len() - 3u64].clone()}y"
+    }
+    if w.len() > 3u64 && w.ends_with("s") && !w.ends_with("ss") {
+        return w[0..w.len() - 1u64].clone()
+    }
+    w.clone()
+}
+
+fn toolfind_synonyms(token: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for group in toolfind_syn_groups() {
+        if group.contains(token.clone()) {
+            for g in group {
+                if g != token {
+                    out.push(g.clone())
+                }
+            }
+        }
+    }
+    out
+}
+
+fn toolfind_contains_word(hay_words: Vec<str>, token: str) -> bool {
+    for w in hay_words {
+        if w == token {
+            return true
+        }
+    }
+    false
+}
+
+fn toolfind_has_prefix(hay_words: Vec<str>, token: str) -> bool {
+    if token.len() < 3u64 {
+        return false
+    }
+    for w in hay_words {
+        if w.starts_with(token.clone()) && w.len() > token.len() {
+            return true
+        }
+    }
+    false
+}
+
+// -1 when any meaningful query token matches nothing (all tokens must match).
+// Otherwise a higher score is a better match.
+fn toolfind_score(t: ToolDef, query: str) -> i64 {
+    let q = std.text.ascii_lower_str(query.trim())
+    if q.is_empty() {
+        return 0
+    }
+    let qwords_all = toolfind_words(q.clone())
+    let qwords: Vec<str> = []
+    let stop = toolfind_stopwords()
+    for w in qwords_all {
+        if !stop.contains(w.clone()) {
+            qwords.push(w.clone())
+        }
+    }
+    if qwords.is_empty() {
+        // Only stopwords: fall back to all words.
+        for w in toolfind_words(q.clone()) {
+            qwords.push(w.clone())
+        }
+    }
+    let name_words_all = toolfind_words(t.name.clone())
+    let name_words: Vec<str> = []
+    for w in name_words_all {
+        name_words.push(w.clone())
+        let s = toolfind_singular(w.clone())
+        if s != w {
+            name_words.push(s)
+        }
+    }
+    let title_words = toolfind_words(t.title.clone())
+    let desc_words = toolfind_words(t.description.clone())
+    let id_lower = std.text.ascii_lower_str("${t.source}/${t.name}")
+    let title_lower = std.text.ascii_lower_str(t.title.clone())
+    let desc_lower = std.text.ascii_lower_str(t.description.clone())
+    let name_joined = std.text.join(name_words_all, " ")
+    let mut_score: i64 = 0i64
+    for qw0 in qwords {
+        let qw = toolfind_singular(qw0.clone())
+        let mut_s = 0i64
+        // Exact name token.
+        if toolfind_contains_word(name_words.clone(), qw.clone()) || toolfind_contains_word(name_words.clone(), qw0.clone()) {
+            mut_s = mut_s + 36i64
+        } else if toolfind_has_prefix(name_words.clone(), qw.clone()) {
+            mut_s = mut_s + 16i64
+        }
+        if toolfind_contains_word(title_words.clone(), qw.clone()) {
+            mut_s = mut_s + 14i64
+        } else if title_lower.contains(qw.clone()) && qw.len() >= 3u64 {
+            mut_s = mut_s + 7i64
+        }
+        if toolfind_contains_word(desc_words.clone(), qw.clone()) {
+            mut_s = mut_s + 6i64
+        } else if desc_lower.contains(qw.clone()) && qw.len() >= 3u64 {
+            mut_s = mut_s + 3i64
+        }
+        if id_lower.contains(qw.clone()) && qw.len() >= 3u64 {
+            mut_s = mut_s + 4i64
+        }
+        // Synonyms (half weight).
+        if mut_s == 0i64 {
+            let syns = toolfind_synonyms(qw.clone())
+            for s in syns {
+                let s1 = toolfind_singular(s.clone())
+                if toolfind_contains_word(name_words.clone(), s.clone()) || toolfind_contains_word(name_words.clone(), s1.clone()) {
+                    mut_s = mut_s + 18i64
+                } else if toolfind_contains_word(title_words.clone(), s.clone()) || toolfind_contains_word(title_words.clone(), s1.clone()) {
+                    mut_s = mut_s + 7i64
+                } else if toolfind_contains_word(desc_words.clone(), s.clone()) || toolfind_contains_word(desc_words.clone(), s1.clone()) {
+                    mut_s = mut_s + 3i64
+                }
+            }
+        }
+        if mut_s == 0i64 {
+            return -1i64
+        }
+        mut_score = mut_score + mut_s
+    }
+    // Whole-phrase bonuses.
+    let phrase = std.text.join(qwords_all.clone(), " ")
+    if !phrase.is_empty() {
+        if name_joined == phrase {
+            mut_score = mut_score + 60i64
+        } else if name_joined.contains(phrase.clone()) {
+            mut_score = mut_score + 25i64
+        }
+        if title_lower == phrase {
+            mut_score = mut_score + 40i64
+        } else if title_lower.contains(phrase.clone()) {
+            mut_score = mut_score + 14i64
+        }
+        if desc_lower.contains(phrase.clone()) {
+            mut_score = mut_score + 6i64
+        }
+    }
+    mut_score
+}
+
+// Ranks tools for a query. Only tools where every meaningful query token
+// matches are returned, best first, at most `limit`. An empty query returns
+// the first `limit` tools unchanged.
+fn toolfind_rank(tools: Vec<ToolDef>, query: str, limit: u64) -> Vec<ToolDef> {
+    if limit == 0u64 {
+        return Vec.new<ToolDef>()
+    }
+    if query.trim().is_empty() {
+        let out: Vec<ToolDef> = []
+        for t in tools {
+            if out.len() >= limit {
+                break
+            }
+            out.push(t.clone())
+        }
+        return out
+    }
+    let scored: Vec<(i64, u64)> = []
+    let idx: u64 = 0u64
+    for t in tools.clone() {
+        let s = toolfind_score(t.clone(), query.clone())
+        if s >= 0i64 {
+            scored.push((s, idx))
+        }
+        idx += 1u64
+    }
+    // Insertion sort: score descending, original order for ties (stable).
+    let k: u64 = 1u64
+    while k < scored.len() {
+        let item = scored[k]
+        let j = k
+        while j > 0u64 {
+            let prev = scored[j - 1u64]
+            let before = prev.0 > item.0 || (prev.0 == item.0 && prev.1 < item.1)
+            if before {
+                break
+            }
+            scored[j] = prev
+            j -= 1u64
+        }
+        scored[j] = item
+        k += 1u64
+    }
+    let out: Vec<ToolDef> = []
+    for s in scored {
+        if out.len() >= limit {
+            break
+        }
+        out.push(tools[s.1].clone())
+    }
+    out
+}
+
+// The naive baseline the registry used before ranking (whole query as a
+// substring of id/title/description, first matches in order). Kept for the
+// measurement only.
+fn toolfind_baseline(tools: Vec<ToolDef>, query: str, limit: u64) -> Vec<ToolDef> {
+    let needle = std.text.ascii_lower_str(query.trim())
+    let out: Vec<ToolDef> = []
+    for t in tools {
+        if out.len() >= limit {
+            break
+        }
+        let hay = std.text.ascii_lower_str("${t.id} ${t.title} ${t.description}")
+        if needle.is_empty() || hay.contains(needle.clone()) {
+            out.push(t.clone())
+        }
+    }
+    out
+}
+
+// ---- find_tool / describe_tool ----
+
+fn toolfind_token_estimate(bytes: u64) -> u64 {
+    // Common rule of thumb for English/code tokens: about 4 bytes per token.
+    (bytes + 3u64) / 4u64
+}
+
+fn toolfind_def_cost(t: ToolDef) -> u64 {
+    toolfind_token_estimate(t.id.len() + t.title.len() + t.description.len() + t.input_schema.len() + 40u64)
+}
+
+fn toolfind_full_cost(tools: Vec<ToolDef>) -> u64 {
+    let total: u64 = 0u64
+    for t in tools {
+        total += toolfind_def_cost(t.clone())
+    }
+    total
+}
+
+// One compact card per tool for find_tool results: id, title, one-line
+// description and a few input names. Untrusted text is cleaned to one line.
+fn toolfind_card(t: ToolDef) -> str {
+    "{\"id\":${std.json.encode(t.id)},\"title\":${std.json.encode(skill_clean_line(t.title.clone(), 80u64))},\"about\":${std.json.encode(skill_clean_line(t.description.clone(), TOOLFIND_DESC_MAX))}}"
+}
+
+fn toolfind_find_schema() -> str {
+    "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"What you want to do, in plain words\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":10}},\"required\":[\"query\"],\"additionalProperties\":false}".clone()
+}
+
+fn toolfind_describe_schema() -> str {
+    "{\"type\":\"object\",\"properties\":{\"tool\":{\"type\":\"string\",\"description\":\"A tool id from find_tool, for example connector:github/create_issue\"}},\"required\":[\"tool\"],\"additionalProperties\":false}".clone()
+}
+
+fn tools_discovery_specs() -> Vec<bagvision.ToolSpec> {
+    let out: Vec<bagvision.ToolSpec> = []
+    out.push(bagvision.ToolSpec {
+        name: "find_tool".clone(),
+        description: "Search the bot's available tools by what you want to do. Returns up to 10 tool ids with a one-line description each. Follow with describe_tool to read a tool's full input schema.".clone(),
+        parameters_json: toolfind_find_schema(),
+    })
+    out.push(bagvision.ToolSpec {
+        name: "describe_tool".clone(),
+        description: "Read one tool's full description and input schema by its id from find_tool. Call this before using a tool you have not used in this conversation.".clone(),
+        parameters_json: toolfind_describe_schema(),
+    })
+    out
+}
+
+fn toolfind_card_cost(tools: Vec<ToolDef>) -> u64 {
+    let total: u64 = 0u64
+    for t in tools {
+        total += toolfind_token_estimate(toolfind_card(t.clone()).len())
+    }
+    total
+}
+
+// ---- JSON CLI helpers for `bloody tools ...` ----
+
+fn tools_discovery_json(tools: Vec<ToolDef>, query: str, limit: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    let ranked = toolfind_rank(tools.clone(), query.clone(), if limit == 0u64 { 10u64 } else { limit })
+    b.push_str("{\"command\":\"tools.find\",\"query\":${std.json.encode(query)},\"total\":${tools.len()},\"items\":[")
+    let first = true
+    for t in ranked {
+        if !first {
+            b.push_byte(44)
+        }
+        b.push_str("{\"id\":${std.json.encode(t.id)},\"title\":${std.json.encode(skill_clean_line(t.title.clone(), 80u64))},\"about\":${std.json.encode(skill_clean_line(t.description.clone(), TOOLFIND_DESC_MAX))},\"level\":${std.json.encode(t.level)}}")
+        first = false
+    }
+    b.push_str("]}")
+    b.to_str() ?? "{}"
+}
+
+fn toolfind_describe_json(t: ToolDef) -> str {
+    "{\"command\":\"tools.describe\",\"id\":${std.json.encode(t.id)},\"title\":${std.json.encode(skill_clean_line(t.title.clone(), 80u64))},\"description\":${std.json.encode(t.description)},\"input_schema\":${t.input_schema},\"level\":${std.json.encode(t.level)},\"read_only_hint\":${if t.read_only { "true" } else { "false" }},\"untrusted_text\":true}"
+}
+
+fn tools_cli_find(home: str, bot: str, query: str, limit: u64, json: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let file = try { tools_load(home.clone())? } catch {
+        CompFailure { message } => {
+            std.sys.Stdio.write_out(if json { "{\"ok\":false,\"error\":${std.json.encode(message)}}\n" } else { "error: ${message}\n" })?
+            return
+        }
+    }
+    let view = tools_visible_for(file.clone(), bot.clone(), .Ask)
+    // Cite every usable tool, not just the visible ones: find_tool is for large catalogs.
+    let all: Vec<ToolDef> = []
+    for t in tools_computer_source().tools {
+        if tools_tool_usable(file.clone(), bot.clone(), t.clone(), .Ask) {
+            all.push(t.clone())
+        }
+    }
+    for s in file.sources {
+        if !s.enabled {
+            continue
+        }
+        if tools_grant_level(file.clone(), bot.clone(), s.id.clone()) == .Off {
+            continue
+        }
+        for t in s.tools {
+            all.push(t.clone())
+        }
+    }
+    if json {
+        let b = tools_discovery_json(all.clone(), query.clone(), limit)
+        // tools_discovery_json includes "items"; wrap with mode info.
+        let extra = "{\"command\":\"tools.find\",\"bot\":${std.json.encode(bot)},\"mode\":${std.json.encode(if view.needs_discovery { "find_tool" } else { "all_tools_visible" })},\"total\":${all.len()},\"results\":${b}}"
+        std.sys.Stdio.write_out("${extra}\n")?
+        return
+    }
+    let ranked = toolfind_rank(all.clone(), query.clone(), if limit == 0u64 { 10u64 } else { limit })
+    if ranked.is_empty() {
+        std.sys.Stdio.write_out("No tool matches that request.\n")?
+        return
+    }
+    let s = ""
+    for t in ranked {
+        s.push("${t.id}  (${t.level})  ${skill_clean_line(t.title.clone(), 60)}\n    ${skill_clean_line(t.description.clone(), 140)}\n")
+    }
+    std.sys.Stdio.write_out(s)?
+}
+
+fn tools_cli_describe(home: str, bot: str, id: str, json: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let file = try { tools_load(home.clone())? } catch {
+        CompFailure { message } => {
+            std.sys.Stdio.write_out(if json { "{\"ok\":false,\"error\":${std.json.encode(message)}}\n" } else { "error: ${message}\n" })?
+            return
+        }
+    }
+    let def = match tools_find_in(file.clone(), id.clone()) {
+        .Some(d) => d
+        .None => {
+            std.sys.Stdio.write_out(if json { "{\"ok\":false,\"error\":\"unknown or disabled tool\"}\n" } else { "error: unknown or disabled tool\n" })?
+            return
+        }
+    }
+    let _ = bot
+    if json {
+        std.sys.Stdio.write_out("${toolfind_describe_json(def.clone())}\n")?
+    } else {
+        std.sys.Stdio.write_out("${def.id} · ${skill_clean_line(def.title.clone(), 80)}\n${def.description}\nlevel: ${def.level}\ninput schema:\n${def.input_schema}\n")?
+    }
+}
+
+fn tools_cli(args: Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let sub = args.get_cloned(1).unwrap_or("".clone())
+    let rest = if args.len() > 2u64 { args[2..].to_vec() } else { Vec.new<str>() }
+    let json = rest.contains("--json".clone())
+    let bot = monid_cli_value(rest.clone(), "--bot")
+    let limit_text = monid_cli_value(rest.clone(), "--limit")
+    let limit = if limit_text.is_empty() { 10u64 } else { std.num.parse_u64(limit_text.clone()) ?? 10u64 }
+    let home = try { skill_cli_home()? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.write_out("error: cannot locate the workspace home; set BLOODYAGENT_HOME\n")?
+            return
+        }
+    }
+    if sub == "find" {
+        // First positional after "find" (skip flags and their values).
+        let pos = monid_cli_positional(rest.clone(), ["--bot".clone(), "--limit".clone(), "--json".clone()].to_vec())
+        let q = if pos.is_empty() { "".clone() } else { std.text.join(pos.clone(), " ") }
+        tools_cli_find(home, if bot.is_empty() { "atlas".clone() } else { bot.clone() }, q, limit, json)?
+    } else if sub == "describe" {
+        let pos = monid_cli_positional(rest.clone(), ["--bot".clone(), "--json".clone()].to_vec())
+        if pos.is_empty() {
+            std.sys.Stdio.write_out("usage: bloody tools describe TOOL_ID [--bot NAME] [--json]\n")?
+            return
+        }
+        tools_cli_describe(home, if bot.is_empty() { "atlas".clone() } else { bot.clone() }, pos[0].clone(), json)?
+    } else {
+        std.sys.Stdio.write_out("bloody tools · context economy for large tool sets\n  find QUERY [--bot NAME] [--limit N] [--json]   rank the bot's tools locally\n  describe TOOL_ID [--bot NAME] [--json]         full description and input schema\nA bot with more than 20 usable tools gets find_tool and describe_tool instead of every schema.\n")?
+    }
+}

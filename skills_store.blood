@@ -352,9 +352,10 @@ struct SkillStaged {
     dest: str,
     temp_dir: str,
     source: str,
+    content_dir: str = "",
 }
 
-fn skills_stage(home: str, input: str, mode: str, owner_bot: str) -> SkillStaged needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { SkillFailure } {
+fn skills_stage(home: str, input: str, mode: str, owner_bot: str, subpath: str) -> SkillStaged needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { SkillFailure } {
     let is_git = mode == "git" || (mode == "workspace" && (input.starts_with("https://") || input.starts_with("file://")))
     if is_git {
         let (url, sha) = skill_parse_git_address(input.clone())?
@@ -373,14 +374,51 @@ fn skills_stage(home: str, input: str, mode: str, owner_bot: str) -> SkillStaged
                 fail skill_fail("could not clean the git checkout")
             }
         }
-        let scanned = try { skill_scan_at(temp_dir.clone(), false)? } catch {
+        // The skill may be at the repository root, in one obvious top-level
+        // folder, or at the folder named with --path.
+        let want = skill_trim_path(subpath.clone())
+        let root_dir = ""
+        if !want.is_empty() {
+            let bad = skill_rel_reason(want.clone())
+            if !bad.is_empty() {
+                let _ = skill_rm_tree(temp_dir.clone())
+                fail skill_fail("--path must be a relative folder inside the repository: ${bad}")
+            }
+            root_dir = "${temp_dir}/${want}"
+        } else if (std.sys.Fs.exists("${temp_dir}/SKILL.md".clone()) ?? false) {
+            root_dir = temp_dir.clone()
+        } else {
+            let candidates: Vec<str> = []
+            let entries = try { std.sys.Fs.list(temp_dir.clone())? } catch {
+                std.sys.IoError { .. } => {
+                    let _ = skill_rm_tree(temp_dir.clone())
+                    fail skill_fail("could not list the git checkout")
+                }
+            }
+            for e in entries {
+                if e.kind == .Dir && e.name != ".git" && (std.sys.Fs.exists("${temp_dir}/${e.name}/SKILL.md".clone()) ?? false) {
+                    candidates.push(e.name.clone())
+                }
+            }
+            if candidates.len() == 1u64 {
+                root_dir = "${temp_dir}/${candidates[0]}"
+            } else if candidates.len() == 0u64 {
+                let _ = skill_rm_tree(temp_dir.clone())
+                fail skill_fail("this repository has no SKILL.md at its root or in a single top-level folder")
+            } else {
+                let _ = skill_rm_tree(temp_dir.clone())
+                fail skill_fail("this repository holds several skills (${std.text.join(candidates.clone(), ", ")}); add one with --path FOLDER")
+            }
+        }
+        let scanned = try { skill_scan_dir(root_dir)? } catch {
             SkillFailure { message } => {
                 let _ = skill_rm_tree(temp_dir.clone())
                 fail skill_fail(message)
             }
         }
-        let dest = "${home}/${SKILLS_GIT_DIR}/${scanned.meta.name}-${sha[0..12u64]}"
-        return SkillStaged { scanned, origin: url, commit: sha, dest, temp_dir, source: "git".clone() }
+        // Pinned by commit: skill-git/<commit12>/<name> keeps the folder name equal to the skill name.
+        let dest = "${home}/${SKILLS_GIT_DIR}/${sha[0..12u64]}/${scanned.meta.name}"
+        return SkillStaged { scanned, origin: url, commit: sha, dest, temp_dir, source: "git".clone(), content_dir: root_dir.clone() }
     }
     if input.is_empty() {
         fail skill_fail("give a skill folder")
@@ -402,14 +440,15 @@ fn skills_stage(home: str, input: str, mode: str, owner_bot: str) -> SkillStaged
     let dest = if mode == "workspace" {
         "${home}/skills/${scanned.meta.name}"
     } else if mode == "bot" {
-        "${home}/bots/${owner_bot}/${scanned.meta.name}"
+        "${home}/bots/${owner_bot}/skills/${scanned.meta.name}"
     } else if mode == "folder" {
         path.clone()
     } else {
         "${home}/skills/${scanned.meta.name}"
     }
     let src_kind = if mode == "folder" { "folder".clone() } else if mode == "bot" { "bot".clone() } else { "workspace".clone() }
-    SkillStaged { scanned, origin: path, commit: "".clone(), dest, temp_dir: "".clone(), source: src_kind }
+    let content_dir = scanned.location.clone()
+    SkillStaged { scanned, origin: path, commit: "".clone(), dest, temp_dir: "".clone(), source: src_kind, content_dir }
 }
 
 fn skills_add(
@@ -418,6 +457,17 @@ fn skills_add(
     mode: str,
     owner_bot: str,
     accept: bool,
+) -> SkillAddResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { SkillFailure } {
+    skills_add_path(home, input, mode, owner_bot, accept, "".clone())?
+}
+
+fn skills_add_path(
+    home: str,
+    input: str,
+    mode: str,
+    owner_bot: str,
+    accept: bool,
+    subpath: str,
 ) -> SkillAddResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { SkillFailure } {
     let lock = skills_lock(home.clone())?
     defer std.sys.Fs.Lock.release(move lock)
@@ -432,7 +482,7 @@ fn skills_add(
     } else if !owner_bot.is_empty() {
         fail skill_fail("--bot applies only when installing into a bot's own skill folder (--source bot)")
     }
-    let staged = skills_stage(home.clone(), input.clone(), mode.clone(), owner_bot.clone())?
+    let staged = skills_stage(home.clone(), input.clone(), mode.clone(), owner_bot.clone(), subpath.clone())?
     let scanned = staged.scanned.clone()
     let name = scanned.meta.name.clone()
     // Replacing an existing skill requires it to have been removed first, so a
@@ -450,7 +500,7 @@ fn skills_add(
             try { std.sys.Fs.make_dir_all(staged.dest.clone())? } catch {
                 std.sys.IoError { .. } => fail skill_fail("could not create the skill folder")
             }
-            skill_copy_checked_out(staged.temp_dir.clone(), staged.dest.clone(), scanned.files.clone())?
+            skill_copy_checked_out(staged.content_dir.clone(), staged.dest.clone(), scanned.files.clone())?
             let _ = skill_rm_tree(staged.temp_dir.clone())
         } else {
             skill_copy_tree(scanned.location.clone(), staged.dest.clone(), scanned.files.clone())?

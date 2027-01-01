@@ -284,10 +284,10 @@ fn skill_allowed_reason(raw: str) -> str {
         if count > SKILL_TOKENS_MAX {
             return "allowed-tools lists more than 32 tools".clone()
         }
-        // Token forms: ToolName or ToolName(spec). Parse without Option<u64>.
-        let p = t.find("(") ?? 0u64
-        let has_open = t.len() > 0u64 && p < t.len()
-        let base_len = if has_open { p } else { t.len() }
+        // Token forms: ToolName or ToolName(spec).
+        let p = t.find("(") ?? t.len()
+        let has_open = p < t.len()
+        let base_len = p
         if base_len == 0u64 {
             return "allowed-tools token \"${skill_clean_line(t.clone(), 60)}\" has an empty tool name".clone()
         }
@@ -329,19 +329,34 @@ fn skill_allowed_tokens(raw: str) -> Vec<str> {
 // Does one allowed-tools token allow this tool id (`source/name`) or bare name?
 // `run_command` (Bash) tokens may carry a command prefix: Bash(git:*).
 fn skill_token_matches(token: str, tool_id: str, command: str) -> bool {
-    let p = token.find("(") ?? 0u64
-    let has_open = token.len() > 0u64 && p < token.len()
+    let p = token.find("(") ?? token.len()
+    let has_open = p < token.len()
     let base = if has_open { token[0..p].clone() } else { token.clone() }
     let base_lower = std.text.ascii_lower_str(base.clone())
     let id_lower = std.text.ascii_lower_str(tool_id.clone())
     let slash = id_lower.find("/") ?? id_lower.len()
     let source = if slash < id_lower.len() { id_lower[0..slash].clone() } else { "".clone() }
     let name = if slash < id_lower.len() { id_lower[slash + 1u64..].clone() } else { id_lower.clone() }
+    let _ = source
     let is_bash = base_lower == "bash" || base_lower == "run_command" || base_lower == "shell" || base_lower == "computer/run_command"
+    // Friendly names used by the Agent Skills spec map onto our tool names.
+    let alias = name == base_lower
+        || (is_bash && name == "run_command")
+        || (base_lower == "read" && (name == "read_file" || name == "read"))
+        || (base_lower == "write" && (name == "write_file" || name == "write"))
+        || (base_lower == "edit" && (name == "write_file" || name == "edit_file" || name == "edit"))
+        || (base_lower == "list" && (name == "list_files" || name == "list"))
+        || (base_lower == "list_files" && name == "list_files")
+        || (base_lower == "screenshot" && name == "screenshot")
+        || (base_lower == "click" && name == "click")
+        || (base_lower == "type" && name == "type_text")
+        || (base_lower == "press" && name == "press_key")
+        || (base_lower == "key" && name == "press_key")
+        || (base_lower == "scroll" && name == "scroll")
     let name_ok = if base_lower.contains("/") {
         base_lower == id_lower
     } else {
-        base_lower == name || (is_bash && name == "run_command")
+        alias
     }
     if !name_ok {
         return false
