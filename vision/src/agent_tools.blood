@@ -1,0 +1,648 @@
+namespace bagvision
+
+// Tool-calling model protocol for the shared computer loop. A normalized
+// transcript (AgentMsg) is serialized for the three documented provider APIs
+// (OpenAI-compatible chat, Responses, Anthropic) and replies are parsed back
+// into text plus tool calls. Screenshot images are attached as user image
+// messages after their tool result; nothing here writes to disk or logs.
+
+pub struct ToolSpec {
+    pub name: str,
+    pub description: str,
+    pub parameters_json: str,
+}
+
+pub struct ToolCall {
+    pub id: str,
+    pub name: str,
+    pub arguments: str,
+}
+
+pub struct AgentMsg {
+    pub role: str,
+    pub text: str,
+    pub calls: Vec<ToolCall> = [],
+    pub call_id: str = "",
+    pub name: str = "",
+    pub image_b64: str = "",
+    pub image_media: str = "image/png",
+}
+
+pub struct ModelReply {
+    pub text: str,
+    pub calls: Vec<ToolCall>,
+}
+
+pub fn agent_config() -> Config needs { std.sys.Env, std.sys.Process, std.sys.Fs } fails { Failure } {
+    provider()?
+}
+
+fn agent_tools_json(tools: Vec<ToolSpec>) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(91)
+    let i: u64 = 0u64
+    for t in tools {
+        if i > 0u64 {
+            b.push_byte(44)
+        }
+        b.push_str("{\"type\":\"function\",\"function\":{\"name\":")
+        b.push_str(std.json.encode(t.name))
+        b.push_str(",\"description\":")
+        b.push_str(std.json.encode(t.description))
+        b.push_str(",\"parameters\":")
+        if t.parameters_json.trim().is_empty() {
+            b.push_str("{\"type\":\"object\",\"properties\":{}}")
+        } else {
+            b.push_str(t.parameters_json)
+        }
+        b.push_str("}}")
+        i += 1u64
+    }
+    b.push_byte(93)
+    b.to_str() ?? "[]"
+}
+
+fn agent_anthropic_tools_json(tools: Vec<ToolSpec>) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(91)
+    let i: u64 = 0u64
+    for t in tools {
+        if i > 0u64 {
+            b.push_byte(44)
+        }
+        b.push_str("{\"name\":")
+        b.push_str(std.json.encode(t.name))
+        b.push_str(",\"description\":")
+        b.push_str(std.json.encode(t.description))
+        b.push_str(",\"input_schema\":")
+        if t.parameters_json.trim().is_empty() {
+            b.push_str("{\"type\":\"object\",\"properties\":{}}")
+        } else {
+            b.push_str(t.parameters_json)
+        }
+        b.push_byte(125)
+        i += 1u64
+    }
+    b.push_byte(93)
+    b.to_str() ?? "[]"
+}
+
+fn agent_data_url(msg: AgentMsg) -> str {
+    "data:${msg.image_media};base64,${msg.image_b64}"
+}
+
+fn agent_build_chat(cfg: Config, system: str, msgs: Vec<AgentMsg>, tools: Vec<ToolSpec>) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"model\":")
+    b.push_str(std.json.encode(cfg.model))
+    b.push_str(",\"messages\":[{\"role\":\"system\",\"content\":")
+    b.push_str(std.json.encode(system))
+    b.push_byte(125)
+    for m in msgs {
+        b.push_byte(44)
+        if m.role == "assistant" {
+            b.push_str("{\"role\":\"assistant\"")
+            if !m.text.is_empty() {
+                b.push_str(",\"content\":")
+                b.push_str(std.json.encode(m.text))
+            }
+            if !m.calls.is_empty() {
+                b.push_str(",\"tool_calls\":[")
+                let i: u64 = 0u64
+                for c in m.calls {
+                    if i > 0u64 {
+                        b.push_byte(44)
+                    }
+                    b.push_str("{\"id\":")
+                    b.push_str(std.json.encode(c.id))
+                    b.push_str(",\"type\":\"function\",\"function\":{\"name\":")
+                    b.push_str(std.json.encode(c.name))
+                    b.push_str(",\"arguments\":")
+                    b.push_str(std.json.encode(c.arguments))
+                    b.push_str("}}")
+                    i += 1u64
+                }
+                b.push_byte(93)
+            }
+            if m.text.is_empty() && m.calls.is_empty() {
+                b.push_str(",\"content\":\"\"")
+            }
+            b.push_byte(125)
+        } else if m.role == "tool" {
+            b.push_str("{\"role\":\"tool\",\"tool_call_id\":")
+            b.push_str(std.json.encode(m.call_id))
+            b.push_str(",\"content\":")
+            b.push_str(std.json.encode(m.text))
+            b.push_byte(125)
+        } else if !m.image_b64.is_empty() {
+            b.push_str("{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":")
+            b.push_str(std.json.encode(m.text))
+            b.push_str("},{\"type\":\"image_url\",\"image_url\":{\"url\":")
+            b.push_str(std.json.encode(agent_data_url(m)))
+            b.push_str("}}]}")
+        } else {
+            b.push_str("{\"role\":\"user\",\"content\":")
+            b.push_str(std.json.encode(m.text))
+            b.push_byte(125)
+        }
+    }
+    b.push_str("]")
+    if !tools.is_empty() {
+        b.push_str(",\"tools\":")
+        b.push_str(agent_tools_json(tools))
+    }
+    if cfg.base_url == GO_BASE && cfg.model == GO_MODEL {
+        b.push_str(",\"reasoning_effort\":\"low\"")
+    }
+    if !cfg.service_tier.is_empty() {
+        b.push_str(",\"service_tier\":")
+        b.push_str(std.json.encode(cfg.service_tier))
+    }
+    if !cfg.provider_sort.is_empty() {
+        b.push_str(",\"provider\":{\"sort\":")
+        b.push_str(std.json.encode(cfg.provider_sort))
+        b.push_byte(125)
+    }
+    b.push_byte(125)
+    b.to_str() ?? ""
+}
+
+fn agent_build_responses(cfg: Config, system: str, msgs: Vec<AgentMsg>, tools: Vec<ToolSpec>) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"model\":")
+    b.push_str(std.json.encode(cfg.model))
+    b.push_str(",\"instructions\":")
+    b.push_str(std.json.encode(system))
+    b.push_str(",\"input\":[")
+    let first = true
+    for m in msgs {
+        if m.role == "assistant" {
+            if !m.text.is_empty() {
+                if !first {
+                    b.push_byte(44)
+                }
+                first = false
+                b.push_str("{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":")
+                b.push_str(std.json.encode(m.text))
+                b.push_str("}]}")
+            }
+            for c in m.calls {
+                if !first {
+                    b.push_byte(44)
+                }
+                first = false
+                b.push_str("{\"type\":\"function_call\",\"call_id\":")
+                b.push_str(std.json.encode(c.id))
+                b.push_str(",\"name\":")
+                b.push_str(std.json.encode(c.name))
+                b.push_str(",\"arguments\":")
+                b.push_str(std.json.encode(c.arguments))
+                b.push_byte(125)
+            }
+        } else if m.role == "tool" {
+            if !first {
+                b.push_byte(44)
+            }
+            first = false
+            b.push_str("{\"type\":\"function_call_output\",\"call_id\":")
+            b.push_str(std.json.encode(m.call_id))
+            b.push_str(",\"output\":")
+            b.push_str(std.json.encode(m.text))
+            b.push_byte(125)
+        } else if !m.image_b64.is_empty() {
+            if !first {
+                b.push_byte(44)
+            }
+            first = false
+            b.push_str("{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":")
+            b.push_str(std.json.encode(m.text))
+            b.push_str("},{\"type\":\"input_image\",\"image_url\":")
+            b.push_str(std.json.encode(agent_data_url(m)))
+            b.push_str("}]}")
+        } else {
+            if !first {
+                b.push_byte(44)
+            }
+            first = false
+            b.push_str("{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":")
+            b.push_str(std.json.encode(m.text))
+            b.push_str("}]}")
+        }
+    }
+    b.push_str("]")
+    if !tools.is_empty() {
+        b.push_str(",\"tools\":[")
+        let i: u64 = 0u64
+        for t in tools {
+            if i > 0u64 {
+                b.push_byte(44)
+            }
+            b.push_str("{\"type\":\"function\",\"name\":")
+            b.push_str(std.json.encode(t.name))
+            b.push_str(",\"description\":")
+            b.push_str(std.json.encode(t.description))
+            b.push_str(",\"parameters\":")
+            if t.parameters_json.trim().is_empty() {
+                b.push_str("{\"type\":\"object\",\"properties\":{}}")
+            } else {
+                b.push_str(t.parameters_json)
+            }
+            b.push_byte(125)
+            i += 1u64
+        }
+        b.push_byte(93)
+    }
+    b.push_str(",\"store\":false")
+    if !cfg.service_tier.is_empty() {
+        b.push_str(",\"service_tier\":")
+        b.push_str(std.json.encode(cfg.service_tier))
+    }
+    b.push_byte(125)
+    b.to_str() ?? ""
+}
+
+fn agent_build_anthropic(cfg: Config, system: str, msgs: Vec<AgentMsg>, tools: Vec<ToolSpec>) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"model\":")
+    b.push_str(std.json.encode(cfg.model))
+    b.push_str(",\"max_tokens\":4096,\"system\":")
+    b.push_str(std.json.encode(system))
+    b.push_str(",\"messages\":[")
+    let first = true
+    let last_role = ""
+    for m in msgs {
+        if m.role == "assistant" {
+            if !first {
+                b.push_byte(44)
+            }
+            first = false
+            last_role = "assistant"
+            b.push_str("{\"role\":\"assistant\",\"content\":[")
+            let inner = true
+            if !m.text.is_empty() {
+                b.push_str("{\"type\":\"text\",\"text\":")
+                b.push_str(std.json.encode(m.text))
+                b.push_byte(125)
+                inner = false
+            }
+            for c in m.calls {
+                if !inner {
+                    b.push_byte(44)
+                }
+                inner = false
+                b.push_str("{\"type\":\"tool_use\",\"id\":")
+                b.push_str(std.json.encode(c.id))
+                b.push_str(",\"name\":")
+                b.push_str(std.json.encode(c.name))
+                b.push_str(",\"input\":")
+                if c.arguments.trim().is_empty() {
+                    b.push_str("{}")
+                } else {
+                    b.push_str(c.arguments)
+                }
+                b.push_byte(125)
+            }
+            b.push_str("]}")
+        } else if m.role == "tool" {
+            if !first && last_role == "user" {
+                // Consecutive tool results share one user message.
+                b.push_str(",{\"type\":\"tool_result\",\"tool_use_id\":")
+                b.push_str(std.json.encode(m.call_id))
+                b.push_str(",\"content\":")
+                b.push_str(std.json.encode(m.text))
+                b.push_byte(125)
+            } else {
+                if !first {
+                    b.push_byte(44)
+                }
+                first = false
+                last_role = "user"
+                b.push_str("{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":")
+                b.push_str(std.json.encode(m.call_id))
+                b.push_str(",\"content\":")
+                b.push_str(std.json.encode(m.text))
+                b.push_str("}]}")
+            }
+        } else {
+            if !first {
+                b.push_byte(44)
+            }
+            first = false
+            last_role = "user"
+            if !m.image_b64.is_empty() {
+                b.push_str("{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":")
+                b.push_str(std.json.encode(m.text))
+                b.push_str("},{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":")
+                b.push_str(std.json.encode(m.image_media))
+                b.push_str(",\"data\":")
+                b.push_str(std.json.encode(m.image_b64))
+                b.push_str("}}]}")
+            } else {
+                b.push_str("{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":")
+                b.push_str(std.json.encode(m.text))
+                b.push_str("}]}")
+            }
+        }
+    }
+    b.push_str("]")
+    if !tools.is_empty() {
+        b.push_str(",\"tools\":")
+        b.push_str(agent_anthropic_tools_json(tools))
+    }
+    b.push_byte(125)
+    b.to_str() ?? ""
+}
+
+pub fn agent_request(cfg: Config, system: str, msgs: Vec<AgentMsg>, tools: Vec<ToolSpec>) -> Request fails { Failure } {
+    if system.len() > 65_536u64 {
+        fail failure("system prompt is too long")
+    }
+    let headers = common_headers()
+    match cfg.api {
+        Api.Chat => {
+            push_header(mut headers, "Authorization", "Bearer ${cfg.api_key}")
+            Request { url: "${cfg.base_url}/chat/completions", headers, body: agent_build_chat(cfg, system, msgs, tools), api: Api.Chat }
+        }
+        Api.Responses => {
+            push_header(mut headers, "Authorization", "Bearer ${cfg.api_key}")
+            Request { url: "${cfg.base_url}/responses", headers, body: agent_build_responses(cfg, system, msgs, tools), api: Api.Responses }
+        }
+        Api.Anthropic => {
+            push_header(mut headers, "x-api-key", cfg.api_key.clone())
+            push_header(mut headers, "anthropic-version", "2023-06-01")
+            Request { url: "${cfg.base_url}/messages", headers, body: agent_build_anthropic(cfg, system, msgs, tools), api: Api.Anthropic }
+        }
+    }
+}
+
+fn agent_text_or_empty(node: std.json.DocNode, key: str) -> str {
+    if node.get(key) is .Some(v) {
+        if v.as_str() is .Some(s) {
+            return s
+        }
+    }
+    ""
+}
+
+fn agent_arguments_text(node: std.json.DocNode, key: str) -> str {
+    if node.get(key) is .Some(v) {
+        if v.as_str() is .Some(s) {
+            return s
+        }
+        if v.is_object() || v.is_array() {
+            return v.encode()
+        }
+    }
+    "{}"
+}
+
+pub fn agent_parse_reply(api: Api, status: u16, body: str) -> ModelReply fails { Failure } {
+    if status < 200u16 || status >= 300u16 {
+        // parse_api_response builds the canonical sanitized error.
+        let _ = parse_api_response(api, status, body)?;
+        fail failure("provider returned HTTP ${status}")
+    }
+    let doc = try { std.json.Doc.parse(body)? } catch {
+        std.json.Bad { .. } => fail failure("provider returned invalid JSON")
+    }
+    let root = doc.root()
+    if has_error_object(root) {
+        let _ = parse_api_response(api, status, body)?;
+        fail failure("provider returned an error object")
+    }
+    let text_b = std.bytes.Bytes.new()
+    let calls: Vec<ToolCall> = []
+    match api {
+        Api.Chat => {
+            let choices = root.get("choices") ?? fail failure("chat response is missing choices")
+            let first = choices.at(0) ?? fail failure("chat response has no choices")
+            let msg = first.get("message") ?? fail failure("chat response is missing message")
+            if msg.get("content") is .Some(content) {
+                if content.as_str() is .Some(s) {
+                    text_b.push_str(s)
+                } else if content.is_array() {
+                    let elems = content.elems()
+                    loop {
+                        let next = elems.next(content)
+                        if next is .Some(item) {
+                            if item.get("text") is .Some(t) {
+                                if t.as_str() is .Some(s) {
+                                    text_b.push_str(s)
+                                }
+                            }
+                        } else {
+                            break
+                        }
+                    }
+                }
+            }
+            if msg.get("tool_calls") is .Some(list_node) {
+                if list_node.is_array() {
+                    let elems = list_node.elems()
+                    let idx: u64 = 0u64
+                    loop {
+                        let next = elems.next(list_node)
+                        if next is .Some(item) {
+                            let id = agent_text_or_empty(item, "id")
+                            if id.is_empty() {
+                                id = "call_${idx}".clone()
+                            }
+                            let func = item.get("function") ?? continue
+                            let name = agent_text_or_empty(func, "name")
+                            if !name.is_empty() {
+                                calls.push(ToolCall { id, name, arguments: agent_arguments_text(func, "arguments") })
+                            }
+                            idx += 1u64
+                        } else {
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        Api.Responses => {
+            if root.get("output_text") is .Some(t) {
+                if t.as_str() is .Some(s) {
+                    text_b.push_str(s)
+                }
+            }
+            if root.get("output") is .Some(output) {
+                if output.is_array() {
+                    let elems = output.elems()
+                    let idx: u64 = 0u64
+                    loop {
+                        let next = elems.next(output)
+                        if next is .Some(item) {
+                            let kind = agent_text_or_empty(item, "type")
+                            if kind == "function_call" {
+                                let id = agent_text_or_empty(item, "call_id")
+                                if id.is_empty() {
+                                    id = agent_text_or_empty(item, "id")
+                                }
+                                if id.is_empty() {
+                                    id = "call_${idx}".clone()
+                                }
+                                let name = agent_text_or_empty(item, "name")
+                                if !name.is_empty() {
+                                    calls.push(ToolCall { id, name, arguments: agent_arguments_text(item, "arguments") })
+                                }
+                            } else if kind == "message" {
+                                if item.get("content") is .Some(parts) {
+                                    if parts.is_array() {
+                                        let pitems = parts.elems()
+                                        loop {
+                                            let pnext = pitems.next(parts)
+                                            if pnext is .Some(part) {
+                                                let pt = agent_text_or_empty(part, "type")
+                                                if pt == "output_text" || pt == "text" {
+                                                    text_b.push_str(agent_text_or_empty(part, "text"))
+                                                }
+                                            } else {
+                                                break
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            idx += 1u64
+                        } else {
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        Api.Anthropic => {
+            let content = root.get("content") ?? fail failure("Anthropic response is missing content")
+            if !content.is_array() {
+                fail failure("Anthropic response content is not an array")
+            }
+            let elems = content.elems()
+            let idx: u64 = 0u64
+            loop {
+                let next = elems.next(content)
+                if next is .Some(block) {
+                    let kind = agent_text_or_empty(block, "type")
+                    if kind == "text" {
+                        text_b.push_str(agent_text_or_empty(block, "text"))
+                    } else if kind == "tool_use" {
+                        let id = agent_text_or_empty(block, "id")
+                        if id.is_empty() {
+                            id = "call_${idx}".clone()
+                        }
+                        let name = agent_text_or_empty(block, "name")
+                        if !name.is_empty() {
+                            let args = if block.get("input") is .Some(inp) { inp.encode() } else { "{}" }
+                            calls.push(ToolCall { id, name, arguments: args })
+                        }
+                    }
+                    idx += 1u64
+                } else {
+                    break
+                }
+            }
+        }
+    }
+    let text = text_b.to_str() ?? ""
+    if text.trim().is_empty() && calls.is_empty() {
+        fail failure("model returned an empty reply")
+    }
+    ModelReply { text, calls }
+}
+
+pub fn agent_complete(cfg: Config, system: str, msgs: Vec<AgentMsg>, tools: Vec<ToolSpec>) -> ModelReply needs { std.sys.Process } fails { Failure, std.sys.IoError } {
+    let req = agent_request(cfg, system, msgs, tools)?
+    if cfg.base_url == GO_BASE {
+        req.headers.push(Header { name: "User-Agent", value: "bloodyagent/0.3.0" })
+        req.headers.push(Header { name: "x-opencode-session", value: "bloodyagent-computer-${std.perf.now_ns()}" })
+    }
+    let response = transport_body(req, 45)?
+    agent_parse_reply(cfg.api, 200u16, response)?
+}
+
+test "agent tools: tool calls and results serialize for all three provider APIs" {
+    let tool = ToolSpec {
+        name: "run_command",
+        description: "Run a shell command",
+        parameters_json: "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"]}",
+    }
+    let msgs: Vec<AgentMsg> = [
+        AgentMsg { role: "user", text: "list files" },
+        AgentMsg { role: "assistant", text: "", calls: [ToolCall { id: "call_1", name: "run_command", arguments: "{\"command\":\"ls\"}" }] },
+        AgentMsg { role: "tool", text: "a.txt\nb.txt", call_id: "call_1", name: "run_command" },
+    ]
+    let tools: Vec<ToolSpec> = [tool]
+    for api in ["chat", "responses", "anthropic"] {
+        let cfg = parse_config("https://example.test/v1", "test-model", "dummy-secret", api, "", "")?
+        let req = agent_request(cfg, "You are a teammate.", msgs, tools)?
+        let _ = std.json.Doc.parse(req.body)?
+        assert req.body.contains("run_command") && req.body.contains("list files")
+        assert req.body.contains("call_1") && req.body.contains("a.txt")
+        assert !req.body.contains("dummy-secret")
+        if api == "chat" {
+            assert req.body.contains("\"tool_calls\"") && req.body.contains("\"role\":\"tool\"")
+            assert req.body.contains("\"tools\":[{\"type\":\"function\"")
+        } else if api == "responses" {
+            assert req.body.contains("\"type\":\"function_call\"") && req.body.contains("\"type\":\"function_call_output\"")
+        } else {
+            assert req.body.contains("\"type\":\"tool_use\"") && req.body.contains("\"type\":\"tool_result\"")
+            assert req.body.contains("\"input_schema\"")
+        }
+    }
+}
+
+test "agent tools: replies parse into text and tool calls" {
+    let chat = r#"{"choices":[{"message":{"content":"Let me check.","tool_calls":[{"id":"call_a","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"a.txt\"}"}},{"id":"call_b","type":"function","function":{"name":"list_files","arguments":{}}}]}}]}"#
+    let r1 = agent_parse_reply(.Chat, 200u16, chat)?
+    assert r1.text == "Let me check." && r1.calls.len() == 2u64
+    assert r1.calls[0].id == "call_a" && r1.calls[0].name == "read_file" && r1.calls[0].arguments.contains("a.txt")
+    assert r1.calls[1].arguments == "{}"
+    let responsed = r#"{"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Checking"}]},{"type":"function_call","call_id":"fc_1","name":"run_command","arguments":"{\"command\":\"pwd\"}"}]}"#
+    let r2 = agent_parse_reply(.Responses, 200u16, responsed)?
+    assert r2.text == "Checking" && r2.calls.len() == 1u64 && r2.calls[0].id == "fc_1" && r2.calls[0].name == "run_command"
+    let anth = r#"{"content":[{"type":"text","text":"On it"},{"type":"tool_use","id":"tu_1","name":"click","input":{"x":10,"y":20}}]}"#
+    let r3 = agent_parse_reply(.Anthropic, 200u16, anth)?
+    assert r3.text == "On it" && r3.calls.len() == 1u64 && r3.calls[0].arguments.contains("\"x\":10")
+    // Final text only.
+    let done = r#"{"choices":[{"message":{"content":"All done."}}]}"#
+    let r4 = agent_parse_reply(.Chat, 200u16, done)?
+    assert r4.text == "All done." && r4.calls.is_empty()
+    // Error envelopes and empty replies fail with safe messages.
+    let bad = try { agent_parse_reply(.Chat, 401u16, r#"{"error":{"message":"bad key"}}"#)? }
+    match bad {
+        .Ok(_) => assert false
+        .Err(e) => assert e.message.contains("401")
+    }
+    let empty = try { agent_parse_reply(.Chat, 200u16, r#"{"choices":[{"message":{"content":""}}]}"#)? }
+    match empty {
+        .Ok(_) => assert false
+        .Err(e) => assert e.message.contains("empty")
+    }
+}
+
+test "agent tools: screenshot images attach as user image messages and never as text" {
+    let cfg = parse_config("https://example.test/v1", "test-model", "dummy-secret", "anthropic", "", "")?
+    let msgs: Vec<AgentMsg> = [
+        AgentMsg { role: "assistant", text: "", calls: [ToolCall { id: "c1", name: "screenshot", arguments: "{}" }] },
+        AgentMsg { role: "tool", text: "screenshot 1280x720", call_id: "c1", name: "screenshot" },
+        AgentMsg { role: "user", text: "Screenshot for tool call c1", image_b64: "iVBORw0KGgo=" },
+    ]
+    let no_tools: Vec<ToolSpec> = []
+    let req = agent_request(cfg, "sys", msgs, no_tools)?
+    let _ = std.json.Doc.parse(req.body)?
+    assert req.body.contains("\"type\":\"tool_result\"") && req.body.contains("\"type\":\"image\"")
+    assert req.body.contains("iVBORw0KGgo=")
+    let cfg2 = parse_config("https://example.test/v1", "test-model", "dummy-secret", "chat", "", "")?
+    let look: Vec<AgentMsg> = [
+        AgentMsg { role: "user", text: "look", image_b64: "iVBORw0KGgo=" },
+    ]
+    let none2: Vec<ToolSpec> = []
+    let req2 = agent_request(cfg2, "sys", look.clone(), none2)?
+    let _ = std.json.Doc.parse(req2.body)?
+    assert req2.body.contains("data:image/png;base64,iVBORw0KGgo=")
+    let cfg3 = parse_config("https://example.test/v1", "test-model", "dummy-secret", "responses", "", "")?
+    let none3: Vec<ToolSpec> = []
+    let req3 = agent_request(cfg3, "sys", look, none3)?
+    let _ = std.json.Doc.parse(req3.body)?
+    assert req3.body.contains("\"type\":\"input_image\"")
+}

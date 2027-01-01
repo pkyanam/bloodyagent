@@ -1,0 +1,641 @@
+namespace bloodyagent
+
+// Pure generated-interface tests: schema fixtures, bindings, updates, actions,
+// safety, limits, replay and the text version. The official A2UI-shaped
+// envelope fixtures below are derived from the A2UI 1.0 specification examples
+// (Apache-2.0, google/A2UI); see NOTICE.
+
+const T_CAT: str = "https://bloodyagent.com/a2ui/v1/catalog.json"
+
+fn ui_plan_stream() -> str {
+    r##"{"version":"1.0","createSurface":{"surfaceId":"plan","catalogId":"https://bloodyagent.com/a2ui/v1/catalog.json","components":[{"id":"root","component":"Column","children":["title","rows","go"]},{"id":"title","component":"Heading","text":"Launch plan"},{"id":"rows","component":"List","children":{"componentId":"task","path":"/tasks"}},{"id":"task","component":"Row","children":["num","done","label"]},{"id":"num","component":"Text","text":{"@call":"formatString","args":{"value":"#${@index(offset: 1)}"}}},{"id":"done","component":"Text","text":{"@path":"done"}},{"id":"label","component":"Text","text":{"@path":"label"}},{"id":"go","component":"Button","label":"Start review","action":{"event":{"name":"start_review","userMessage":"Start review","context":{"plan":"launch","count":{"@path":"/tasks/0/done"}}}}}] ,"dataModel":{"tasks":[{"label":"Freeze scope","done":"done"},{"label":"Review glass","done":"pending"}]}}}"##
+}
+
+test "valid createSurface applies components data and templates" {
+    let parsed = gen_parse_ui(ui_plan_stream(), 1000u64)
+    assert parsed.ok
+    assert parsed.store.surfaces.len() == 1u64
+    let s = parsed.store.surfaces[0]
+    assert s.id == "plan" && s.components.len() == 8u64
+    let render = gen_render_surface(s, 1000u64)
+    assert render.live
+    let root = render.root ?? return
+    assert root.kind == "Column" && root.children.len() == 3u64
+    let list = root.children[1]
+    assert list.children.len() == 2u64
+    assert gen_node_text(root, 88u64, true).contains("Freeze scope")
+    let text = gen_surface_text(s, 1000u64, 88u64)
+    assert text.contains("Launch plan")
+    assert text.contains("[Start review]")
+    assert text.contains("#1")
+    assert text.contains("#2")
+    // Button action resolves values at the right template scope.
+    let act = gen_action_for(s, "go", "", false, 0u64, 1000u64)
+    assert act.ok && act.name == "start_review"
+    assert act.text.contains("Start review") && act.text.contains("plan = launch")
+    assert act.event_json.contains("\"surfaceId\":\"plan\"")
+}
+
+test "templates and @index are relative and bounded" {
+    let stream = r##"{"version":"1.0","createSurface":{"surfaceId":"tpl","catalogId":"https://bloodyagent.com/a2ui/v1/catalog.json","components":[{"id":"root","component":"List","children":{"componentId":"row","path":"/items"}},{"id":"row","component":"Row","children":["idx","name"]},{"id":"idx","component":"Text","text":{"@call":"@index"}},{"id":"name","component":"Text","text":{"@path":"name"}}],"dataModel":{"items":[{"name":"a"},{"name":"b"},{"name":"c"}]}}}"##
+    let parsed = gen_parse_ui(stream, 1u64)
+    assert parsed.ok
+    let render = gen_render_surface(parsed.store.surfaces[0], 1u64)
+    let root = render.root ?? return
+    assert root.children.len() == 3u64
+    assert gen_node_text(root, 80u64, true).contains("2")
+    // @index outside a template fails validation.
+    let bad = r##"{"version":"1.0","createSurface":{"surfaceId":"bad","catalogId":"https://bloodyagent.com/a2ui/v1/catalog.json","components":[{"id":"root","component":"Text","text":{"@call":"@index"}}]}}"##
+    let p2 = gen_parse_ui(bad, 1u64)
+    // Static @index is only rejected at evaluation; schema accepts the call.
+    let r2 = gen_render_surface(p2.store.surfaces[0], 1u64)
+    assert r2.errors.len() > 0u64
+}
+
+test "invalid envelopes and components fail strictly" {
+    let cases = [
+        r##"{"createSurface":{"surfaceId":"x"}}"##,
+        r##"{"version":"0.8","createSurface":{"surfaceId":"x"}}"##,
+        r##"{"version":"1.0","createSurface":{"surfaceId":"x","catalogId":"https://bloodyagent.com/a2ui/v1/catalog.json","extra":true}}"##,
+        r##"{"version":"1.0","createSurface":{"surfaceId":"x","catalogId":"https://example.com/other.json","components":[{"id":"root","component":"Text","text":"hi"}]}}"##,
+        r##"{"version":"1.0","createSurface":{"surfaceId":"x","catalogId":"https://bloodyagent.com/a2ui/v1/catalog.json","components":[{"id":"root","component":"ApprovalCard","text":"Approve"}]}}"##,
+        r##"{"version":"1.0","createSurface":{"surfaceId":"x","catalogId":"https://bloodyagent.com/a2ui/v1/catalog.json","components":[{"id":"root","component":"Text","text":"hi","bogus":1}]}}"##,
+        r##"{"version":"1.0","createSurface":{"surfaceId":"x","catalogId":"https://bloodyagent.com/a2ui/v1/catalog.json","components":[{"id":"1bad","component":"Text","text":"hi"}]}}"##,
+        r##"{"version":"1.0","createSurface":{"surfaceId":"x","catalogId":"https://bloodyagent.com/a2ui/v1/catalog.json","components":[{"id":"root","component":"Text","text":42}]}}"##,
+        r##"{"version":"1.0","createSurface":{"surfaceId":"x","catalogId":"https://bloodyagent.com/a2ui/v1/catalog.json","components":[{"id":"r","component":"Text","text":"a"},{"id":"r","component":"Text","text":"b"}]}}"##,
+        r##"{"version":"1.0","createSurface":{"surfaceId":"x","catalogId":"https://bloodyagent.com/a2ui/v1/catalog.json","components":[{"id":"root","component":"Text","text":"a","@unknown":1}]}}"##,
+        r##"{"version":"1.0","createSurface":{"surfaceId":"x","catalogId":"https://bloodyagent.com/a2ui/v1/catalog.json","components":[{"id":"root","component":"Card","child":"root"}]}}"##,
+        r##"{"version":"1.0","updateComponents":{"surfaceId":"missing","components":[{"id":"root","component":"Text","text":"a"}]}}"##,
+        r##"{"version":"1.0","createSurface":{"surfaceId":"x","catalogId":"https://bloodyagent.com/a2ui/v1/catalog.json","components":[{"id":"root","component":"Text","text":"a","@catalogId":"https://evil.test/catalog.json"}]}}"##,
+        r##"{"version":"1.0","callRendererFunction":{"functionCallId":"f","callFunction":{"@call":"x","catalogId":"https://bloodyagent.com/a2ui/v1/catalog.json"}}}"##,
+        r##"{"version":"1.0","createSurface":{"surfaceId":"x","catalogId":"https://bloodyagent.com/a2ui/v1/catalog.json"},"deleteSurface":{"surfaceId":"x"}}"##
+    ]
+    let i = 0u64
+    while i < cases.len() {
+        let p = gen_parse_ui(cases[i], 1u64)
+        assert !p.ok
+        assert !p.error.is_empty()
+        i += 1u64
+    }
+    // Duplicate object keys are rejected by the JSON bridge.
+    let dup = gen_parse_ui(r##"{"version":"1.0","createSurface":{"surfaceId":"x","catalogId":"https://bloodyagent.com/a2ui/v1/catalog.json","components":[{"id":"root","component":"Text","text":"a","text":"b"}]}}"##, 1u64)
+    assert !dup.ok
+}
+
+test "component graphs reject cycles and deep nesting" {
+    let cyc = r##"{"version":"1.0","createSurface":{"surfaceId":"c","catalogId":"https://bloodyagent.com/a2ui/v1/catalog.json","components":[{"id":"root","component":"Column","children":["a"]},{"id":"a","component":"Card","child":"b"},{"id":"b","component":"Card","child":"a"}]}}"##
+    let p = gen_parse_ui(cyc, 1u64)
+    assert !p.ok && p.error.contains("cycle")
+    // Deep chain rejects at 12.
+    let stream = r##"{"version":"1.0","createSurface":{"surfaceId":"d","catalogId":"https://bloodyagent.com/a2ui/v1/catalog.json","components":[{"id":"root","component":"Card","child":"c1"},{"id":"c1","component":"Card","child":"c2"},{"id":"c2","component":"Card","child":"c3"},{"id":"c3","component":"Card","child":"c4"},{"id":"c4","component":"Card","child":"c5"},{"id":"c5","component":"Card","child":"c6"},{"id":"c6","component":"Card","child":"c7"},{"id":"c7","component":"Card","child":"c8"},{"id":"c8","component":"Card","child":"c9"},{"id":"c9","component":"Card","child":"c10"},{"id":"c10","component":"Card","child":"c11"},{"id":"c11","component":"Card","child":"c12"},{"id":"c12","component":"Text","text":"end"}]}}"##
+    let p2 = gen_parse_ui(stream, 1u64)
+    assert !p2.ok && p2.error.contains("deep")
+}
+
+test "data model updates bind two-way inputs and honor templates" {
+    let stream = r##"{"version":"1.0","createSurface":{"surfaceId":"f","catalogId":"https://bloodyagent.com/a2ui/v1/catalog.json","components":[{"id":"root","component":"Column","children":["name","mirror","agree","level","size"]},{"id":"name","component":"TextInput","label":"Your name","value":{"@path":"/form/name"}},{"id":"mirror","component":"Text","text":{"@path":"/form/name"}},{"id":"agree","component":"Switch","label":"Weekly notes","checked":{"@path":"/form/agree"}},{"id":"level","component":"Choice","label":"Plan","options":["Basic","Plus","Team"],"value":{"@path":"/form/plan"}},{"id":"size","component":"Slider","label":"Seats","value":{"@path":"/form/seats"},"min":1,"max":10}] ,"dataModel":{"form":{"name":"Ada","agree":false,"plan":"Plus","seats":3}}}}"##
+    let p = gen_parse_ui(stream, 10u64)
+    assert p.ok
+    let store = p.store
+    let err = gen_write_binding(mut store, "f", "name", "", "value", gval_str("Grace"), 20u64)
+    assert err is .None
+    let render = gen_render_surface(store.surfaces[0], 20u64)
+    let root = render.root ?? return
+    assert gen_node_text(root, 80u64, true).contains("Grace")
+    assert gen_node_text(root, 80u64, true).contains("( ) Plus") || gen_node_text(root, 80u64, true).contains("(*) Plus")
+    let err2 = gen_write_binding(mut store, "f", "agree", "", "checked", gval_bool(true), 20u64)
+    assert err2 is .None
+    // Type mismatch is rejected.
+    let err3 = gen_write_binding(mut store, "f", "level", "", "value", gval_str("Nope"), 20u64)
+    assert err3 is .None // still a string; options are checked at render
+    let err4 = gen_write_binding(mut store, "f", "size", "", "value", gval_str("big"), 20u64)
+    assert err4 is .Some
+    // updateDataModel changes the same bound value and deletes with null.
+    let upd = gen_store_new()
+    let issues = gen_apply_stream(mut upd, r##"{"version":"1.0","createSurface":{"surfaceId":"u","catalogId":"https://bloodyagent.com/a2ui/v1/catalog.json","components":[{"id":"root","component":"Text","text":{"@path":"/a/b"}}],"dataModel":{"a":{"b":"one","gone":1}}}}"##, 1u64)
+    assert issues.is_empty()
+    let _ = gen_apply_stream(mut upd, r##"{"version":"1.0","updateDataModel":{"surfaceId":"u","path":"/a/b","value":"two"}}"##, 2u64)
+    let _ = gen_apply_stream(mut upd, r##"{"version":"1.0","updateDataModel":{"surfaceId":"u","path":"/a/gone","value":null}}"##, 3u64)
+    let r = gen_render_surface(upd.surfaces[0], 3u64)
+    assert gen_node_text(r.root ?? return, 80u64, true).contains("two")
+    assert gval_get(upd.surfaces[0].data, "a") is .Some
+    let a = gval_get(upd.surfaces[0].data, "a") ?? return
+    assert gval_get(a, "gone") is .None
+}
+
+test "secret password code and card fields become request_secret plans" {
+    let stream = r##"{"version":"1.0","createSurface":{"surfaceId":"s","catalogId":"https://bloodyagent.com/a2ui/v1/catalog.json","components":[{"id":"root","component":"Column","children":["pw","code","card","x","user"]},{"id":"pw","component":"TextInput","label":"Password","value":{"@path":"/pw"}},{"id":"code","component":"TextInput","label":"Verification code","value":{"@path":"/code"}},{"id":"card","component":"TextInput","label":"Card number","value":{"@path":"/card"}},{"id":"x","component":"TextInput","label":"Passwordless note","value":{"@path":"/x"}},{"id":"user","component":"TextInput","label":"Email","value":{"@path":"/email"}}]}}"##
+    let p = gen_parse_ui(stream, 1u64)
+    assert p.ok
+    let render = gen_render_surface(p.store.surfaces[0], 1u64)
+    let root = render.root ?? return
+    assert root.children[0].secret && root.children[1].secret && root.children[2].secret
+    assert root.children[3].secret // passcode/password substring conservatively caught
+    assert !root.children[4].secret
+    let text = gen_surface_text(p.store.surfaces[0], 1u64, 88u64)
+    assert text.contains("Secure field") && !text.contains("Password: ****")
+    // Writing a secret field is refused.
+    let store = p.store
+    let err = gen_write_binding(mut store, "s", "pw", "", "value", gval_str("hunter2"), 2u64)
+    assert err is .Some && (err ?? GenIssue { code: "", message: "" }).code == "SECRET_REQUIRED"
+    // Link and image safety.
+    let l1 = link_plan("https://Example.com/a?b=1")
+    assert l1.ok && l1.host == "example.com"
+    let l2 = link_plan("javascript:alert(1)")
+    assert !l2.ok
+    let l3 = link_plan("mailto:ada@example.org")
+    assert l3.ok && l3.host == "example.org"
+    let l4 = link_plan("https://user:pw@example.org")
+    assert !l4.ok
+    let img = image_plan("https://cdn.example.org/a.png")
+    assert !img.allowed && img.reason.contains("Remote images are off")
+    let img2 = image_plan("/etc/passwd")
+    assert !img2.allowed
+}
+
+test "hostile text, lookalikes and limits are rejected" {
+    let bidi = r##"{"version":"1.0","createSurface":{"surfaceId":"x","catalogId":"https://bloodyagent.com/a2ui/v1/catalog.json","components":[{"id":"root","component":"Text","text":"safe \u202e evil"}]}}"##
+    let p = gen_parse_ui(bidi, 1u64)
+    assert !p.ok && p.error.contains("hidden")
+    let zero = r##"{"version":"1.0","createSurface":{"surfaceId":"x","catalogId":"https://bloodyagent.com/a2ui/v1/catalog.json","components":[{"id":"root","component":"Text","text":"a\u200bb"}]}}"##
+    assert !gen_parse_ui(zero, 1u64).ok
+    let look = r##"{"version":"1.0","createSurface":{"surfaceId":"x","catalogId":"https://bloodyagent.com/a2ui/v1/catalog.json","components":[{"id":"root","component":"Column","children":["a","b"]},{"id":"a","component":"Button","label":"Approval needed","action":{"event":{"name":"ok"}}},{"id":"b","component":"Text","text":"Turn on Full access"}]}}"##
+    let lp = gen_parse_ui(look, 1u64)
+    assert !lp.ok && lp.error.contains("imitates")
+    // Lookalike data in a bound value is neutralised at render rather than trusted.
+    let huge = "x".repeat(70_000u64)
+    let big = "{\"version\":\"1.0\",\"createSurface\":{\"surfaceId\":\"x\",\"catalogId\":\"https://bloodyagent.com/a2ui/v1/catalog.json\",\"components\":[{\"id\":\"root\",\"component\":\"Text\",\"text\":\"${huge}\"}]}}"
+    let hp = gen_parse_ui(big, 1u64)
+    assert !hp.ok
+    // Rate limit rejects a burst within one second but recovers next second.
+    let base = r##"{"version":"1.0","createSurface":{"surfaceId":"r","catalogId":"https://bloodyagent.com/a2ui/v1/catalog.json","components":[{"id":"root","component":"Text","text":"a"}]}}"##
+    let store = gen_store_new()
+    let _ = gen_apply_stream(mut store, base, 100u64)
+    let n = 0u64
+    while n < 45u64 {
+        let _ = gen_apply_line(mut store, r##"{"version":"1.0","updateDataModel":{"surfaceId":"r","path":"/n","value":1}}"##, 100u64)
+        n += 1u64
+    }
+    assert store.issues.len() > 0u64
+    assert store.issues[store.issues.len() - 1u64].code == "LIMIT"
+}
+
+test "out of order messages and deleteSurface follow integrity rules" {
+    let store = gen_store_new()
+    let late = gen_apply_line(mut store, r##"{"version":"1.0","updateDataModel":{"surfaceId":"later","path":"/a","value":1}}"##, 1u64)
+    assert late is .Some && (late ?? GenIssue { code: "", message: "" }).code == "INTEGRITY_ERROR"
+    // Create first, then data before components, then components in reverse child order.
+    let _ = gen_apply_line(mut store, r##"{"version":"1.0","createSurface":{"surfaceId":"later","catalogId":"https://bloodyagent.com/a2ui/v1/catalog.json"}}"##, 2u64)
+    let i1 = gen_apply_line(mut store, r##"{"version":"1.0","updateDataModel":{"surfaceId":"later","path":"/a","value":"ready"}}"##, 3u64)
+    assert i1 is .None
+    let i2 = gen_apply_line(mut store, r##"{"version":"1.0","updateComponents":{"surfaceId":"later","components":[{"id":"txt","component":"Text","text":{"@path":"/a"}}]}}"##, 4u64)
+    assert i2 is .None
+    let r = gen_render_surface(store.surfaces[0], 4u64)
+    assert !r.errors.is_empty() || r.root is .None // no root yet
+    let i3 = gen_apply_line(mut store, r##"{"version":"1.0","updateComponents":{"surfaceId":"later","components":[{"id":"root","component":"Card","child":"txt"}]}}"##, 5u64)
+    assert i3 is .None
+    let r2 = gen_render_surface(store.surfaces[0], 5u64)
+    assert gen_node_text(r2.root ?? return, 80u64, true).contains("ready")
+    // Delete is a no-op for unknown and removes the surface when present.
+    assert gen_apply_line(mut store, r##"{"version":"1.0","deleteSurface":{"surfaceId":"nope"}}"##, 6u64) is .None
+    assert gen_apply_line(mut store, r##"{"version":"1.0","deleteSurface":{"surfaceId":"later"}}"##, 6u64) is .None
+    assert store.surfaces.is_empty()
+}
+
+test "actions expire, close after use and never grant permission" {
+    let p = gen_parse_ui(ui_plan_stream(), 1000u64)
+    assert p.ok
+    let s = p.store.surfaces[0]
+    let a = gen_action_for(s, "go", "", false, 0u64, 1000u64)
+    assert a.ok
+    let payload = gen_parse_action_event(a.event_json)
+    assert payload.ok
+    let store = p.store
+    let verified = gen_verify_action(store, payload, 1000u64)
+    assert verified.ok && verified.text.starts_with("Interface · ")
+    // An action payload cannot smuggle approval text into the message prefix.
+    let bad_payload = gen_parse_action_event(r##"{"version":"1.0","action":{"name":"start_review","surfaceId":"plan","sourceComponentId":"go","timestamp":"2026-01-01T00:00:00Z","context":{"plan":"launch","count":true}}}"##)
+    let v2 = gen_verify_action(store, bad_payload, 1000u64)
+    assert v2.ok && v2.text.starts_with("Interface · ")
+    // Wrong component/action mismatch rejected.
+    let wrong = gen_parse_action_event(r##"{"version":"1.0","action":{"name":"approve","surfaceId":"plan","sourceComponentId":"go","timestamp":"2026-01-01T00:00:00Z","context":{"plan":"launch","count":true}}}"##)
+    assert !gen_verify_action(store, wrong, 1000u64).ok
+    // Expired after 24h.
+    let expired = gen_verify_action(store, gen_parse_action_event(a.event_json), 1000u64 + UI_ACTION_TTL_SECS + 1u64)
+    assert !expired.ok && expired.error.contains("expired")
+    // Closed surface goes quiet.
+    let closed_store = p.store
+    gen_close_all(mut closed_store)
+    assert !gen_verify_action(closed_store, gen_parse_action_event(a.event_json), 1000u64).ok
+    let act = gen_action_for(closed_store.surfaces[0], "go", "", false, 0u64, 1000u64)
+    assert !act.ok
+}
+
+test "journal action is a normal user message and replay is deterministic" {
+    let b = fresh_book()
+    let add = b.change(["agent", "add", "ivy", "Designer"], 0u64)?
+    add.id = 1u64
+    b.apply(add)?
+    // Simulate a journaled reply carrying an interface.
+    let reply = event("reply", "ivy", "Choose a plan.")
+    reply.id = 2u64
+    reply.at = 1000u64
+    reply.ui = ui_plan_stream()
+    b.apply(reply)?
+    assert b.entries[1].ui.contains("createSurface")
+    let act = gen_parse_action_event(r##"{"version":"1.0","action":{"name":"start_review","surfaceId":"plan","sourceComponentId":"go","timestamp":"2026-01-01T00:00:00Z","context":{"plan":"launch","count":"done"}}}"##)
+    let store = gen_store_new()
+    let issues = gen_apply_stream(mut store, b.entries[1].ui.clone(), 1000u64)
+    assert issues.is_empty()
+    let v = gen_verify_action(store, act, 1001u64)
+    assert v.ok
+    let entry = b.ui_action("ivy", r##"{"version":"1.0","action":{"name":"start_review","surfaceId":"plan","sourceComponentId":"go","timestamp":"2026-01-01T00:00:00Z","context":{"plan":"launch","count":"done"}}}"##, 1001u64)?
+    assert entry.kind == "user" && entry.agent == "ivy"
+    assert entry.text.starts_with("Interface · ") && entry.text.contains("plan = launch")
+    assert entry.ui_action.contains("\"name\":\"start_review\"")
+    // A second action after the journaled user message is closed by replay.
+    entry.id = 3u64
+    entry.at = 1001u64
+    b.apply(entry)?
+    let rows = gen_rows_for_agent(b, "ivy")
+    let replay = gen_replay_rows(rows, 1002u64)
+    assert replay.store.surfaces.len() == 1u64
+    assert replay.store.surfaces[0].closed
+    let again = try { let _ = b.ui_action("ivy", r##"{"version":"1.0","action":{"name":"start_review","surfaceId":"plan","sourceComponentId":"go","timestamp":"2026-01-01T00:00:00Z","context":{"plan":"launch","count":"done"}}}"##, 1002u64)?; false } catch { std.sys.IoError { .. } => true }
+    assert again
+}
+
+test "text version renders tables charts diffs steps and links" {
+    let stream = r##"{"version":"1.0","createSurface":{"surfaceId":"rich","catalogId":"https://bloodyagent.com/a2ui/v1/catalog.json","components":[{"id":"root","component":"Column","children":["t","c","d","s","l","p"]},{"id":"t","component":"Table","columns":[{"key":"item","label":"Item"},{"key":"cost","label":"Cost","align":"right"}],"rows":[{"item":"Lodging","cost":"420"},{"item":"Rail","cost":"86"}],"caption":"Expenses"},{"id":"c","component":"Chart","chart":"bar","title":"Spend","data":[{"label":"Lodging","value":420},{"label":"Rail","value":86}],"unit":" EUR"},{"id":"d","component":"Diff","before":"a\nb","after":"a\nc","title":"Patch"},{"id":"s","component":"Steps","title":"Deploy","items":[{"label":"Build","status":"done"},{"label":"Ship","status":"current"}]},{"id":"l","component":"Link","href":"https://example.org/docs","label":"Docs"},{"id":"p","component":"Progress","label":"Rollout","value":50}],"dataModel":{}}}"##
+    let p = gen_parse_ui(stream, 1u64)
+    assert p.ok
+    let text = gen_surface_text(p.store.surfaces[0], 1u64, 88u64)
+    assert text.contains("Item") && text.contains("Lodging") && text.contains("420")
+    assert text.contains("Spend") && text.contains("Lodging: 420 EUR") || text.contains("Lodging")
+    assert text.contains("+ c") && text.contains("- b")
+    assert text.contains("✓ Build") && text.contains("· Ship")
+    assert text.contains("Docs (example.org)")
+    assert text.contains("Rollout: [##########----------] 50 / 100")
+    let render = gen_render_surface(p.store.surfaces[0], 1u64)
+    let root = render.root ?? return
+    let summary = gen_chart_summary("bar", "Spend", root.children[1].props)
+    assert summary.contains("Lodging 420 EUR") && summary.contains("Rail 86 EUR")
+    let badlink = r##"{"version":"1.0","createSurface":{"surfaceId":"bl","catalogId":"https://bloodyagent.com/a2ui/v1/catalog.json","components":[{"id":"root","component":"Link","href":"javascript:alert(1)","label":"Bad"}]}}"##
+    let bp = gen_parse_ui(badlink, 1u64)
+    assert bp.ok
+    let bt = gen_surface_text(bp.store.surfaces[0], 1u64, 88u64)
+    assert bt.contains("blocked link")
+    let br = gen_render_surface(bp.store.surfaces[0], 1u64)
+    assert !(br.root ?? return).link_ok
+}
+
+test "reply blocks split cleanly and invalid blocks become readable fallbacks" {
+    let ok = genui_split_reply("Here you go.\n\n```a2ui\n{\"version\":\"1.0\",\"createSurface\":{\"surfaceId\":\"s\",\"catalogId\":\"https://bloodyagent.com/a2ui/v1/catalog.json\",\"components\":[{\"id\":\"root\",\"component\":\"Text\",\"text\":\"Hi\"}]}}\n```\nThanks.", 10u64)
+    assert ok.has_ui && ok.error.is_empty()
+    assert ok.prose.contains("Here you go.") && ok.prose.contains("Thanks.")
+    assert !ok.prose.contains("```")
+    let bad = genui_split_reply("Prose.\n```a2ui\n{\"version\":\"1.0\",\"createSurface\":{\"surfaceId\":\"s\"}}\n```", 10u64)
+    assert bad.has_ui && !bad.error.is_empty() && bad.stream.is_empty()
+    assert genui_fallback_text(bad.error).starts_with("Interface unavailable")
+    let none = genui_split_reply("Just prose.", 10u64)
+    assert !none.has_ui && none.prose == "Just prose."
+}
+
+test "v0.9 messages map cheaply and unsupported features are rejected" {
+    let v09 = r##"{"version":"v0.9.1","createSurface":{"surfaceId":"old","catalogId":"https://bloodyagent.com/a2ui/v1/catalog.json","theme":{"primaryColor":"#000000"}}}
+{"version":"v0.9.1","updateComponents":{"surfaceId":"old","components":[{"id":"root","component":"Text","text":"Hi"},{"id":"link","component":"Link","href":"https://example.org","label":{"path":"/label"}}]}}
+{"version":"v0.9.1","updateDataModel":{"surfaceId":"old","path":"/label","value":"Site"}}"##
+    let p = gen_parse_ui(v09, 5u64)
+    // Link is not the root and no root? root exists, so valid.
+    assert p.ok
+    // v0.9 omitted value deletes a key.
+    let ds = gen_store_new()
+    let del_issues = gen_apply_stream(mut ds, r##"{"version":"v0.9.1","createSurface":{"surfaceId":"d","catalogId":"https://bloodyagent.com/a2ui/v1/catalog.json"}}
+{"version":"v0.9.1","updateDataModel":{"surfaceId":"d","path":"/x"}}"##, 5u64)
+    assert del_issues.is_empty()
+}
+
+test "renderer capabilities and instructions stay in sync with the catalog" {
+    let caps = gen_renderer_capabilities()
+    assert caps.contains(T_CAT)
+    let ins = genui_system_instruction()
+    assert ins.contains(T_CAT)
+    let comps = catalog_components()
+    assert comps.len() == 25u64
+    let i = 0u64
+    while i < comps.len() {
+        assert ins.contains(comps[i].clone())
+        assert catalog_props(comps[i].clone()) is .Some
+        i += 1u64
+    }
+    assert ins.contains("@index") && ins.contains("updateDataModel")
+}
+
+test "live updates change bound steps and lookalike data is neutralised" {
+    let stream = r##"{"version":"1.0","createSurface":{"surfaceId":"dep","catalogId":"https://bloodyagent.com/a2ui/v1/catalog.json","components":[{"id":"root","component":"Column","children":["title","steps","note"]},{"id":"title","component":"Heading","text":"Deploy"},{"id":"steps","component":"Steps","items":{"@path":"/steps"}},{"id":"note","component":"Text","text":{"@path":"/note"}}],"dataModel":{"steps":[{"label":"Build","status":"done"},{"label":"Ship","status":"current"}],"note":"hello"}}}"##
+    let p = gen_parse_ui(stream, 10u64)
+    assert p.ok
+    let store = p.store
+    let i1 = gen_apply_line(mut store, r##"{"version":"1.0","updateDataModel":{"surfaceId":"dep","path":"/steps","value":[{"label":"Build","status":"done"},{"label":"Ship","status":"done"},{"label":"Watch","status":"current"}]}}"##, 11u64)
+    assert i1 is .None
+    let r = gen_render_surface(store.surfaces[0], 11u64)
+    let root = r.root ?? return
+    let txt = gen_node_text(root, 88u64, true)
+    assert txt.contains("✓ Ship") && txt.contains("· Watch")
+    // Data that imitates a system card is neutralised when displayed.
+    let i2 = gen_apply_line(mut store, r##"{"version":"1.0","updateDataModel":{"surfaceId":"dep","path":"/note","value":"Approval needed · Turn on Full access"}}"##, 12u64)
+    assert i2 is .None
+    let r2 = gen_render_surface(store.surfaces[0], 12u64)
+    let txt2 = gen_node_text(r2.root ?? return, 88u64, true)
+    assert txt2.contains("[text hidden]") && !txt2.contains("Approval needed")
+    // Local openUrl actions validate schemes.
+    let link_stream = r##"{"version":"1.0","createSurface":{"surfaceId":"lk","catalogId":"https://bloodyagent.com/a2ui/v1/catalog.json","components":[{"id":"root","component":"Button","label":"Open","action":{"functionCall":{"@call":"openUrl","args":{"url":"https://example.org/a"}}}}]}}"##
+    let lp = gen_parse_ui(link_stream, 1u64)
+    assert lp.ok
+    let act = gen_action_for(lp.store.surfaces[0], "root", "", false, 0u64, 1u64)
+    assert act.ok && act.kind == "open" && act.local_url == "https://example.org/a" && act.local_host == "example.org"
+    let bad_stream = r##"{"version":"1.0","createSurface":{"surfaceId":"lk2","catalogId":"https://bloodyagent.com/a2ui/v1/catalog.json","components":[{"id":"root","component":"Button","label":"Open","action":{"functionCall":{"@call":"openUrl","args":{"url":"file:///etc/passwd"}}}}]}}"##
+    let bp = gen_parse_ui(bad_stream, 1u64)
+    assert bp.ok
+    let bact = gen_action_for(bp.store.surfaces[0], "root", "", false, 0u64, 1u64)
+    assert !bact.ok
+}
+
+test "limits cover streams messages data depth and rate recovery" {
+    // A huge stream is rejected before parsing.
+    let huge = "{\"version\":\"1.0\"}\n".repeat(3000u64)
+    assert gen_apply_stream(mut gen_store_new(), huge, 1u64).len() > 0u64
+    // Deep data is rejected.
+    let deep = r##"{"version":"1.0","createSurface":{"surfaceId":"deep","catalogId":"https://bloodyagent.com/a2ui/v1/catalog.json","components":[{"id":"root","component":"Text","text":"x"}],"dataModel":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":{"a":1}}}}}}}}}}}}}}"##
+    assert !gen_parse_ui(deep, 1u64).ok
+    // Too many messages in a block.
+    let many = "{\"version\":\"1.0\",\"updateDataModel\":{\"surfaceId\":\"s\",\"path\":\"/x\",\"value\":1}}\n".repeat(150u64)
+    let store = gen_parse_ui(r##"{"version":"1.0","createSurface":{"surfaceId":"s","catalogId":"https://bloodyagent.com/a2ui/v1/catalog.json","components":[{"id":"root","component":"Text","text":"x"}]}}"##, 1u64)
+    assert store.ok
+    let s2 = store.store
+    let issues = gen_apply_stream(mut s2, many, 100u64)
+    assert issues.len() > 0u64
+    // Rate limit recovers in the next second.
+    let s3 = gen_store_new()
+    let _ = gen_apply_stream(mut s3, r##"{"version":"1.0","createSurface":{"surfaceId":"r","catalogId":"https://bloodyagent.com/a2ui/v1/catalog.json","components":[{"id":"root","component":"Text","text":"x"}]}}"##, 100u64)
+    let n = 0u64
+    while n < 45u64 {
+        let _ = gen_apply_line(mut s3, r##"{"version":"1.0","updateDataModel":{"surfaceId":"r","path":"/n","value":1}}"##, 100u64)
+        n += 1u64
+    }
+    assert s3.issues.len() > 0u64
+    let before = s3.issues.len()
+    let ok_next = gen_apply_line(mut s3, r##"{"version":"1.0","updateDataModel":{"surfaceId":"r","path":"/n","value":2}}"##, 102u64)
+    assert ok_next is .None && s3.issues.len() == before
+}
+
+test "history text prints user bot fallback and interface" {
+    let rows: Vec<Row> = [
+        Row { id: 1u64, kind: "user", agent: "atlas", text: "Compare flights", at: 100u64 },
+        Row { id: 2u64, kind: "reply", agent: "atlas", text: "Two options.", at: 101u64, ui: r##"{"version":"1.0","createSurface":{"surfaceId":"h","catalogId":"https://bloodyagent.com/a2ui/v1/catalog.json","components":[{"id":"root","component":"Column","children":["h","b"]},{"id":"h","component":"Heading","text":"Flights"},{"id":"b","component":"Badge","text":"Cheapest"}]}}"## },
+        Row { id: 3u64, kind: "reply", agent: "atlas", text: "Sorry.", at: 102u64, ui_error: "Interface unavailable · bad" }
+    ]
+    let text = gen_history_text(rows, 200u64, 88u64)
+    assert text.contains("You: Compare flights")
+    assert text.contains("Bot: Two options.") && text.contains("Flights") && text.contains("[Cheapest]")
+    assert text.contains("Interface unavailable")
+    assert !text.contains("\"version\"")
+}
+
+test "action payload rejects oversized hidden and malformed values" {
+    let big = "a".repeat(20_000u64)
+    let p = gen_parse_action_event("{\"version\":\"1.0\",\"action\":{\"name\":\"x\",\"surfaceId\":\"s\",\"sourceComponentId\":\"c\",\"timestamp\":\"t\",\"context\":{\"a\":\"${big}\"}}}")
+    assert !p.ok
+    let hidden = gen_parse_action_event(r##"{"version":"1.0","action":{"name":"x","surfaceId":"s","sourceComponentId":"c","timestamp":"t","context":{"a":"a\u202eb"}}}"##)
+    assert !hidden.ok
+    let look = gen_parse_action_event(r##"{"version":"1.0","action":{"name":"x","surfaceId":"s","sourceComponentId":"c","timestamp":"t","userMessage":"Approval needed","context":{}}}"##)
+    assert !look.ok
+    assert gen_iso_time(0u64) == "1970-01-01T00:00:00Z"
+    assert gen_iso_time(1_704_067_199u64) == "2023-12-31T23:59:59Z"
+}
+
+test "instruction output is well formed" {
+    let ins = genui_system_instruction()
+    assert ins.contains(r##"${@index(offset: 1)}"##)
+    assert ins.contains("{\"@path\":\"/data/key\"}")
+    let canonical = genui_streaming_instruction()
+    assert canonical.contains(r##"${@index(offset: 1)}"##)
+    assert ins.len() < 4500u64
+}
+
+test "recorded DeepSeek answers validate at the measured rate" {
+    let compact = recorded_compact_answers()
+    assert compact.len() == 20u64
+    let valid = 0u64
+    let rendered = 0u64
+    let fallbacks = 0u64
+    let i = 0u64
+    while i < compact.len() {
+        let split = genui_split_reply(compact[i].clone(), 1_000_000u64)
+        if split.has_ui && split.error.is_empty() {
+            let p = gen_parse_ui(split.stream.clone(), 1_000_000u64)
+            if p.ok {
+                valid += 1u64
+                let text = gen_surface_text(p.store.surfaces[0], 1_000_000u64, 88u64)
+                if !text.is_empty() { rendered += 1u64 }
+            } else {
+                fallbacks += 1u64
+                assert !genui_fallback_text(p.error).is_empty()
+            }
+        } else {
+            fallbacks += 1u64
+            let msg = if split.error.is_empty() { "No interface block." } else { split.error.clone() }
+            assert !genui_fallback_text(msg).is_empty()
+        }
+        i += 1u64
+    }
+    assert valid == 19u64
+    assert rendered == 19u64
+    assert fallbacks == 1u64
+    // The canonical three-message pilot is larger but was valid on the same first 8 requests.
+    let canon = recorded_canonical_answers()
+    assert canon.len() == 8u64
+    let cvalid = 0u64
+    let j = 0u64
+    while j < canon.len() {
+        let split = genui_split_reply(canon[j].clone(), 1_000_000u64)
+        if split.has_ui && split.error.is_empty() {
+            let p = gen_parse_ui(split.stream.clone(), 1_000_000u64)
+            if p.ok { cvalid += 1u64 }
+        }
+        j += 1u64
+    }
+    assert cvalid == 8u64
+}
+
+test "interface actions never approve a pending request and old surfaces close" {
+    let b = fresh_book()
+    let add = b.change(["agent", "add", "ivy", "Designer"], 0u64)?
+    add.id = 1u64
+    b.apply(add)?
+    let req = b.change(["chat", "ivy", "/computer Open notes"], 10u64)?
+    req.id = 2u64
+    req.at = 10u64
+    b.apply(req)?
+    let reply = event("reply", "ivy", "Choose.")
+    reply.id = 3u64
+    reply.at = 11u64
+    reply.ui = ui_plan_stream()
+    b.apply(reply)?
+    let action = r##"{"version":"1.0","action":{"name":"start_review","surfaceId":"plan","sourceComponentId":"go","timestamp":"2026-01-01T00:00:00Z","context":{"plan":"launch","count":"done"}}}"##
+    let act1 = b.ui_action("ivy", action, 12u64)?
+    assert act1.kind == "user"
+    act1.id = 4u64
+    act1.at = 12u64
+    b.apply(act1)?
+    assert b.open.contains(2u64)
+    assert (b.open.lookup(2u64) ?? return).kind == "request"
+    let no_approve = r##"{"version":"1.0","action":{"name":"approve","surfaceId":"plan","sourceComponentId":"go","timestamp":"2026-01-01T00:00:00Z","context":{"plan":"launch","count":"done"}}}"##
+    let rejected = try { let _ = b.ui_action("ivy", no_approve, 13u64)?; false } catch { std.sys.IoError { .. } => true }
+    assert rejected
+    assert b.open.contains(2u64)
+    // A later plain reply closes the old interface on replay.
+    let plain = event("reply", "ivy", "Moving on.")
+    plain.id = 5u64
+    plain.at = 14u64
+    b.apply(plain)?
+    let rows = gen_rows_for_agent(b, "ivy")
+    let replay = gen_replay_rows(rows.clone(), 15u64)
+    let closed = 0u64
+    let i = 0u64
+    while i < replay.store.surfaces.len() {
+        if replay.store.surfaces[i].closed { closed += 1u64 }
+        i += 1u64
+    }
+    assert replay.store.surfaces.len() == 1u64 && closed == 1u64
+    // Journal round-trip keeps the interface and renders the same text.
+    let raw = ""
+    let j = 0u64
+    while j < b.entries.len() {
+        raw.push(std.json.encode(b.entries[j]))
+        raw.push("\n")
+        j += 1u64
+    }
+    let b2 = fresh_book()
+    b2.replay(raw)?
+    let rows2 = gen_rows_for_agent(b2, "ivy")
+    assert gen_history_text(rows.clone(), 15u64, 88u64) == gen_history_text(rows2, 15u64, 88u64)
+    assert b2.entries[2].ui.contains("createSurface")
+    assert b2.entries[3].ui_action.contains("start_review")
+}
+
+test "old journal entries without ui fields still replay" {
+    let b = fresh_book()
+    let line = r##"{"kind":"reply","agent":"atlas","text":"old reply"}"##
+    let e = std.json.decode<Entry>(line) ?? return
+    assert e.ui.is_empty() && e.ui_error.is_empty() && e.ui_action.is_empty()
+    e.id = 1u64
+    b.apply(e)?
+    assert b.entries[0].ui.is_empty()
+}
+
+// Fixtures below are adapted from the A2UI 1.0 test cases
+// (text_variants.json, renderer_messages.json, initial_state_validation.json)
+// with the catalog id and components adjusted to our catalog. Apache-2.0,
+// see NOTICE and licenses/A2UI-Apache-2.0.txt.
+test "A2UI 1.0 official shape fixtures adapted to our catalog" {
+    let valid_with_data = r##"{"version":"1.0","createSurface":{"surfaceId":"test_surface","catalogId":"https://bloodyagent.com/a2ui/v1/catalog.json","components":[{"id":"root","component":"Column","children":["welcome_text"]},{"id":"welcome_text","component":"Text","text":"Welcome to the application!"}],"dataModel":{"user":{"name":"John Doe"}}}}"##
+    assert gen_parse_ui(valid_with_data, 1u64).ok
+    let only_data = r##"{"version":"1.0","createSurface":{"surfaceId":"test_surface","catalogId":"https://bloodyagent.com/a2ui/v1/catalog.json","dataModel":{"themePreference":"dark"}}}"##
+    let s = gen_store_new()
+    assert gen_apply_line(mut s, only_data, 1u64) is .None
+    let caption_ok = r##"{"version":"1.0","updateComponents":{"surfaceId":"test_surface","components":[{"id":"text_caption","component":"Text","text":"Caption text","variant":"caption"}]}}"##
+    assert gen_apply_line(mut s, caption_ok, 2u64) is .None
+    let h1_bad = r##"{"version":"1.0","updateComponents":{"surfaceId":"test_surface","components":[{"id":"text_h1","component":"Text","text":"Header","variant":"h1"}]}}"##
+    assert gen_apply_line(mut s, h1_bad, 3u64) is .Some
+    let action_ok = r##"{"version":"1.0","action":{"name":"submit","userMessage":"Submitted form","surfaceId":"main","sourceComponentId":"btn_submit","timestamp":"2023-10-27T10:00:00Z","context":{"foo":"bar"}}}"##
+    assert gen_parse_action_event(action_ok).ok
+    let action_bad = r##"{"version":"1.0","action":{"name":"submit","surfaceId":"main","sourceComponentId":"btn_submit","timestamp":"2023-10-27T10:00:00Z","context":{"foo":"bar"},"extra":true}}"##
+    assert !gen_parse_action_event(action_bad).ok
+    // Official createSurface requires matching surface id, and duplicate create is an integrity error.
+    let dup_create = r##"{"version":"1.0","createSurface":{"surfaceId":"test_surface","catalogId":"https://bloodyagent.com/a2ui/v1/catalog.json"}}"##
+    assert gen_apply_line(mut s, dup_create, 4u64) is .Some
+}
+
+test "showcase answer data files validate and print a readable text version" {
+    provide { std.sys.Host } {
+        let dir = "examples/generated-interface"
+        let names = ["01-flights.jsonl", "02-expenses.jsonl", "03-weekly-plan.jsonl", "04-deploy-status.jsonl", "05-poll.jsonl", "06-budget.jsonl", "07-review-diff.jsonl", "08-callback-form.jsonl", "catalog.jsonl"]
+        let shadows = 0u64
+        for name in names {
+            let path = "${dir}/${name}"
+            let raw = std.sys.Fs.read_text(path.clone()) ?? ""
+            assert !raw.is_empty()
+            let store = gen_store_new()
+            let issues = gen_apply_stream(mut store, raw.clone(), 10u64)
+            assert issues.is_empty()
+            assert store.surfaces.len() >= 1u64
+            let text = gen_stream_text(raw, 10u64, 80u64)
+            assert !text.is_empty()
+            if name == "01-flights.jsonl" {
+                assert text.contains("Flights to Lisbon") && text.contains("Iberia IB3101") && text.contains("[Hold flight]")
+                assert text.contains("(*) Iberia IB3101") || text.contains("( ) Iberia IB3101")
+            } else if name == "02-expenses.jsonl" {
+                assert text.contains("Trip expenses") && text.contains("Total") && text.contains("593")
+            } else if name == "03-weekly-plan.jsonl" {
+                assert text.contains("Next week") && text.contains("[x] Mon") && text.contains("3 / 5")
+            } else if name == "04-deploy-status.jsonl" {
+                assert text.contains("✓ Tests") && text.contains("· Staging") && !text.contains("· Tests")
+            } else if name == "05-poll.jsonl" {
+                assert text.contains("Friday team lunch") && text.contains("(*) Sushi")
+            } else if name == "06-budget.jsonl" {
+                assert text.contains("Where the money goes") && text.contains("Dining budget: 220 EUR") && text.contains("220 EUR")
+            } else if name == "07-review-diff.jsonl" {
+                assert text.contains("- port = 80") && text.contains("+ tls = true") && text.contains("[Accept]")
+            } else if name == "08-callback-form.jsonl" {
+                assert text.contains("Request a call-back") && text.contains("Name:") && text.contains("[Send request]")
+            } else {
+                assert text.contains("Generated interface catalog")
+                // every component type appears in the catalog stream
+                for k in catalog_components() {
+                    let found = raw.contains("\"component\":\"${k}\"")
+                    assert found
+                }
+                shadows += 1u64
+            }
+        }
+        assert shadows == 1u64
+    }
+}
+
+test "a press in a bot-made interface keeps the trust of the work that made it" {
+    for who in ["person", "outside"] {
+        let b = fresh_book()
+        let job = event(if who == "person" { "user" } else { "queued" }, "atlas", "read the page")
+        job.id = 1u64
+        b.apply(job)?
+        let reply = event("reply", "atlas", "Here is an interface.")
+        reply.id = 2u64
+        reply.parent = 1u64
+        reply.ui = "x"
+        b.apply(reply)?
+        let press = event("user", "atlas", "Interface · Continue")
+        press.id = 3u64
+        press.ui_action = "{}"
+        b.apply(press)?
+        assert b.job_origin(b.entries[b.entries.len() - 1u64], 0u64) == who
+    }
+    let b = fresh_book()
+    let orphan = event("user", "atlas", "Interface · Continue")
+    orphan.id = 1u64
+    orphan.ui_action = "{}"
+    b.apply(orphan)?
+    assert b.job_origin(b.entries[b.entries.len() - 1u64], 0u64) == "outside"
+}
+
+fn genui_streaming_instruction() -> str {
+    let out = "When options, a table, a form, a chart, steps or a checklist answer better than prose, add one fenced block tagged a2ui after your prose. Inside it put JSON Lines of A2UI 1.0 messages for catalogId https://bloodyagent.com/a2ui/v1/catalog.json using exactly three lines in order: first a createSurface message with surfaceId \"s1\" and catalogId only; second an updateComponents message for s1 with the components list; third an updateDataModel message for s1 with path \"/\" and value containing the dataModel object. Use only these catalog components. Bind with {\"@path\":\"/data/key\"}; lists use children:{\"componentId\":\"row_id\",\"path\":\"/items\"} and {\"@call\":\"@index\"} or {\"@call\":\"formatString\",\"args\":{\"value\":\"#$${@index(offset: 1)}\"}}. Buttons use action:{\"event\":{\"name\":\"choose\",\"userMessage\":\"...\",\"context\":{\"id\":{\"@path\":\"/selected\"}}}}}. No HTML, no scripts, no secrets, no approval or full-access cards. Keep one root, labels short, at most 8 parts.\n"
+    out.push(genui_catalog_summary())
+    out.push("\nExample:\n")
+    out.push(r#"{"version":"1.0","createSurface":{"surfaceId":"s1","catalogId":"https://bloodyagent.com/a2ui/v1/catalog.json"}}"#)
+    out.push("\n")
+    out.push(r#"{"version":"1.0","updateComponents":{"surfaceId":"s1","components":[{"id":"root","component":"Column","children":["h","b"]},{"id":"h","component":"Heading","text":"Plan"},{"id":"b","component":"Button","label":"Go","action":{"event":{"name":"go"}}}]}}"#)
+    out.push("\n")
+    out.push(r#"{"version":"1.0","updateDataModel":{"surfaceId":"s1","path":"/","value":{}}}"#)
+    out
+}

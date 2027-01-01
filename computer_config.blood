@@ -1,0 +1,1524 @@
+namespace bloodyagent
+
+// Per-workspace shared computer configuration, local state and pricing.
+// Everything Boat documents for creating a sandbox lives in CompConfig with
+// safe defaults: standard size, auto-stop after one hour, no account secrets,
+// outbound open and inbound boat-only.
+
+const COMP_DIR: str = "computer"
+const COMP_CONFIG_FILE: str = "config.json"
+const COMP_STATE_FILE: str = "state.json"
+const COMP_PENDING_FILE: str = "pending-create.json"
+const COMP_CANCEL_FILE: str = "cancel.json"
+const COMP_LABEL_WORKSPACE: str = "bloodyagent-workspace"
+
+const COMP_TTL_DEFAULT: u64 = 3600u64
+const COMP_TTL_MAX: u64 = 2_592_000u64
+const COMP_CI_TTL_MAX: u64 = 21_600u64
+const COMP_ENV_MAX_COUNT: u64 = 100u64
+const COMP_ENV_MAX_BYTES: u64 = 65_536u64
+const COMP_LABELS_MAX: u64 = 20u64
+const COMP_FILES_MAX_BYTES: u64 = 262_144u64
+const COMP_SETUP_SCRIPT_MAX: u64 = 65_536u64
+const COMP_SNAPSHOT_NOTE: str = "Saved snapshots: 10 included per $20 of plan per seat (at least 10); each extra costs $0.0448/day."
+
+struct CompNetwork {
+    mode: str = "open",
+    allow: Vec<str> = [],
+    inbound: str = "boat-only",
+    inbound_allow: Vec<str> = [],
+    https_allow: Vec<str> = [],
+}
+
+struct CompSeedFile {
+    path: str,
+    content: str,
+    encoding: str = "utf8",
+}
+
+struct CompHostedPort {
+    port: u64,
+    public: bool = false,
+    localhost: bool = false,
+    title: str = "",
+}
+
+struct CompConfig {
+    version: u64 = 1u64,
+    type_name: str = "default",
+    ttl_seconds: Option<u64> = .Some(3600u64),
+    snapshots: bool = true,
+    monitoring: bool = true,
+    no_env: bool = true,
+    keep_files: bool = false,
+    environment: str = "",
+    name: str = "",
+    labels: Map<str, str> = Map.new<str, str>(),
+    env: Map<str, str> = Map.new<str, str>(),
+    network: CompNetwork = CompNetwork {},
+    setup_script: str = "",
+    files: Vec<CompSeedFile> = [],
+    hosted_ports: Vec<CompHostedPort> = [],
+    org: str = "",
+    from: str = "",
+    require_disk_retention: bool = false,
+    fail_fast: bool = false,
+    visibility: str = "",
+    ci: bool = false,
+}
+
+struct CompState {
+    version: u64 = 1u64,
+    sandbox_id: str = "",
+    workspace: str = "",
+    last_state: str = "",
+    last_seen: u64 = 0u64,
+}
+
+struct CompPending {
+    version: u64 = 1u64,
+    key: str,
+    body: str,
+    created_at: u64 = 0u64,
+}
+
+struct CompCancel {
+    agent: str = "*",
+    ns: u64 = 0u64,
+    at: u64 = 0u64,
+}
+
+struct CompPrice {
+    type_name: str,
+    label: str,
+    vcpu: u64,
+    memory_gb: u64,
+    disk_gb: u64,
+    dollars_json: str,
+    display: str,
+    mills_per_hour: u64,
+    ttl_seconds: Option<u64>,
+    estimated_json: str,
+    estimated_display: str,
+}
+
+fn comp_dir_in(home: str) -> str {
+    std.path.join(home, COMP_DIR)
+}
+
+fn comp_dir_for_journal(journal: str) -> str {
+    let home = std.path.parent(journal) ?? "."
+    comp_dir_in(home)
+}
+
+fn comp_wrap_fs(message: str) -> CompFailure {
+    CompFailure { message: message.clone() }
+}
+
+fn comp_ensure_dir(dir: str) needs { std.sys.Fs } fails { CompFailure } {
+    if std.sys.Fs.exists(dir) ?? false {
+        return
+    }
+    let parent = std.path.parent(dir) ?? ""
+    if !parent.is_empty() && parent != dir {
+        try { std.sys.Fs.make_dir_all(parent)? } catch {
+            std.sys.IoError { .. } => fail comp_wrap_fs("could not prepare the computer state directory")
+        }
+    }
+    try { std.sys.Fs.create_dir_mode(dir, 448u32)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind != .Exists {
+                fail comp_wrap_fs("could not prepare the computer state directory")
+            }
+        }
+    }
+}
+
+fn comp_write_private(path: str, text: str) needs { std.sys.Fs } fails { CompFailure } {
+    try { boat_fs_write_private(path, text)? } catch {
+        BoatFailure { message } => fail CompFailure { message: message.clone() }
+    }
+}
+
+fn comp_read_text(path: str) -> Option<str> needs { std.sys.Fs } fails { CompFailure } {
+    if !(std.sys.Fs.exists(path) ?? false) {
+        return .None
+    }
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => fail comp_wrap_fs("could not read the computer state file")
+        std.Malformed { .. } => fail comp_wrap_fs("the computer state file is not valid UTF-8")
+    }
+    .Some(text)
+}
+
+fn comp_remove_if_exists(path: str) needs { std.sys.Fs } fails { CompFailure } {
+    if std.sys.Fs.exists(path) ?? false {
+        try { std.sys.Fs.remove(path)? } catch {
+            std.sys.IoError { .. } => fail comp_wrap_fs("could not update the computer state file")
+        }
+    }
+}
+
+fn comp_unix_now() -> u64 needs { std.sys.Clock } {
+    (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
+}
+
+@overflow(wrap)
+fn comp_workspace_id(home: str) -> str {
+    // FNV-1a 64 over the workspace home path: stable across restarts.
+    let h: u64 = 14695981039346656037u64
+    let i: u64 = 0
+    while i < home.len() {
+        h = h ^ home.byte(i).to_u64()
+        h = h * 1099511628211u64
+        i += 1
+    }
+    comp_hex_u64(h)
+}
+
+fn comp_has_control(text: str) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < 32 || b == 127 {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+fn comp_valid_label_key(key: str) -> bool {
+    if key.is_empty() || key.len() > 63 {
+        return false
+    }
+    let b0 = key.byte(0)
+    if !(boat_ascii_alpha(b0) || boat_ascii_digit(b0)) {
+        return false
+    }
+    for i in 1u64..key.len() {
+        let b = key.byte(i)
+        if !(boat_ascii_alpha(b) || boat_ascii_digit(b) || b == 46 || b == 95 || b == 47 || b == 45) {
+            return false
+        }
+    }
+    true
+}
+
+fn comp_valid_env_key(key: str) -> bool {
+    if key.is_empty() || key.len() > 128 {
+        return false
+    }
+    let b0 = key.byte(0)
+    if !(boat_ascii_alpha(b0) || b0 == 95) {
+        return false
+    }
+    for i in 1u64..key.len() {
+        let b = key.byte(i)
+        if !(boat_ascii_alpha(b) || boat_ascii_digit(b) || b == 95) {
+            return false
+        }
+    }
+    true
+}
+
+fn comp_reserved_env(key: str) -> bool {
+    let names = ["ASCII_TOKEN", "ASCII_API_URL", "AGENT_ID", "PRODUCT_MODE", "ENVIRONMENT_ID", "BOAT_ID", "SERVICE_PREVIEW_TOKEN", "BOAT_CLI_TOKEN"]
+    for name in names {
+        if key == name {
+            return true
+        }
+    }
+    false
+}
+
+fn comp_valid_env_value(value: str) -> bool {
+    if value.len() > 8192 {
+        return false
+    }
+    let i: u64 = 0
+    while i < value.len() {
+        if value.byte(i) == 0 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn comp_valid_entry(entry: str) -> bool {
+    if entry.is_empty() || entry.len() > 256 {
+        return false
+    }
+    let i: u64 = 0
+    while i < entry.len() {
+        let b = entry.byte(i)
+        if b <= 32 || b >= 127 {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+fn comp_valid_snapshot_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 63 {
+        return false
+    }
+    let b0 = name.byte(0)
+    if !(boat_ascii_digit(b0) || (b0 >= 97 && b0 <= 122)) {
+        return false
+    }
+    let i: u64 = 0
+    while i < name.len() {
+        let b = name.byte(i)
+        if !(boat_ascii_digit(b) || (b >= 97 && b <= 122) || b == 45) {
+            return false
+        }
+        i += 1
+    }
+    if name == "latest" || name == "tree" || name == "pull" || name == "rm" || name == "save" || name == "current" || name == "self" || name == "new" {
+        return false
+    }
+    true
+}
+
+fn comp_valid_from(value: str) -> bool {
+    if comp_valid_snapshot_name(value) {
+        return true
+    }
+    if value.starts_with("bsh_") && value.len() >= 12 && value.len() <= 80 {
+        for i in 4u64..value.len() {
+            let b = value.byte(i)
+            if !(boat_ascii_alpha(b) || boat_ascii_digit(b)) {
+                return false
+            }
+        }
+        return true
+    }
+    false
+}
+
+fn comp_valid_agent(value: str) -> bool {
+    value == "*" || name_ok(value)
+}
+
+fn comp_valid_seed_path(path: str) -> bool {
+    if path.is_empty() || path.len() > 1024 || comp_has_control(path) {
+        return false
+    }
+    if !path.starts_with("/") {
+        // Relative paths resolve under /home/user; refuse traversal.
+        if path.starts_with(".") || path.contains("//") {
+            return false
+        }
+    } else if path != "/home/user" && path != "/tmp" && !path.starts_with("/home/user/") && !path.starts_with("/tmp/") {
+        return false
+    }
+    for part in path.split("/") {
+        if part == ".." || part == "." {
+            return false
+        }
+    }
+    let last = path[path.len() - 1..]
+    last != "/"
+}
+
+fn comp_valid_sandbox_path(path: str) -> bool {
+    comp_valid_seed_path(path)
+}
+
+fn comp_check_cidr_list(items: Vec<str>, label: str, max: u64) fails { CompFailure } {
+    if items.len() > max {
+        fail comp_fail("${label} accepts at most ${max} entries", 0, "invalid_config")
+    }
+    for item in items {
+        if item.is_empty() || item.len() > 64 {
+            fail comp_fail("${label} entries must be addresses or CIDR ranges", 0, "invalid_config")
+        }
+        let i: u64 = 0
+        while i < item.len() {
+            let b = item.byte(i)
+            let ok = boat_ascii_alpha(b) || boat_ascii_digit(b) || b == 46 || b == 58 || b == 47 || b == 37
+            if !ok {
+                fail comp_fail("${label} entries must be addresses or CIDR ranges", 0, "invalid_config")
+            }
+            i += 1
+        }
+    }
+}
+
+fn comp_validate_config(cfg: CompConfig) -> CompConfig fails { CompFailure } {
+    if cfg.version != 1u64 {
+        fail comp_fail("unsupported computer config version", 0, "invalid_config")
+    }
+    if !(cfg.type_name == "small" || cfg.type_name == "default" || cfg.type_name == "large" || cfg.type_name == "xlarge") {
+        fail comp_fail("type must be small, default (standard), large or xlarge", 0, "invalid_config")
+    }
+    if cfg.ttl_seconds is .Some(ttl) {
+        if ttl < 1u64 || ttl > COMP_TTL_MAX {
+            fail comp_fail("ttlSeconds must be 1-${COMP_TTL_MAX} or off", 0, "invalid_config")
+        }
+    }
+    if !cfg.environment.is_empty() {
+        if cfg.environment.len() > 128 || comp_has_control(cfg.environment) || cfg.environment.contains(" ") {
+            fail comp_fail("environment must be a Boat environment name without spaces or control characters", 0, "invalid_config")
+        }
+    }
+    if cfg.name.len() > 120 || comp_has_control(cfg.name) {
+        fail comp_fail("name must be at most 120 characters without control characters", 0, "invalid_config")
+    }
+    if cfg.labels.len() > COMP_LABELS_MAX {
+        fail comp_fail("labels accepts at most ${COMP_LABELS_MAX} entries", 0, "invalid_config")
+    }
+    for key in cfg.labels.keys_view() {
+        let value = cfg.labels.get(key) ?? ""
+        if key == COMP_LABEL_WORKSPACE {
+            fail comp_fail("label ${COMP_LABEL_WORKSPACE} is reserved for the workspace", 0, "invalid_config")
+        }
+        if !comp_valid_label_key(key) {
+            fail comp_fail("labels.${key} is not a valid label key", 0, "invalid_config")
+        }
+        if value.len() > 256 || comp_has_control(value) {
+            fail comp_fail("labels.${key} must be at most 256 bytes without control characters", 0, "invalid_config")
+        }
+    }
+    if cfg.env.len() > COMP_ENV_MAX_COUNT {
+        fail comp_fail("env accepts at most ${COMP_ENV_MAX_COUNT} variables", 0, "invalid_config")
+    }
+    let env_bytes: u64 = 0
+    for key in cfg.env.keys_view() {
+        let value = cfg.env.get(key) ?? ""
+        if !comp_valid_env_key(key) {
+            fail comp_fail("env.${key} is not a valid variable name", 0, "invalid_config")
+        }
+        if comp_reserved_env(key) {
+            fail comp_fail("env.${key} is reserved by Boat", 0, "invalid_config")
+        }
+        if !comp_valid_env_value(value) {
+            fail comp_fail("env.${key} is too long or contains a NUL byte", 0, "invalid_config")
+        }
+        env_bytes += key.len() + value.len()
+    }
+    if env_bytes > COMP_ENV_MAX_BYTES {
+        fail comp_fail("env values exceed 64 KB", 0, "invalid_config")
+    }
+    let net = cfg.network
+    if !(net.mode == "open" || net.mode == "deny" || net.mode == "allow" || net.mode == "environment") {
+        fail comp_fail("network.mode must be open, deny, allow or environment", 0, "invalid_config")
+    }
+    if net.mode == "allow" {
+        if net.allow.is_empty() || net.allow.len() > 100u64 {
+            fail comp_fail("network.allow needs 1-100 entries when network.mode is allow", 0, "invalid_config")
+        }
+    } else if !net.allow.is_empty() {
+        fail comp_fail("network.allow must be empty unless network.mode is allow", 0, "invalid_config")
+    }
+    for entry in net.allow {
+        if !comp_valid_entry(entry) {
+            fail comp_fail("network.allow entries must be printable without spaces", 0, "invalid_config")
+        }
+    }
+    if !(net.inbound == "boat-only" || net.inbound == "open") {
+        fail comp_fail("network.inbound must be boat-only or open", 0, "invalid_config")
+    }
+    comp_check_cidr_list(net.inbound_allow, "network.inboundAllow", 50u64)?
+    if !net.inbound_allow.is_empty() && net.inbound != "boat-only" {
+        fail comp_fail("network.inboundAllow needs network.inbound boat-only", 0, "invalid_config")
+    }
+    comp_check_cidr_list(net.https_allow, "network.httpsAllow", 50u64)?
+    if cfg.setup_script.len() > COMP_SETUP_SCRIPT_MAX || cfg.setup_script.contains("\x00") {
+        fail comp_fail("setupScript must be at most 64 KB without NUL bytes", 0, "invalid_config")
+    }
+    let file_bytes: u64 = 0
+    let seen: Vec<str> = []
+    for file in cfg.files {
+        if !comp_valid_seed_path(file.path) {
+            fail comp_fail("files path must resolve under /home/user or /tmp: ${boat_sanitize_inline(file.path, 80)}", 0, "invalid_config")
+        }
+        if !(file.encoding == "utf8" || file.encoding == "base64") {
+            fail comp_fail("files encoding must be utf8 or base64", 0, "invalid_config")
+        }
+        if file.content.contains("\x00") {
+            fail comp_fail("files content cannot contain NUL bytes", 0, "invalid_config")
+        }
+        for previous in seen {
+            if previous == file.path {
+                fail comp_fail("files lists the same path twice", 0, "invalid_config")
+            }
+        }
+        seen.push(file.path.clone())
+        file_bytes += file.content.len()
+    }
+    if file_bytes > COMP_FILES_MAX_BYTES {
+        fail comp_fail("files content exceeds 256 KB", 0, "invalid_config")
+    }
+    let port_seen: Vec<u64> = []
+    for hosted in cfg.hosted_ports {
+        if hosted.port < 1u64 || hosted.port > 65535u64 {
+            fail comp_fail("hostedPorts port must be 1-65535", 0, "invalid_config")
+        }
+        for previous in port_seen {
+            if previous == hosted.port {
+                fail comp_fail("hostedPorts lists the same port twice", 0, "invalid_config")
+            }
+        }
+        port_seen.push(hosted.port)
+        if hosted.title.len() > 120 || comp_has_control(hosted.title) {
+            fail comp_fail("hostedPorts title must be at most 120 characters without control characters", 0, "invalid_config")
+        }
+    }
+    if cfg.org.len() > 128 || comp_has_control(cfg.org) {
+        fail comp_fail("org must be at most 128 characters without control characters", 0, "invalid_config")
+    }
+    if !cfg.from.is_empty() && !comp_valid_from(cfg.from) {
+        fail comp_fail("from must be a saved snapshot name or a bsh_ share code", 0, "invalid_config")
+    }
+    if !(cfg.visibility == "" || cfg.visibility == "private" || cfg.visibility == "shared") {
+        fail comp_fail("visibility must be empty, private or shared", 0, "invalid_config")
+    }
+    if cfg.keep_files && !(cfg.no_env && !cfg.from.is_empty()) {
+        fail comp_fail("keepFiles needs noEnv true and a from snapshot", 0, "invalid_config")
+    }
+    if cfg.ci {
+        if cfg.snapshots {
+            fail comp_fail("ci needs snapshots false", 0, "invalid_config")
+        }
+        if cfg.ttl_seconds is .None {
+            fail comp_fail("ci needs ttlSeconds of at most 21600", 0, "invalid_config")
+        } else if cfg.ttl_seconds is .Some(ttl) && ttl > COMP_CI_TTL_MAX {
+            fail comp_fail("ci needs ttlSeconds of at most 21600", 0, "invalid_config")
+        }
+    }
+    cfg.clone()
+}
+
+fn comp_doc_str(node: std.json.DocNode, key: str) -> Option<str> {
+    if node.get(key) is .Some(v) {
+        v.as_str()
+    } else {
+        .None
+    }
+}
+
+fn comp_doc_u64(node: std.json.DocNode, key: str) -> Option<u64> {
+    if node.get(key) is .Some(v) {
+        v.as_u64()
+    } else {
+        .None
+    }
+}
+
+fn comp_strict_str(node: std.json.DocNode, key: str, fallback: str) -> str fails { CompFailure } {
+    if node.get(key) is .Some(v) {
+        if v.as_str() is .Some(s) {
+            return s
+        }
+        fail comp_fail("${key} must be a string", 0, "invalid_config")
+    }
+    fallback.clone()
+}
+
+fn comp_strict_bool(node: std.json.DocNode, key: str, fallback: bool) -> bool fails { CompFailure } {
+    if node.get(key) is .Some(v) {
+        if v.as_bool() is .Some(b) {
+            return b
+        }
+        fail comp_fail("${key} must be true or false", 0, "invalid_config")
+    }
+    fallback
+}
+
+fn comp_req_str(node: std.json.DocNode, key: str, what: str) -> str fails { CompFailure } {
+    if node.get(key) is .Some(v) {
+        if v.as_str() is .Some(s) {
+            return s
+        }
+    }
+    fail comp_fail("${what} is missing ${key}", 0, "invalid_config")
+}
+
+fn comp_default_config() -> CompConfig {
+    CompConfig {}
+}
+
+fn comp_json_string_array(node: std.json.DocNode, what: str) -> Vec<str> fails { CompFailure } {
+    let out: Vec<str> = []
+    if !node.is_array() {
+        fail comp_fail("${what} must be an array of strings", 0, "invalid_config")
+    }
+    let elems = node.elems()
+    loop {
+        let next = elems.next(node)
+        if next is .Some(item) {
+            if item.as_str() is .Some(s) {
+                out.push(s)
+            } else {
+                fail comp_fail("${what} must be an array of strings", 0, "invalid_config")
+            }
+        } else {
+            break
+        }
+    }
+    out
+}
+
+fn comp_json_string_map(node: std.json.DocNode, what: str) -> Map<str, str> fails { CompFailure } {
+    let out = Map.new<str, str>()
+    if !node.is_object() {
+        fail comp_fail("${what} must be an object of strings", 0, "invalid_config")
+    }
+    let fields = node.fields()
+    loop {
+        let next = fields.next(node)
+        if next is .Some(field) {
+            let key = field.key_str()
+            if field.value.as_str() is .Some(value) {
+                out.insert(key, value)
+            } else {
+                fail comp_fail("${what} must be an object of strings", 0, "invalid_config")
+            }
+        } else {
+            break
+        }
+    }
+    out
+}
+
+fn comp_json_files(node: std.json.DocNode) -> Vec<CompSeedFile> fails { CompFailure } {
+    let out: Vec<CompSeedFile> = []
+    if !node.is_array() {
+        fail comp_fail("files must be an array", 0, "invalid_config")
+    }
+    let elems = node.elems()
+    loop {
+        let next = elems.next(node)
+        if next is .Some(item) {
+            if !item.is_object() {
+                fail comp_fail("files entries must be objects", 0, "invalid_config")
+            }
+            let path = comp_req_str(item, "path", "files entries")?
+            let content = comp_req_str(item, "content", "files entries")?
+            let encoding = "utf8"
+            if item.get("encoding") is .Some(v) {
+                if v.as_str() is .Some(s) {
+                    encoding = s.clone()
+                } else {
+                    fail comp_fail("files encoding must be a string", 0, "invalid_config")
+                }
+            }
+            out.push(CompSeedFile { path, content, encoding })
+        } else {
+            break
+        }
+    }
+    out
+}
+
+fn comp_json_ports(node: std.json.DocNode) -> Vec<CompHostedPort> fails { CompFailure } {
+    let out: Vec<CompHostedPort> = []
+    if !node.is_array() {
+        fail comp_fail("hostedPorts must be an array", 0, "invalid_config")
+    }
+    let elems = node.elems()
+    loop {
+        let next = elems.next(node)
+        if next is .Some(item) {
+            if !item.is_object() {
+                fail comp_fail("hostedPorts entries must be objects", 0, "invalid_config")
+            }
+            let port = comp_doc_u64(item, "port") ?? fail comp_fail("hostedPorts entries need a port", 0, "invalid_config")
+            let is_public = false
+            if item.get("public") is .Some(v) {
+                if v.as_bool() is .Some(b) {
+                    is_public = b
+                } else {
+                    fail comp_fail("hostedPorts public must be a boolean", 0, "invalid_config")
+                }
+            }
+            let is_localhost = false
+            if item.get("localhost") is .Some(v) {
+                if v.as_bool() is .Some(b) {
+                    is_localhost = b
+                } else {
+                    fail comp_fail("hostedPorts localhost must be a boolean", 0, "invalid_config")
+                }
+            }
+            let title = ""
+            if item.get("title") is .Some(v) {
+                if v.as_str() is .Some(s) {
+                    title = s.clone()
+                } else {
+                    fail comp_fail("hostedPorts title must be a string", 0, "invalid_config")
+                }
+            }
+            out.push(CompHostedPort { port, public: is_public, localhost: is_localhost, title })
+        } else {
+            break
+        }
+    }
+    out
+}
+
+fn comp_json_network(node: std.json.DocNode) -> CompNetwork fails { CompFailure } {
+    if !node.is_object() {
+        fail comp_fail("network must be an object", 0, "invalid_config")
+    }
+    let fields = node.fields()
+    loop {
+        let next = fields.next(node)
+        if next is .Some(field) {
+            let key = field.key_str()
+            if !(key == "mode" || key == "allow" || key == "inbound" || key == "inboundAllow" || key == "httpsAllow") {
+                fail comp_fail("unknown network key: ${boat_sanitize_inline(key, 60)}", 0, "invalid_config")
+            }
+        } else {
+            break
+        }
+    }
+    let net = CompNetwork {}
+    if node.get("mode") is .Some(v) {
+        if v.as_str() is .Some(s) {
+            net.mode = s.clone()
+        } else {
+            fail comp_fail("network.mode must be a string", 0, "invalid_config")
+        }
+    }
+    if node.get("inbound") is .Some(v) {
+        if v.as_str() is .Some(s) {
+            net.inbound = s.clone()
+        } else {
+            fail comp_fail("network.inbound must be a string", 0, "invalid_config")
+        }
+    }
+    if node.get("allow") is .Some(v) {
+        net.allow = comp_json_string_array(v, "network.allow")?
+    }
+    if node.get("inboundAllow") is .Some(v) {
+        net.inbound_allow = comp_json_string_array(v, "network.inboundAllow")?
+    }
+    if node.get("httpsAllow") is .Some(v) {
+        net.https_allow = comp_json_string_array(v, "network.httpsAllow")?
+    }
+    net
+}
+
+fn comp_config_field_allowed(key: str) -> bool {
+    let allowed = ["version", "type", "ttlSeconds", "snapshots", "monitoring", "noEnv", "keepFiles", "environment", "name", "labels", "env", "network", "setupScript", "files", "hostedPorts", "org", "from", "requireDiskRetention", "failFast", "visibility", "ci"]
+    for name in allowed {
+        if key == name {
+            return true
+        }
+    }
+    false
+}
+
+fn comp_decode_config(text: str) -> CompConfig fails { CompFailure } {
+    let doc = try { std.json.Doc.parse(text)? } catch {
+        std.json.Bad { .. } => fail comp_fail("computer config is not valid JSON", 0, "invalid_config")
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        fail comp_fail("computer config must be a JSON object", 0, "invalid_config")
+    }
+    let fields = root.fields()
+    loop {
+        let next = fields.next(root)
+        if next is .Some(field) {
+            let key = field.key_str()
+            if !comp_config_field_allowed(key) {
+                fail comp_fail("unknown computer config key: ${boat_sanitize_inline(key, 60)}", 0, "invalid_config")
+            }
+        } else {
+            break
+        }
+    }
+    let cfg = CompConfig {}
+    if root.get("version") is .Some(v) {
+        if v.as_u64() is .Some(n) {
+            cfg.version = n
+        } else {
+            fail comp_fail("version must be a number", 0, "invalid_config")
+        }
+    }
+    if root.get("type") is .Some(v) {
+        cfg.type_name = comp_json_str_field(v, "type")?
+    }
+    if root.get("ttlSeconds") is .Some(v) {
+        if v.is_null() {
+            cfg.ttl_seconds = .None
+        } else if v.as_u64() is .Some(n) {
+            cfg.ttl_seconds = .Some(n)
+        } else {
+            fail comp_fail("ttlSeconds must be a number or null", 0, "invalid_config")
+        }
+    }
+    cfg.snapshots = comp_strict_bool(root, "snapshots", cfg.snapshots)?
+    cfg.monitoring = comp_strict_bool(root, "monitoring", cfg.monitoring)?
+    cfg.no_env = comp_strict_bool(root, "noEnv", cfg.no_env)?
+    cfg.keep_files = comp_strict_bool(root, "keepFiles", cfg.keep_files)?
+    cfg.require_disk_retention = comp_strict_bool(root, "requireDiskRetention", cfg.require_disk_retention)?
+    cfg.fail_fast = comp_strict_bool(root, "failFast", cfg.fail_fast)?
+    cfg.ci = comp_strict_bool(root, "ci", cfg.ci)?
+    cfg.environment = comp_strict_str(root, "environment", cfg.environment)?
+    cfg.name = comp_strict_str(root, "name", cfg.name)?
+    cfg.setup_script = comp_strict_str(root, "setupScript", cfg.setup_script)?
+    cfg.org = comp_strict_str(root, "org", cfg.org)?
+    cfg.from = comp_strict_str(root, "from", cfg.from)?
+    cfg.visibility = comp_strict_str(root, "visibility", cfg.visibility)?
+    if root.get("labels") is .Some(v) {
+        cfg.labels = comp_json_string_map(v, "labels")?
+    }
+    if root.get("env") is .Some(v) {
+        cfg.env = comp_json_string_map(v, "env")?
+    }
+    if root.get("network") is .Some(v) {
+        cfg.network = comp_json_network(v)?
+    }
+    if root.get("files") is .Some(v) {
+        cfg.files = comp_json_files(v)?
+    }
+    if root.get("hostedPorts") is .Some(v) {
+        cfg.hosted_ports = comp_json_ports(v)?
+    }
+    comp_validate_config(cfg)?
+}
+
+fn comp_json_str_field(node: std.json.DocNode, what: str) -> str fails { CompFailure } {
+    if node.as_str() is .Some(s) {
+        return s
+    }
+    fail comp_fail("${what} must be a string", 0, "invalid_config")
+}
+
+fn comp_ttl_json(ttl: Option<u64>) -> str {
+    match ttl {
+        .Some(n) => "${n}"
+        .None => "null"
+    }
+}
+
+fn comp_network_json(net: CompNetwork) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"mode\":")
+    b.push_str(std.json.encode(net.mode))
+    b.push_str(",\"allow\":")
+    b.push_str(comp_string_array_json(net.allow))
+    b.push_str(",\"inbound\":")
+    b.push_str(std.json.encode(net.inbound))
+    b.push_str(",\"inboundAllow\":")
+    b.push_str(comp_string_array_json(net.inbound_allow))
+    b.push_str(",\"httpsAllow\":")
+    b.push_str(comp_string_array_json(net.https_allow))
+    b.push_str("}")
+    b.to_str() ?? ""
+}
+
+fn comp_string_array_json(items: Vec<str>) -> str {
+    if items.is_empty() {
+        return "[]"
+    }
+    "[${boat_json_string_array_join(items)}]"
+}
+
+fn comp_encode_config(cfg: CompConfig) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"version\":1,\"type\":")
+    b.push_str(std.json.encode(cfg.type_name))
+    b.push_str(",\"ttlSeconds\":")
+    b.push_str(comp_ttl_json(cfg.ttl_seconds))
+    b.push_str(",\"snapshots\":")
+    b.push_str(if cfg.snapshots { "true" } else { "false" })
+    b.push_str(",\"monitoring\":")
+    b.push_str(if cfg.monitoring { "true" } else { "false" })
+    b.push_str(",\"noEnv\":")
+    b.push_str(if cfg.no_env { "true" } else { "false" })
+    b.push_str(",\"keepFiles\":")
+    b.push_str(if cfg.keep_files { "true" } else { "false" })
+    b.push_str(",\"environment\":")
+    b.push_str(std.json.encode(cfg.environment))
+    b.push_str(",\"name\":")
+    b.push_str(std.json.encode(cfg.name))
+    b.push_str(",\"labels\":")
+    b.push_str(comp_map_json(cfg.labels, false))
+    b.push_str(",\"env\":")
+    b.push_str(comp_map_json(cfg.env, false))
+    b.push_str(",\"network\":")
+    b.push_str(comp_network_json(cfg.network))
+    b.push_str(",\"setupScript\":")
+    b.push_str(std.json.encode(cfg.setup_script))
+    b.push_str(",\"files\":[")
+    let i: u64 = 0
+    for file in cfg.files {
+        if i > 0 {
+            b.push_byte(44)
+        }
+        b.push_str("{\"path\":")
+        b.push_str(std.json.encode(file.path))
+        b.push_str(",\"content\":")
+        b.push_str(std.json.encode(file.content))
+        b.push_str(",\"encoding\":")
+        b.push_str(std.json.encode(file.encoding))
+        b.push_str("}")
+        i += 1
+    }
+    b.push_str("],\"hostedPorts\":[")
+    i = 0
+    for hosted in cfg.hosted_ports {
+        if i > 0 {
+            b.push_byte(44)
+        }
+        b.push_str("{\"port\":")
+        b.push_u64(hosted.port)
+        b.push_str(",\"public\":")
+        b.push_str(if hosted.public { "true" } else { "false" })
+        b.push_str(",\"localhost\":")
+        b.push_str(if hosted.localhost { "true" } else { "false" })
+        b.push_str(",\"title\":")
+        b.push_str(std.json.encode(hosted.title))
+        b.push_str("}")
+        i += 1
+    }
+    b.push_str("],\"org\":")
+    b.push_str(std.json.encode(cfg.org))
+    b.push_str(",\"from\":")
+    b.push_str(std.json.encode(cfg.from))
+    b.push_str(",\"requireDiskRetention\":")
+    b.push_str(if cfg.require_disk_retention { "true" } else { "false" })
+    b.push_str(",\"failFast\":")
+    b.push_str(if cfg.fail_fast { "true" } else { "false" })
+    b.push_str(",\"visibility\":")
+    b.push_str(std.json.encode(cfg.visibility))
+    b.push_str(",\"ci\":")
+    b.push_str(if cfg.ci { "true" } else { "false" })
+    b.push_str("}\n")
+    b.to_str() ?? ""
+}
+
+fn comp_map_json(values: Map<str, str>, mask: bool) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(123)
+    let i: u64 = 0
+    for key in values.keys_view() {
+        if i > 0 {
+            b.push_byte(44)
+        }
+        b.push_str(std.json.encode(key))
+        b.push_byte(58)
+        if mask {
+            b.push_str("\"***\"")
+        } else {
+            b.push_str(std.json.encode(values.get(key) ?? ""))
+        }
+        i += 1
+    }
+    b.push_byte(125)
+    b.to_str() ?? ""
+}
+
+// Public config JSON: secrets (env values and seed file contents) are masked.
+fn comp_config_public_json(cfg: CompConfig) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"version\":1,\"type\":")
+    b.push_str(std.json.encode(cfg.type_name))
+    b.push_str(",\"ttlSeconds\":")
+    b.push_str(comp_ttl_json(cfg.ttl_seconds))
+    b.push_str(",\"snapshots\":")
+    b.push_str(if cfg.snapshots { "true" } else { "false" })
+    b.push_str(",\"monitoring\":")
+    b.push_str(if cfg.monitoring { "true" } else { "false" })
+    b.push_str(",\"noEnv\":")
+    b.push_str(if cfg.no_env { "true" } else { "false" })
+    b.push_str(",\"keepFiles\":")
+    b.push_str(if cfg.keep_files { "true" } else { "false" })
+    b.push_str(",\"environment\":")
+    b.push_str(std.json.encode(cfg.environment))
+    b.push_str(",\"name\":")
+    b.push_str(std.json.encode(cfg.name))
+    b.push_str(",\"labels\":")
+    b.push_str(comp_map_json(cfg.labels, false))
+    b.push_str(",\"env\":")
+    b.push_str(comp_map_json(cfg.env, true))
+    b.push_str(",\"envKeys\":")
+    b.push_str(comp_string_array_json(comp_map_keys(cfg.env)))
+    b.push_str(",\"network\":")
+    b.push_str(comp_network_json(cfg.network))
+    b.push_str(",\"setupScriptBytes\":")
+    b.push_u64(cfg.setup_script.len())
+    b.push_str(",\"files\":[")
+    let i: u64 = 0
+    for file in cfg.files {
+        if i > 0 {
+            b.push_byte(44)
+        }
+        b.push_str("{\"path\":")
+        b.push_str(std.json.encode(file.path))
+        b.push_str(",\"encoding\":")
+        b.push_str(std.json.encode(file.encoding))
+        b.push_str(",\"content\":\"***\",\"contentBytes\":")
+        b.push_u64(file.content.len())
+        b.push_str("}")
+        i += 1
+    }
+    b.push_str("],\"hostedPorts\":[")
+    i = 0
+    for hosted in cfg.hosted_ports {
+        if i > 0 {
+            b.push_byte(44)
+        }
+        b.push_str("{\"port\":")
+        b.push_u64(hosted.port)
+        b.push_str(",\"public\":")
+        b.push_str(if hosted.public { "true" } else { "false" })
+        b.push_str(",\"localhost\":")
+        b.push_str(if hosted.localhost { "true" } else { "false" })
+        b.push_str(",\"title\":")
+        b.push_str(std.json.encode(hosted.title))
+        b.push_str("}")
+        i += 1
+    }
+    b.push_str("],\"org\":")
+    b.push_str(std.json.encode(cfg.org))
+    b.push_str(",\"from\":")
+    b.push_str(std.json.encode(cfg.from))
+    b.push_str(",\"requireDiskRetention\":")
+    b.push_str(if cfg.require_disk_retention { "true" } else { "false" })
+    b.push_str(",\"failFast\":")
+    b.push_str(if cfg.fail_fast { "true" } else { "false" })
+    b.push_str(",\"visibility\":")
+    b.push_str(std.json.encode(cfg.visibility))
+    b.push_str(",\"ci\":")
+    b.push_str(if cfg.ci { "true" } else { "false" })
+    b.push_str("}")
+    b.to_str() ?? ""
+}
+
+fn comp_map_keys(values: Map<str, str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for key in values.keys_view() {
+        out.push(key.clone())
+    }
+    out
+}
+
+// The exact POST /sandboxes body for this config, with the internal workspace
+// label merged in. `from_override` replaces cfg.from when non-empty (restore).
+fn comp_create_body(cfg: CompConfig, workspace_id: str, from_override: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"type\":")
+    b.push_str(std.json.encode(cfg.type_name))
+    b.push_str(",\"ttlSeconds\":")
+    b.push_str(comp_ttl_json(cfg.ttl_seconds))
+    b.push_str(",\"snapshots\":")
+    b.push_str(if cfg.snapshots { "true" } else { "false" })
+    b.push_str(",\"monitoring\":")
+    b.push_str(if cfg.monitoring { "true" } else { "false" })
+    b.push_str(",\"noEnv\":")
+    b.push_str(if cfg.no_env { "true" } else { "false" })
+    if cfg.keep_files {
+        b.push_str(",\"keepFiles\":true")
+    }
+    if !cfg.environment.is_empty() {
+        b.push_str(",\"environment\":")
+        b.push_str(std.json.encode(cfg.environment))
+    }
+    if !cfg.name.is_empty() {
+        b.push_str(",\"name\":")
+        b.push_str(std.json.encode(cfg.name))
+    }
+    b.push_str(",\"labels\":{")
+    b.push_byte(34)
+    b.push_str(COMP_LABEL_WORKSPACE)
+    b.push_str("\":")
+    b.push_str(std.json.encode(workspace_id))
+    for key in cfg.labels.keys_view() {
+        b.push_byte(44)
+        b.push_str(std.json.encode(key))
+        b.push_byte(58)
+        b.push_str(std.json.encode(cfg.labels.get(key) ?? ""))
+    }
+    b.push_str("}")
+    if !cfg.env.is_empty() {
+        b.push_str(",\"env\":")
+        b.push_str(comp_map_json(cfg.env, false))
+    }
+    b.push_str(",\"network\":")
+    b.push_str(comp_network_json(cfg.network))
+    if !cfg.setup_script.is_empty() {
+        b.push_str(",\"setupScript\":")
+        b.push_str(std.json.encode(cfg.setup_script))
+    }
+    if !cfg.files.is_empty() {
+        b.push_str(",\"files\":[")
+        let i: u64 = 0
+        for file in cfg.files {
+            if i > 0 {
+                b.push_byte(44)
+            }
+            b.push_str("{\"path\":")
+            b.push_str(std.json.encode(file.path))
+            b.push_str(",\"content\":")
+            b.push_str(std.json.encode(file.content))
+            b.push_str(",\"encoding\":")
+            b.push_str(std.json.encode(file.encoding))
+            b.push_str("}")
+            i += 1
+        }
+        b.push_str("]")
+    }
+    if !cfg.hosted_ports.is_empty() {
+        b.push_str(",\"hostedPorts\":[")
+        let i: u64 = 0
+        for hosted in cfg.hosted_ports {
+            if i > 0 {
+                b.push_byte(44)
+            }
+            b.push_str("{\"port\":")
+            b.push_u64(hosted.port)
+            if hosted.public {
+                b.push_str(",\"public\":true")
+            }
+            if hosted.localhost {
+                b.push_str(",\"localhost\":true")
+            }
+            if !hosted.title.is_empty() {
+                b.push_str(",\"title\":")
+                b.push_str(std.json.encode(hosted.title))
+            }
+            b.push_str("}")
+            i += 1
+        }
+        b.push_str("]")
+    }
+    if !cfg.org.is_empty() {
+        b.push_str(",\"org\":")
+        b.push_str(std.json.encode(cfg.org))
+    }
+    let from_name = if from_override.is_empty() { cfg.from.clone() } else { from_override.clone() }
+    if !from_name.is_empty() {
+        b.push_str(",\"from\":")
+        b.push_str(std.json.encode(from_name))
+    }
+    if cfg.require_disk_retention {
+        b.push_str(",\"requireDiskRetention\":true")
+    }
+    if cfg.fail_fast {
+        b.push_str(",\"failFast\":true")
+    }
+    if !cfg.visibility.is_empty() {
+        b.push_str(",\"visibility\":")
+        b.push_str(std.json.encode(cfg.visibility))
+    }
+    if cfg.ci {
+        b.push_str(",\"ci\":true")
+    }
+    b.push_str("}")
+    b.to_str() ?? ""
+}
+
+fn comp_decode_state(text: str) -> CompState fails { CompFailure } {
+    let doc = try { std.json.Doc.parse(text)? } catch {
+        std.json.Bad { .. } => fail comp_fail("computer state is not valid JSON", 0, "invalid_state")
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        fail comp_fail("computer state is invalid", 0, "invalid_state")
+    }
+    let state = CompState {}
+    if root.get("version") is .Some(v) {
+        if v.as_u64() is .Some(n) {
+            state.version = n
+        }
+    }
+    let id = comp_doc_str(root, "sandboxId") ?? fail comp_fail("computer state is invalid", 0, "invalid_state")
+    if !id.is_empty() {
+        try { boat_validate_sandbox_id(id)? } catch {
+            BoatFailure { .. } => fail comp_fail("computer state has an invalid sandbox id; run bloody computer status", 0, "invalid_state")
+        }
+    }
+    state.sandbox_id = id
+    state.workspace = comp_doc_str(root, "workspace") ?? ""
+    state.last_state = comp_doc_str(root, "lastState") ?? ""
+    if root.get("lastSeen") is .Some(v) {
+        if v.as_u64() is .Some(n) {
+            state.last_seen = n
+        }
+    }
+    state
+}
+
+fn comp_encode_state(state: CompState) -> str {
+    "{\"version\":1,\"sandboxId\":${std.json.encode(state.sandbox_id)},\"workspace\":${std.json.encode(state.workspace)},\"lastState\":${std.json.encode(state.last_state)},\"lastSeen\":${state.last_seen}}\n"
+}
+
+fn comp_decode_pending(text: str) -> CompPending fails { CompFailure } {
+    let doc = try { std.json.Doc.parse(text)? } catch {
+        std.json.Bad { .. } => fail comp_fail("pending create state is not valid JSON", 0, "invalid_state")
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        fail comp_fail("pending create state is invalid", 0, "invalid_state")
+    }
+    let key = comp_doc_str(root, "key") ?? fail comp_fail("pending create state is invalid", 0, "invalid_state")
+    let body = comp_doc_str(root, "body") ?? fail comp_fail("pending create state is invalid", 0, "invalid_state")
+    if key.is_empty() || key.len() > 128 || comp_has_control(key) || body.is_empty() || body.len() > 1_048_576 {
+        fail comp_fail("pending create state is invalid", 0, "invalid_state")
+    }
+    let pending = CompPending { key, body, created_at: comp_doc_u64(root, "createdAt") ?? 0 }
+    pending
+}
+
+fn comp_encode_pending(pending: CompPending) -> str {
+    "{\"version\":1,\"key\":${std.json.encode(pending.key)},\"body\":${std.json.encode(pending.body)},\"createdAt\":${pending.created_at}}\n"
+}
+
+fn comp_decode_cancel(text: str) -> CompCancel fails { CompFailure } {
+    let doc = try { std.json.Doc.parse(text)? } catch {
+        std.json.Bad { .. } => fail comp_fail("cancel marker is not valid JSON", 0, "invalid_state")
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        fail comp_fail("cancel marker is invalid", 0, "invalid_state")
+    }
+    let cancel = CompCancel {}
+    let agent = comp_doc_str(root, "agent") ?? "*"
+    if !comp_valid_agent(agent) {
+        fail comp_fail("cancel marker is invalid", 0, "invalid_state")
+    }
+    cancel.agent = agent
+    cancel.ns = comp_doc_u64(root, "ns") ?? 0
+    cancel.at = comp_doc_u64(root, "at") ?? 0
+    cancel
+}
+
+fn comp_encode_cancel(cancel: CompCancel) -> str {
+    "{\"agent\":${std.json.encode(cancel.agent)},\"ns\":${cancel.ns},\"at\":${cancel.at}}\n"
+}
+
+fn comp_config_path(dir: str) -> str {
+    std.path.join(dir, COMP_CONFIG_FILE)
+}
+
+fn comp_state_path(dir: str) -> str {
+    std.path.join(dir, COMP_STATE_FILE)
+}
+
+fn comp_pending_path(dir: str) -> str {
+    std.path.join(dir, COMP_PENDING_FILE)
+}
+
+fn comp_cancel_path(dir: str) -> str {
+    std.path.join(dir, COMP_CANCEL_FILE)
+}
+
+fn comp_load_config(dir: str) -> Option<CompConfig> needs { std.sys.Fs } fails { CompFailure } {
+    let text = comp_read_text(comp_config_path(dir))?
+    if text is .None {
+        return .None
+    }
+    .Some(comp_decode_config(text ?? "")?)
+}
+
+fn comp_save_config(dir: str, cfg: CompConfig) needs { std.sys.Fs } fails { CompFailure } {
+    comp_ensure_dir(dir)?
+    comp_write_private(comp_config_path(dir), comp_encode_config(cfg))?
+}
+
+fn comp_load_state(dir: str) -> Option<CompState> needs { std.sys.Fs } fails { CompFailure } {
+    let text = comp_read_text(comp_state_path(dir))?
+    if text is .None {
+        return .None
+    }
+    .Some(comp_decode_state(text ?? "")?)
+}
+
+fn comp_save_state(dir: str, state: CompState) needs { std.sys.Fs } fails { CompFailure } {
+    comp_ensure_dir(dir)?
+    comp_write_private(comp_state_path(dir), comp_encode_state(state))?
+}
+
+fn comp_clear_state(dir: str) needs { std.sys.Fs } fails { CompFailure } {
+    comp_remove_if_exists(comp_state_path(dir))?
+}
+
+fn comp_load_pending(dir: str) -> Option<CompPending> needs { std.sys.Fs } fails { CompFailure } {
+    let text = comp_read_text(comp_pending_path(dir))?
+    if text is .None {
+        return .None
+    }
+    .Some(comp_decode_pending(text ?? "")?)
+}
+
+fn comp_save_pending(dir: str, pending: CompPending) needs { std.sys.Fs } fails { CompFailure } {
+    comp_ensure_dir(dir)?
+    comp_write_private(comp_pending_path(dir), comp_encode_pending(pending))?
+}
+
+fn comp_clear_pending(dir: str) needs { std.sys.Fs } fails { CompFailure } {
+    comp_remove_if_exists(comp_pending_path(dir))?
+}
+
+fn comp_load_cancel(dir: str) -> Option<CompCancel> needs { std.sys.Fs } {
+    let text = try { comp_read_text(comp_cancel_path(dir))? } catch {
+        CompFailure { .. } => return .None
+    }
+    if text is .None {
+        return .None
+    }
+    let raw = text ?? ""
+    let parsed = try { comp_decode_cancel(raw)? } catch {
+        CompFailure { .. } => return .None
+    }
+    .Some(parsed)
+}
+
+fn comp_save_cancel(dir: str, cancel: CompCancel) needs { std.sys.Fs } fails { CompFailure } {
+    comp_ensure_dir(dir)?
+    comp_write_private(comp_cancel_path(dir), comp_encode_cancel(cancel))?
+}
+
+// Best-effort helpers for cleanup and advisory state. They report whether the
+// write/removal succeeded instead of silently swallowing a failure; callers
+// below either check the result or discard it with a comment explaining why.
+fn comp_try_remove(path: str) -> bool needs { std.sys.Fs } {
+    let res = try { comp_remove_if_exists(path)? }
+    match res {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+fn comp_try_write_private(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let res = try { comp_write_private(path, text)? }
+    match res {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+fn comp_clear_cancel(dir: str) needs { std.sys.Fs } {
+    // Best effort: an unremoved cancel marker only stays active for the current
+    // run start time (and goes stale after 120 s), so a failed removal cannot
+    // cancel a later turn. The bool result is intentionally not reported.
+    let _ = comp_try_remove(comp_cancel_path(dir))
+}
+
+fn comp_mills_json(mills: u64) -> str {
+    "${mills / 1000}.${comp_pad3(mills % 1000)}"
+}
+
+fn comp_mills_display(mills: u64) -> str {
+    let sign = "$"
+    "${sign}${mills / 1000}.${comp_pad3(mills % 1000)}"
+}
+
+// Documented Boat prices checked against docs.boat.dev on 2026-12-31.
+fn comp_price(type_name: str, ttl_seconds: Option<u64>) -> CompPrice fails { CompFailure } {
+    let label = ""
+    let vcpu: u64 = 0
+    let memory: u64 = 0
+    let disk: u64 = 0
+    let mills: u64 = 0
+    let dollars = ""
+    let display = ""
+    if type_name == "small" {
+        label = "small"
+        vcpu = 2
+        memory = 4
+        disk = 51
+        mills = 18
+        dollars = "0.018"
+        display = "$0.018/h"
+    } else if type_name == "default" {
+        label = "standard"
+        vcpu = 4
+        memory = 8
+        disk = 51
+        mills = 36
+        dollars = "0.036"
+        display = "$0.036/h"
+    } else if type_name == "large" {
+        label = "large"
+        vcpu = 8
+        memory = 16
+        disk = 111
+        mills = 72
+        dollars = "0.072"
+        display = "$0.072/h"
+    } else if type_name == "xlarge" {
+        label = "xlarge"
+        vcpu = 16
+        memory = 32
+        disk = 251
+        mills = 200
+        dollars = "0.20"
+        display = "$0.20/h"
+    } else {
+        fail comp_fail("unknown sandbox type: ${boat_sanitize_inline(type_name, 40)}", 0, "invalid_config")
+    }
+    let estimated_json = "null"
+    let estimated_display = ""
+    if ttl_seconds is .Some(ttl) {
+        let total = mills * ttl / 3600u64
+        estimated_json = comp_mills_json(total)
+        estimated_display = comp_mills_display(total)
+    }
+    CompPrice {
+        type_name: type_name.clone(),
+        label,
+        vcpu,
+        memory_gb: memory,
+        disk_gb: disk,
+        dollars_json: dollars,
+        display,
+        mills_per_hour: mills,
+        ttl_seconds,
+        estimated_json,
+        estimated_display,
+    }
+}
+
+fn comp_price_json(price: CompPrice) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"type\":")
+    b.push_str(std.json.encode(price.type_name))
+    b.push_str(",\"label\":")
+    b.push_str(std.json.encode(price.label))
+    b.push_str(",\"vcpu\":")
+    b.push_u64(price.vcpu)
+    b.push_str(",\"memoryGB\":")
+    b.push_u64(price.memory_gb)
+    b.push_str(",\"diskGB\":")
+    b.push_u64(price.disk_gb)
+    b.push_str(",\"dollarsPerHour\":")
+    b.push_str(price.dollars_json)
+    b.push_str(",\"display\":")
+    b.push_str(std.json.encode(price.display))
+    b.push_str(",\"ttlSeconds\":")
+    b.push_str(comp_ttl_json(price.ttl_seconds))
+    b.push_str(",\"estimatedMaxDollars\":")
+    b.push_str(price.estimated_json)
+    b.push_str(",\"estimatedMaxDisplay\":")
+    b.push_str(if price.estimated_display.is_empty() { "null" } else { std.json.encode(price.estimated_display) })
+    b.push_str(",\"billing\":\"per second while the sandbox runs\",\"source\":\"docs.boat.dev\"}")
+    b.to_str() ?? ""
+}
+
+fn comp_price_text(price: CompPrice) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("Boat sandbox · ${price.label} (${price.type_name}) · ${price.vcpu} vCPU, ${price.memory_gb} GB RAM, ${price.disk_gb} GB disk\n")
+    b.push_str("Documented price: ${price.display}, billed per second while it runs\n")
+    match price.ttl_seconds {
+        .Some(ttl) => {
+            b.push_str("Auto-stop: ${ttl} s after start or resume · worst case ${price.estimated_display} per run if not stopped sooner\n")
+        }
+        .None => {
+            b.push_str("Auto-stop: off · it runs until stopped, deleted or out of credit\n")
+        }
+    }
+    b.to_str() ?? ""
+}
+
+fn comp_state_cancel_json(cancel: Option<CompCancel>) -> str {
+    match cancel {
+        .None => "{\"pending\":false,\"agent\":null,\"at\":null}"
+        .Some(c) => "{\"pending\":true,\"agent\":${std.json.encode(c.agent)},\"at\":${c.at}}"
+    }
+}
+
+test "computer config defaults are safe and round trip" {
+    let cfg = comp_default_config()
+    assert cfg.type_name == "default"
+    assert cfg.ttl_seconds == .Some(3600)
+    assert cfg.snapshots && cfg.monitoring && cfg.no_env && !cfg.keep_files
+    assert cfg.network.mode == "open" && cfg.network.inbound == "boat-only"
+    assert !cfg.ci && !cfg.fail_fast
+    let valid = comp_validate_config(cfg)?
+    let text = comp_encode_config(valid.clone())
+    let decoded = comp_decode_config(text)?
+    assert decoded.type_name == "default" && decoded.no_env
+    assert decoded.network.inbound == "boat-only"
+    let body = comp_create_body(decoded, "abc", "")
+    assert body.contains("\"type\":\"default\"")
+    assert body.contains("\"ttlSeconds\":3600")
+    assert body.contains("\"noEnv\":true")
+    assert body.contains("\"inbound\":\"boat-only\"")
+    assert body.contains("\"bloodyagent-workspace\":\"abc\"")
+    assert !body.contains("count")
+}
+
+test "computer config refuses invalid values and unknown keys" {
+    let bad_type = CompConfig { type_name: "huge" }
+    assert (try { comp_validate_config(bad_type)? }).is_err()
+    let bad_ttl = CompConfig { ttl_seconds: .Some(0) }
+    assert (try { comp_validate_config(bad_ttl)? }).is_err()
+    let bad_ci = CompConfig { ci: true }
+    assert (try { comp_validate_config(bad_ci)? }).is_err()
+    let ci_ok = CompConfig { ci: true, snapshots: false, ttl_seconds: .Some(3600) }
+    let checked_ci = comp_validate_config(ci_ok)?
+    assert checked_ci.ci && !checked_ci.snapshots
+    let mut_labels = CompConfig {}
+    mut_labels.labels.insert("bloodyagent-workspace", "x")
+    assert (try { comp_validate_config(mut_labels)? }).is_err()
+    let mut_env = CompConfig {}
+    mut_env.env.insert("ASCII_TOKEN", "x")
+    assert (try { comp_validate_config(mut_env)? }).is_err()
+    let mut_bad_env = CompConfig {}
+    mut_bad_env.env.insert("1BAD", "x")
+    assert (try { comp_validate_config(mut_bad_env)? }).is_err()
+    let bad_allow = CompConfig { network: CompNetwork { mode: "deny", allow: ["github.com"] } }
+    assert (try { comp_validate_config(bad_allow)? }).is_err()
+    let bad_inbound = CompConfig { network: CompNetwork { inbound: "open", inbound_allow: ["203.0.113.5"] } }
+    assert (try { comp_validate_config(bad_inbound)? }).is_err()
+    let bad_path = CompConfig { files: [CompSeedFile { path: "/etc/passwd", content: "x" }] }
+    assert (try { comp_validate_config(bad_path)? }).is_err()
+    let traversal = CompConfig { files: [CompSeedFile { path: "../secret", content: "x" }] }
+    assert (try { comp_validate_config(traversal)? }).is_err()
+    assert (try { comp_decode_config("{\"type\":\"default\",\"bogus\":1}")? }).is_err()
+    assert (try { comp_decode_config("not json")? }).is_err()
+    let ok = comp_decode_config("{\"type\":\"small\",\"ttlSeconds\":null,\"network\":{\"mode\":\"allow\",\"allow\":[\"github.com\",\"*.npmjs.org\"]},\"env\":{\"A\":\"1\"}}")?
+    assert ok.type_name == "small" && ok.ttl_seconds == .None
+    assert ok.network.mode == "allow" && ok.network.allow.len() == 2
+}
+
+test "computer public config masks env values and file content" {
+    let cfg = CompConfig { files: [CompSeedFile { path: "app.txt", content: "hello" }] }
+    cfg.env.insert("TOKEN", "very-secret-value")
+    let public = comp_config_public_json(cfg)
+    assert public.contains("\"TOKEN\":\"***\"")
+    assert public.contains("\"content\":\"***\"")
+    assert !public.contains("very-secret-value")
+    assert !public.contains("hello")
+    assert public.contains("\"contentBytes\":5")
+}
+
+test "computer price matches documented Boat sizes and auto-stop estimate" {
+    let small = comp_price("small", .Some(3600))?
+    assert small.display == "$0.018/h" && small.vcpu == 2 && small.estimated_json == "0.018"
+    let standard = comp_price("default", .Some(3600))?
+    assert standard.label == "standard" && standard.display == "$0.036/h" && standard.disk_gb == 51
+    assert standard.estimated_json == "0.036" && standard.estimated_display == "$0.036"
+    let large = comp_price("large", .Some(7200))?
+    assert large.display == "$0.072/h" && large.estimated_json == "0.144" && large.disk_gb == 111
+    let xl = comp_price("xlarge", .None)?
+    assert xl.display == "$0.20/h" && xl.estimated_json == "null" && xl.disk_gb == 251
+    assert comp_price_json(standard).contains("\"dollarsPerHour\":0.036")
+    assert comp_price_text(standard).contains("$0.036/h") && comp_price_text(standard).contains("$0.036")
+    assert (try { comp_price("giant", .None)? }).is_err()
+}
+
+test "computer state, pending create and cancel files round trip" {
+    let state = CompState { sandbox_id: "bx_23456789", workspace: "abc", last_state: "ready", last_seen: 12 }
+    let decoded = comp_decode_state(comp_encode_state(state))?
+    assert decoded.sandbox_id == "bx_23456789" && decoded.last_state == "ready"
+    assert (try { comp_decode_state("{\"sandboxId\":\"../bad\"}")? }).is_err()
+    let pending = CompPending { key: "k-1", body: "{\"type\":\"default\"}", created_at: 5 }
+    let p2 = comp_decode_pending(comp_encode_pending(pending))?
+    assert p2.key == "k-1" && p2.body.contains("default")
+    let cancel = CompCancel { agent: "ivy", ns: 999, at: 5 }
+    let c2 = comp_decode_cancel(comp_encode_cancel(cancel))?
+    assert c2.agent == "ivy" && c2.ns == 999
+    assert comp_workspace_id("/tmp/a") != comp_workspace_id("/tmp/b")
+    assert comp_valid_snapshot_name("daily-1") && !comp_valid_snapshot_name("latest")
+    assert comp_valid_from("bsh_abcd1234")
+}

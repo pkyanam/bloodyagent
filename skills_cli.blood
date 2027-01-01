@@ -1,0 +1,513 @@
+namespace bloodyagent
+
+// `bloody skill ...`: list, show, add, diff, enable, disable, remove, new,
+// check, plus the three-stage loaders the bot loop and app call
+// (catalog, activate, read). JSON output is one object per line on stdout.
+
+const SKILL_CLI_HELP: str = r#"bloody skill · Agent Skills
+  list [--bot NAME] [--json]              installed skills, source, status, bots
+  show NAME [--json] [--body]             metadata, fingerprint, files, status
+  add PATH [--folder] [--json]            validate, copy into workspace skills, approve, list every file
+  add PATH --bot NAME                     install into a bot's own skill folder
+  add PATH --folder                      read an existing folder in place (never copied)
+  add https://host/repo#COMMIT [--path D] fetch one pinned commit (skill at root, sole top folder, or D), validate, approve
+  diff NAME [--json]                      changes since the approved version
+  review NAME [--accept] [--json]         show the diff and, with --accept, approve the current content
+  sync-mcp SERVER [--json]                pull skills offered by an MCP server (Skills extension) for review
+  enable NAME BOT [BOT...] [--accept]     enable for named bots (--accept approves changed content)
+  disable NAME [BOT...]                   disable for bots (all bots when none are named)
+  remove NAME                             uninstall, revoke grants and delete managed copies
+  new NAME [--dir PATH]                   create a valid starter SKILL.md
+  check PATH|NAME [--installed] [--json]  strict validation with clear messages
+  activate NAME BOT [--json]              stage 2: load the instructions for one bot
+  read NAME BOT RELPATH [--json]          stage 3: read one resource file, bounded
+  catalog BOT [--json]                    stage 1: name and description only
+A changed skill is switched off until a person reviews it. allowed-tools only narrows tools.
+Scripts in a skill run on the shared computer only, never on this Mac.
+"#
+
+fn skill_cli_out(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(text)?
+}
+
+fn skill_cli_err(json: bool, message: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if json {
+        std.sys.Stdio.write_out("{\"ok\":false,\"error\":${std.json.encode(message)}}\n")?
+    } else {
+        std.sys.Stdio.write_out("error: ${message}\n")?
+    }
+}
+
+fn skill_bots_json(bots: Vec<str>) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(91)
+    let first = true
+    for x in bots {
+        if !first {
+            b.push_byte(44)
+        }
+        b.push_str(std.json.encode(x))
+        first = false
+    }
+    b.push_byte(93)
+    b.to_str() ?? "[]"
+}
+
+fn skill_files_json(files: Vec<SkillFileInfo>) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(91)
+    let first = true
+    for f in files {
+        if !first {
+            b.push_byte(44)
+        }
+        b.push_str("{\"path\":${std.json.encode(f.path)},\"size\":${f.size},\"sha256\":${std.json.encode(f.hash)},\"executable\":${if f.executable { "true" } else { "false" }}}")
+        first = false
+    }
+    b.push_byte(93)
+    b.to_str() ?? "[]"
+}
+
+fn skill_cli_options(args: Vec<str>) -> (Vec<str>, Vec<str>) {
+    let pos: Vec<str> = []
+    let flags: Vec<str> = []
+    for a in args {
+        if a.starts_with("--") {
+            flags.push(a.clone())
+        } else {
+            pos.push(a.clone())
+        }
+    }
+    (pos, flags)
+}
+
+fn skill_cli_has(flags: Vec<str>, flag: str) -> bool {
+    for f in flags {
+        if f == flag {
+            return true
+        }
+    }
+    false
+}
+
+fn skill_cli_value(args: Vec<str>, flag: str) -> str {
+    let i: u64 = 0
+    while i + 1u64 < args.len() {
+        if args[i] == flag {
+            return args[i + 1u64].clone()
+        }
+        i += 1u64
+    }
+    "".clone()
+}
+
+fn skill_cli_home() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let home = team_home()?
+    let _ = journal_path(home.clone())?
+    home
+}
+
+fn skill_cli_cmd_list(home: str, bot_filter: str, json: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, SkillFailure } {
+    let file = skills_load(home.clone())?
+    let tools = try { tools_load(home.clone())? } catch {
+        CompFailure { message } => fail skill_fail(message),
+    }
+    let rows: Vec<str> = []
+    for e in file.skills {
+        let bots = skills_bots_for(tools.clone(), e.name.clone())
+        if !bot_filter.is_empty() && !bots.contains(bot_filter.clone()) {
+            continue
+        }
+        let status = skill_status(home.clone(), e.clone(), tools.clone())
+        let cur = try { skills_current(home.clone(), e.clone())? } catch {
+            SkillFailure { .. } => SkillScanned { meta: SkillMeta {}, body: "", files: [], fingerprint: "".clone(), location: e.location.clone() },
+        }
+        let cur_fp = cur.fingerprint.clone()
+        if json {
+            rows.push("{\"command\":\"skill.list\",\"name\":${std.json.encode(e.name)},\"source\":${std.json.encode(e.source)},\"origin\":${std.json.encode(e.origin)},\"status\":${std.json.encode(status)},\"approved\":${std.json.encode(e.approved)},\"current\":${std.json.encode(cur_fp)},\"description\":${std.json.encode(cur.meta.description)},\"allowed_tools\":${std.json.encode(cur.meta.allowed_tools)},\"fingerprint\":${std.json.encode(cur.fingerprint)},\"bots\":${skill_bots_json(bots.clone())},\"location\":${std.json.encode(e.location)}}")
+        } else {
+            rows.push("${e.name}  ${status}  ${e.source}${if e.origin.is_empty() { "" } else { " ${e.origin}" }}${if bots.is_empty() { "" } else { "  bots: ${std.text.join(bots, ",")}" }}\n    ${skill_clean_line(cur.meta.description.clone(), 110)}\n")
+        }
+    }
+    if json {
+        for r in rows {
+            skill_cli_out("${r}\n")?
+        }
+        if rows.is_empty() {
+            skill_cli_out("{\"command\":\"skill.list\",\"empty\":true}\n")?
+        }
+    } else if rows.is_empty() {
+        skill_cli_out("No skills installed. Add one with: bloody skill add PATH\n")?
+    } else {
+        for r in rows {
+            skill_cli_out(r)?
+        }
+    }
+}
+
+fn skill_cli_cmd_show(home: str, name: str, json: bool, body: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, SkillFailure } {
+    let file = skills_load(home.clone())?
+    let e = match skills_find_name(file, name.clone()) {
+        .Some(x) => x
+        .None => fail skill_fail("unknown skill \"${skill_clean_line(name.clone(), 80)}\""),
+    }
+    let tools = try { tools_load(home.clone())? } catch {
+        CompFailure { message } => fail skill_fail(message),
+    }
+    let status = skill_status(home.clone(), e.clone(), tools.clone())
+    let bots = skills_bots_for(tools.clone(), e.name.clone())
+    let cur = try { skills_current(home.clone(), e.clone())? } catch {
+        SkillFailure { .. } => SkillScanned { meta: SkillMeta {}, body: "".clone(), files: [], fingerprint: "".clone(), location: e.location.clone() },
+    }
+    // The body is instructions from someone else; a person may print it after the warning.
+    let claims = skill_claim_count(cur.body.clone())
+    if json {
+        let b = std.bytes.Bytes.new()
+        b.push_str("{\"command\":\"skill.show\",\"name\":${std.json.encode(e.name)},\"source\":${std.json.encode(e.source)},\"origin\":${std.json.encode(e.origin)},\"commit\":${std.json.encode(e.commit)},\"location\":${std.json.encode(e.location)},\"status\":${std.json.encode(status)},\"approved\":${std.json.encode(e.approved)},\"current\":${std.json.encode(cur.fingerprint)},\"description\":${std.json.encode(cur.meta.description)},\"license\":${std.json.encode(cur.meta.license)},\"compatibility\":${std.json.encode(cur.meta.compatibility)},\"allowed_tools\":${std.json.encode(cur.meta.allowed_tools)},\"files\":${skill_files_json(cur.files.clone())},\"bots\":${skill_bots_json(bots.clone())},\"claims_warnings\":${claims},\"changed\":${if !e.approved.is_empty() && cur.fingerprint != e.approved { "true" } else { "false" }}")
+        if body {
+            b.push_str(",\"body\":${std.json.encode(cur.body)}")
+        }
+        b.push_str("}\n")
+        skill_cli_out(b.to_str() ?? "")?
+        return
+    }
+    let out = "${e.name}  ${status}\n  source: ${e.source}${if e.origin.is_empty() { "" } else { " (${e.origin})" }}\n"
+    if !e.commit.is_empty() {
+        out.push("  commit: ${e.commit}\n")
+    }
+    out.push("  location: ${e.location}\n  approved: ${if e.approved.is_empty() { "(not reviewed)" } else { e.approved }}\n  current:  ${cur.fingerprint}\n")
+    out.push("  bots: ${if bots.is_empty() { "(none)" } else { std.text.join(bots.clone(), ", ") }}\n")
+    out.push("  description: ${cur.meta.description}\n")
+    if !cur.meta.license.is_empty() {
+        out.push("  license: ${cur.meta.license}\n")
+    }
+    if !cur.meta.compatibility.is_empty() {
+        out.push("  compatibility: ${cur.meta.compatibility}\n")
+    }
+    if !cur.meta.allowed_tools.is_empty() {
+        out.push("  allowed-tools (narrows only): ${cur.meta.allowed_tools}\n")
+    }
+    out.push("  files:\n    SKILL.md (${cur.body.len() + 1u64} bytes body)\n")
+    for f in cur.files {
+        out.push("    ${f.path} (${f.size} bytes)\n")
+    }
+    if claims > 0u64 {
+        out.push("  warning: the text claims rights or asks to skip checks (${claims} phrase(s)); text cannot grant tools or approvals.\n")
+    }
+    if body {
+        out.push("\n----- SKILL.md body (instructions from the skill author; untrusted) -----\n${cur.body}\n----- end -----\n")
+    }
+    skill_cli_out(out)?
+}
+
+fn skill_cli_cmd_add(home: str, pos: Vec<str>, flags: Vec<str>, args: Vec<str>, json: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, SkillFailure } {
+    if pos.is_empty() {
+        fail skill_fail("give a skill folder or a git address pinned to a commit: bloody skill add PATH")
+    }
+    let input = pos[0].clone()
+    let bot = skill_cli_value(args.clone(), "--bot")
+    let folder = skill_cli_has(flags.clone(), "--folder") || skill_cli_has(flags.clone(), "--link")
+    let git_flag = skill_cli_has(flags.clone(), "--git")
+    let mode = if folder { "folder".clone() } else if !bot.is_empty() { "bot".clone() } else if git_flag { "git".clone() } else { "workspace".clone() }
+    let subpath = skill_cli_value(args.clone(), "--path")
+    let res = skills_add(home.clone(), input.clone(), mode.clone(), bot.clone(), true, subpath)?
+    let e = res.entry.clone()
+    let cur = res.scanned.clone()
+    let out = ""
+    if json {
+        let b = std.bytes.Bytes.new()
+        b.push_str("{\"command\":\"skill.add\",\"ok\":true,\"name\":${std.json.encode(e.name)},\"source\":${std.json.encode(e.source)},\"origin\":${std.json.encode(e.origin)},\"commit\":${std.json.encode(e.commit)},\"location\":${std.json.encode(e.location)},\"approved\":${std.json.encode(e.approved)},\"description\":${std.json.encode(cur.meta.description)},\"allowed_tools\":${std.json.encode(cur.meta.allowed_tools)},\"files\":${skill_files_json(cur.files.clone())},\"enabled_for\":[]}\n")
+        skill_cli_out(b.to_str() ?? "")?
+        return
+    }
+    out.push("Installed ${e.name} (${e.source}${if e.origin.is_empty() { "" } else { " ${e.origin}" }}).\n")
+    out.push("Every file in this skill was checked and is listed here:\n  SKILL.md\n")
+    for f in cur.files {
+        out.push("  ${f.path} (${f.size} bytes)\n")
+    }
+    out.push("Approved fingerprint: ${e.approved}\n")
+    if !cur.meta.allowed_tools.is_empty() {
+        out.push("allowed-tools (narrows only, never adds a tool): ${cur.meta.allowed_tools}\n")
+    }
+    out.push("Not enabled for any bot yet. Enable it for one bot at a time: bloody skill enable ${e.name} BOT\n")
+    skill_cli_out(out)?
+}
+
+fn skill_cli_cmd_diff(home: str, name: str, json: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, SkillFailure } {
+    let d = skills_diff(home.clone(), name.clone())?
+    if json {
+        skill_cli_out("{\"command\":\"skill.diff\",\"name\":${std.json.encode(name)},\"changed\":${if d.changed { "true" } else { "false" }},\"diff\":${std.json.encode(d.text)}}\n")?
+    } else {
+        skill_cli_out(d.text)?
+    }
+}
+
+fn skill_cli_cmd_enable(home: str, pos: Vec<str>, flags: Vec<str>, json: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, SkillFailure } {
+    if pos.len() < 2u64 {
+        fail skill_fail("usage: bloody skill enable NAME BOT [BOT...] [--accept]")
+    }
+    let name = pos[0].clone()
+    let bots = pos[1..].to_vec()
+    let accept = skill_cli_has(flags, "--accept")
+    let e = skills_enable(home.clone(), name.clone(), bots.clone(), accept)?
+    if json {
+        skill_cli_out("{\"command\":\"skill.enable\",\"name\":${std.json.encode(e.name)},\"enabled_for\":${skill_bots_json(bots.clone())},\"approved\":${std.json.encode(e.approved)}}\n")?
+    } else {
+        skill_cli_out("Enabled ${e.name} for ${std.text.join(bots, ", ")}. The skill tool starts at Ask; tools it uses keep their own permissions.\n")?
+    }
+}
+
+fn skill_cli_cmd_disable(home: str, pos: Vec<str>, json: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, SkillFailure } {
+    if pos.is_empty() {
+        fail skill_fail("usage: bloody skill disable NAME [BOT...]")
+    }
+    let name = pos[0].clone()
+    let bots = if pos.len() > 1u64 { pos[1..].to_vec() } else { Vec.new<str>() }
+    let count = skills_disable(home.clone(), name.clone(), bots)?
+    if json {
+        skill_cli_out("{\"command\":\"skill.disable\",\"name\":${std.json.encode(name)},\"revoked\":${count}}\n")?
+    } else {
+        skill_cli_out("Disabled ${name} for ${count} bot grant(s).\n")?
+    }
+}
+
+fn skill_cli_cmd_remove(home: str, name: str, json: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, SkillFailure } {
+    skills_remove(home.clone(), name.clone())?
+    if json {
+        skill_cli_out("{\"command\":\"skill.remove\",\"name\":${std.json.encode(name)},\"removed\":true}\n")?
+    } else {
+        skill_cli_out("Removed ${name}. Grants were revoked and managed copies deleted; folder sources were left in place.\n")?
+    }
+}
+
+fn skill_cli_cmd_new(pos: Vec<str>, args: Vec<str>, json: bool) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, SkillFailure } {
+    if pos.is_empty() {
+        fail skill_fail("usage: bloody skill new NAME [--dir PATH]")
+    }
+    let dir = skill_cli_value(args, "--dir")
+    let path = skills_new(dir, pos[0].clone())?
+    if json {
+        skill_cli_out("{\"command\":\"skill.new\",\"name\":${std.json.encode(pos[0].clone())},\"path\":${std.json.encode(path)}}\n")?
+    } else {
+        skill_cli_out("Created ${path}\nEdit the description and steps, then: bloody skill add ${std.path.parent(path.clone()) ?? "."}\n")?
+    }
+}
+
+fn skill_cli_cmd_check(home: str, pos: Vec<str>, flags: Vec<str>, json: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError } {
+    if pos.is_empty() {
+        skill_cli_out(if json { "{\"command\":\"skill.check\",\"ok\":false,\"error\":\"give a skill folder or an installed skill name with --installed\"}\n" } else { "error: give a skill folder or an installed skill name with --installed\n" })?
+        std.sys.Process.exit(1)
+    }
+    let installed = skill_cli_has(flags, "--installed")
+    let c = skills_check(home.clone(), pos[0].clone(), installed)
+    if json {
+        let b = std.bytes.Bytes.new()
+        b.push_str("{\"command\":\"skill.check\",\"ok\":${if c.ok { "true" } else { "false" }},\"error\":${std.json.encode(c.error)},\"name\":${std.json.encode(c.name)},\"description\":${std.json.encode(c.description)},\"allowed_tools\":${std.json.encode(c.allowed_tools)},\"fingerprint\":${std.json.encode(c.fingerprint)},\"files\":${skill_files_json(c.files.clone())},\"warnings\":${skill_bots_json(c.warnings.clone())}}\n")
+        skill_cli_out(b.to_str() ?? "")?
+    } else if !c.ok {
+        skill_cli_out("invalid: ${c.error}\n")?
+    } else {
+        let out = "valid: ${c.name} (${c.fingerprint})\n"
+        out.push("  ${skill_clean_line(c.description.clone(), 200)}\n")
+        for w in c.warnings {
+            out.push("  warning: ${w}\n")
+        }
+        skill_cli_out(out)?
+    }
+    if !c.ok {
+        std.sys.Process.exit(1)
+    }
+}
+
+fn skill_cli_cmd_activate(home: str, pos: Vec<str>, json: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError } {
+    if pos.len() != 2u64 {
+        skill_cli_out(if json { "{\"ok\":false,\"error\":\"usage: bloody skill activate NAME BOT\"}\n" } else { "error: usage: bloody skill activate NAME BOT\n" })?
+        std.sys.Process.exit(1)
+    }
+    let res = skill_activate(home.clone(), pos[1].clone(), pos[0].clone())
+    match res {
+        .Ok(t) => {
+            if json {
+                let b = std.bytes.Bytes.new()
+                b.push_str("{\"command\":\"skill.activate\",\"ok\":true,\"name\":${std.json.encode(t.name)},\"fingerprint\":${std.json.encode(t.fingerprint)},\"allowed_tools\":${std.json.encode(t.allowed_tools)},\"body\":${std.json.encode(t.body)},\"resources\":${skill_files_json(t.resources.clone())},\"truncated\":${if t.truncated { "true" } else { "false" }}}\n")
+                skill_cli_out(b.to_str() ?? "")?
+            } else {
+                skill_cli_out(skill_render_turn(t))?
+            }
+        }
+        .Err(SkillFailure { message }) => {
+            skill_cli_err(json, message)?
+            std.sys.Process.exit(1)
+        }
+    }
+}
+
+fn skill_cli_cmd_read(home: str, pos: Vec<str>, json: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError } {
+    if pos.len() != 3u64 {
+        skill_cli_out(if json { "{\"ok\":false,\"error\":\"usage: bloody skill read NAME BOT RELPATH\"}\n" } else { "error: usage: bloody skill read NAME BOT RELPATH\n" })?
+        std.sys.Process.exit(1)
+    }
+    let res = skill_read_resource(home.clone(), pos[1].clone(), pos[0].clone(), pos[2].clone())
+    match res {
+        .Ok(text) => {
+            if json {
+                skill_cli_out("{\"command\":\"skill.read\",\"ok\":true,\"name\":${std.json.encode(pos[0].clone())},\"path\":${std.json.encode(pos[2].clone())},\"text\":${std.json.encode(text)}}\n")?
+            } else {
+                skill_cli_out(text)?
+            }
+        }
+        .Err(SkillFailure { message }) => {
+            skill_cli_err(json, message)?
+            std.sys.Process.exit(1)
+        }
+    }
+}
+
+fn skill_cli_cmd_catalog(home: str, pos: Vec<str>, json: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError } {
+    if pos.len() != 1u64 {
+        skill_cli_out(if json { "{\"ok\":false,\"error\":\"usage: bloody skill catalog BOT\"}\n" } else { "error: usage: bloody skill catalog BOT\n" })?
+        std.sys.Process.exit(1)
+    }
+    let items = skill_catalog(home.clone(), pos[0].clone())
+    if json {
+        for it in items {
+            skill_cli_out("{\"command\":\"skill.catalog\",\"name\":${std.json.encode(it.name)},\"description\":${std.json.encode(it.description)},\"source\":${std.json.encode(it.source)},\"allowed_tools\":${std.json.encode(it.allowed_tools)}}\n")?
+        }
+    } else if items.is_empty() {
+        skill_cli_out("No skills are enabled for @${pos[0]}.\n")?
+    } else {
+        for it in items {
+            skill_cli_out("${it.name}: ${skill_clean_line(it.description.clone(), 160)}\n")?
+        }
+    }
+}
+
+fn skill_cli_cmd_review(home: str, name: str, accept: bool, json: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, SkillFailure } {
+    let d = skills_review(home.clone(), name.clone(), accept)?
+    let fp = ""
+    if accept {
+        let file = skills_load(home.clone())?
+        if skills_find_name(file, name.clone()) is .Some(e) {
+            fp = e.approved.clone()
+        }
+    }
+    if json {
+        skill_cli_out("{\"command\":\"skill.review\",\"name\":${std.json.encode(name)},\"changed\":${if d.changed { "true" } else { "false" }},\"accepted\":${if accept && d.changed { "true" } else { "false" }},\"approved\":${std.json.encode(fp)},\"diff\":${std.json.encode(d.text)}}\n")?
+    } else {
+        skill_cli_out(d.text)?
+        if accept && d.changed {
+            skill_cli_out("\nAccepted. Approved fingerprint: ${fp}\n")?
+        }
+    }
+}
+
+// Pulls the skills an MCP server offers (Skills extension) into the pending
+// area. Nothing is approved or enabled here: a person reviews each one.
+fn skill_cli_cmd_sync_mcp(home: str, server_id: str, json: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Dns, std.sys.Net, McpSecrets, SystemCrypto } fails { std.sys.IoError } {
+    if server_id.is_empty() {
+        skill_cli_err(json, "usage: bloody skill sync-mcp SERVER (an MCP server id from `bloody mcp list`)")?
+        std.sys.Process.exit(2)
+    }
+    let root = try { mcp_state_dir()? } catch {
+        McpFailure { message } => {
+            skill_cli_err(json, message)?
+            std.sys.Process.exit(2)
+            return
+        }
+    }
+    let server = try { mcp_cli_load_server(root.clone(), server_id.clone())? } catch {
+        McpFailure { message } => {
+            skill_cli_err(json, "unknown MCP server \"${skill_clean_line(server_id.clone(), 40)}\": ${message}")?
+            std.sys.Process.exit(2)
+            return
+        }
+    }
+    let ctx = mcp_cli_default_ctx(server.clone())
+    match skills_sync_mcp(home.clone(), server.clone(), root, ctx) {
+        .Ok(names) => {
+            if json {
+                for n in names {
+                    skill_cli_out("{\"command\":\"skill.sync\",\"server\":${std.json.encode(server.id)},\"name\":${std.json.encode(n)},\"state\":\"offered\"}\n")?
+                }
+                skill_cli_out("{\"command\":\"skill.sync.summary\",\"server\":${std.json.encode(server.id)},\"offered\":${names.len()}}\n")?
+            } else if names.is_empty() {
+                skill_cli_out("${server.id} offers no skills.\n")?
+            } else {
+                skill_cli_out("${server.id} offered ${names.len()} skill(s): ${std.text.join(names, ", ")}.\nNothing is enabled. Review one with `bloody skill show NAME`, then `bloody skill enable NAME BOT --accept`.\n")?
+            }
+        }
+        .Err(SkillFailure { message }) => {
+            skill_cli_err(json, message)?
+            std.sys.Process.exit(2)
+        }
+    }
+}
+
+fn skill_cli(args: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Dns, std.sys.Net, McpSecrets, SystemCrypto } fails { std.sys.IoError } {
+    let sub = args.get_cloned(1).unwrap_or("".clone())
+    let rest = if args.len() > 2u64 { args[2..].to_vec() } else { Vec.new<str>() }
+    let (pos, flags) = skill_cli_options(rest.clone())
+    let json = skill_cli_has(flags.clone(), "--json")
+    if sub == "" || sub == "help" || sub == "--help" || sub == "-h" {
+        skill_cli_out(SKILL_CLI_HELP)?
+        return
+    }
+    let home = try { skill_cli_home()? } catch {
+        std.sys.IoError { .. } => {
+            skill_cli_err(json, "cannot locate the workspace home; set BLOODYAGENT_HOME")?
+            return
+        }
+    }
+    try {
+        if sub == "list" {
+            let bot = skill_cli_value(rest.clone(), "--bot")
+            skill_cli_cmd_list(home, bot, json)?
+        } else if sub == "show" {
+            if pos.is_empty() {
+                fail skill_fail("usage: bloody skill show NAME [--json] [--body]")
+            }
+            skill_cli_cmd_show(home, pos[0].clone(), json, skill_cli_has(flags.clone(), "--body"))?
+        } else if sub == "add" {
+            skill_cli_cmd_add(home, pos, flags, rest, json)?
+        } else if sub == "diff" {
+            if pos.is_empty() {
+                fail skill_fail("usage: bloody skill diff NAME")
+            }
+            skill_cli_cmd_diff(home, pos[0].clone(), json)?
+        } else if sub == "review" {
+            if pos.is_empty() {
+                fail skill_fail("usage: bloody skill review NAME [--accept] [--json]")
+            }
+            skill_cli_cmd_review(home, pos[0].clone(), skill_cli_has(flags.clone(), "--accept"), json)?
+        } else if sub == "sync-mcp" {
+            skill_cli_cmd_sync_mcp(home, if pos.is_empty() { "".clone() } else { pos[0].clone() }, json)?
+        } else if sub == "enable" {
+            skill_cli_cmd_enable(home, pos, flags, json)?
+        } else if sub == "disable" {
+            skill_cli_cmd_disable(home, pos, json)?
+        } else if sub == "remove" {
+            if pos.is_empty() {
+                fail skill_fail("usage: bloody skill remove NAME")
+            }
+            skill_cli_cmd_remove(home, pos[0].clone(), json)?
+        } else if sub == "new" {
+            skill_cli_cmd_new(pos, rest, json)?
+        } else if sub == "check" {
+            skill_cli_cmd_check(home, pos, flags, json)?
+        } else if sub == "activate" {
+            skill_cli_cmd_activate(home, pos, json)?
+        } else if sub == "read" {
+            skill_cli_cmd_read(home, pos, json)?
+        } else if sub == "catalog" {
+            skill_cli_cmd_catalog(home, pos, json)?
+        } else {
+            fail skill_fail("unknown skill command \"${skill_clean_line(sub.clone(), 40)}\". Run `bloody skill help`.")
+        }
+    } catch {
+        SkillFailure { message } => {
+            skill_cli_err(json, message)?
+            std.sys.Process.exit(2)
+        }
+        _ => ?
+    }
+}

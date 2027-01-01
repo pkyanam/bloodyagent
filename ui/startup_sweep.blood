@@ -1,0 +1,32 @@
+namespace panel
+
+// App start safety net for secrets. The app is a face on the core binary
+// (`bagcore`, beside this executable in the bundle): when the app starts we
+// ask it once to run `secret expire`, so expired Keychain items are removed
+// even if no `bloody` command is run. Best effort and silent: a missing core
+// binary (dev builds) or a failed spawn changes nothing else here.
+
+fn startup_sweep(dir: str) needs { std.sys.Process, std.sys.Fs } {
+    let core = std.path.join(dir, "bagcore")
+    if !(std.sys.Fs.exists(core.clone()) ?? false) {
+        return
+    }
+    let cmd = std.sys.command(core)
+    std.sys.arg(mut cmd, "secret")
+    std.sys.arg(mut cmd, "expire")
+    let spawned = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true })? }
+    match spawned {
+        .Ok(child) => {
+            let det = child.detach()
+            match move det {
+                .Ok(pid) => { let _ = pid }
+                .Err(fail_det) => {
+                    let std.sys.IoDetachError { child: inner, error } = move fail_det
+                    let _ = error
+                    std.sys.IoChild.abort(move inner)
+                }
+            }
+        }
+        .Err(_) => {}
+    }
+}
