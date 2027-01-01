@@ -296,3 +296,35 @@ test "vault: Keychain stores a fresh test item device-only and removes it" {
         assert gone.ok && !gone.found
     }
 }
+
+test "vault: Linux Secret Service round trips through the system keyring" {
+    provide { std.sys.Host, std.Unsafe, SystemCryptoOs } {
+        if std.os.macos() {
+            return
+        }
+        let tmp = std.r#test.TempDir.with_prefix("bloodyagent-ssvault")?
+        defer comp_test_cleanup(move tmp)
+        // A unique service name per run: this test only ever reads, updates and
+        // deletes the item it created a moment ago.
+        let service = "com.bloodyagent.secrets.selftest.${comp_new_key("s")}"
+        let cfg = VaultCfg { service: service.clone(), dir: tmp.path(), file: "v.aes", key_file: "v.key" }
+        if vault_backend(cfg.clone()) != "secret-service" {
+            return
+        }
+        let acct = "self-test/item-1"
+        let pre = vault_get(cfg.clone(), acct.clone())
+        assert pre.ok && !pre.found
+        let put = vault_put(cfg.clone(), acct.clone(), std.bytes.of_str("canary-secret-service-41d2"))
+        assert put.ok
+        let got = vault_get(cfg.clone(), acct.clone())
+        assert got.ok && got.found && (std.text.from_utf8(got.value.clone())? == "canary-secret-service-41d2")
+        // Update replaces the value.
+        assert vault_put(cfg.clone(), acct.clone(), std.bytes.of_str("canary-secret-service-second-88")).ok
+        let got2 = vault_get(cfg.clone(), acct.clone())
+        assert got2.ok && got2.found && (std.text.from_utf8(got2.value.clone())? == "canary-secret-service-second-88")
+        // Delete removes it.
+        assert vault_delete(cfg.clone(), acct.clone()).ok
+        let gone = vault_get(cfg.clone(), acct.clone())
+        assert gone.ok && !gone.found
+    }
+}
