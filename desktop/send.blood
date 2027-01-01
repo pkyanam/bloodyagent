@@ -285,19 +285,23 @@ fn at_target(event: u64, target: CGPoint) -> bool needs { Cg } {
 }
 
 test "CoreGraphics preserves fractional scroll and mouse targets without posting" {
-    if !std.os.macos() { return } // CoreGraphics only; nothing to test on Linux
-    provide { Cg } {
-        let target = CGPoint { x: 855.0, y: 553.5 }
-        let wheel = Cg.event_create_scroll_wheel_event2(0u64, SCROLL_UNIT_PIXEL, 1u32, -240i32, 0i32, 0i32)
-        assert wheel != 0u64
-        defer Cg.cf_release(wheel)
-        Cg.event_set_location(wheel, move target)
-        assert at_target(wheel, target)
-        for kind in [EV_MOUSE_MOVED, EV_LEFT_MOUSE_DOWN, EV_LEFT_MOUSE_UP] {
-            let mouse = Cg.event_create_mouse_event(0u64, kind, move target, 0u32)
-            assert mouse != 0u64
-            defer Cg.cf_release(mouse)
-            assert at_target(mouse, target)
+    // CoreGraphics/ImageIO only: the Cg calls live in a target-constant branch
+    // so Linux builds drop them before linking.
+    if std.os.macos() {
+        if !std.os.macos() { return } // CoreGraphics only; nothing to test on Linux
+        provide { Cg } {
+            let target = CGPoint { x: 855.0, y: 553.5 }
+            let wheel = Cg.event_create_scroll_wheel_event2(0u64, SCROLL_UNIT_PIXEL, 1u32, -240i32, 0i32, 0i32)
+            assert wheel != 0u64
+            defer Cg.cf_release(wheel)
+            Cg.event_set_location(wheel, move target)
+            assert at_target(wheel, target)
+            for kind in [EV_MOUSE_MOVED, EV_LEFT_MOUSE_DOWN, EV_LEFT_MOUSE_UP] {
+                let mouse = Cg.event_create_mouse_event(0u64, kind, move target, 0u32)
+                assert mouse != 0u64
+                defer Cg.cf_release(mouse)
+                assert at_target(mouse, target)
+            }
         }
     }
 }
