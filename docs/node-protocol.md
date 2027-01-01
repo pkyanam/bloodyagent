@@ -514,7 +514,11 @@ relocates the workspace store; `BLOODYAGENT_NODE_TAILSCALE` names a fake
 directory of recorded JPEGs; `BLOODYAGENT_NODE_TEST_INPUT` appends recorded
 input to a file instead of posting it; `BLOODYAGENT_NODE_TEST_NO_TAKEOVER`
 disables the local human-takeover watcher; `BLOODYAGENT_NODE_TEST_WATCH`
-names a file the node appends takeover/stop events to. `BLOODYAGENT_NODE_BENCH=1`
+names a file the node appends takeover/stop events to. `BLOODYAGENT_NODE_SSH_BIN`,
+`BLOODYAGENT_NODE_SSHD_BIN` and `BLOODYAGENT_NODE_SSH_KEYGEN_BIN` point both
+sides at an OpenSSH installed outside the default system paths (for example a
+newer build beside an older distribution OpenSSH); the programs, keys and
+config stay ours either way. `BLOODYAGENT_NODE_BENCH=1`
 (with `BLOODYAGENT_CLI` pointing at a built `bloody`) runs the loopback
 benchmark test: real SSH pairing and session, three synthetic frames cycling at
 15 fps for five seconds, printing achieved fps, capture-to-receipt delay,

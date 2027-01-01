@@ -31,7 +31,7 @@ struct NodeProbe {
     allow_full_access: bool = false
 }
 
-fn node_probe(home: str, link_in: NodeLinkEntry) -> NodeProbe needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, NodeCryptoDyn, std.Unsafe } {
+fn node_probe(home: str, link_in: NodeLinkEntry) -> NodeProbe needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, NodeCryptoDyn, std.Unsafe, std.sys.Env } {
     let up = ws_upgrade_step(home.clone(), link_in.clone())
     let link = if up.changed { let _ = node_links_upsert(home.clone(), up.link.clone()); up.link.clone() } else { link_in.clone() }
     let ws_policy = workspace_policy_from_entry(link.clone())
@@ -63,13 +63,13 @@ fn node_probe(home: str, link_in: NodeLinkEntry) -> NodeProbe needs { std.sys.Fs
 
 // True only when the node's owner turned on its local "allow full access"
 // switch. The workspace never decides this; it asks the node over SSH.
-fn node_provider_allows_full(home: str, computer: ComputerEntry) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.Unsafe, bloodyagent.NodeCryptoDyn } {
+fn node_provider_allows_full(home: str, computer: ComputerEntry) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.Unsafe, bloodyagent.NodeCryptoDyn, std.sys.Env } {
     let .Some(link) = node_link_for(home, computer.id) else { return false }
     let p = node_probe(home, link)
     p.reachable && p.allow_full_access
 }
 
-fn node_provider_status(ref: ProviderRef) -> ProviderStatus needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.Unsafe, bloodyagent.NodeCryptoDyn } {
+fn node_provider_status(ref: ProviderRef) -> ProviderStatus needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.Unsafe, bloodyagent.NodeCryptoDyn, std.sys.Env } {
     let .Some(link) = node_link_for(ref.home, ref.computer.id) else {
         return ProviderStatus { state: "not_setup".clone(), detail: "no node link for ${ref.computer.id}; pair it with bloody computer add-node".clone(), running: false }
     }
@@ -90,7 +90,7 @@ struct NodeReady {
 
 // Opens a ready SSH session to the node behind this computer, or explains why
 // it cannot (in CompFailure terms for callers).
-fn node_open_ready(ref: ProviderRef) -> NodeReady needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, NodeCryptoDyn, std.Unsafe } {
+fn node_open_ready(ref: ProviderRef) -> NodeReady needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, NodeCryptoDyn, std.Unsafe, std.sys.Env } {
     let home = ref.home.clone()
     let computer_id = ref.computer.id.clone()
     let .Some(link0) = node_link_for(home.clone(), computer_id.clone()) else {
@@ -143,7 +143,7 @@ fn node_bytes_text(bytes: [u8]) -> str {
     std.sys.decode_utf8_lossy(v)
 }
 
-fn node_provider_exec(ref: ProviderRef, agent: str, command: str, cwd: str, timeout_ms: u64, capture_bytes: u64, deadline_ns: u64, cancel_from_ns: u64, env: Map<str, str>, stdin: str, has_stdin: bool) -> CompRunOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.Unsafe, bloodyagent.NodeCryptoDyn } fails { CompFailure } {
+fn node_provider_exec(ref: ProviderRef, agent: str, command: str, cwd: str, timeout_ms: u64, capture_bytes: u64, deadline_ns: u64, cancel_from_ns: u64, env: Map<str, str>, stdin: str, has_stdin: bool) -> CompRunOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.Unsafe, bloodyagent.NodeCryptoDyn, std.sys.Env } fails { CompFailure } {
     let _ = agent
     let _ = cancel_from_ns
     let nr = node_open_ready(ref.clone())
@@ -226,7 +226,7 @@ fn client_exec_cancel_ssh(mut s: NodeSsh, req_id: [u8; 16]) -> (u64, bool) needs
     (req, ok)
 }
 
-fn node_provider_read_file(ref: ProviderRef, path: str, encoding: str) -> CompFileRead needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.Unsafe, bloodyagent.NodeCryptoDyn } fails { CompFailure } {
+fn node_provider_read_file(ref: ProviderRef, path: str, encoding: str) -> CompFileRead needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.Unsafe, bloodyagent.NodeCryptoDyn, std.sys.Env } fails { CompFailure } {
     let nr = node_open_ready(ref.clone())
     if !nr.ok {
         let why = nr.detail.clone()
@@ -264,7 +264,7 @@ fn node_provider_read_file(ref: ProviderRef, path: str, encoding: str) -> CompFi
     CompFileRead { path: path.clone(), encoding: encoding.clone(), size: data.len(), content }
 }
 
-fn node_provider_write_file(ref: ProviderRef, path: str, content: str, encoding: str) -> CompFileWrite needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.Unsafe, bloodyagent.NodeCryptoDyn, std.sys.Random } fails { CompFailure } {
+fn node_provider_write_file(ref: ProviderRef, path: str, content: str, encoding: str) -> CompFileWrite needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.Unsafe, bloodyagent.NodeCryptoDyn, std.sys.Random, std.sys.Env } fails { CompFailure } {
     let data: Vec<u8> = if encoding == "base64" {
         try { std.enc.base64_decode_vec(content, std.enc.Base64.Standard)? } catch { std.Malformed { .. } => fail comp_fail("content is not valid base64", 0, "bad_request") }
     } else {
@@ -298,7 +298,7 @@ fn node_provider_write_file(ref: ProviderRef, path: str, content: str, encoding:
     CompFileWrite { path: wpath, encoding: encoding.clone(), size: wsize }
 }
 
-fn node_provider_list_files(ref: ProviderRef, path: str) -> CompFileList needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.Unsafe, bloodyagent.NodeCryptoDyn } fails { CompFailure } {
+fn node_provider_list_files(ref: ProviderRef, path: str) -> CompFileList needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.Unsafe, bloodyagent.NodeCryptoDyn, std.sys.Env } fails { CompFailure } {
     let nr = node_open_ready(ref.clone())
     if !nr.ok {
         let why = nr.detail.clone()
@@ -328,7 +328,7 @@ fn node_provider_list_files(ref: ProviderRef, path: str) -> CompFileList needs {
     CompFileList { path: path.clone(), files, truncated: false }
 }
 
-fn node_provider_mkdir(ref: ProviderRef, path: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.Unsafe, bloodyagent.NodeCryptoDyn } fails { CompFailure } {
+fn node_provider_mkdir(ref: ProviderRef, path: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.Unsafe, bloodyagent.NodeCryptoDyn, std.sys.Env } fails { CompFailure } {
     let nr = node_open_ready(ref.clone())
     if !nr.ok {
         let why = nr.detail.clone()
@@ -362,7 +362,7 @@ fn node_provider_mkdir(ref: ProviderRef, path: str) -> str needs { std.sys.Fs, s
     path.clone()
 }
 
-fn node_provider_screenshot(ref: ProviderRef, agent: str) -> ScreenShot needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.Unsafe, bloodyagent.NodeCryptoDyn } fails { CompFailure } {
+fn node_provider_screenshot(ref: ProviderRef, agent: str) -> ScreenShot needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.Unsafe, bloodyagent.NodeCryptoDyn, std.sys.Env } fails { CompFailure } {
     let _ = agent
     let nr = node_open_ready(ref.clone())
     if !nr.ok {
@@ -438,7 +438,7 @@ fn node_input_for(action: ScreenAction) -> (u8, i64, i64, str) {
     }
 }
 
-fn node_provider_input(ref: ProviderRef, action: ScreenAction) -> ScreenResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, NodeCryptoDyn, std.Unsafe, std.sys.Random } fails { CompFailure } {
+fn node_provider_input(ref: ProviderRef, action: ScreenAction) -> ScreenResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, NodeCryptoDyn, std.Unsafe, std.sys.Random, std.sys.Env } fails { CompFailure } {
     let lease = comp_lease_peek(ref.home, ref.computer.id)
     if lease.holder.is_empty() || lease.person || lease.fence == 0u64 {
         fail comp_fail("no screen lease is held on ${ref.computer.id}; request the lease first", 0, "no_lease")

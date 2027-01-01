@@ -69,13 +69,13 @@ fn sshd_log_tail(path: str) -> str needs { std.sys.Fs } {
 
 // Ensures the named host key type exists in <home>/ssh and returns its path
 // and public line.
-fn ensure_host_key_file(home: str, key_type: str, comment: str) -> Option<(str, str)> needs { std.sys.Fs, std.sys.Process } {
+fn ensure_host_key_file(home: str, key_type: str, comment: str) -> Option<(str, str)> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     let dir = node_ssh_dir(home)
     ensure_dir(dir.clone())
     let key_path = "${dir}/ssh_host_${key_type}_key"
     let pub_path = "${key_path}.pub"
     if !exists_opt(key_path.clone()) {
-        let cmd = std.sys.command(SSH_KEYGEN_BIN.clone())
+        let cmd = std.sys.command(ssh_keygen_bin_path())
         for a in ["-q".clone(), "-t".clone(), key_type.clone(), "-N".clone(), "".clone(), "-C".clone(), comment.clone(), "-f".clone(), key_path.clone()] { std.sys.arg(mut cmd, a) }
         cmd.timeout_ns = 10_000_000_000u64
         let res = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => return .None }
@@ -99,7 +99,7 @@ struct NodeHostKeys {
 // The old Ed25519 host key stays available only while an Ed25519 device (or
 // an in-flight upgrade) still needs it; once every remaining device is
 // post-quantum it is removed and sshd offers ML-DSA only.
-fn prepare_node_host_keys(home: str, algos: SshAlgos) -> Option<NodeHostKeys> needs { std.sys.Fs, std.sys.Process } {
+fn prepare_node_host_keys(home: str, algos: SshAlgos) -> Option<NodeHostKeys> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     let .Some(primary) = ensure_host_key_file(home.clone(), algos.host_key_type.clone(), "bloody-node".clone()) else { return .None }
     let dir = node_ssh_dir(home.clone())
     let ed_path = "${dir}/ssh_host_ed25519_key"
@@ -261,7 +261,7 @@ fn node_run(opts: RunOptions) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Pro
         rt_log("our sshd rejected its own config; see `${SSHD_BIN} -t -f ${cfg_path}`")
         return 1u8
     }
-    let sshd_cmd = std.sys.command(SSHD_BIN.clone())
+    let sshd_cmd = std.sys.command(sshd_bin_path())
     for a in ["-D".clone(), "-f".clone(), cfg_path.clone(), "-E".clone(), sshd_log.clone()] { std.sys.arg(mut sshd_cmd, a) }
     let .Some(sshd_child) = try { let c = std.sys.spawn_io(sshd_cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })?; .Some(c) } catch { std.sys.IoError { .. } => .None } else {
         rt_log("cannot start our sshd (${SSHD_BIN})")
