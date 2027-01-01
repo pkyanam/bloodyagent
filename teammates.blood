@@ -52,10 +52,27 @@ fn Book.change(b:Book,a:Vec<str>,now:u64) -> Entry fails {std.sys.IoError} {
     let name=arg_at(a,2)
     let key=arg_at(a,3)
     let n=a.len()
-    if cmd=="agent" && op=="add" && n==4 {
+    if cmd=="agent" && op=="add" && (n==4 || n==5) {
         if !name_ok(name) || name=="shared" || b.agents.contains(name) { fail team_error("Choose a unique lowercase name of 1–32 characters") }
         check_text(key)?
-        return event("agent",name,key)
+        let note=arg_at(a,4)
+        if !note.is_empty() { check_text(note)? }
+        let e=event("agent",name,key)
+        e.description=note
+        return move e
+    }
+    if cmd=="agent" && op=="edit" && (n==5 || n==6) {
+        require_agent(b,name)?
+        if !name_ok(key) || key=="shared" { fail team_error("Choose a lowercase name of 1–32 characters") }
+        if key!=name && b.agents.contains(key) { fail team_error("A teammate with that name already exists") }
+        let role=arg_at(a,4)
+        let note=arg_at(a,5)
+        check_text(role)?
+        if !note.is_empty() { check_text(note)? }
+        let e=event("agent",key,role)
+        e.key=name.clone()
+        e.description=note
+        return move e
     }
     if a==["agent","unlink"] { return event("unlink",b.active,"Voice disconnected") }
     if cmd=="agent" && op=="use" && n==3 {
@@ -118,6 +135,7 @@ fn Book.change(b:Book,a:Vec<str>,now:u64) -> Entry fails {std.sys.IoError} {
 fn Book.context(b:Book,agent:str,before:u64) -> str {
     let role=b.agents.lookup(agent) ?? return ""
     let out="Teammate @${agent}. Role: ${std.json.encode(role.text)}\n"
+    if !role.description.is_empty() { out.push("Description: ${std.json.encode(role.description)}\n") }
     for k in b.notes.keys_view() {
         let note=b.notes.lookup(k) ?? continue
         if note.agent!=agent && note.agent!="shared" { continue }
@@ -168,12 +186,41 @@ test "memory is scoped, editable and removable from active prompts" {
     }
     let p=b.context("ivy",99)
     assert p.contains("value-ivy") && p.contains("value-shared") && !p.contains("value-atlas")
-    let del=b.change(["memory","forget","ivy","color"],0)?
+    let edit=b.change(["agent","edit","ivy","ivy2","Design lead","Reviews interfaces"],0)?
+    edit.id=b.entries.len()+1
+    b.apply(edit)?
+    assert b.agents.contains("ivy2") && !b.agents.contains("ivy")
+    assert b.notes.lookup("ivy2/color") is .Some && b.notes.lookup("ivy/color") is .None
+    assert b.context("ivy2",99).contains("Reviews interfaces") && b.context("ivy2",99).contains("value-ivy")
+    let del=b.change(["memory","forget","ivy2","color"],0)?
     del.id=b.entries.len()+1
     b.apply(del)?
-    assert !b.context("ivy",99).contains("value-ivy")
-    let mention=b.message("atlas","@ivy Check the design",false)?
-    assert mention.agent=="ivy" && mention.key=="atlas" && mention.text=="Check the design"
+    assert !b.context("ivy2",99).contains("value-ivy")
+    let mention=b.message("atlas","@ivy2 Check the design",false)?
+    assert mention.agent=="ivy2" && mention.key=="atlas" && mention.text=="Check the design"
+}
+
+test "agent cards carry description, last reply and time" {
+    let b=fresh_book()
+    let a=b.change(["agent","add","ivy","Designer","Reviews interfaces"],0)?
+    a.id=1
+    b.apply(a)?
+    let msg=b.change(["chat","ivy","Hello there"],10)?
+    msg.id=2
+    b.apply(msg)?
+    let reply=event("reply","ivy","Hi back")
+    reply.id=3
+    reply.at=20
+    b.apply(reply)?
+    let .Some(entry)=b.agents.lookup("ivy") else { assert false; return }
+    let card=b.agent_card("ivy",entry)
+    assert card.description=="Reviews interfaces" && card.text=="Designer"
+    assert card.preview=="Hi back" && card.at==20
+    assert (try {b.change(["agent","edit","ivy","atlas","Lead",""],0)?}).is_err()
+    let edit=b.change(["agent","edit","ivy","ivy","Design lead",""],0)?
+    edit.id=b.entries.len()+1
+    b.apply(edit)?
+    assert (try {b.change(["agent","edit","ivy","shared","Lead",""],0)?}).is_err()
 }
 
 test "scheduled and event work dispatch independently with no catch-up burst" {

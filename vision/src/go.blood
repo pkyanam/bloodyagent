@@ -37,6 +37,43 @@ fn go_config(model:str) -> Config needs { std.sys.Env, std.sys.Process } fails {
     parse_config(GO_BASE,model,active_key(result.stdout)?,"chat","","")?
 }
 
+fn provider_host(url:str) -> str {
+    let start=url.find("://") ?? return url.clone()
+    let rest=url[start+3..].clone()
+    let slash=rest.find("/") ?? return rest
+    rest[0..slash].clone()
+}
+
+pub fn describe_provider(base_url:str, model:str, api:str) -> str {
+    let host=provider_host(base_url)
+    let label=if base_url==GO_BASE { "OpenCode Go" } else { host }
+    "${label} · ${model} · ${api}"
+}
+
+pub fn provider_summary() -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let marker = std.sys.Fs.exists("${home}/Library/Application Support/bloodyagent/opencode-go") ?? false
+    let base_set = std.sys.Env.var("BLOODYAGENT_BASE_URL") is .Some
+    if !base_set && marker {
+        let ready = try { let cfg=go_config(GO_MODEL)?; describe_provider(cfg.base_url,cfg.model,cfg.api.name()) } catch {
+            Failure { .. } => "OpenCode Go · ${GO_MODEL} · sign-in needs attention"
+        }
+        return ready
+    }
+    try {
+        let cfg=read_config()?
+        describe_provider(cfg.base_url,cfg.model,cfg.api.name())
+    } catch {
+        Failure { .. } => "Not configured · set a provider or connect OpenCode Go"
+    }
+}
+
+test "provider description names the host and model without secrets" {
+    assert describe_provider("https://opencode.ai/inference/go/openai/v1","deepseek-v4.1-flash","chat") == "OpenCode Go · deepseek-v4.1-flash · chat"
+    assert describe_provider("https://example.test/v1","test-model","responses") == "example.test · test-model · responses"
+    assert !describe_provider("https://example.test/v1","m","chat").contains("v1")
+}
+
 test "only active OpenCode Go key can be selected" {
     assert active_key(r#"[{"integrationID":"other","active":true,"value":{"type":"key","key":"a"}},{"integrationID":"opencode-go","active":false,"value":{"type":"key","key":"b"}},{"integrationID":"opencode-go","active":true,"value":{"type":"key","key":"c"}}]"#)? == "c"
 }

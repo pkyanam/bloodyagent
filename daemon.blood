@@ -6,11 +6,27 @@ fn emit_row(r:Row) needs {std.sys.Stdio} fails {std.sys.IoError} {
     std.sys.Stdio.write_out("${std.json.encode(r)}\n")?
 }
 
+fn Book.agent_card(b:Book,name:str,e:Entry) -> AgentCard {
+    let preview=""
+    let at=e.at
+    let i=b.entries.len()
+    while i>0 {
+        i-=1
+        let x=b.entries[i]
+        if x.agent==name && (x.kind=="user" || x.kind=="reply" || x.kind=="result" || x.kind=="error") {
+            preview=x.text.clone()
+            if x.at>0 { at=x.at }
+            break
+        }
+    }
+    AgentCard { kind:"agent", agent:name.clone(), text:e.text.clone(), id:e.id, description:e.description.clone(), preview, at }
+}
+
 fn Book.read_command(b:Book,a:Vec<str>) -> bool needs {std.sys.Stdio} fails {std.sys.IoError} {
     if a==["agent","list"] {
         for name in b.agents.keys_view() {
             let e=b.agents.lookup(name) ?? continue
-            emit_row(e.row())?
+            std.sys.Stdio.write_out("${std.json.encode(b.agent_card(name,e))}\n")?
         }
     } else if a.len()==2 && a[0]=="history" {
         require_agent(b,a[1])?
@@ -111,6 +127,10 @@ fn team_cli(args:Vec<str>) needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys
         let _=vendor_args(vendor)?
         if args.len()!=4 { fail team_error("Use ask codex|grok NAME MESSAGE") }
         a=["chat",args[2].clone(),args[3].clone()]
+    }
+    if args==["provider"] {
+        emit_row(Row { id:0, kind:"provider", agent:"workspace", text:bagvision.provider_summary(), at:0 })?
+        return
     }
     let daemon=args[0]=="daemon"
     let once=args==["daemon","--once"]

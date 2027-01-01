@@ -1,0 +1,211 @@
+namespace panel
+
+// Page layout: sidebar + header + transcript + composer (+ inspector in advanced mode).
+
+const HEADER_H: f64 = 62.0
+const COMPOSER_H: f64 = 52.0
+const COMPOSER_Y: f64 = 20.0
+
+fn sidebar_width(advanced: bool, w: f64) -> f64 {
+    if advanced {
+        if w < 940.0 { return 76.0 }
+        if w < 1200.0 { return 232.0 }
+        return 252.0
+    }
+    if w < 780.0 { return 212.0 }
+    if w < 1020.0 { return 236.0 }
+    256.0
+}
+
+fn inspector_width(w: f64) -> f64 {
+    if w < 900.0 { return 280.0 }
+    if w < 1200.0 { return 300.0 }
+    320.0
+}
+
+fn field_key_for(ui: UiState, delegate: Id) -> str {
+    if ui.input is .Some(v) && v.raw == delegate.raw { return "composer" }
+    if ui.mem_key is .Some(v) && v.raw == delegate.raw { return "mem-key" }
+    if ui.mem_value is .Some(v) && v.raw == delegate.raw { return "mem-value" }
+    if ui.routine_id is .Some(v) && v.raw == delegate.raw { return "routine-id" }
+    if ui.routine_value is .Some(v) && v.raw == delegate.raw { return "routine-value" }
+    if ui.routine_prompt is .Some(v) && v.raw == delegate.raw { return "routine-prompt" }
+    if ui.handoff_to is .Some(v) && v.raw == delegate.raw { return "handoff-to" }
+    if ui.handoff_msg is .Some(v) && v.raw == delegate.raw { return "handoff-msg" }
+    if ui.sheet_name is .Some(v) && v.raw == delegate.raw { return "sheet-name" }
+    if ui.sheet_role is .Some(v) && v.raw == delegate.raw { return "sheet-role" }
+    if ui.sheet_desc is .Some(v) && v.raw == delegate.raw { return "sheet-desc" }
+    ""
+}
+
+fn focused_field_delegate(chat: Chat) -> Option<Id> needs { Mac } {
+    let responder = Mac.window_first_responder(chat.window) ?? return .None
+    let text_view = Mac.class_named(c"NSTextView") ?? return .None
+    if !Mac.is_kind(responder, text_view) { return .None }
+    Mac.delegate_of(responder)
+}
+
+fn focused_key(chat: Chat, ui: UiState) -> str needs { Mac } {
+    if chat.palette_view.is_some() && chat.palette_field is .Some(pf) {
+        if focused_field_delegate(chat) is .Some(d) && d.raw == pf.raw { return "palette-search" }
+    }
+    if focused_field_delegate(chat) is .Some(d) {
+        let key = field_key_for(ui, d)
+        if !key.is_empty() { return key }
+    }
+    ui.focus_key.clone()
+}
+
+fn capture_drafts(mut ui: UiState, chat: Chat) needs { Mac } {
+    if ui.input is .Some(field) { ui.input_text = field_text(field) }
+    if ui.sheet_name is .Some(field) { ui.sheet_name_text = field_text(field) }
+    if ui.sheet_role is .Some(field) { ui.sheet_role_text = field_text(field) }
+    if ui.sheet_desc is .Some(field) { ui.sheet_desc_text = field_text(field) }
+    if ui.mem_key is .Some(field) { ui.mem_key_text = field_text(field) }
+    if ui.mem_value is .Some(field) { ui.mem_value_text = field_text(field) }
+    if ui.routine_id is .Some(field) { ui.routine_id_text = field_text(field) }
+    if ui.routine_value is .Some(field) { ui.routine_value_text = field_text(field) }
+    if ui.routine_prompt is .Some(field) { ui.routine_prompt_text = field_text(field) }
+    if ui.handoff_to is .Some(field) { ui.handoff_to_text = field_text(field) }
+    if ui.handoff_msg is .Some(field) { ui.handoff_msg_text = field_text(field) }
+    if chat.msg_scroll is .Some(scroll) {
+        let visible = Mac.visible_rect(scroll)
+        ui.scroll_restore = visible.y
+        ui.at_bottom = visible.y <= 2.0
+    }
+}
+
+fn hide_ring(chat: Chat) needs { Mac } {
+    Mac.hidden(chat.ring, true)
+}
+
+fn apply_focus(ui: UiState, chat: Chat) needs { Mac } {
+    let entry_opt: Option<FocusEntry> = Option.None
+    let n = active_focus_count(ui)
+    let i = 0u64
+    while i < n {
+        let entry = active_focus_at(ui, i) ?? continue
+        if entry.key == ui.focus_key {
+            entry_opt = Option.Some(entry)
+        }
+        i += 1u64
+    }
+    if entry_opt is .None {
+        hide_ring(chat)
+        return
+    }
+    let entry = entry_opt ?? return
+    if entry.field is .Some(field) {
+        let _ = Mac.first_responder(chat.window, Option.Some(field))
+    } else {
+        let _ = Mac.first_responder(chat.window, Option<Id>.None)
+    }
+    if !ui.ring_on {
+        hide_ring(chat)
+        return
+    }
+    let bounds = Mac.bounds(entry.target)
+    let win = Mac.convert_rect(entry.target, bounds, Option<Id>.None)
+    let rr = rect(win.x - 3.0, win.y - 3.0, win.w + 6.0, win.h + 6.0)
+    Mac.frame(chat.ring, rr)
+    let radius = if rr.h * 0.5 < 15.0 { rr.h * 0.5 } else { 15.0 }
+    Mac.radius(chat.ring, radius)
+    Mac.hidden(chat.ring, false)
+}
+
+fn build_header(mut ui: UiState, page: Id, sx: f64, mw: f64, h: f64, t: Theme) needs { Mac } {
+    let name = ui.selected.clone()
+    let center_room = mw - 240.0
+    let pill_room = if center_room > 100.0 { center_room } else { 100.0 }
+    let m = styled_measure(name, 13.5, 0.30, t.text, pill_room - 78.0, false)
+    let want = m.w + 78.0
+    let pill_w = if want > pill_room { pill_room } else if want < 108.0 { 108.0 } else { want }
+    let px = sx + (mw - pill_w) * 0.5
+    let py = h - 49.0
+    let pill = tbox(page, rect(px, py, pill_w, 34.0), 17.0, t.pill, t.pill_border, 0.8)
+    let avatar = tbox(pill, rect(10.0, 7.0, 20.0, 20.0), 6.0, avatar_ink(t, name), avatar_ink(t, name), 0.0)
+    let _ = tlabel(avatar, rect(0.0, 4.0, 20.0, 13.0), avatar_letter(name), 10.5, 0.32, ink(1.0, 1.0, 1.0, 1.0), 1i64)
+    let _ = tlabel(pill, rect(36.0, 8.0, pill_w - 64.0, 18.0), name, 13.5, 0.30, t.text, 0i64)
+    let _ = tglyph(pill, rect(pill_w - 24.0, 12.0, 10.0, 10.0), "chevron.down", "Edit bot", t.secondary)
+    let hit = thit(pill, rect(0.0, 0.0, pill_w, 34.0), "Edit ${name}")
+    ui_add_button(mut ui, "edit-bot", hit)
+    ui_focus(mut ui, "edit-bot", hit, Option.None)
+    build_mode_control(mut ui, page, sx + mw - 8.0 - 112.0, h - 48.0, false, t)
+    let _ = tdivider(page, rect(sx, h - HEADER_H, mw, 1.0), t.divider)
+}
+
+fn build_composer(mut ui: UiState, chat: Chat, page: Id, sx: f64, mw: f64, t: Theme) needs { Mac } {
+    let want = mw - 40.0
+    let comp_w = if want > 760.0 { 760.0 } else if want < 200.0 { 200.0 } else { want }
+    let comp_x = sx + (mw - comp_w) * 0.5
+    let box = tbox(page, rect(comp_x, COMPOSER_Y, comp_w, COMPOSER_H), 26.0, t.composer, t.composer_border, 0.9)
+    Mac.shadow_color(Mac.layer(box), Mac.cg(ink_id(ink(0.0, 0.0, 0.0, if t.dark { 0.42 } else { 0.10 }))))
+    Mac.shadow_size(Mac.layer(box), 12.0)
+    Mac.shadow_alpha(Mac.layer(box), 0.5f32)
+    let label = "Message ${ui.selected}"
+    let field = tfield(box, rect(20.0, 15.0, comp_w - 78.0, 22.0), "${label}…", label.clone(), 15.0, t.text)
+    Mac.value(field, ns(ui.input_text.clone()))
+    ui.input = Option.Some(field)
+    let _ = chat
+    ui_focus(mut ui, "composer", box, Option.Some(field))
+    let send = ticon_button(box, rect(comp_w - 48.0, 7.0, 38.0, 38.0), "arrow.up", "Send message", t, true)
+    ui_add_button(mut ui, "send", send)
+    ui_focus(mut ui, "send", send, Option.None)
+}
+
+fn rebuild_page(mut ui: UiState, mut chat: Chat, w: f64, h: f64, now: u64) needs { Mac } {
+    let old_focus = focused_key(chat, ui)
+    let t = theme_for(ui.dark)
+    if chat.page is .Some(old) { Mac.remove(old) }
+    let page = view(Mac.view(), rect(0.0, 0.0, w, h))
+    tstyle(page, 0.0, t.bg, t.bg, 0.0)
+    Mac.add(chat.page_holder, page)
+    chat.page = Option.Some(page)
+    chat.msg_scroll = .None
+    ui.buttons.clear()
+    ui.focus.clear()
+    ui.input = .None
+    ui.mem_key = .None
+    ui.mem_value = .None
+    ui.routine_id = .None
+    ui.routine_value = .None
+    ui.routine_prompt = .None
+    ui.handoff_to = .None
+    ui.handoff_msg = .None
+    let sw = sidebar_width(ui.advanced, w)
+    let iw = if ui.advanced { inspector_width(w) } else { 0.0 }
+    let main_w = w - sw - iw
+    build_sidebar(mut ui, page, sw, h, now)
+    build_header(mut ui, page, sw, main_w, h, t)
+    let has_notice = !ui.notice.is_empty() && now < ui.notice_until
+    let msg_bottom = if has_notice { 102.0 } else { 86.0 }
+    let msg_top = h - HEADER_H
+    let msg_h = if msg_top - msg_bottom > 80.0 { msg_top - msg_bottom } else { 80.0 }
+    build_composer(mut ui, chat, page, sw, main_w, t)
+    let parts = build_messages(page, rect(sw, msg_bottom, main_w, msg_h), t, now, mut ui)
+    chat.msg_scroll = Option.Some(parts.scroll)
+    if has_notice {
+        let tone = if ui.notice_error { t.danger } else { t.secondary }
+        let comp_x = sw + (main_w - (if main_w - 40.0 > 760.0 { 760.0 } else if main_w - 40.0 < 200.0 { 200.0 } else { main_w - 40.0 })) * 0.5
+        let comp_w = if main_w - 40.0 > 760.0 { 760.0 } else if main_w - 40.0 < 200.0 { 200.0 } else { main_w - 40.0 }
+        let _ = tlabel(page, rect(comp_x, 78.0, comp_w, 16.0), ui.notice.clone(), 11.5, 0.23, tone, 1i64)
+    }
+    if ui.advanced {
+        build_inspector(mut ui, page, sw + main_w, iw, h, now)
+    }
+    if !overlay_active(ui) {
+        if !old_focus.is_empty() { ui.focus_key = old_focus.clone() }
+        apply_focus(ui, chat)
+    } else {
+        apply_focus(ui, chat)
+    }
+}
+
+test "sidebar and inspector widths preserve chat space at 720" {
+    assert sidebar_width(false, 720.0) == 212.0
+    assert sidebar_width(true, 720.0) == 76.0
+    assert inspector_width(720.0) == 280.0
+    assert 720.0 - sidebar_width(true, 720.0) - inspector_width(720.0) == 364.0
+    assert sidebar_width(false, 1440.0) == 256.0
+    assert sidebar_width(true, 1440.0) == 252.0
+}

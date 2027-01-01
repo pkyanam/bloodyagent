@@ -1,13 +1,18 @@
 # Personal teammates
 
 A local workspace belongs to one trusted operating-system user. Use a separate account and data directory per person. Names separate context within the workspace. They do not provide tenant isolation.
+`agent add NAME ROLE [DESCRIPTION]` creates a teammate. `agent edit NAME NEW_NAME ROLE DESCRIPTION`
+updates its role and description and, when the name changes, moves its notes, routines, open
+requests and history to the new name. `agent list` includes the description, last message preview
+and time for the chat window.
 
 ## Start a conversation
 
 Open the speech-bubble button in the macOS notch, or run `bloody chat atlas "What should we work on?"`. The default teammate is atlas. The plus button creates a named teammate and assigns its role. The chat window works without a mic. It reads the latest 100 activity entries for the selected teammate. Use refresh to see asynchronous results.
 
 ```sh
-bloody agent add ivy 'Design reviewer'
+bloody agent add ivy 'Design reviewer' 'Reviews interface drafts'
+bloody agent edit ivy ivy2 'Design lead' 'Reviews interfaces and copy'
 bloody memory set ivy style 'Prefer concrete examples'
 bloody memory set shared project 'We are building a field guide'
 bloody chat ivy 'Suggest three section titles'

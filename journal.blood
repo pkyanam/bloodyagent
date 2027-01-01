@@ -14,13 +14,17 @@ struct Entry {
     period:u64 = 0
     elapsed_ms:u64 = 0
     trigger:str = ""
+    description:str = ""
 }
 
 @derive(std.Json)
-struct Row { id:u64, kind:str, agent:str, text:str }
+struct Row { id:u64, kind:str, agent:str, text:str, at:u64 = 0 }
+
+@derive(std.Json)
+struct AgentCard { kind:str, agent:str, text:str, id:u64, description:str, preview:str, at:u64 }
 
 fn Entry.row(e:Entry) -> Row {
-    Row { id:e.id, kind:e.kind.clone(), agent:e.agent.clone(), text:e.text.clone() }
+    Row { id:e.id, kind:e.kind.clone(), agent:e.agent.clone(), text:e.text.clone(), at:e.at }
 }
 
 fn event(kind:str, agent:str, text:str) -> Entry {
@@ -87,7 +91,55 @@ fn fresh_book() -> Book {
 
 fn Book.apply(mut b:Book,e:Entry) fails {std.sys.IoError} {
     if e.id!=b.entries.len()+1 { fail team_error("Invalid event sequence") }
-    if e.kind=="agent" { b.agents.insert(e.agent.clone(),e.clone()) }
+    if e.kind=="agent" {
+        let old=e.key.clone()
+        if !old.is_empty() && old!=e.agent && b.agents.contains(old) {
+            let _=b.agents.remove(old)
+            if b.active==old { b.active=e.agent.clone() }
+            let note_keys:Vec<str>=[]
+            for k in b.notes.keys_view() { note_keys.push(k.clone()) }
+            for k in note_keys {
+                let found=b.notes.lookup(k.clone()) ?? continue
+                if found.agent==old {
+                    let _=b.notes.remove(k.clone())
+                    let note=found.clone()
+                    note.agent=e.agent.clone()
+                    let key="${note.agent}/${note.key}"
+                    b.notes.insert(key,move note)
+                }
+            }
+            let schedule_keys:Vec<str>=[]
+            for k in b.schedules.keys_view() { schedule_keys.push(k.clone()) }
+            for k in schedule_keys {
+                let found=b.schedules.lookup(k.clone()) ?? continue
+                if found.agent==old {
+                    let updated=found.clone()
+                    updated.agent=e.agent.clone()
+                    b.schedules.insert(k.clone(),move updated)
+                }
+            }
+            let open_ids:Vec<u64>=[]
+            for id in b.open.keys_view() { open_ids.push(id) }
+            for id in open_ids {
+                let found=b.open.lookup(id) ?? continue
+                if found.agent==old {
+                    let updated=found.clone()
+                    updated.agent=e.agent.clone()
+                    b.open.insert(id,move updated)
+                }
+            }
+            for i in 0u64..b.entries.len() {
+                let prior=b.entries[i]
+                if prior.agent==old {
+                    let updated=prior.clone()
+                    updated.agent=e.agent.clone()
+                    if updated.kind=="queued" && updated.key==old { updated.key=e.agent.clone() }
+                    b.entries[i]=updated
+                }
+            }
+        }
+        b.agents.insert(e.agent.clone(),e.clone())
+    }
     else if e.kind=="select" { b.active=e.agent.clone(); b.voice=true }
     else if e.kind=="unlink" { b.voice=false }
     else if e.kind=="memory" { b.notes.insert("${e.agent}/${e.key}",e.clone()) }
