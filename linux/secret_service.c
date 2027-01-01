@@ -42,7 +42,6 @@ typedef gchar *(*password_lookup_fn)(const SecretSchema *schema, void *cancellab
 typedef gboolean (*password_clear_fn)(const SecretSchema *schema, void *cancellable, GError **error, ...);
 typedef void (*password_free_fn)(gpointer password);
 typedef SecretService *(*service_get_fn)(int flags, void *cancellable, GError **error);
-typedef SecretCollection *(*collection_for_alias_fn)(SecretService *service, const gchar *alias, void *cancellable, GError **error);
 typedef int (*collection_get_locked_fn)(SecretCollection *collection);
 typedef void *(*service_get_collections_fn)(SecretService *service);
 typedef const gchar *(*proxy_get_path_fn)(gpointer proxy);
@@ -61,7 +60,6 @@ static struct {
     password_clear_fn clear;
     password_free_fn password_free;
     service_get_fn service_get;
-    collection_for_alias_fn collection_for_alias;
     collection_get_locked_fn collection_locked;
     service_get_collections_fn get_collections;
     proxy_get_path_fn proxy_path;
@@ -94,7 +92,6 @@ static bool ss_open(void) {
     g_ss.clear = (password_clear_fn)dlsym(g_ss.lib, "secret_password_clear_sync");
     g_ss.password_free = (password_free_fn)dlsym(g_ss.lib, "secret_password_free");
     g_ss.service_get = (service_get_fn)dlsym(g_ss.lib, "secret_service_get_sync");
-    g_ss.collection_for_alias = (collection_for_alias_fn)dlsym(g_ss.lib, "secret_collection_for_alias_sync");
     g_ss.collection_locked = (collection_get_locked_fn)dlsym(g_ss.lib, "secret_collection_get_locked");
     g_ss.get_collections = (service_get_collections_fn)dlsym(g_ss.lib, "secret_service_get_collections");
     g_ss.proxy_path = (proxy_get_path_fn)dlsym(gio, "g_dbus_proxy_get_object_path");
@@ -103,7 +100,7 @@ static bool ss_open(void) {
     g_ss.list_free = (list_free_fn)dlsym(glib, "g_list_free");
     g_ss.object_unref = (object_unref_fn)dlsym(gobject, "g_object_unref");
     if (!g_ss.schema_new || !g_ss.store || !g_ss.lookup || !g_ss.clear || !g_ss.password_free || !g_ss.service_get ||
-        !g_ss.collection_for_alias || !g_ss.collection_locked || !g_ss.get_collections || !g_ss.proxy_path ||
+        !g_ss.collection_locked || !g_ss.get_collections || !g_ss.proxy_path ||
         !g_ss.list_length || !g_ss.list_nth || !g_ss.list_free || !g_ss.object_unref) {
         return false;
     }
@@ -124,37 +121,32 @@ static bool copy_attr(const uint8_t *in, uint64_t len, char *out, size_t cap) {
     return true;
 }
 
-// Picks an unlocked collection and copies its D-Bus object path into out.
-// Never unlocks or prompts: a locked collection is skipped.
-static bool pick_collection(SecretService *svc, char *out, size_t cap) {
-    static const char *aliases[] = {"default", "login", NULL};
-    for (int a = 0; aliases[a]; a++) {
-        GError *err = NULL;
-        SecretCollection *col = g_ss.collection_for_alias(svc, aliases[a], NULL, &err);
-        if (!col) continue;
-        bool locked = g_ss.collection_locked(col) != 0;
-        const char *path = g_ss.proxy_path(col);
-        bool ok = !locked && path && path[0] == '/' && strlen(path) < cap;
-        if (ok) snprintf(out, cap, "%s", path);
-        g_ss.object_unref(col);
-        if (ok) return true;
-    }
-    void *cols = g_ss.get_collections(svc);
+// Picks an unlocked persistent collection and copies its D-Bus object path
+// into out. Never unlocks or prompts: locked collections are skipped. A
+// collection whose path mentions login/default is preferred, then any other
+// unlocked collection except the daemon's transient session/private ones.
+static bool usable_collection(void *cols, bool preferred_only, char *out, size_t cap) {
     unsigned int n = cols ? g_ss.list_length(cols) : 0u;
-    bool found = false;
-    for (unsigned int i = 0u; i < n && !found; i++) {
+    for (unsigned int i = 0u; i < n; i++) {
         SecretCollection *col = (SecretCollection *)g_ss.list_nth(cols, i);
         if (!col || g_ss.collection_locked(col) != 0) continue;
         const char *path = g_ss.proxy_path(col);
         if (!path || path[0] != '/') continue;
-        size_t len = strlen(path);
-        // Skip the daemon's transient "session" and "private" collections.
         if (strstr(path, "/session") || strstr(path, "/private")) continue;
-        if (len < cap) {
+        bool preferred = strstr(path, "login") || strstr(path, "Login") || strstr(path, "default") ||
+                         strstr(path, "Default");
+        if (preferred_only && !preferred) continue;
+        if (strlen(path) < cap) {
             snprintf(out, cap, "%s", path);
-            found = true;
+            return true;
         }
     }
+    return false;
+}
+
+static bool pick_collection(SecretService *svc, char *out, size_t cap) {
+    void *cols = g_ss.get_collections(svc);
+    bool found = usable_collection(cols, true, out, cap) || usable_collection(cols, false, out, cap);
     if (cols) g_ss.list_free(cols);
     return found;
 }
