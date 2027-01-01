@@ -11,7 +11,8 @@ const TOOLFIND_DESC_MAX: u64 = 600u64
 fn toolfind_stopwords() -> Vec<str> {
     ["a", "an", "the", "to", "for", "of", "in", "on", "at", "by", "with", "from", "and", "or", "my", "me",
      "i", "we", "you", "your", "it", "this", "that", "is", "are", "be", "can", "could", "would", "should",
-     "please", "tool", "tools", "use", "using", "do", "does", "how", "want", "need", "get", "some", "any"]
+     "please", "tool", "tools", "use", "using", "do", "does", "how", "want", "need", "get", "some", "any",
+     "our", "us", "its", "their", "them", "they", "about", "into", "over", "under", "between", "after", "before", "take", "give", "let", "just", "now", "also", "very", "so", "if", "then", "than", "as", "but", "not", "no"]
 }
 
 // Groups of interchangeable words. A query word matches any word in its group
@@ -19,11 +20,11 @@ fn toolfind_stopwords() -> Vec<str> {
 fn toolfind_syn_groups() -> Vec<Vec<str>> {
     [
         ["search", "find", "lookup", "query", "discover"].to_vec(),
-        ["read", "get", "fetch", "open", "load", "view", "show"].to_vec(),
-        ["create", "add", "new", "make", "post", "write", "open", "submit", "file"].to_vec(),
+        ["read", "get", "fetch", "load", "view", "show", "display"].to_vec(),
+        ["create", "add", "new", "make", "post", "write", "submit", "file"].to_vec(),
         ["update", "edit", "change", "modify", "patch", "set", "rename"].to_vec(),
         ["delete", "remove", "close", "archive", "drop", "destroy"].to_vec(),
-        ["list", "index", "browse", "all", "directory"].to_vec(),
+        ["list", "index", "browse", "all", "directory", "show", "display"].to_vec(),
         ["send", "message", "post", "notify", "email", "mail", "reply"].to_vec(),
         ["message", "chat", "dm", "channel", "slack", "conversation"].to_vec(),
         ["email", "mail", "gmail", "inbox"].to_vec(),
@@ -140,27 +141,7 @@ fn toolfind_has_prefix(hay_words: Vec<str>, token: str) -> bool {
     false
 }
 
-// -1 when any meaningful query token matches nothing (all tokens must match).
-// Otherwise a higher score is a better match.
-fn toolfind_score(t: ToolDef, query: str) -> i64 {
-    let q = std.text.ascii_lower_str(query.trim())
-    if q.is_empty() {
-        return 0
-    }
-    let qwords_all = toolfind_words(q.clone())
-    let qwords: Vec<str> = []
-    let stop = toolfind_stopwords()
-    for w in qwords_all {
-        if !stop.contains(w.clone()) {
-            qwords.push(w.clone())
-        }
-    }
-    if qwords.is_empty() {
-        // Only stopwords: fall back to all words.
-        for w in toolfind_words(q.clone()) {
-            qwords.push(w.clone())
-        }
-    }
+fn toolfind_tool_fields(t: ToolDef) -> (Vec<str>, Vec<str>, Vec<str>, Vec<str>, str, str) {
     let name_words_all = toolfind_words(t.name.clone())
     let name_words: Vec<str> = []
     for w in name_words_all {
@@ -170,97 +151,206 @@ fn toolfind_score(t: ToolDef, query: str) -> i64 {
             name_words.push(s)
         }
     }
-    let title_words = toolfind_words(t.title.clone())
-    let desc_words = toolfind_words(t.description.clone())
-    let id_lower = std.text.ascii_lower_str("${t.source}/${t.name}")
-    let title_lower = std.text.ascii_lower_str(t.title.clone())
-    let desc_lower = std.text.ascii_lower_str(t.description.clone())
-    let name_joined = std.text.join(name_words_all, " ")
-    let mut_score: i64 = 0i64
-    for qw0 in qwords {
-        let qw = toolfind_singular(qw0.clone())
-        let mut_s = 0i64
-        // Exact name token.
-        if toolfind_contains_word(name_words.clone(), qw.clone()) || toolfind_contains_word(name_words.clone(), qw0.clone()) {
-            mut_s = mut_s + 36i64
-        } else if toolfind_has_prefix(name_words.clone(), qw.clone()) {
-            mut_s = mut_s + 16i64
-        }
-        if toolfind_contains_word(title_words.clone(), qw.clone()) {
-            mut_s = mut_s + 14i64
-        } else if title_lower.contains(qw.clone()) && qw.len() >= 3u64 {
-            mut_s = mut_s + 7i64
-        }
-        if toolfind_contains_word(desc_words.clone(), qw.clone()) {
-            mut_s = mut_s + 6i64
-        } else if desc_lower.contains(qw.clone()) && qw.len() >= 3u64 {
-            mut_s = mut_s + 3i64
-        }
-        if id_lower.contains(qw.clone()) && qw.len() >= 3u64 {
-            mut_s = mut_s + 4i64
-        }
-        // Synonyms (half weight).
-        if mut_s == 0i64 {
-            let syns = toolfind_synonyms(qw.clone())
-            for s in syns {
-                let s1 = toolfind_singular(s.clone())
-                if toolfind_contains_word(name_words.clone(), s.clone()) || toolfind_contains_word(name_words.clone(), s1.clone()) {
-                    mut_s = mut_s + 18i64
-                } else if toolfind_contains_word(title_words.clone(), s.clone()) || toolfind_contains_word(title_words.clone(), s1.clone()) {
-                    mut_s = mut_s + 7i64
-                } else if toolfind_contains_word(desc_words.clone(), s.clone()) || toolfind_contains_word(desc_words.clone(), s1.clone()) {
-                    mut_s = mut_s + 3i64
-                }
-            }
-        }
-        if mut_s == 0i64 {
-            return -1i64
-        }
-        mut_score = mut_score + mut_s
-    }
-    // Whole-phrase bonuses.
-    let phrase = std.text.join(qwords_all.clone(), " ")
-    if !phrase.is_empty() {
-        if name_joined == phrase {
-            mut_score = mut_score + 60i64
-        } else if name_joined.contains(phrase.clone()) {
-            mut_score = mut_score + 25i64
-        }
-        if title_lower == phrase {
-            mut_score = mut_score + 40i64
-        } else if title_lower.contains(phrase.clone()) {
-            mut_score = mut_score + 14i64
-        }
-        if desc_lower.contains(phrase.clone()) {
-            mut_score = mut_score + 6i64
+    let title_words_raw = toolfind_words(t.title.clone())
+    let title_words: Vec<str> = []
+    for w in title_words_raw {
+        title_words.push(w.clone())
+        let s = toolfind_singular(w.clone())
+        if s != w {
+            title_words.push(s)
         }
     }
-    mut_score
+    let desc_words_raw = toolfind_words(t.description.clone())
+    let desc_words: Vec<str> = []
+    for w in desc_words_raw {
+        desc_words.push(w.clone())
+        let s = toolfind_singular(w.clone())
+        if s != w {
+            desc_words.push(s)
+        }
+    }
+    let hay = "${std.text.ascii_lower_str(t.title.clone())} ${std.text.ascii_lower_str(t.description.clone())}"
+    (name_words, title_words, desc_words, name_words_all.clone(), std.text.ascii_lower_str("${t.source}/${t.name}"), hay)
 }
 
-// Ranks tools for a query. Only tools where every meaningful query token
-// matches are returned, best first, at most `limit`. An empty query returns
-// the first `limit` tools unchanged.
+// Score of one query token inside one tool; 0 means this tool does not match it.
+fn toolfind_token_score(name_words: Vec<str>, title_words: Vec<str>, desc_words: Vec<str>, id_lower: str, title_lower: str, desc_lower: str, qw0: str) -> i64 {
+    let qw = toolfind_singular(qw0.clone())
+    let mut_s = 0i64
+    // Exact name token.
+    if toolfind_contains_word(name_words.clone(), qw.clone()) || toolfind_contains_word(name_words.clone(), qw0.clone()) {
+        mut_s = mut_s + 36i64
+    } else if toolfind_has_prefix(name_words.clone(), qw.clone()) {
+        mut_s = mut_s + 16i64
+    }
+    if toolfind_contains_word(title_words.clone(), qw.clone()) {
+        mut_s = mut_s + 14i64
+    } else if title_lower.contains(qw.clone()) && qw.len() >= 3u64 {
+        mut_s = mut_s + 7i64
+    }
+    if toolfind_contains_word(desc_words.clone(), qw.clone()) {
+        mut_s = mut_s + 6i64
+    } else if desc_lower.contains(qw.clone()) && qw.len() >= 3u64 {
+        mut_s = mut_s + 3i64
+    }
+    if id_lower.contains(qw.clone()) && qw.len() >= 3u64 {
+        mut_s = mut_s + 4i64
+    }
+    // Synonyms only help when the word itself did not match (half weight).
+    if mut_s == 0i64 {
+        for syn in toolfind_synonyms(qw.clone()) {
+            let s1 = toolfind_singular(syn.clone())
+            if toolfind_contains_word(name_words.clone(), syn.clone()) || toolfind_contains_word(name_words.clone(), s1.clone()) {
+                mut_s = mut_s + 18i64
+            } else if toolfind_contains_word(title_words.clone(), syn.clone()) || toolfind_contains_word(title_words.clone(), s1.clone()) {
+                mut_s = mut_s + 7i64
+            } else if toolfind_contains_word(desc_words.clone(), syn.clone()) || toolfind_contains_word(desc_words.clone(), s1.clone()) {
+                mut_s = mut_s + 3i64
+            }
+        }
+    }
+    mut_s
+}
+
+fn toolfind_phrase_score(name_words_all: Vec<str>, title_lower: str, desc_lower: str, qwords_all: Vec<str>) -> i64 {
+    let mut_s = 0i64
+    let phrase = std.text.join(qwords_all.clone(), " ")
+    if phrase.is_empty() {
+        return 0i64
+    }
+    let name_joined = std.text.join(name_words_all, " ")
+    if name_joined == phrase {
+        mut_s = mut_s + 60i64
+    } else if name_joined.contains(phrase.clone()) {
+        mut_s = mut_s + 25i64
+    }
+    if title_lower == phrase {
+        mut_s = mut_s + 40i64
+    } else if title_lower.contains(phrase.clone()) {
+        mut_s = mut_s + 14i64
+    }
+    if desc_lower.contains(phrase.clone()) {
+        mut_s = mut_s + 6i64
+    }
+    mut_s
+}
+
+// -1 when any meaningful query token matches nothing in this tool; otherwise
+// a higher score is a better match.
+fn toolfind_score(t: ToolDef, query: str) -> i64 {
+    let q = std.text.ascii_lower_str(query.trim())
+    if q.is_empty() {
+        return 0i64
+    }
+    let qwords_all = toolfind_words(q.clone())
+    let qwords: Vec<str> = []
+    let stop = toolfind_stopwords()
+    for w in qwords_all.clone() {
+        if !stop.contains(w.clone()) {
+            qwords.push(w.clone())
+        }
+    }
+    let (name_words, title_words, desc_words, name_all, id_lower, hay) = toolfind_tool_fields(t.clone())
+    let title_lower = std.text.ascii_lower_str(t.title.clone())
+    let desc_lower = std.text.ascii_lower_str(t.description.clone())
+    let _ = hay
+    let mut_score = 0i64
+    for qw in qwords {
+        let s = toolfind_token_score(name_words.clone(), title_words.clone(), desc_words.clone(), id_lower.clone(), title_lower.clone(), desc_lower.clone(), qw.clone())
+        if s == 0i64 {
+            return -1i64
+        }
+        mut_score = mut_score + s
+    }
+    mut_score + toolfind_phrase_score(name_all, title_lower, desc_lower, qwords_all)
+}
+
+fn toolfind_first_n(tools: Vec<ToolDef>, n: u64) -> Vec<ToolDef> {
+    let out: Vec<ToolDef> = []
+    let k: u64 = 0u64
+    while k < n && k < tools.len() {
+        out.push(tools[k].clone())
+        k += 1u64
+    }
+    out
+}
+
+// Ranks tools for a query, best first, at most `limit`. Every meaningful query
+// word must match the tool (directly or through a synonym), except words that
+// match nothing anywhere in the catalog — those are dropped as filler. An
+// empty query returns the first `limit` tools unchanged.
 fn toolfind_rank(tools: Vec<ToolDef>, query: str, limit: u64) -> Vec<ToolDef> {
     if limit == 0u64 {
         return Vec.new<ToolDef>()
     }
-    if query.trim().is_empty() {
-        let out: Vec<ToolDef> = []
-        for t in tools {
-            if out.len() >= limit {
+    let q = std.text.ascii_lower_str(query.trim())
+    if q.is_empty() {
+        return toolfind_first_n(tools, limit)
+    }
+    let qwords_all = toolfind_words(q.clone())
+    let stop = toolfind_stopwords()
+    let qwords: Vec<str> = []
+    for w in qwords_all.clone() {
+        if !stop.contains(w.clone()) {
+            qwords.push(w.clone())
+        }
+    }
+    let candidates: Vec<str> = if qwords.is_empty() { qwords_all.clone() } else { qwords.clone() }
+    // Precompute each tool's fields once.
+    let n = tools.len()
+    let names: Vec<Vec<str>> = []
+    let titles: Vec<Vec<str>> = []
+    let descs: Vec<Vec<str>> = []
+    let name_alls: Vec<Vec<str>> = []
+    let ids: Vec<str> = []
+    let title_lowers: Vec<str> = []
+    let desc_lowers: Vec<str> = []
+    for t in tools.clone() {
+        let (nw, tw, dw, na, idl, _hay) = toolfind_tool_fields(t.clone())
+        names.push(nw)
+        titles.push(tw)
+        descs.push(dw)
+        name_alls.push(na)
+        ids.push(idl)
+        title_lowers.push(std.text.ascii_lower_str(t.title.clone()))
+        desc_lowers.push(std.text.ascii_lower_str(t.description.clone()))
+    }
+    // Drop query words that match nothing in the whole catalog (filler).
+    let active: Vec<str> = []
+    for qw in candidates {
+        let any = false
+        let k: u64 = 0u64
+        while k < n {
+            if toolfind_token_score(names[k].clone(), titles[k].clone(), descs[k].clone(), ids[k].clone(), title_lowers[k].clone(), desc_lowers[k].clone(), qw.clone()) > 0i64 {
+                any = true
                 break
             }
-            out.push(t.clone())
+            k += 1u64
         }
-        return out
+        if any {
+            active.push(qw.clone())
+        }
+    }
+    if active.is_empty() {
+        // Words were given but none matches any tool: nothing to suggest.
+        return Vec.new<ToolDef>()
     }
     let scored: Vec<(i64, u64)> = []
     let idx: u64 = 0u64
-    for t in tools.clone() {
-        let s = toolfind_score(t.clone(), query.clone())
-        if s >= 0i64 {
-            scored.push((s, idx))
+    while idx < n {
+        let mut_s = 0i64
+        let mut_ok = true
+        for qw in active.clone() {
+            let s = toolfind_token_score(names[idx].clone(), titles[idx].clone(), descs[idx].clone(), ids[idx].clone(), title_lowers[idx].clone(), desc_lowers[idx].clone(), qw.clone())
+            if s == 0i64 {
+                mut_ok = false
+                break
+            }
+            mut_s = mut_s + s
+        }
+        if mut_ok {
+            mut_s = mut_s + toolfind_phrase_score(name_alls[idx].clone(), title_lowers[idx].clone(), desc_lowers[idx].clone(), qwords_all.clone())
+            scored.push((mut_s, idx))
         }
         idx += 1u64
     }
