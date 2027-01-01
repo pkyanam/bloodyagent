@@ -93,24 +93,24 @@ fn vault_outcome(ok: bool, code: i32, message: str) -> VaultOutcome {
 
 fn vault_backend(cfg: VaultCfg) -> str {
     if cfg.backend == "keychain" {
-        return "keychain".clone()
+        return "keychain"
     }
     if cfg.backend == "file" {
-        return "file".clone()
+        return "file"
     }
     if std.os.macos() {
-        "keychain".clone()
+        "keychain"
     } else {
-        "file".clone()
+        "file"
     }
 }
 
 // Person-facing place, used in references ("in Keychain on this Mac").
 fn vault_place(cfg: VaultCfg) -> str {
     if vault_backend(cfg) == "keychain" {
-        "Keychain on this Mac".clone()
+        "Keychain on this Mac"
     } else {
-        "owner-only file on this machine".clone()
+        "owner-only file on this machine"
     }
 }
 
@@ -356,15 +356,15 @@ fn crypto_paths(cfg: VaultCfg) -> Vec<str> {
         return out
     }
     if std.os.linux() {
-        out.push("libcrypto.so.3".clone())
-        out.push("libcrypto.so.1.1".clone())
-        out.push("libcrypto.so".clone())
+        out.push("libcrypto.so.3")
+        out.push("libcrypto.so.1.1")
+        out.push("libcrypto.so")
     } else {
         // Only used by tests on macOS hosts; production macOS uses the Keychain.
-        out.push("/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib".clone())
-        out.push("/usr/local/opt/openssl@3/lib/libcrypto.3.dylib".clone())
-        out.push("/opt/homebrew/lib/libcrypto.3.dylib".clone())
-        out.push("/usr/local/lib/libcrypto.3.dylib".clone())
+        out.push("/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib")
+        out.push("/usr/local/opt/openssl@3/lib/libcrypto.3.dylib")
+        out.push("/opt/homebrew/lib/libcrypto.3.dylib")
+        out.push("/usr/local/lib/libcrypto.3.dylib")
     }
     out
 }
@@ -810,41 +810,41 @@ test "vault: owner-only encrypted file round trips and rejects tampering" {
     provide { std.sys.Host, std.Unsafe, SecDyn } {
         let tmp = std.r#test.TempDir.with_prefix("bloodyagent-vault")?
         defer comp_test_cleanup(move tmp)
-        let cfg = VaultCfg { backend: "file".clone(), dir: tmp.path(), file: "v.aes".clone(), key_file: "v.key".clone() }
+        let cfg = VaultCfg { backend: "file", dir: tmp.path(), file: "v.aes", key_file: "v.key" }
         if vault_ready(cfg.clone()) {
-        let put = vault_put(cfg.clone(), "s1/item-a".clone(), std.bytes.of_str("canary-file-value-9f3a"))
+        let put = vault_put(cfg.clone(), "s1/item-a", std.bytes.of_str("canary-file-value-9f3a"))
         assert put.ok
-        let got = vault_get(cfg.clone(), "s1/item-a".clone())
+        let got = vault_get(cfg.clone(), "s1/item-a")
         assert got.ok && got.found && got.value.len() == 22u64
         assert (std.text.from_utf8(got.value.clone())? == "canary-file-value-9f3a")
-        assert vault_get(cfg.clone(), "s1/missing".clone()).ok
-        let missing = vault_get(cfg.clone(), "s1/missing".clone())
+        assert vault_get(cfg.clone(), "s1/missing").ok
+        let missing = vault_get(cfg.clone(), "s1/missing")
         assert !missing.found
         // Overwrite and delete.
-        assert vault_put(cfg.clone(), "s1/item-a".clone(), std.bytes.of_str("second-value-77")).ok
-        let got2 = vault_get(cfg.clone(), "s1/item-a".clone())
+        assert vault_put(cfg.clone(), "s1/item-a", std.bytes.of_str("second-value-77")).ok
+        let got2 = vault_get(cfg.clone(), "s1/item-a")
         assert (std.text.from_utf8(got2.value.clone())? == "second-value-77")
-        assert vault_delete(cfg.clone(), "s1/item-a".clone()).ok
-        assert !vault_get(cfg.clone(), "s1/item-a".clone()).found
+        assert vault_delete(cfg.clone(), "s1/item-a").ok
+        assert !vault_get(cfg.clone(), "s1/item-a").found
         // The vault file never holds the plaintext.
-        assert vault_put(cfg.clone(), "s1/item-b".clone(), std.bytes.of_str("canary-file-value-9f3a")).ok
-        let raw = std.sys.Fs.read(std.path.join(tmp.path(), "v.aes".clone()))?
+        assert vault_put(cfg.clone(), "s1/item-b", std.bytes.of_str("canary-file-value-9f3a")).ok
+        let raw = std.sys.Fs.read(std.path.join(tmp.path(), "v.aes"))?
         let raw_text = std.text.from_utf8(raw) ?? ""
         assert !raw_text.contains("canary-file-value")
         // Tampering is detected.
-        let tampered = std.sys.Fs.read(std.path.join(tmp.path(), "v.aes".clone()))?
+        let tampered = std.sys.Fs.read(std.path.join(tmp.path(), "v.aes"))?
         tampered[tampered.len() - 1u64] = tampered[tampered.len() - 1u64] ^ 1u8
-        std.sys.Fs.write(std.path.join(tmp.path(), "v.aes".clone()), tampered)?
-        let bad = vault_get(cfg.clone(), "s1/item-b".clone())
+        std.sys.Fs.write(std.path.join(tmp.path(), "v.aes"), tampered)?
+        let bad = vault_get(cfg.clone(), "s1/item-b")
         assert !bad.ok && !bad.found
         // A fresh key does not open the old file: the vault refuses instead of wiping it.
-        std.sys.Fs.remove(std.path.join(tmp.path(), "v.key".clone()))?
-        let stale = vault_put(cfg.clone(), "s1/item-c".clone(), std.bytes.of_str("fresh-key-value"))
+        std.sys.Fs.remove(std.path.join(tmp.path(), "v.key"))?
+        let stale = vault_put(cfg.clone(), "s1/item-c", std.bytes.of_str("fresh-key-value"))
         assert !stale.ok && stale.message.contains("could not be opened")
         // Removing the unreadable file lets a fresh vault start cleanly.
-        std.sys.Fs.remove(std.path.join(tmp.path(), "v.aes".clone()))?
-        assert vault_put(cfg.clone(), "s1/item-c".clone(), std.bytes.of_str("fresh-key-value")).ok
-        let fresh = vault_get(cfg.clone(), "s1/item-c".clone())
+        std.sys.Fs.remove(std.path.join(tmp.path(), "v.aes"))?
+        assert vault_put(cfg.clone(), "s1/item-c", std.bytes.of_str("fresh-key-value")).ok
+        let fresh = vault_get(cfg.clone(), "s1/item-c")
         assert fresh.ok && fresh.found && (std.text.from_utf8(fresh.value.clone())? == "fresh-key-value")
         }
     }
@@ -859,8 +859,8 @@ test "vault: Keychain stores a fresh test item device-only and removes it" {
         // and deletes the item it created a moment ago, so no Keychain prompt
         // can appear and no pre-existing item is ever touched.
         let service = "com.bloodyagent.secrets.selftest.${comp_new_key("s")}"
-        let cfg = VaultCfg { backend: "keychain".clone(), service: service.clone() }
-        let acct = "self-test/item-1".clone()
+        let cfg = VaultCfg { backend: "keychain", service: service.clone() }
+        let acct = "self-test/item-1"
         assert vault_get(cfg.clone(), acct.clone()).ok
         let pre = vault_get(cfg.clone(), acct.clone())
         assert pre.ok && !pre.found
