@@ -12,6 +12,15 @@ if [ -f blood-lint.json ]; then
 fi
 if git grep -nE '^(<<<<<<<|>>>>>>>) ' -- . ':!.github/ci/policy.sh'; then say "Unresolved merge conflict"; fi
 if git grep -nIP '/Users/(?!ada/)[a-z]+/' -- '*.blood' '*.html' '*.js' 'docs-site/content/*'; then say "A path from someone's own computer"; fi
+# The look of the app, see docs/design-system.md.
+app=(ui/*.blood design/kit/*.blood secureform/src/*.blood)
+if git grep -nE '0x[0-9A-Fa-f]{6}u32' -- "${app[@]}" ':!design/kit/tokens.blood'; then say "A colour outside design/tone and design/kit/tokens.blood"; fi
+if git grep -nP '\bui\.(Style|Font|Color|Box|Insets)\b' -- 'ui/*.blood'; then say "The app describes its own look. Give design/kit the meaning and let it draw"; fi
+if git grep -nP 'Font\.(sized|aligned)\([0-9]' -- "${app[@]}"; then say "A text size outside the tokens"; fi
+if git grep -nP '\b(label|title): "[^"$]{29,}"|\b(button|link|fact|sheet)\(("[^"]*", )?"[^"$]{29,}"' -- 'ui/*.blood'; then say "A label longer than 28 letters"; fi
+if git grep -nP '[\x{1F000}-\x{1FAFF}\x{2600}-\x{26FF}]' -- "${app[@]}" | grep -v '🩸'; then say "A picture character. Use a sign from design/kit"; fi
+small=$(sed -n 's/^pub const SMALL: f32 = \([0-9.]*\).*/\1/p' design/tone/tone.blood)
+awk -v s="${small:-0}" 'BEGIN { exit !(s >= 13) }' || say "The smallest text is under 13 points"
 # The same version everywhere.
 v=$(sed -n 's/^ *version: "\(.*\)"/\1/p' package.blood | head -1)
 grep -q "<string>$v</string>" Info.plist || say "Info.plist is not at $v"
