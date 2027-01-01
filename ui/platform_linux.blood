@@ -19,11 +19,6 @@ namespace panel
 // window loop, never from draw. Nothing here logs a value.
 
 // XDG base directory kinds.
-const PLAT_XDG_CONFIG: u64 = 0u64
-const PLAT_XDG_DATA: u64 = 1u64
-const PLAT_XDG_STATE: u64 = 2u64
-const PLAT_XDG_CACHE: u64 = 3u64
-const PLAT_XDG_RUNTIME: u64 = 4u64
 
 // Named font fallbacks. The bundle carries Inter and JetBrains Mono (SIL OFL
 // 1.1, see licenses/) and a fonts.conf that prefers them; without the bundle,
@@ -347,52 +342,6 @@ fn plat_ui_scale_milli() -> u64 needs { std.sys.Env } {
     let s = std.num.parse_f64(v.clone()) ?? return 0u64
     if !(s >= 0.5 && s <= 4.0) { return 0u64 }
     (s * 1000.0 + 0.5).to_u64()
-}
-
-// ---- XDG paths --------------------------------------------------------------
-
-// XDG Base Directory rule: a variable counts only when it is a non-empty
-// absolute path; otherwise the default under $HOME applies. Pure for tests.
-fn plat_xdg_resolve(value: str, home: str, fallback: str) -> str {
-    if value.starts_with("/") { return value.clone() }
-    if fallback.is_empty() { return home.clone() }
-    "${home}/${fallback}"
-}
-
-// $BLOODYAGENT_HOME/window2-prefs.txt when set (tests, portable profiles),
-// otherwise $XDG_STATE_HOME/bloodyagent/window2-prefs.txt.
-fn plat_prefs_path_for(custom_home: str, xdg_state_home: str, home: str) -> str {
-    if !custom_home.is_empty() { return "${custom_home}/window2-prefs.txt" }
-    "${plat_xdg_resolve(xdg_state_home.clone(), home.clone(), ".local/state")}/bloodyagent/window2-prefs.txt"
-}
-
-priv fn xdg_or(env: str, fallback: str) -> str needs { std.sys.Env } {
-    let v = std.sys.Env.var(env).unwrap_or("")
-    let home = std.sys.Env.var("HOME").unwrap_or(".")
-    plat_xdg_resolve(v, home, fallback)
-}
-
-// 0 config, 1 data, 2 state, 3 cache, 4 runtime (empty when XDG_RUNTIME_DIR is
-// not an absolute path). ADirectory variables that are not absolute are
-// ignored, as the XDG Base Directory Specification requires.
-fn plat_xdg_dir(kind: u64) -> str needs { std.sys.Env } {
-    if kind == PLAT_XDG_CONFIG { return xdg_or("XDG_CONFIG_HOME", ".config") }
-    if kind == PLAT_XDG_DATA { return xdg_or("XDG_DATA_HOME", ".local/share") }
-    if kind == PLAT_XDG_STATE { return xdg_or("XDG_STATE_HOME", ".local/state") }
-    if kind == PLAT_XDG_CACHE { return xdg_or("XDG_CACHE_HOME", ".cache") }
-    if kind == PLAT_XDG_RUNTIME {
-        let r = std.sys.Env.var("XDG_RUNTIME_DIR").unwrap_or("")
-        if r.starts_with("/") { return r }
-    }
-    ""
-}
-
-fn plat_prefs_path() -> str needs { std.sys.Env } {
-    plat_prefs_path_for(
-        std.sys.Env.var("BLOODYAGENT_HOME").unwrap_or(""),
-        std.sys.Env.var("XDG_STATE_HOME").unwrap_or(""),
-        std.sys.Env.var("HOME").unwrap_or("."),
-    )
 }
 
 // ---- Clipboard, links, files, notifications ---------------------------------

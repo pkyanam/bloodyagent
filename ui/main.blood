@@ -13,6 +13,14 @@ fn kept(home: str) -> Prefs needs { std.sys.Fs } {
     std.json.decode<Prefs>(t) ?? Prefs {}
 }
 
+/// What a Linux desktop asks for. Starts short helper programs, so only now and then.
+fn linux_wish() -> kit.Wishes needs { std.sys.Env, std.sys.Process } {
+    let a = plat_read_appearance()
+    kit.Wishes { look: if a.known && !a.dark { .Light } else { .Dark }, solid: true, still: a.reduce_motion }
+}
+
+const LINUX_WISH_MS: u64 = 5_000u64
+
 pub fn main() -> u8 {
     provide { std.sys.Host, std.os.Libc, ui.WindowHost, kit.Desktop, kit.Live, mascot_cg.CG, Mic } {
         let args = std.os.args()
@@ -28,11 +36,15 @@ pub fn main() -> u8 {
             w: number(args, "--width", 1180.0), h: number(args, "--height", 760.0), look
             material: if flag(args, "--solid") is .Some(_) { .Some(kit.Material.Solid) } else { .None }
             rail: flag(args, "--rail") is .Some(_), details: flag(args, "--details") is .Some(_)
+            wish: if std.os.linux() { linux_wish() } else { kit.Wishes {} }
+            scale: if std.os.linux() { plat_ui_scale_milli() } else { 0u64 }
         }, a.screen())
         let .Some(w) = move opened else { a.jobs.close(); return 3u8 }
         let born = std.perf.now_ns()
         let scene = Scene.from(args, std.sys.Env.var_non_empty("BLOODYAGENT_HOME") is .Some(_))
+        let wished = born
         while w.turn(a.patience()) is .Some(asked) {
+            if std.os.linux() && std.perf.now_ns() - wished > LINUX_WISH_MS * 1_000_000u64 { wished = std.perf.now_ns(); w.wish(linux_wish()) }
             let changed = false
             for act in move asked { if a.take(move act) { changed = true } }
             if (a.page() == "mac" || a.page() == "first-mac") && a.now > a.mac_at + 1_500u64 { a.mac_at = a.now; a.mic = mic_ready(); a.read("mac") }

@@ -14,6 +14,10 @@ pub struct Start {
     pub material: Option<Material> = .None
     pub rail: bool = false
     pub details: bool = false
+    /// What the desktop asks for, where the kit cannot read it itself.
+    pub wish: Wishes = Wishes {}
+    /// A size on top of the display's own, in thousandths. 0 keeps the display's.
+    pub scale: u64 = 0u64
 }
 
 pub struct Window {
@@ -41,11 +45,12 @@ priv fn draft_id() -> ui.Id { ui.key("root").child("body").child("main").child("
 pub fn Window.open(move start: Start, move screen: Screen) -> Option<Window> needs { ui.WindowHost, Desktop, mascot_cg.CG } {
     let sh = ui.Window.open(start.w, start.h, "bloodyagent", .Dark, .Standard { unified_toolbar: true, min_w_pt: WINDOW_MIN_W, min_h_pt: WINDOW_MIN_H })
     if !sh.is_open() { sh.close(); return .None }
+    if start.scale > 0u64 { let _ = sh.set_ui_scale(start.scale) }
     let .Some(doc) = ui.SharedDocument.new(ui.key("draft"), "", ui.doc.HistoryLimit {}, 2u64) else { sh.close(); return .None }
     let .Some(pane) = doc.mount(ui.key("draft pane"), 1u64) else { sh.close(); return .None }
     let host = sh.host_handle()
     let scene = ui.Scene.open<Msg>(4096u64, start.w, start.h)
-    let want = wishes()
+    let want = wishes(start.wish)
     let ruler = Ruler.new()
     ruler.host = host
     let state = State {
@@ -76,6 +81,9 @@ pub fn Window.open(move start: Start, move screen: Screen) -> Option<Window> nee
     }
     .Some(move w)
 }
+
+/// Tells the window what the desktop asks for now. It is taken up within a second.
+pub fn Window.wish(mut w: Window, now: Wishes) { w.start.wish = now }
 
 /// Shows a changed screen.
 pub fn Window.show(mut w: Window, move screen: Screen) needs { ui.WindowHost, mascot_cg.CG } {
@@ -119,7 +127,7 @@ pub fn Window.turn(mut w: Window, wait_ms: u64) -> Option<Vec<Action>> needs { u
         let now = std.perf.now_ns()
         if now - w.looked > 1_000_000_000u64 {
             w.looked = now
-            let want = wishes()
+            let want = wishes(w.start.wish)
             let look = w.start.look ?? want.look
             let material = w.start.material ?? (if want.solid { Material.Solid } else { Material.Glass })
             if look != parts.state.look || material != parts.state.material {
