@@ -134,7 +134,8 @@ fn access_run_id_write(home: str) -> str needs { std.sys.Fs, std.sys.Clock } {
 }
 
 fn access_run_id_clear(home: str) needs { std.sys.Fs } {
-    try { comp_remove_if_exists(access_run_path(home))? } catch { CompFailure { .. } => {} }
+    // Best effort: a missing or unreadable run id is the same as having none.
+    let _ = comp_try_remove(access_run_path(home))
 }
 
 // ---- encoding ----
@@ -465,7 +466,7 @@ fn access_effective(
 // computer/source granted may do them within limits. Turning full access on or
 // off, changing limits or policy, pairing a device and reaching an ungranted
 // source are never allowed here.
-fn access_action_allowed(state: AccessState, reg: ComputerRegistry, bot: str, origin: str, action: str, now: u64, run_id: str) -> bool {
+priv fn access_action_allowed(state: AccessState, reg: ComputerRegistry, bot: str, origin: str, action: str, now: u64, run_id: str) -> bool {
     if action == "enable_full_access" || action == "disable_full_access" || action == "change_limits" || action == "change_policy" || action == "pair_device" || action == "set_access" {
         return false
     }
@@ -493,7 +494,7 @@ fn access_action_allowed(state: AccessState, reg: ComputerRegistry, bot: str, or
 
 // Per-call price check for priced tools (Monid): "" when allowed, otherwise
 // the reason to stop instead of asking.
-fn access_call_price_reason(limits: AccessEffective, price_micros: Option<u64>) -> str {
+priv fn access_call_price_reason(limits: AccessEffective, price_micros: Option<u64>) -> str {
     if limits.call_none {
         return ""
     }
@@ -525,7 +526,7 @@ fn access_scope_ok(scope: str, bot: str) -> bool fails { CompFailure } {
 }
 
 fn access_turn_on(state: AccessState, scope: str, bot: str, until: str, run_id: str, include_others: bool, now: u64) -> AccessState fails { CompFailure } {
-    let scoped = access_scope_ok(scope.clone(), bot.clone())?
+    let _ = access_scope_ok(scope.clone(), bot.clone())?
     if !(until == "hour" || until == "quit" || until == "off") {
         fail comp_fail("--until must be 1h, quit or off", 0, "usage")
     }
@@ -552,7 +553,7 @@ fn access_turn_on(state: AccessState, scope: str, bot: str, until: str, run_id: 
 }
 
 fn access_turn_off(state: AccessState, scope: str, bot: str) -> AccessState fails { CompFailure } {
-    let scoped = access_scope_ok(scope.clone(), bot.clone())?
+    let _ = access_scope_ok(scope.clone(), bot.clone())?
     let out = state.clone()
     if scope == "workspace" {
         let grant = state.workspace.clone()
@@ -576,7 +577,7 @@ fn access_turn_off(state: AccessState, scope: str, bot: str) -> AccessState fail
 // value: "inherit" clears the override, "off"/"none" sets the limit to none,
 // anything else must be a valid number.
 fn access_set_limit(state: AccessState, scope: str, bot: str, field: str, value: str) -> AccessState fails { CompFailure } {
-    let scoped = access_scope_ok(scope.clone(), bot.clone())?
+    let _ = access_scope_ok(scope.clone(), bot.clone())?
     let raw = value.trim()
     let lower = std.text.ascii_lower_str(raw.clone())
     let stored = if lower == "inherit" || lower == "default" {

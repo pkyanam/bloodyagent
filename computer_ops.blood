@@ -4,7 +4,6 @@ namespace bloodyagent
 // markers, detached command runs with polling, setup/delete flows and waiting
 // for sandbox states. Everything here uses only documented Boat endpoints.
 
-const COMP_LOCK_WAIT_MS: u64 = 150_000u64
 const COMP_CANCEL_STALE_S: u64 = 120u64
 const COMP_DEFAULT_CAPTURE: u64 = 65_536u64
 
@@ -49,38 +48,6 @@ struct CompRunOutcome {
     command_id: str = "",
     message: str = "",
     oom_killed: bool = false,
-}
-
-fn comp_lock_acquire(dir: str, agent: str, tool: str) -> std.sys.Fs.Lock needs { std.sys.Fs, std.sys.Clock } fails { CompFailure } {
-    comp_ensure_dir(dir)?
-    let lock = try {
-        std.sys.Fs.lock_path_within(comp_lock_path(dir), std.time.millis(COMP_LOCK_WAIT_MS.to_i64()), .Exclusive)?
-    } catch {
-        std.sys.IoError { .. } => fail comp_fail("computer busy: another command holds the shared computer lock; try again", 0, "busy")
-    }
-    comp_save_holder(dir, CompHolder { agent: agent.clone(), tool: tool.clone(), since: comp_unix_now() })
-    lock
-}
-
-fn comp_clear_holder(dir: str) needs { std.sys.Fs } {
-    comp_remove_if_exists(comp_holder_path(dir)) ?? ()
-}
-
-fn comp_lock_is_held(dir: str) -> bool needs { std.sys.Fs } {
-    let path = comp_lock_path(dir)
-    if !(std.sys.Fs.exists(path) ?? false) {
-        return false
-    }
-    let probe = try { std.sys.Fs.try_lock_path(path, .Exclusive)? } catch {
-        std.sys.IoError { .. } => return false
-    }
-    match probe {
-        .Some(lock) => {
-            std.sys.Fs.Lock.release(move lock)
-            false
-        }
-        .None => true
-    }
 }
 
 fn comp_cancel_matches(dir: str, agent: str, since_ns: u64) -> bool needs { std.sys.Fs } {
@@ -194,7 +161,11 @@ fn comp_run_detached(c: CompClient, dir: str, sandbox_id: str, command: str, opt
         }
         let duration = (std.sys.Clock.now() - start) / 1_000_000u64
         if poll_failed {
-            try { let _ = comp_command_kill(c, sandbox_id, process_id)? } catch { CompFailure { .. } => {} }
+            let killed = try { comp_command_kill(c, sandbox_id, process_id)? }
+            match killed {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
             return CompRunOutcome {
                 reason: "failed",
                 process_id,
@@ -261,7 +232,11 @@ fn comp_run_detached(c: CompClient, dir: str, sandbox_id: str, command: str, opt
         }
         let now = std.sys.Clock.now()
         if comp_cancel_matches(dir, opts.agent, opts.cancel_from_ns) || comp_stop_active_near(dir, opts.cancel_from_ns) {
-            try { let _ = comp_command_kill(c, sandbox_id, process_id)? } catch { CompFailure { .. } => {} }
+            let killed = try { comp_command_kill(c, sandbox_id, process_id)? }
+            match killed {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
             comp_clear_cancel_for(dir, opts.agent)
             return CompRunOutcome {
                 reason: "cancelled",
@@ -278,7 +253,11 @@ fn comp_run_detached(c: CompClient, dir: str, sandbox_id: str, command: str, opt
             }
         }
         if now >= deadline {
-            try { let _ = comp_command_kill(c, sandbox_id, process_id)? } catch { CompFailure { .. } => {} }
+            let killed = try { comp_command_kill(c, sandbox_id, process_id)? }
+            match killed {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
             return CompRunOutcome {
                 reason: "timeout",
                 process_id,

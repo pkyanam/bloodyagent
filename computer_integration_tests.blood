@@ -446,12 +446,12 @@ test "full access: no request is created, limits stop, outside stays normal, off
         }
         assert mut_denied
         // The CLI preview does not enable anything; the confirmed direct command does.
-        let _ = try { access_cli(["access", "full", "--workspace", "--until", "off", "--json"])? } catch { std.sys.IoError { .. } => {} }
+        access_cli(["access", "full", "--workspace", "--until", "off", "--json"])?
         let preview = std.sys.Stdio.Capture.stdout_text()?
         assert preview.contains("\"confirmed\":false") && preview.contains("\"enabled\":false")
         std.sys.Stdio.CaptureControl.clear_stdout()
         assert !access_load(home.clone())?.workspace.full
-        let _ = try { access_cli(["access", "full", "--workspace", "--until", "off", "--confirm", "--json"])? } catch { std.sys.IoError { .. } => {} }
+        access_cli(["access", "full", "--workspace", "--until", "off", "--confirm", "--json"])?
         let enabled = std.sys.Stdio.Capture.stdout_text()?
         assert enabled.contains("\"confirmed\":true") && enabled.contains("\"enabled\":true") && enabled.contains("\"until\":\"off\"")
         std.sys.Stdio.CaptureControl.clear_stdout()
@@ -513,7 +513,7 @@ test "full access: no request is created, limits stop, outside stays normal, off
         // Raising the limit is a person command, never a tool; reset and turn full access off via CLI.
         let state2 = access_load(home.clone())?
         access_save(home.clone(), access_set_limit(state2, "workspace", "", "steps", "inherit")?)?
-        let _ = try { access_cli(["access", "off", "--workspace", "--json"])? } catch { std.sys.IoError { .. } => {} }
+        access_cli(["access", "off", "--workspace", "--json"])?
         assert std.sys.Stdio.Capture.stdout_text()?.contains("\"enabled\":false")
         std.sys.Stdio.CaptureControl.clear_stdout()
         // Off takes effect before the next action: the very next turn is back to the normal Watch denial.
@@ -521,7 +521,7 @@ test "full access: no request is created, limits stop, outside stays normal, off
         let reply_off = it_turn(home.clone(), "ivy", "person", "Run it.")
         assert reply_off == "Final: missing output."
         // access status JSON reports the off state and the limits.
-        let _ = try { access_cli(["access", "status", "--json"])? } catch { std.sys.IoError { .. } => {} }
+        access_cli(["access", "status", "--json"])?
         let status = std.sys.Stdio.Capture.stdout_text()?
         assert status.contains("\"active\":false") && status.contains("\"workspace\"")
         std.sys.Stdio.CaptureControl.clear_stdout()
@@ -875,9 +875,10 @@ test "CLI JSON: status, view redaction and secret pipe, screenshot, lease take a
         std.sys.Env.Test.set("BOAT_API_URL", "${boat}/api/v1")
         it_setup_workspace(home.clone(), boat.clone(), "boat")?
         let jpath = journal_path(home.clone())?
+        std.sys.Fs.write(jpath.clone(), std.bytes.of_str(""))?
 
         // status JSON (what the Computer panel reads)
-        let _ = try { computer_cli(["computer", "status", "--json"])? } catch { std.sys.IoError { .. } => {} }
+        computer_cli(["computer", "status", "--json"])?
         let status = std.sys.Stdio.Capture.stdout_text()?
         std.sys.Stdio.CaptureControl.clear_stdout()
         assert status.contains("\"ok\":true") && status.contains("\"command\":\"status\"")
@@ -888,14 +889,14 @@ test "CLI JSON: status, view redaction and secret pipe, screenshot, lease take a
         assert !status.contains("boat_ok") && !status.contains("SECRETDESKTOP")
 
         // view redacts the secret URL unless a private pipe is provided
-        let _ = try { computer_cli(["computer", "view", "--json"])? } catch { std.sys.IoError { .. } => {} }
+        computer_cli(["computer", "view", "--json"])?
         let view_json = std.sys.Stdio.Capture.stdout_text()?
         std.sys.Stdio.CaptureControl.clear_stdout()
         assert view_json.contains("\"command\":\"view\"") && view_json.contains("\"redacted\":true") && view_json.contains("\"url\":null")
         assert view_json.contains("\"kind\":\"desktop\"") && view_json.contains("\"secretPipe\":null")
         assert !view_json.contains("SECRETDESKTOP")
         let pipe = "${tmp.path()}/viewer.pipe"
-        let _ = try { computer_cli(["computer", "view", "--json", "--secret-pipe", pipe.clone()])? } catch { std.sys.IoError { .. } => {} }
+        computer_cli(["computer", "view", "--json", "--secret-pipe", pipe.clone()])?
         let view_pipe = std.sys.Stdio.Capture.stdout_text()?
         std.sys.Stdio.CaptureControl.clear_stdout()
         assert view_pipe.contains("\"redacted\":true") && view_pipe.contains("\"url\":null")
@@ -903,17 +904,17 @@ test "CLI JSON: status, view redaction and secret pipe, screenshot, lease take a
         assert !view_pipe.contains("SECRETDESKTOP")
         let pipe_text = std.sys.Fs.read_text(pipe.clone())?
         assert pipe_text == "https://desktop.fake/stream?token=SECRETDESKTOP"
-        let _ = try { computer_cli(["computer", "view", "--kind", "browser", "--json"])? } catch { std.sys.IoError { .. } => {} }
+        computer_cli(["computer", "view", "--kind", "browser", "--json"])?
         let view_browser = std.sys.Stdio.Capture.stdout_text()?
         std.sys.Stdio.CaptureControl.clear_stdout()
         assert view_browser.contains("\"kind\":\"browser\"") && view_browser.contains("\"redacted\":true")
         assert !view_browser.contains("SECRETBROWSER")
-        let jtext = try { std.sys.Fs.read_text(jpath.clone())? } catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+        let jtext = std.sys.Fs.read_text(jpath.clone())?
         assert !jtext.contains("SECRETDESKTOP") && !jtext.contains("SECRETBROWSER")
 
         // screenshot to a file vs base64 in JSON
         let shot_path = "${tmp.path()}/shot.png"
-        let _ = try { computer_cli(["computer", "screenshot", "--out", shot_path.clone(), "--json"])? } catch { std.sys.IoError { .. } => {} }
+        computer_cli(["computer", "screenshot", "--out", shot_path.clone(), "--json"])?
         let shot_json = std.sys.Stdio.Capture.stdout_text()?
         std.sys.Stdio.CaptureControl.clear_stdout()
         let shot_bytes = std.sys.Fs.read_regular_bounded(shot_path.clone(), 100_000u64)?
@@ -922,18 +923,18 @@ test "CLI JSON: status, view redaction and secret pipe, screenshot, lease take a
         assert shot_json.contains("\"width\":1280") && shot_json.contains("\"height\":720")
         assert shot_json.contains("\"file\":${std.json.encode(shot_path.clone())}")
         assert !shot_json.contains("iVBORw0KGgo")
-        let _ = try { computer_cli(["computer", "screenshot", "--json"])? } catch { std.sys.IoError { .. } => {} }
+        computer_cli(["computer", "screenshot", "--json"])?
         let shot_raw = std.sys.Stdio.Capture.stdout_text()?
         std.sys.Stdio.CaptureControl.clear_stdout()
         assert shot_raw.contains("\"pngBase64\":\"iVBORw0KGgo")
 
         // lease take / hand-back JSON through the CLI
-        let _ = try { computer_cli(["computer", "take", "--json"])? } catch { std.sys.IoError { .. } => {} }
+        computer_cli(["computer", "take", "--json"])?
         let take_json = std.sys.Stdio.Capture.stdout_text()?
         std.sys.Stdio.CaptureControl.clear_stdout()
         assert take_json.contains("\"command\":\"take\"") && take_json.contains("\"taken\":true")
         assert take_json.contains("\"person\":true") && comp_lease_peek(home.clone(), "boat").person
-        let _ = try { computer_cli(["computer", "hand-back", "--json"])? } catch { std.sys.IoError { .. } => {} }
+        computer_cli(["computer", "hand-back", "--json"])?
         let back_json = std.sys.Stdio.Capture.stdout_text()?
         std.sys.Stdio.CaptureControl.clear_stdout()
         assert back_json.contains("\"command\":\"hand-back\"") && back_json.contains("\"handedBack\":true")

@@ -477,7 +477,7 @@ fn tools_save(home: str, file: ToolsFile) needs { std.sys.Fs } fails { CompFailu
 
 // Registers or replaces a source (fingerprints recomputed from its fields).
 // Grants for other sources and existing per-bot grants for this source stay.
-fn tools_register_source(home: str, source: ToolSource) needs { std.sys.Fs, std.sys.Clock } fails { CompFailure } {
+priv fn tools_register_source(home: str, source: ToolSource) needs { std.sys.Fs, std.sys.Clock } fails { CompFailure } {
     let file = tools_load(home.clone())?
     let checked = tools_make_source(source.id.clone(), source.kind.clone(), source.title.clone(), source.enabled, source.version.clone(), source.tools.clone())?
     let out: Vec<ToolSource> = []
@@ -569,7 +569,7 @@ fn tools_grant_level(file: ToolsFile, bot: str, source: str) -> Perm {
     .Off
 }
 
-fn tools_set_grant(home: str, bot: str, source: str, level: str) needs { std.sys.Fs } fails { CompFailure } {
+priv fn tools_set_grant(home: str, bot: str, source: str, level: str) needs { std.sys.Fs } fails { CompFailure } {
     if !name_ok(bot) {
         fail comp_fail("invalid bot name", 0, "usage")
     }
@@ -678,7 +678,7 @@ fn tools_combine_decisions(a: PermDecision, b: PermDecision) -> PermDecision {
 
 // ---- Visibility: few tools at a time ----
 
-fn tools_visible_for(file: ToolsFile, bot: str, computer_ceiling: Perm) -> ToolsView {
+priv fn tools_visible_for(file: ToolsFile, bot: str, computer_ceiling: Perm) -> ToolsView {
     let out: Vec<ToolDef> = []
     let mut_comp = tools_computer_source()
     for t in mut_comp.tools {
@@ -708,7 +708,7 @@ fn tools_visible_for(file: ToolsFile, bot: str, computer_ceiling: Perm) -> Tools
 
 // find_tool search: case-insensitive substring over id, title and description
 // of tools the bot can actually use (never disabled or Off tools).
-fn tools_find(file: ToolsFile, bot: str, query: str, computer_ceiling: Perm) -> Vec<ToolDef> {
+priv fn tools_find(file: ToolsFile, bot: str, query: str, computer_ceiling: Perm) -> Vec<ToolDef> {
     let view = tools_visible_for(file, bot, computer_ceiling)
     let all: Vec<ToolDef> = if view.needs_discovery {
         let mut_out: Vec<ToolDef> = []
@@ -745,7 +745,7 @@ fn tools_find(file: ToolsFile, bot: str, query: str, computer_ceiling: Perm) -> 
     out
 }
 
-fn tools_tool_usable(file: ToolsFile, bot: str, t: ToolDef, computer_ceiling: Perm) -> bool {
+priv fn tools_tool_usable(file: ToolsFile, bot: str, t: ToolDef, computer_ceiling: Perm) -> bool {
     let ceiling = perm_strictest(perm_strictest(comp_perm_from_name(file.policy.clone()), comp_perm_from_name(t.level.clone())), tools_grant_level(file.clone(), bot.clone(), t.source.clone()))
     let extra = if t.source == "computer" { computer_ceiling } else { Perm.Full }
     let effective = perm_strictest(ceiling, extra)
@@ -863,7 +863,7 @@ fn tools_approval_binding_ok(home: str, req_id: u64, def: ToolDef, expected_hash
 
 // ---- Result bounds, cancel and journal ----
 
-fn tools_bound_text(text: str, remaining: u64) -> (str, bool) {
+priv fn tools_bound_text(text: str, remaining: u64) -> (str, bool) {
     let limit = if remaining < TOOL_MAX_RESULT_BYTES { remaining } else { TOOL_MAX_RESULT_BYTES }
     if text.len() <= limit {
         return (text.clone(), false)
@@ -873,7 +873,7 @@ fn tools_bound_text(text: str, remaining: u64) -> (str, bool) {
     ("${head}\n[truncated: ${text.len()} bytes total${if remaining < TOOL_MAX_RESULT_BYTES { ", turn output budget" } else { "" }}; save large output to a file on the shared computer and reference the path]".clone(), true)
 }
 
-fn tools_bound_result(result: ToolResult, remaining: u64) -> (ToolResult, u64) {
+priv fn tools_bound_result(result: ToolResult, remaining: u64) -> (ToolResult, u64) {
     let out = result.clone()
     let pair = tools_bound_text(result.text.clone(), remaining)
     out.text = pair.0
@@ -884,7 +884,7 @@ fn tools_bound_result(result: ToolResult, remaining: u64) -> (ToolResult, u64) {
     (out, used)
 }
 
-fn tools_expired(deadline_ns: u64, now_ns: u64) -> bool {
+priv fn tools_expired(deadline_ns: u64, now_ns: u64) -> bool {
     deadline_ns > 0u64 && now_ns >= deadline_ns
 }
 
@@ -1103,7 +1103,7 @@ test "tools registry: approval hash binds fingerprint and args; result bounds" {
     assert tools_expired(100u64, 100u64) && !tools_expired(100u64, 99u64) && !tools_expired(0u64, 999u64)
 }
 
-fn tools_test_book(home: str) -> Book needs { std.sys.Fs, std.sys.Clock } {
+priv fn tools_test_book(home: str) -> Book needs { std.sys.Fs, std.sys.Clock } {
     let out = fresh_book()
     let path = try { journal_path(home)? } catch { std.sys.IoError { .. } => return out }
     let lock = try { std.sys.Fs.lock_path(path)? } catch { std.sys.IoError { .. } => return out }
@@ -1117,7 +1117,7 @@ fn tools_test_book(home: str) -> Book needs { std.sys.Fs, std.sys.Clock } {
 }
 
 // Approves request `req_id` exactly like Book.change in teammates.blood does.
-fn tools_test_approve(home: str, req_id: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+priv fn tools_test_approve(home: str, req_id: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
     let path = try { journal_path(home)? } catch { std.sys.IoError { .. } => return false }
     let b = fresh_book()
     let lock = try { std.sys.Fs.lock_path(path.clone())? } catch { std.sys.IoError { .. } => return false }

@@ -338,8 +338,6 @@ fn comp_cmd_status(g: CompGlobals) needs { std.sys.Process, std.sys.Stdio, std.s
         mut_state = "unavailable"
     }
     let lease = comp_lease_peek(ctx.home.clone(), id.clone())
-    let lock_held = comp_lock_is_held(comp_computer_dir(ctx.home.clone(), id.clone()))
-    let _ = lock_held
     let caps = comp_provider_caps(entry.kind.clone())
     let bot_tools = caps.commands && status.running
     let dir = comp_computer_dir(ctx.home.clone(), id.clone())
@@ -911,16 +909,16 @@ fn comp_cmd_restore(g: CompGlobals, args: Vec<str>) needs { std.sys.Process, std
     }
     let mut_deleted = "null"
     if !old_sbx.is_empty() && old_sbx != result.action.id {
-        let mut_old_op = "already gone"
+        mut_deleted = "already gone"
         let c = comp_ctx_client(ctx.clone())?
-        let del = try {
+        try {
             let d = comp_delete_sandbox(c.clone(), old_sbx.clone())?
             let waited = comp_wait_deletion_step(c.clone(), old_sbx.clone(), d, 60000u64, 1000u64)?
-            mut_old_op = comp_deletion_json(waited)
+            mut_deleted = comp_deletion_json(waited)
         } catch {
             CompFailure { status, .. } => {
                 if status != 404u16 {
-                    mut_old_op = "previous sandbox delete failed; delete it from the Boat dashboard"
+                    mut_deleted = "previous sandbox delete failed; delete it from the Boat dashboard"
                 }
             }
         }
