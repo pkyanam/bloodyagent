@@ -65,4 +65,4 @@ Example photograph command:
 BLOODYAGENT_HOME=/tmp/w2home .build/ui2new chat --sample --width 1180 --height 760 \
   --theme dark --sidebar full --details open --details-page 2 --screenshot /tmp/ui2.png --duration 1
 ```
-`--screenshot` captures the Metal content only (sidebar transparent/native glass appears black; native glass needs a window photo). `--sample` data is in `w2_init_sample`/`w2_sample_rows` in `ui/w2.blood`. Old spike is committed on `ui2` in `spike2/`.
+`--screenshot` captures the Metal content only (sidebar transparent/native glass appears black; native glass needs a window photo). `--sample` data is in `w2_init_sample`/`w2_sample_rows` in `ui/w2.blood`.

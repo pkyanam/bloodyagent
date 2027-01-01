@@ -11,6 +11,10 @@ root="$PWD"; failed=0
 if [ -n "${CI:-}" ] && [ -f workspace.blood ]; then
   keep=; for p in "$@"; do grep -q "\"$p\"" workspace.blood && keep="$keep${keep:+, }\"$p\""; done
   sed -i.bak -E "s#members: \[[^]]*\]#members: [$keep]#" workspace.blood && rm -f workspace.blood.bak
+  # A lock entry no kept package asks for is refused. Drop the lock only when
+  # every dependency is a folder in this repository; otherwise it must keep pinning them.
+  pinned=; for p in "$@"; do grep -oE 'source: \.[A-Za-z]+' "$p/package.blood" 2>/dev/null | grep -qv 'source: \.Path' && pinned=1; done
+  [ -n "$pinned" ] || rm -f package.lock
 fi
 printf '| Package | Check | Lint | Tests | First problem |\n| --- | --- | --- | --- | --- |\n' >> "$out"
 for p in "$@"; do
