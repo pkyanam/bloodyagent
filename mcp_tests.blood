@@ -1174,13 +1174,16 @@ test "MCP stdio integration: modern and legacy handshakes, minimal environment a
         let blood_bin = mcp_test_find_blood()
         if blood_bin.is_empty() { fail mcp_failure("could not find the blood executable for the stdio fixture") }
         let src = std.sys.Fs.read_text("tests/mcp_stdio_fake.blood.txt") ?? fail mcp_failure("stdio fixture tests/mcp_stdio_fake.blood.txt is missing")
-        let script = "${state_root}/fake_stdio.blood"
-        std.sys.Fs.write_atomic(script.clone(), std.bytes.of_str(src).view_of())?
-        // Built once: every start below would otherwise compile it again, which
-        // a busy machine does not finish in time.
+        // Built once as a little package: every start below would otherwise
+        // compile it again, which a busy machine does not finish in time.
+        let folder = "${state_root}/fake"
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.write_atomic("${folder}/package.blood", std.bytes.of_str("Package { name: \"fake\", entry: \"fake.main\" }\n").view_of())?
+        std.sys.Fs.write_atomic("${folder}/main.blood", std.bytes.of_str("namespace fake\n\n${src}").view_of())?
         let server = "${state_root}/fake_stdio"
         let build = std.sys.command(blood_bin.clone())
-        build.args = ["build", script.clone(), "-o", server.clone()]
+        build.args = ["build", "-o", server.clone()]
+        std.sys.in_dir(mut build, folder)
         let _ = std.sys.Process.run_status(build)?
         assert std.sys.Fs.exists(server)?
         let root = "${state_root}/mcp"
