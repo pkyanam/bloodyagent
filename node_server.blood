@@ -701,6 +701,7 @@ fn handle_file_request(fd: std.os.Fd, mut ch: Channel, mut rt: NodeRuntime, idx:
         if msg_type == MSG_FILE_LIST {
             let .Some((rq, path)) = decode_file_path_req(body) else { return rt_error(fd, mut ch, mut rt, idx, req, NODE_E_BAD_REQUEST, "malformed list request") }
             if rq != req { return rt_error(fd, mut ch, mut rt, idx, req, NODE_E_BAD_REQUEST, "request number mismatch") }
+            if private_to_node(rt.home, path) { return rt_error(fd, mut ch, mut rt, idx, req, NODE_E_OUTSIDE_ROOTS, "the node's own folder is private") }
             match op_file_list(policy.roots, path) {
                 .Ok(entries) => return rt_send(fd, mut ch, mut rt, idx, MSG_FILE_LIST_RESULT, encode_file_list_result(req, entries).view_of()),
                 .Err(e) => return rt_error(fd, mut ch, mut rt, idx, req, e.code, e.text),
@@ -708,6 +709,7 @@ fn handle_file_request(fd: std.os.Fd, mut ch: Channel, mut rt: NodeRuntime, idx:
         }
         let .Some(m) = decode_file_read(body) else { return rt_error(fd, mut ch, mut rt, idx, req, NODE_E_BAD_REQUEST, "malformed read request") }
         if m.req != req { return rt_error(fd, mut ch, mut rt, idx, req, NODE_E_BAD_REQUEST, "request number mismatch") }
+        if private_to_node(rt.home, m.path) { return rt_error(fd, mut ch, mut rt, idx, req, NODE_E_OUTSIDE_ROOTS, "the node's own folder is private") }
         match op_file_read(policy.roots, m.path.clone(), m.offset, m.max) {
             .Ok(chunk0) => {
                 let chunk = FileChunk { req, offset: chunk0.offset, total: chunk0.total, eof: chunk0.eof, data: chunk0.data }
@@ -719,6 +721,7 @@ fn handle_file_request(fd: std.os.Fd, mut ch: Channel, mut rt: NodeRuntime, idx:
     if msg_type == MSG_FILE_DELETE {
         let .Some((rq, path)) = decode_file_path_req(body) else { return rt_error(fd, mut ch, mut rt, idx, req, NODE_E_BAD_REQUEST, "malformed delete request") }
         if rq != req { return rt_error(fd, mut ch, mut rt, idx, req, NODE_E_BAD_REQUEST, "request number mismatch") }
+        if private_to_node(rt.home, path) { return rt_error(fd, mut ch, mut rt, idx, req, NODE_E_OUTSIDE_ROOTS, "the node's own folder is private") }
         let d = decide_file_delete(levels, policy, path.clone())
         if d == Decision.Deny { return rt_error(fd, mut ch, mut rt, idx, req, NODE_E_DENIED_POLICY, "deleting files is not allowed by the effective policy") }
         if d == Decision.Ask {
@@ -741,6 +744,7 @@ fn handle_file_request(fd: std.os.Fd, mut ch: Channel, mut rt: NodeRuntime, idx:
     // File write.
     let .Some(m) = decode_file_write(body) else { return rt_error(fd, mut ch, mut rt, idx, req, NODE_E_BAD_REQUEST, "malformed write request") }
     if m.req != req { return rt_error(fd, mut ch, mut rt, idx, req, NODE_E_BAD_REQUEST, "request number mismatch") }
+    if private_to_node(rt.home, m.path) { return rt_error(fd, mut ch, mut rt, idx, req, NODE_E_OUTSIDE_ROOTS, "the node's own folder is private") }
     let resolved = safe_resolve(policy.roots, m.path.clone())
     if !resolved.ok { return rt_error(fd, mut ch, mut rt, idx, req, resolved.code, resolved.detail) }
     let d = decide_file_write(levels, policy, resolved.path.clone(), m.sha256)

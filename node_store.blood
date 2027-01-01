@@ -120,7 +120,8 @@ fn node_home_path() -> str needs { std.sys.Env } {
     let custom = env_or_empty("BLOODYAGENT_NODE_HOME")
     if !custom.is_empty() { return custom }
     let home = user_home_dir()
-    if std.os.macos() { return "${home}/Library/Application Support/bloodyagent/node" }
+    // The same place on every system: sshd settings and its key command
+    // cannot hold a path with a space, so not under "Application Support".
     let xdg = env_or_empty("XDG_DATA_HOME")
     if !xdg.is_empty() { return "${xdg}/bloodyagent/node" }
     "${home}/.local/share/bloodyagent/node"
@@ -481,9 +482,10 @@ fn ssh_sync_authorized_keys(home: str) -> bool needs { std.sys.Fs, std.sys.Rando
     ensure_dir(node_ssh_dir(home))
     let out = std.bytes.Bytes.new()
     for d in devices_load(home).devices {
-        if d.status != "revoked" && !d.client_pub.is_empty() {
-            out.push_str("restrict ${d.client_pub}\n")
-        }
+        if d.status == "revoked" { continue }
+        // Written from the decoded key, never from the text the other machine
+        // sent: a line break in its comment would add a second key.
+        if ssh_pubkey_clean(d.client_pub) is .Some(key) { out.push_str("restrict ${key}\n") }
     }
     write_private_text(authorized_keys_path(home), out.to_str() ?? "")
 }

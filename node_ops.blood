@@ -38,6 +38,24 @@ fn path_crosses_symlink(path: str) -> bool needs { std.sys.Fs } {
     false
 }
 
+// The node's own folder holds its rules, keys and paired devices. No other
+// computer may list, read or change it, even when a shared folder contains
+// it. macOS ignores case in names, so this does too.
+fn private_to_node(node_home: str, raw: str) -> bool {
+    let path = std.text.ascii_lower_str(normalize_abs(raw) ?? return false)
+    let own = std.text.ascii_lower_str(normalize_abs(node_home) ?? return false)
+    path == own || path.starts_with("${own}/")
+}
+
+test "the node's own folder is private in any spelling" {
+    let home = "/Users/ada/.local/share/bloodyagent/node"
+    for p in [home.clone(), "${home}/policy.json", "/Users/ada/.LOCAL/share/bloodyagent/Node/devices.json", "/Users/ada/x/../.local/share/bloodyagent/node/policy.json"] {
+        assert private_to_node(home, p) || normalize_abs(p) is .None
+    }
+    assert !private_to_node(home, "/Users/ada/.local/share/bloodyagent/node-work/a")
+    assert !private_to_node(home, "/Users/ada/notes")
+}
+
 fn safe_resolve(roots: Vec<str>, raw: str) -> ResolvedPath needs { std.sys.Fs } {
     let r = resolve_in_roots(roots, raw)
     if r is .None {

@@ -90,6 +90,22 @@ fn ssh_pubkey_type_allowed(kind: str) -> bool {
     kind == SSH_PUB_ED25519 || kind == SSH_PUB_MLDSA || kind == SSH_PUB_MLDSA_KEY
 }
 
+// "type base64" and nothing else, or None for a type this node never accepts.
+fn ssh_pubkey_clean(line: str) -> Option<str> {
+    let kind = ssh_pubkey_type(line)
+    if !ssh_pubkey_type_allowed(kind) { return .None }
+    let blob = ssh_pubkey_blob(line) ?? return .None
+    .Some("${kind} ${std.enc.base64_str(blob.view_of(), std.enc.Base64.Standard)}")
+}
+
+test "only the key itself reaches authorized_keys" {
+    let good = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f"
+    assert ssh_pubkey_clean("${good} ivy@air\nssh-ed25519 AAAAsecond") == .Some(good.clone())
+    assert ssh_pubkey_clean(good) == .Some(good.clone())
+    assert ssh_pubkey_clean("command=\"sh\" ${good}") is .None
+    assert ssh_pubkey_clean("ssh-rsa AAAAB3NzaC1yc2EAAAA") is .None
+}
+
 // Device ID of an OpenSSH public key: hex SHA-256 of the key blob.
 fn ssh_pubkey_id(line: str) -> Option<str> needs { NodeCryptoDyn, std.Unsafe } {
     let .Some(blob) = ssh_pubkey_blob(line) else { return .None }
