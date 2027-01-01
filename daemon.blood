@@ -1,6 +1,6 @@
 namespace bloodyagent
 
-struct Turn { parent:u64, agent:str, prompt:str, direct:bool = true }
+struct Turn { parent:u64, agent:str, prompt:str, direct:bool = true, skill:str = "", allowed_tools:str = "" }
 
 fn emit_row(r:Row) needs {std.sys.Stdio} fails {std.sys.IoError} {
     std.sys.Stdio.write_out("${std.json.encode(r)}\n")?
@@ -67,13 +67,20 @@ fn Book.read_command(b:Book,a:Vec<str>) -> bool needs {std.sys.Stdio} fails {std
 }
 
 fn Book.turn(b:Book,job:Entry) -> Turn {
+    let is_skill=job.kind=="skill"
     let prompt=b.context(job.agent,job.id)
-    if job.parent==0 && !job.key.is_empty() { prompt.push("Handed off by @${job.key}\n") }
-    prompt.push("Current user request: ${std.json.encode(job.text)}")
-    // Only a direct user chat turn is "direct". Routines, handoffs and
-    // queued/external jobs never use direct-only saved rules.
-    let direct=job.kind=="user" && job.parent==0 && job.key.is_empty()
-    Turn {agent:job.agent.clone(),parent:job.id,prompt:move prompt,direct}
+    if is_skill {
+        prompt.push("Slash skill requested: /${job.key}\n")
+        prompt.push("Current user request: ${std.json.encode(job.text)}")
+    } else {
+        if job.parent==0 && !job.key.is_empty() { prompt.push("Handed off by @${job.key}\n") }
+        prompt.push("Current user request: ${std.json.encode(job.text)}")
+    }
+    // Only a direct user chat turn (or a slash skill typed in chat) is "direct".
+    // Routines, handoffs and queued/external jobs never use direct-only saved rules.
+    let direct=if is_skill { job.parent==0 } else { job.kind=="user" && job.parent==0 && job.key.is_empty() }
+    let skill=if is_skill { job.key.clone() } else { "".clone() }
+    Turn {agent:job.agent.clone(),parent:job.id,prompt:move prompt,direct,skill,allowed_tools:"".clone()}
 }
 
 // Persist the claim before releasing the lock. Neither a second worker nor
@@ -106,7 +113,7 @@ fn Book.prepare(mut b:Book,path:str,a:Vec<str>) -> Option<Turn>
     let next=b.change(a,seconds())?
     b.append(path,move next)?
     let e=b.entries[b.entries.len()-1]
-    if e.kind=="user" { return .Some(b.turn(e)) }
+    if e.kind=="user" || e.kind=="skill" { return .Some(b.turn(e)) }
     emit_row(e.row())?
     .None
 }
@@ -144,13 +151,31 @@ fn team_cli(args:Vec<str>) needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys
         let job=b.prepare(path,a)?
         if job is .Some(turn) {
             let start=std.sys.Clock.now()
+            let home=std.path.parent(path) ?? "."
+            // `/skill-name` in chat: load the approved instructions for this bot.
+            // A skill that is not enabled for the bot, or changed since review,
+            // is refused here before any model call.
+            let work=turn.clone()
+            if !work.skill.is_empty() {
+                let loaded:Result<SkillTurn, SkillFailure> = skill_activate(home.clone(),work.agent.clone(),work.skill.clone())
+                match loaded {
+                    .Ok(skill) => {
+                        work.prompt="${skill_render_turn(skill.clone())}\n\n${work.prompt}"
+                        work.allowed_tools=skill.allowed_tools.clone()
+                    }
+                    .Err(SkillFailure { message }) => {
+                        b.finish(path,work.clone(),"error","Skill /${work.skill} is not available: ${message}",0u64)?
+                        if !daemon || once { std.sys.Process.exit(1) }
+                        continue
+                    }
+                }
+            }
             let result:Option<str> = try {
                 if vendor.is_empty() {
-                    let home=std.path.parent(path) ?? "."
-                    if computer_agent_handles(home.clone(),turn.agent.clone()) { computer_agent_turn(home.clone(),turn.clone())? }
-                    else { bagvision.teammate(turn.prompt)? }
+                    if computer_agent_handles(home.clone(),work.agent.clone()) { computer_agent_turn(home.clone(),work.clone())? }
+                    else { bagvision.teammate(work.prompt)? }
                 }
-                else { vendor_reply(vendor,turn.prompt)? }
+                else { vendor_reply(vendor,work.prompt)? }
             }
             let elapsed=(std.sys.Clock.now()-start)/1_000_000
             if result is .Some(answer) {
