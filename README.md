@@ -19,7 +19,7 @@ The standalone `bloody` CLI runs teammates and the daemon on macOS and Linux. Do
 ```sh
 bloody agent add ivy 'Design reviewer'
 bloody agent look ivy 1-492*1
-bloody agent mascot ivy --svg --size 256 > ivy.svg
+bloody agent mascot ivy --svg --size 256 --style a > ivy.svg
 bloody memory set shared project 'Field notes'
 bloody chat ivy 'Suggest a title'
 bloody handoff ivy atlas 'Review the title'
@@ -27,7 +27,7 @@ bloody daemon --once
 bloody history atlas
 ```
 
-[Teammates, routines and Docker](docs/teammates.md) · [Boat sign-in and inspection](docs/boat.md) · [Optional continuous perception](docs/perception.md) · [Benchmarks](benchmarks/README.md)
+[Teammates, routines and Docker](docs/teammates.md) · [Mascots and styles](docs/mascots.md) · [Boat sign-in and inspection](docs/boat.md) · [Optional continuous perception](docs/perception.md) · [Benchmarks](benchmarks/README.md)
 
 ## Build on Apple silicon
 

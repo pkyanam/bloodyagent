@@ -1,0 +1,306 @@
+namespace mascot
+
+// Window-free display list shared by the SVG exporter and the CoreGraphics rasterizer.
+// All coordinates are in a 1000 x 1000 design square, y down, origin top-left.
+
+@derive(Copy)
+pub struct Color {
+    pub r: f64
+    pub g: f64
+    pub b: f64
+    pub a: f64
+}
+
+@derive(Copy)
+pub struct Stop {
+    pub off: f64
+    pub col: Color
+}
+
+@derive(Copy)
+pub enum Cmd {
+    M { x: f64, y: f64 }
+    L { x: f64, y: f64 }
+    C { c1x: f64, c1y: f64, c2x: f64, c2y: f64, x: f64, y: f64 }
+    Z
+}
+
+pub enum Paint {
+    Flat { col: Color }
+    Linear { x1: f64, y1: f64, x2: f64, y2: f64, stops: Vec<Stop> }
+    Radial { cx: f64, cy: f64, rx: f64, ry: f64, stops: Vec<Stop> }
+}
+
+pub enum Op {
+    Fill { path: Vec<Cmd>, paint: Paint, alpha: f64, blend: u64 }
+    Stroke { path: Vec<Cmd>, width: f64, paint: Paint, alpha: f64, blend: u64, round_cap: bool }
+    PushClip { path: Vec<Cmd> }
+    PopClip
+}
+
+@derive(Copy)
+pub struct Pose {
+    pub px: f64
+    pub py: f64
+    pub tx: f64
+    pub ty: f64
+    pub rot: f64
+    pub sx: f64
+    pub sy: f64
+}
+
+pub struct Scene {
+    pub ops: Vec<Op>
+    pub pose: Pose
+}
+
+pub const BLEND_NORMAL: u64 = 0
+pub const BLEND_MULTIPLY: u64 = 1
+pub const BLEND_SCREEN: u64 = 2
+
+pub fn pose_id() -> Pose {
+    Pose { px: 0.0, py: 0.0, tx: 0.0, ty: 0.0, rot: 0.0, sx: 1.0, sy: 1.0 }
+}
+
+pub fn c(hex: u32) -> Color {
+    Color {
+        r: ((hex >> 16u32) & 255u32).to_f64() / 255.0,
+        g: ((hex >> 8u32) & 255u32).to_f64() / 255.0,
+        b: (hex & 255u32).to_f64() / 255.0,
+        a: 1.0,
+    }
+}
+
+pub fn ca(hex: u32, a: f64) -> Color {
+    let x = c(hex)
+    x.a = a
+    x
+}
+
+pub fn with_a(x: Color, a: f64) -> Color {
+    Color { r: x.r, g: x.g, b: x.b, a }
+}
+
+pub fn mixc(a: Color, b: Color, t: f64) -> Color {
+    let k = std.f64.clamp(t, 0.0, 1.0)
+    Color {
+        r: a.r + (b.r - a.r) * k,
+        g: a.g + (b.g - a.g) * k,
+        b: a.b + (b.b - a.b) * k,
+        a: a.a + (b.a - a.a) * k,
+    }
+}
+
+pub fn flat(col: Color) -> Paint { Paint.Flat { col } }
+
+pub fn linear(x1: f64, y1: f64, x2: f64, y2: f64, move stops: Vec<Stop>) -> Paint {
+    Paint.Linear { x1, y1, x2, y2, stops }
+}
+
+pub fn radial(cx: f64, cy: f64, rx: f64, ry: f64, move stops: Vec<Stop>) -> Paint {
+    Paint.Radial { cx, cy, rx, ry, stops }
+}
+
+pub fn stop(off: f64, col: Color) -> Stop { Stop { off, col } }
+
+// ----- path constructors -----
+
+pub fn path_move(x: f64, y: f64) -> Vec<Cmd> {
+    let v: Vec<Cmd> = [Cmd.M { x, y }]
+    v
+}
+
+pub fn path_rect(x: f64, y: f64, w: f64, h: f64) -> Vec<Cmd> {
+    let v: Vec<Cmd> = [
+        Cmd.M { x, y },
+        Cmd.L { x: x + w, y },
+        Cmd.L { x: x + w, y: y + h },
+        Cmd.L { x, y: y + h },
+        Cmd.Z,
+    ]
+    v
+}
+
+pub fn path_rrect(x: f64, y: f64, w: f64, h: f64, r0: f64) -> Vec<Cmd> {
+    let r = if r0 * 2.0 > w { w * 0.5 } else { r0 }
+    let r1 = if r * 2.0 > h { h * 0.5 } else { r }
+    let k = 0.5522847498
+    let kx = r * (1.0 - k)
+    let ky = r1 * (1.0 - k)
+    let x2 = x + w
+    let y2 = y + h
+    let v: Vec<Cmd> = [
+        Cmd.M { x: x + r, y },
+        Cmd.L { x: x2 - r, y },
+        Cmd.C { c1x: x2 - kx, c1y: y, c2x: x2, c2y: y + ky, x: x2, y: y + r1 },
+        Cmd.L { x: x2, y: y2 - r1 },
+        Cmd.C { c1x: x2, c1y: y2 - ky, c2x: x2 - kx, c2y: y2, x: x2 - r, y: y2 },
+        Cmd.L { x: x + r, y: y2 },
+        Cmd.C { c1x: x + kx, c1y: y2, c2x: x, c2y: y2 - ky, x, y: y2 - r1 },
+        Cmd.L { x, y: y + r1 },
+        Cmd.C { c1x: x, c1y: y + ky, c2x: x + kx, c2y: y, x: x + r, y },
+        Cmd.Z,
+    ]
+    v
+}
+
+pub fn path_ellipse(cx: f64, cy: f64, rx: f64, ry: f64) -> Vec<Cmd> {
+    let kx = rx * 0.5522847498
+    let ky = ry * 0.5522847498
+    let v: Vec<Cmd> = [
+        Cmd.M { x: cx + rx, y: cy },
+        Cmd.C { c1x: cx + rx, c1y: cy + ky, c2x: cx + kx, c2y: cy + ry, x: cx, y: cy + ry },
+        Cmd.C { c1x: cx - kx, c1y: cy + ry, c2x: cx - rx, c2y: cy + ky, x: cx - rx, y: cy },
+        Cmd.C { c1x: cx - rx, c1y: cy - ky, c2x: cx - kx, c2y: cy - ry, x: cx, y: cy - ry },
+        Cmd.C { c1x: cx + kx, c1y: cy - ry, c2x: cx + rx, c2y: cy - ky, x: cx + rx, y: cy },
+        Cmd.Z,
+    ]
+    v
+}
+
+pub fn path_ellipse_rot(cx: f64, cy: f64, rx: f64, ry: f64, deg: f64) -> Vec<Cmd> {
+    rotate_cmds(path_ellipse(cx, cy, rx, ry), cx, cy, deg)
+}
+
+pub fn path_line(x1: f64, y1: f64, x2: f64, y2: f64) -> Vec<Cmd> {
+    let v: Vec<Cmd> = [Cmd.M { x: x1, y: y1 }, Cmd.L { x: x2, y: y2 }]
+    v
+}
+
+pub fn rotate_pt(x: f64, y: f64, cx: f64, cy: f64, deg: f64) -> (f64, f64) {
+    let r = deg * std.f64.PI / 180.0
+    let cs = std.f64.cos(r)
+    let sn = std.f64.sin(r)
+    let dx = x - cx
+    let dy = y - cy
+    (cx + dx * cs - dy * sn, cy + dx * sn + dy * cs)
+}
+
+pub fn rotate_cmds(cmds: Vec<Cmd>, cx: f64, cy: f64, deg: f64) -> Vec<Cmd> {
+    let out: Vec<Cmd> = []
+    for cmd in cmds {
+        if cmd is .M { x, y } {
+            let (nx, ny) = rotate_pt(x, y, cx, cy, deg)
+            out.push(Cmd.M { x: nx, y: ny })
+        } else if cmd is .L { x, y } {
+            let (nx, ny) = rotate_pt(x, y, cx, cy, deg)
+            out.push(Cmd.L { x: nx, y: ny })
+        } else if cmd is .C { c1x, c1y, c2x, c2y, x, y } {
+            let (a, b) = rotate_pt(c1x, c1y, cx, cy, deg)
+            let (d, e) = rotate_pt(c2x, c2y, cx, cy, deg)
+            let (f, g) = rotate_pt(x, y, cx, cy, deg)
+            out.push(Cmd.C { c1x: a, c1y: b, c2x: d, c2y: e, x: f, y: g })
+        } else {
+            out.push(Cmd.Z)
+        }
+    }
+    out
+}
+
+pub fn shift_cmds(cmds: Vec<Cmd>, dx: f64, dy: f64) -> Vec<Cmd> {
+    let out: Vec<Cmd> = []
+    for cmd in cmds {
+        if cmd is .M { x, y } {
+            out.push(Cmd.M { x: x + dx, y: y + dy })
+        } else if cmd is .L { x, y } {
+            out.push(Cmd.L { x: x + dx, y: y + dy })
+        } else if cmd is .C { c1x, c1y, c2x, c2y, x, y } {
+            out.push(Cmd.C { c1x: c1x + dx, c1y: c1y + dy, c2x: c2x + dx, c2y: c2y + dy, x: x + dx, y: y + dy })
+        } else {
+            out.push(Cmd.Z)
+        }
+    }
+    out
+}
+
+pub fn scale_cmds(cmds: Vec<Cmd>, sx: f64, sy: f64, ox: f64, oy: f64) -> Vec<Cmd> {
+    let out: Vec<Cmd> = []
+    for cmd in cmds {
+        if cmd is .M { x, y } {
+            out.push(Cmd.M { x: ox + (x - ox) * sx, y: oy + (y - oy) * sy })
+        } else if cmd is .L { x, y } {
+            out.push(Cmd.L { x: ox + (x - ox) * sx, y: oy + (y - oy) * sy })
+        } else if cmd is .C { c1x, c1y, c2x, c2y, x, y } {
+            out.push(Cmd.C {
+                c1x: ox + (c1x - ox) * sx, c1y: oy + (c1y - oy) * sy,
+                c2x: ox + (c2x - ox) * sx, c2y: oy + (c2y - oy) * sy,
+                x: ox + (x - ox) * sx, y: oy + (y - oy) * sy,
+            })
+        } else {
+            out.push(Cmd.Z)
+        }
+    }
+    out
+}
+
+// ----- builder with bounds tracking -----
+
+@derive(Copy)
+pub struct Bounds {
+    pub minx: f64
+    pub miny: f64
+    pub maxx: f64
+    pub maxy: f64
+    pub empty: bool
+}
+
+pub struct Builder {
+    pub ops: Vec<Op>
+    pub bounds: Bounds
+}
+
+pub fn builder_new() -> Builder {
+    Builder { ops: [], bounds: Bounds { minx: 0.0, miny: 0.0, maxx: 0.0, maxy: 0.0, empty: true } }
+}
+
+fn grow_pt(mut b: Builder, x: f64, y: f64) {
+    if b.bounds.empty {
+        b.bounds = Bounds { minx: x, miny: y, maxx: x, maxy: y, empty: false }
+    } else {
+        if x < b.bounds.minx { b.bounds.minx = x }
+        if y < b.bounds.miny { b.bounds.miny = y }
+        if x > b.bounds.maxx { b.bounds.maxx = x }
+        if y > b.bounds.maxy { b.bounds.maxy = y }
+    }
+}
+
+fn grow_cmds(mut b: Builder, cmds: [Cmd]) {
+    for cmd in cmds {
+        if cmd is .M { x, y } { grow_pt(mut b, x, y) }
+        else if cmd is .L { x, y } { grow_pt(mut b, x, y) }
+        else if cmd is .C { c1x, c1y, c2x, c2y, x, y } {
+            grow_pt(mut b, c1x, c1y)
+            grow_pt(mut b, c2x, c2y)
+            grow_pt(mut b, x, y)
+        }
+    }
+}
+
+pub fn b_fill(mut b: Builder, move cmds: Vec<Cmd>, move paint: Paint) {
+    b_fill_a(mut b, cmds, paint, 1.0, BLEND_NORMAL)
+}
+
+pub fn b_fill_a(mut b: Builder, move cmds: Vec<Cmd>, move paint: Paint, alpha: f64, blend: u64) {
+    grow_cmds(mut b, cmds.view_of())
+    b.ops.push(Op.Fill { path: cmds, paint, alpha, blend })
+}
+
+pub fn b_stroke(mut b: Builder, move cmds: Vec<Cmd>, width: f64, move paint: Paint, alpha: f64, blend: u64, round_cap: bool) {
+    grow_cmds(mut b, cmds.view_of())
+    b.ops.push(Op.Stroke { path: cmds, width, paint, alpha, blend, round_cap })
+}
+
+pub fn b_clip(mut b: Builder, move cmds: Vec<Cmd>) {
+    grow_cmds(mut b, cmds.view_of())
+    b.ops.push(Op.PushClip { path: cmds })
+}
+
+pub fn b_pop(mut b: Builder) {
+    b.ops.push(Op.PopClip)
+}
+
+pub fn cmds_points_bounds(cmds: [Cmd]) -> Bounds {
+    let b = builder_new()
+    grow_cmds(mut b, cmds)
+    b.bounds
+}

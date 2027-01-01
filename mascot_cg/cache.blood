@@ -1,0 +1,119 @@
+namespace mascot_cg
+
+// Bounded cache keyed by every input of render_look: look, state, size, scale,
+// appearance, phase and style. A Cache is a plain value (own it per render thread
+// or protect it with std.sync.Mutex to share).
+
+@derive(Copy, Eq, Hash)
+pub struct Key {
+    pub body: u64
+    pub color: u64
+    pub eyes: u64
+    pub detail: u64
+    pub finish: u64
+    pub state: u64
+    pub phase: u64
+    pub style: u64
+    pub size_milli: u64
+    pub scale_milli: u64
+    pub appearance: u64
+}
+
+pub fn make_key(look: mascot.Look, state: u64, size: f64, scale: f64, appearance: u64, phase: u64, style: u64) -> Key {
+    let sm = (std.f64.clamp(size, 1.0, 4096.0) * 1000.0 + 0.5).to_u64()
+    let cm = (std.f64.clamp(scale, 0.25, 8.0) * 1000.0 + 0.5).to_u64()
+    Key {
+        body: look.body, color: look.color, eyes: look.eyes, detail: look.detail, finish: look.finish,
+        state, phase, style, size_milli: sm, scale_milli: cm, appearance,
+    }
+}
+
+pub fn bitmap_clone(b: Bitmap) -> Bitmap {
+    Bitmap { width: b.width, height: b.height, pixels: b.pixels.clone() }
+}
+
+pub struct Cache {
+    map: Map<Key, Bitmap> = Map.new<Key, Bitmap>()
+    order: Vec<Key> = []
+    head: u64 = 0
+    bytes: u64 = 0
+    limit: u64
+    hits: u64 = 0
+    misses: u64 = 0
+    evictions: u64 = 0
+}
+
+pub fn Cache.new(limit_bytes: u64) -> Cache {
+    Cache { limit: if limit_bytes < 1024u64 * 64u64 { 1024u64 * 64u64 } else { limit_bytes } }
+}
+
+pub fn Cache.contains(c: Cache, key: Key) -> bool { c.map.contains(key) }
+pub fn Cache.hits(c: Cache) -> u64 { c.hits }
+pub fn Cache.misses(c: Cache) -> u64 { c.misses }
+pub fn Cache.evictions(c: Cache) -> u64 { c.evictions }
+pub fn Cache.bytes(c: Cache) -> u64 { c.bytes }
+pub fn Cache.len(c: Cache) -> u64 { c.map.len() }
+
+pub fn Cache.clear(mut c: Cache) {
+    c.map.clear()
+    c.order.clear()
+    c.head = 0u64
+    c.bytes = 0
+}
+
+fn evict_to_fit(mut c: Cache, incoming: u64) {
+    while c.bytes + incoming > c.limit && c.head < c.order.len() {
+        let old = c.order[c.head]
+        c.head += 1u64
+        let b = c.map.lookup(old) ?? continue
+        c.bytes -= b.pixels.len()
+        let _ = c.map.remove(old)
+        c.evictions += 1
+    }
+    // Compact consumed prefix once it is at least half the queue.
+    if c.head >= 32u64 && c.head * 2u64 >= c.order.len() {
+        let rest: Vec<Key> = c.order.slice(c.head, c.order.len())
+        c.order = rest
+        c.head = 0u64
+    }
+}
+
+// Renders only if the key is missing. Returns true when a new bitmap was drawn.
+pub fn Cache.ensure(mut c: Cache, look: mascot.Look, state: u64, size: f64, scale: f64, appearance: u64, phase: u64, style: u64) -> bool needs { mascot_cg.CG } {
+    let key = make_key(look, state, size, scale, appearance, phase, style)
+    if Cache.contains(c, key) { return false }
+    let bmp = render_look(look, state, size, scale, appearance, phase, style)
+    let nb = bmp.pixels.len()
+    evict_to_fit(mut c, nb)
+    c.map.insert(key, move bmp)
+    c.order.push(key)
+    c.bytes += nb
+    true
+}
+
+// Cached lookup by full input tuple. Returns a copy of the cached RGBA bitmap.
+pub fn Cache.render(mut c: Cache, look: mascot.Look, state: u64, size: f64, scale: f64, appearance: u64, phase: u64, style: u64) -> Bitmap needs { mascot_cg.CG } {
+    let key = make_key(look, state, size, scale, appearance, phase, style)
+    if c.map.get_cloned(key) is .Some(b) {
+        c.hits += 1
+        return b
+    }
+    c.misses += 1
+    let bmp = render_look(look, state, size, scale, appearance, phase, style)
+    let nb = bmp.pixels.len()
+    evict_to_fit(mut c, nb)
+    let copy = bitmap_clone(bmp)
+    c.map.insert(key, move bmp)
+    c.order.push(key)
+    c.bytes += nb
+    copy
+}
+
+// Part-picker thumbnails go through the same render function.
+pub fn thumbnail(part: u64, index: u64, size: f64, scale: f64, appearance: u64, style: u64) -> Bitmap needs { mascot_cg.CG } {
+    render_look(mascot.thumbnail_look(part, index), mascot.S_IDLE, size, scale, appearance, 0u64, style)
+}
+
+pub fn cache_thumbnail(mut c: Cache, part: u64, index: u64, size: f64, scale: f64, appearance: u64, style: u64) -> Bitmap needs { mascot_cg.CG } {
+    Cache.render(mut c, mascot.thumbnail_look(part, index), mascot.S_IDLE, size, scale, appearance, 0u64, style)
+}

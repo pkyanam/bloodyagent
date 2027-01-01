@@ -32,6 +32,9 @@ fn mascot_command(b:Book,a:Vec<str>) -> bool needs {std.sys.Stdio} fails {std.sy
     let size=256u64
     let state_name="idle"
     let override=""
+    let style_name="a"
+    let theme_name="light"
+    let phase=0u64
     let i=3u64
     while i<a.len() {
         let flag=a[i]
@@ -39,18 +42,24 @@ fn mascot_command(b:Book,a:Vec<str>) -> bool needs {std.sys.Stdio} fails {std.sy
         else if flag=="--size" && i+1u64<a.len() { i+=1u64; size=std.num.parse_u64(a[i]) ?? fail team_error("Size must be a number") }
         else if flag=="--state" && i+1u64<a.len() { i+=1u64; state_name=a[i].clone() }
         else if flag=="--look" && i+1u64<a.len() { i+=1u64; override=a[i].clone() }
-        else { fail team_error("Use agent mascot NAME [--svg] [--size N] [--state STATE] [--look CODE]") }
+        else if flag=="--style" && i+1u64<a.len() { i+=1u64; style_name=a[i].clone() }
+        else if flag=="--theme" && i+1u64<a.len() { i+=1u64; theme_name=a[i].clone() }
+        else if flag=="--phase" && i+1u64<a.len() { i+=1u64; phase=std.num.parse_u64(a[i]) ?? 0u64 }
+        else { fail team_error("Use agent mascot NAME [--svg] [--size N] [--state STATE] [--phase N] [--theme light|dark] [--style a|b|c] [--look CODE]") }
         i+=1u64
     }
     let state=mascot.state_index(state_name) ?? fail team_error("Unknown mascot state")
+    let style=mascot.style_index(style_name) ?? fail team_error("Unknown mascot style")
+    let appearance=if theme_name=="dark" { 1u64 } else if theme_name=="light" { 0u64 } else { fail team_error("Theme must be light or dark") }
     if !override.is_empty() && mascot.parse_code(override) is .None { fail team_error("Invalid look code") }
     let code=if override.is_empty() { card.look.clone() } else { override.clone() }
     let look=mascot.look_for(card.bot,code)
     if svg {
-        std.sys.Stdio.write_out("${mascot.svg(look,state,size)}\n")?
+        let ph=phase % mascot.phase_count(state)
+        std.sys.Stdio.write_out("${mascot.svg(look,state,size.to_f64(),1.0,appearance,ph,style)}\n")?
     } else {
         let shown=if code.is_empty() { "auto" } else { code.clone() }
-        std.sys.Stdio.write_out("${mascot.describe(look)}\nseed ${card.bot} · look ${shown} · state ${mascot.state_name(state)}\n")?
+        std.sys.Stdio.write_out("${mascot.describe(look)}\nseed ${card.bot} · look ${shown} · state ${mascot.state_name(state)} · style ${mascot.style_name(style)}\n")?
     }
     true
 }

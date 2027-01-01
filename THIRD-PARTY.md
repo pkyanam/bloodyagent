@@ -21,7 +21,9 @@ copyright line shown below.
 
 **Nothing was copied or ported.** All generator code, hash functions, palette,
 path geometry, art, states, UI and the SVG exporter in this repository are our
-own original work written in Blood. The projects above were used only as
+own original work written in Blood. The native renderer links only Apple's
+system CoreGraphics, CoreFoundation and ImageIO frameworks; it bundles no
+third-party drawing library. The projects above were used only as
 design references for concepts such as deterministic seeding, part pickers and
 size-aware detail. Their MIT copyright notices are recorded here with respect.
 

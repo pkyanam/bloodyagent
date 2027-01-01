@@ -41,7 +41,7 @@ Bloodshot rendered `notch.mp4` from the MacBook simulation and `teammates.mp4` f
 
 ## Mascot inspirations
 
-The teammate mascots ("living drops") and their drawing code are original. Their design was informed by reading seven MIT-licensed avatar projects — [dotfaces](https://github.com/briantrp/dotfaces), [Blobmates](https://github.com/dhri-yama/blobmates), [aaavatars](https://github.com/rsmdt/aaavatars), [agent-avatar](https://github.com/awflow/agent-avatar), [agent-face](https://github.com/joyboy-sats/agent-face), [mimo](https://github.com/kevinkenfack/mimo) and [Persona](https://github.com/GeetEditz/Persona). No code, data or artwork was ported. Full notices are in [THIRD-PARTY.md](../THIRD-PARTY.md) at the repository root.
+The teammate mascots ("living drops") and their drawing code are original; the native renderer uses only Apple's CoreGraphics, CoreFoundation and ImageIO system frameworks. Their design was informed by reading seven MIT-licensed avatar projects — [dotfaces](https://github.com/briantrp/dotfaces), [Blobmates](https://github.com/dhri-yama/blobmates), [aaavatars](https://github.com/rsmdt/aaavatars), [agent-avatar](https://github.com/awflow/agent-avatar), [agent-face](https://github.com/joyboy-sats/agent-face), [mimo](https://github.com/kevinkenfack/mimo) and [Persona](https://github.com/GeetEditz/Persona). No code, data or artwork was ported. Full notices are in [THIRD-PARTY.md](../THIRD-PARTY.md) at the repository root.
 
 ## Tools
 

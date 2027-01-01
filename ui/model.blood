@@ -8,10 +8,6 @@ struct Agent {
     description: str
     preview: str
     at: u64
-    bot: u64 = 0
-    look: str = ""
-    status: str = ""
-    status_at: u64 = 0
 }
 
 struct Row {
@@ -130,11 +126,7 @@ fn parse_agent_card(line: str) -> Option<Agent> {
     let description = node_str(o, "description", "")
     let preview = node_str(o, "preview", "")
     let at = node_u64(o, "at", 0u64)
-    let bot = node_u64(o, "bot", 0u64)
-    let look = node_str(o, "look", "")
-    let status = node_str(o, "status", "")
-    let status_at = node_u64(o, "status_at", 0u64)
-    .Some(Agent { name: name.clone(), role: role.clone(), description: description.clone(), preview, at, bot, look, status, status_at })
+    .Some(Agent { name: name.clone(), role: role.clone(), description: description.clone(), preview, at })
 }
 
 fn parse_agents(output: str) -> Vec<Agent> {
@@ -241,8 +233,7 @@ fn filter_agents(agents: [Agent], query: str) -> Vec<Agent> {
             || std.text.ascii_lower_str(agent.preview).contains(q) {
             out.push(Agent {
                 name: agent.name.clone(), role: agent.role.clone(),
-                description: agent.description.clone(), preview: agent.preview.clone(), at: agent.at,
-                bot: agent.bot, look: agent.look.clone(), status: agent.status.clone(), status_at: agent.status_at
+                description: agent.description.clone(), preview: agent.preview.clone(), at: agent.at
             })
         }
     }
@@ -262,8 +253,7 @@ fn ensure_default_agent(move agents: Vec<Agent>) -> Vec<Agent> {
     for agent in agents {
         out.push(Agent {
             name: agent.name.clone(), role: agent.role.clone(),
-            description: agent.description.clone(), preview: agent.preview.clone(), at: agent.at,
-            bot: agent.bot, look: agent.look.clone(), status: agent.status.clone(), status_at: agent.status_at
+            description: agent.description.clone(), preview: agent.preview.clone(), at: agent.at
         })
     }
     out
@@ -283,26 +273,11 @@ fn find_agent(agents: [Agent], name: str) -> Option<Agent> {
         if agent.name == name {
             return .Some(Agent {
                 name: agent.name.clone(), role: agent.role.clone(),
-                description: agent.description.clone(), preview: agent.preview.clone(), at: agent.at,
-                bot: agent.bot, look: agent.look.clone(), status: agent.status.clone(), status_at: agent.status_at
+                description: agent.description.clone(), preview: agent.preview.clone(), at: agent.at
             })
         }
     }
     .None
-}
-
-fn mascot_state(ui: UiState, agent: Agent, now: u64) -> str {
-    if ui.busy && ui.busy_agent == agent.name { return "working" }
-    for item in ui.pending {
-        if item.agent == agent.name { return "waiting" }
-    }
-    if agent.status == "error" { return "error" }
-    if agent.status == "done" {
-        if agent.status_at == 0u64 || (now >= agent.status_at && now - agent.status_at < 25u64) { return "done" }
-    }
-    if agent.status == "working" || agent.status == "waiting" { return agent.status.clone() }
-    if agent.at > 0u64 && now > agent.at && now - agent.at >= 900u64 { return "asleep" }
-    "idle"
 }
 
 fn split_fences(text: str) -> Vec<TextPart> {
@@ -389,7 +364,6 @@ fn activity_summary(e: EventItem) -> str {
     if e.kind == "routine" { return "Routine ${e.key} for @${e.agent} · ${e.text}" }
     if e.kind == "remove" { return "Removed routine ${e.key}" }
     if e.kind == "agent" { return "Bot @${e.agent} · ${e.text}" }
-    if e.kind == "look" { return "@${e.agent} · look saved" }
     if e.kind == "select" { return "Voice linked to @${e.agent}" }
     if e.kind == "unlink" { return "Voice unlinked" }
     "@${e.agent} · ${e.kind}"
@@ -419,10 +393,6 @@ fn agent_add_args(name: str, role: str, description: str) -> Vec<str> {
 
 fn agent_edit_args(old: str, new_name: str, role: str, description: str) -> Vec<str> {
     ["agent", "edit", old.clone(), new_name.clone(), role.clone(), description.clone()]
-}
-
-fn agent_look_args(name: str, code: str) -> Vec<str> {
-    ["agent", "look", name.clone(), code.clone()]
 }
 
 fn memory_set_args(scope: str, key: str, value: str) -> Vec<str> {
