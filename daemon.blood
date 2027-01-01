@@ -1,6 +1,6 @@
 namespace bloodyagent
 
-struct Turn { parent:u64, agent:str, prompt:str, direct:bool = true, skill:str = "", allowed_tools:str = "" }
+struct Turn { parent:u64, agent:str, prompt:str, direct:bool = true, origin:str = "outside", skill:str = "", allowed_tools:str = "" }
 
 fn emit_row(r:Row) needs {std.sys.Stdio} fails {std.sys.IoError} {
     std.sys.Stdio.write_out("${std.json.encode(r)}\n")?
@@ -76,11 +76,16 @@ fn Book.turn(b:Book,job:Entry) -> Turn {
         if job.parent==0 && !job.key.is_empty() { prompt.push("Handed off by @${job.key}\n") }
         prompt.push("Current user request: ${std.json.encode(job.text)}")
     }
-    // Only a direct user chat turn (or a slash skill typed in chat) is "direct".
-    // Routines, handoffs and queued/external jobs never use direct-only saved rules.
+    // Only a direct user chat turn (or a slash skill typed in chat) is "person".
+    // Routines, handoffs and posted/external work are tracked separately;
+    // outside work stays at the normal permission level even under full access.
     let direct=if is_skill { job.parent==0 } else { job.kind=="user" && job.parent==0 && job.key.is_empty() }
+    let origin=if is_skill {
+        if job.parent==0 { "person".clone() } else { "routine".clone() }
+    } else if direct { "person".clone() } else if job.parent>0 { "routine".clone() } else if job.kind=="queued" && !job.key.is_empty() { "handoff".clone() } else { "outside".clone() }
     let skill=if is_skill { job.key.clone() } else { "".clone() }
-    Turn {agent:job.agent.clone(),parent:job.id,prompt:move prompt,direct,skill,allowed_tools:"".clone()}
+    Turn {agent:job.agent.clone(),parent:job.id,prompt:move prompt,direct,origin,skill,allowed_tools:"".clone()}
+}
 }
 
 // Persist the claim before releasing the lock. Neither a second worker nor
@@ -146,6 +151,11 @@ fn team_cli(args:Vec<str>) needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys
     let once=args==["daemon","--once"]
     if daemon && !once && args.len()!=1 { fail team_error("Use daemon [--once]") }
     let path=journal_path(team_home()?)?
+    // A long-running daemon is a "run": full access granted "until quit" is
+    // bound to this run id and expires when the next run starts.
+    if daemon && !once {
+        let _=access_run_id_write(std.path.parent(path) ?? ".")
+    }
     let b=fresh_book()
     loop {
         let job=b.prepare(path,a)?
