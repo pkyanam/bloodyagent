@@ -1906,16 +1906,18 @@ test "node: ssh -Q chooses ML-DSA when offered, Ed25519 otherwise; upgrade repla
         ensure_dir(bindir.clone())
         // Fake ssh answering only -Q sig and -Q key.
         let fake_pq = "${bindir}/ssh-pq".clone()
-        let pq_text = "#!/bin/sh\nif [ \"$$1\" = \"-Q\" ] && [ \"$$2\" = \"sig\" ]; then printf 'ssh-ed25519\\nssh-mldsa44-ed25519@openssh.com\\n'; exit 0; fi\nif [ \"$$1\" = \"-Q\" ] && [ \"$$2\" = \"key\" ]; then printf 'ssh-ed25519\\nssh-mldsa44-ed25519\\n'; exit 0; fi\nexit 1\n"
+        let pq_text = "#!/bin/sh\nif [ \"$$1\" = \"-Q\" ] && [ \"$$2\" = \"sig\" ]; then printf 'ssh-ed25519\\nssh-mldsa44-ed25519@openssh.com\\n'; exit 0; fi\nif [ \"$$1\" = \"-Q\" ] && [ \"$$2\" = \"key\" ]; then printf 'ssh-ed25519\\nssh-mldsa44-ed25519\\n'; exit 0; fi\nif [ \"$$1\" = \"-Q\" ] && [ \"$$2\" = \"kex\" ]; then printf 'mlkem768x25519-sha256\\ncurve25519-sha256\\n'; exit 0; fi\nexit 1\n"
         assert e2e_write_exec_script(fake_pq.clone(), pq_text)
         let fake_old = "${bindir}/ssh-old".clone()
-        let old_text = "#!/bin/sh\nif [ \"$$1\" = \"-Q\" ] && [ \"$$2\" = \"sig\" ]; then printf 'ssh-ed25519\\n'; exit 0; fi\nif [ \"$$1\" = \"-Q\" ] && [ \"$$2\" = \"key\" ]; then printf 'ssh-ed25519\\n'; exit 0; fi\nexit 1\n"
+        let old_text = "#!/bin/sh\nif [ \"$$1\" = \"-Q\" ] && [ \"$$2\" = \"sig\" ]; then printf 'ssh-ed25519\\n'; exit 0; fi\nif [ \"$$1\" = \"-Q\" ] && [ \"$$2\" = \"key\" ]; then printf 'ssh-ed25519\\n'; exit 0; fi\nif [ \"$$1\" = \"-Q\" ] && [ \"$$2\" = \"kex\" ]; then printf 'curve25519-sha256\\n'; exit 0; fi\nexit 1\n"
         assert e2e_write_exec_script(fake_old.clone(), old_text)
         let a_pq = ssh_algos_from(fake_pq.clone())
         assert a_pq.pq_signatures && a_pq.host_key_type == "ssh-mldsa44-ed25519" && a_pq.host_key_alg == "ssh-mldsa44-ed25519@openssh.com"
-        assert a_pq.kex == "mlkem768x25519-sha256"
+        assert a_pq.kex == "mlkem768x25519-sha256" && a_pq.kex_ok
         let a_old = ssh_algos_from(fake_old.clone())
         assert !a_old.pq_signatures && a_old.host_key_type == "ed25519" && a_old.host_key_alg == "ssh-ed25519"
+        // An OpenSSH without mlkem768x25519 is refused with a clear instruction.
+        assert !a_old.kex_ok && ssh_too_old_text().contains("mlkem768x25519-sha256") && ssh_too_old_text().contains("Upgrade OpenSSH")
         // Half-answers are not enough: sig without key (or key without sig).
         let fake_half = "${bindir}/ssh-half".clone()
         assert e2e_write_exec_script(fake_half.clone(), "#!/bin/sh\nif [ \"$$1\" = \"-Q\" ] && [ \"$$2\" = \"sig\" ]; then printf 'ssh-mldsa44-ed25519@openssh.com\\n'; exit 0; fi\nif [ \"$$1\" = \"-Q\" ] && [ \"$$2\" = \"key\" ]; then printf 'ssh-ed25519\\n'; exit 0; fi\nexit 1\n")

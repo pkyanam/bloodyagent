@@ -21,6 +21,9 @@ const SSH_PQ_KEYTYPE: str = "ssh-mldsa44-ed25519"
 
 struct SshAlgos {
     pq_signatures: bool = false
+    // False when `ssh -Q kex` lists KEX algorithms but not mlkem768x25519-sha256
+    // (an OpenSSH older than 9.9). Empty output (unknown/fake ssh) leaves it true.
+    kex_ok: bool = true
     host_key_type: str = "ed25519"
     host_key_alg: str = "ssh-ed25519"
     kex: str = SSH_KEX
@@ -54,10 +57,22 @@ fn ssh_algos_from(bin: str) -> SshAlgos needs { std.sys.Process } {
     for s in sigs { if s == SSH_PQ_SIG { has_sig = true } }
     let has_key = false
     for k in keys { if k == SSH_PQ_KEYTYPE || k == SSH_PQ_SIG { has_key = true } }
-    if has_sig && has_key {
-        return SshAlgos { pq_signatures: true, host_key_type: SSH_PQ_KEYTYPE.clone(), host_key_alg: SSH_PQ_SIG.clone(), kex: SSH_KEX.clone(), ciphers: SSH_CIPHERS.clone(), macs: SSH_MACS.clone() }
+    let kexes = ssh_query_from(bin.clone(), "kex".clone())
+    let kex_ok = true
+    if kexes.len() > 0u64 {
+        kex_ok = false
+        for k in kexes { if k == SSH_KEX { kex_ok = true } }
     }
-    SshAlgos { pq_signatures: false, host_key_type: "ed25519".clone(), host_key_alg: "ssh-ed25519".clone(), kex: SSH_KEX.clone(), ciphers: SSH_CIPHERS.clone(), macs: SSH_MACS.clone() }
+    if has_sig && has_key {
+        return SshAlgos { pq_signatures: true, kex_ok, host_key_type: SSH_PQ_KEYTYPE.clone(), host_key_alg: SSH_PQ_SIG.clone(), kex: SSH_KEX.clone(), ciphers: SSH_CIPHERS.clone(), macs: SSH_MACS.clone() }
+    }
+    SshAlgos { pq_signatures: false, kex_ok, host_key_type: "ed25519".clone(), host_key_alg: "ssh-ed25519".clone(), kex: SSH_KEX.clone(), ciphers: SSH_CIPHERS.clone(), macs: SSH_MACS.clone() }
+}
+
+// Clear instruction for an OpenSSH too old to speak the required post-quantum
+// key exchange. Returned as a string so callers put it in their own error.
+fn ssh_too_old_text() -> str {
+    "OpenSSH on this machine is too old: it lacks the required post-quantum key exchange mlkem768x25519-sha256. Upgrade OpenSSH (9.9 or newer; on Ubuntu 24.04+ or Arch: sudo apt install openssh-client openssh-server / sudo pacman -S openssh) and try again.".clone()
 }
 
 fn ssh_algos() -> SshAlgos needs { std.sys.Process } {
@@ -473,6 +488,9 @@ fn ssh_open_session(ws_home: str, addr: str, port: u16, user: str, host_pub: str
 
 fn ssh_open_session_key(ws_home: str, addr: str, port: u16, user: str, host_pub: str, pairing: bool, key_path: str, token: str, have_sseq: u64, ws_policy: [u8; 4]) -> SshOpen needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
     let algos = ssh_algos()
+    if !algos.kex_ok {
+        return SshOpen { detail: ssh_too_old_text() }
+    }
     let host_alg = if pairing { algos.host_key_alg.clone() } else { host_alg_for(host_pub.clone()) }
     let .Some(child) = ssh_spawn(ws_home, addr, port, user, host_alg, key_path, pairing) else {
         return SshOpen { detail: "cannot start ssh".clone() }
@@ -639,6 +657,9 @@ struct SshPairOutcome {
 // phrase for the person to compare on both screens.
 fn ssh_pair(ws_home: str, addr: str, port: u16, user: str, code: str, caps: u32) -> SshPairOutcome needs { std.sys.Process, std.sys.Fs, std.sys.Clock, NodeCryptoDyn, std.Unsafe, std.sys.Random } {
     let algos = ssh_algos()
+    if !algos.kex_ok {
+        return SshPairOutcome { detail: ssh_too_old_text() }
+    }
     let .Some((key_path, pub_line)) = ws_ssh_ensure_key(ws_home, algos.clone()) else {
         return SshPairOutcome { detail: "cannot create the workspace SSH key".clone() }
     }

@@ -53,8 +53,12 @@ The generated config (checked with `sshd -t` before start) sets:
 - `Ciphers aes256-gcm@openssh.com,chacha20-poly1305@openssh.com` (only)
 - `MACs hmac-sha2-512-etm@openssh.com` or `…256-etm…` (inert: neither allowed
   cipher uses a MAC)
-- `HostKeyAlgorithms` and `PubkeyAcceptedAlgorithms` set to one type: the
-  ML-DSA+Ed25519 hybrid when offered, otherwise `ssh-ed25519`
+- `HostKeyAlgorithms` and `PubkeyAcceptedAlgorithms`: the ML-DSA+Ed25519
+  hybrid is primary when `ssh -Q sig` and `ssh -Q key` offer it. During the
+  upgrade window the old `ssh-ed25519` host key and algorithm stay available
+  for existing Ed25519 devices and pairing; once no Ed25519 device remains the
+  node removes the Ed25519 host key and configures ML-DSA only. Without
+  ML-DSA support the only type is `ssh-ed25519`.
 - `PubkeyAuthentication yes`, password, keyboard-interactive and PAM off,
   `AuthenticationMethods publickey`
 - `PermitTTY no`, `PermitUserEnvironment no`, `PermitUserRC no`,
@@ -94,7 +98,9 @@ protocol records are identical on both sides.
 - **Key exchange:** `mlkem768x25519-sha256` only — a hybrid of ML-KEM-768 and
   X25519 hashed with SHA-256. A classical-only client is refused at the KEX
   step (tested with `ssh -o KexAlgorithms=curve25519-sha256`). Both sides
-  require the same single algorithm, so no downgrade is selectable.
+  require the same single algorithm, so no downgrade is selectable. An
+  OpenSSH too old to list this KEX (`ssh -Q kex`) is refused before a socket
+  is opened, with the instruction to upgrade OpenSSH (9.9 or newer).
 - **Bulk encryption and integrity:** only `aes256-gcm@openssh.com` (AES-256-GCM)
   and `chacha20-poly1305@openssh.com` (ChaCha20-Poly1305), both AEAD; there is
   no non-AEAD cipher and no separate MAC to strip or downgrade.
@@ -132,13 +138,20 @@ channel.
    authenticated on that connection, registers the device as `pending`, checks
    the code against the hash in constant time, refuses expired codes and
    deletes the code after five wrong attempts.
-4. Both sides derive the same **pairing phrase**: 8 hex characters
-   `XXXX-XXXX` from
-   `SHA256("bloody-node/1 phrase" || SHA256(client_key_blob) || SHA256(host_key_blob))`.
-   The workspace prints it after `add-node`; the node logs it and shows it in
-   `bloody node pending`. A person compares the two screens. A mismatch means
-   the connection was intercepted or the code went to another machine; the
-   device is not approved.
+4. Both sides derive the same **pairing phrase**: six words from a fixed
+   2048-word list (the BIP-39 English list, MIT; lowercase ASCII), giving
+   6 x 11 = **66 bits**, from
+   `SHA256("bloody-node/1 phrase" || SHA256(client_key_blob) || SHA256(host_key_blob))`
+   read as a big-endian bit stream, 11 bits per word. The workspace prints it
+   after `add-node`; the node logs it and shows it in `bloody node pending`.
+   A person compares the six words. A mismatch means the connection was
+   intercepted or the code went to another machine; the device is not
+   approved. The earlier phrase was 8 hex characters (32 bits); someone in
+   the middle could generate keys for a few minutes until their phrase
+   matched. We chose the six-word phrase rather than a commitment scheme
+   because it keeps comparison on both screens simple and pushes an offline
+   search for a colliding key from 2^32 to 2^66; a commitment would still
+   require the person to compare something, with more protocol.
 5. **Host key pinning.** The workspace's first `ssh` uses
    `StrictHostKeyChecking=accept-new`, then (after the session closes and ssh
    has written `known_hosts`) it requires that the key SSH verified equals the
@@ -148,10 +161,9 @@ channel.
    hard failure.
 
 The phrase is a human verification code, not an authenticator: entering it
-grants nothing. Its strength is 32 displayed bits, enough to catch a
-substituted key when compared by the owner, not to resist online guessing by
-itself — the 40-bit code, single use, 10 minute window and 5-attempt limit are
-what gate the pairing window. During the window any allowed-type key can
+grants nothing. Its strength is 66 displayed bits, which makes searching for
+a key whose phrase matches infeasible; the 40-bit code, single use, 10-minute
+window and 5-attempt limit are what gate the pairing window. During the window any allowed-type key can
 complete SSH authentication and reach the forced command; without the code it
 can only obtain a failed `PairResult`.
 
@@ -202,8 +214,13 @@ can only lower the ceiling unless the node's switch allows otherwise:
   applies. The switch never raises a workspace's own level.
 
 In all cases a capability that is not in `granted_caps` (section 5) or not
-requested is `Off`. Effective levels are returned in `SessionReady`. Input
-still needs a live fenced lease, and local human takeover still applies.
+requested is `Off`. Effective levels and the node's switch
+(`SessionReady.allow_full_access`) are returned in `SessionReady`. The
+workspace asks the node for its switch before promoting a bot to Full under
+the workspace's own Full-access state, and sends `workspace_policy = Full`
+only for calls running under Full; when the node's switch is off its local
+levels still prompt there. Input still needs a live fenced lease, and local
+human takeover still applies.
 
 | level | screen | files | exec | input |
 | --- | --- | --- | --- | --- |
@@ -234,7 +251,11 @@ str, node_id str, phrase str}` `0x13`; `SessionOpen{version u16, resume_token,
 have_sseq u64, workspace_name, requested_caps u32, workspace_policy [4]u8}`
 `0x14` -> `SessionReady{state u8, resumed bool, resume_token, node_name,
 granted_caps u32, offered_caps u32, approval_needed u32, effective [4]u8,
-last_req u64, fencing u64, lease_active bool}` `0x15`.
+last_req u64, fencing u64, lease_active bool, allow_full_access bool,
+node_pq_signatures bool}` `0x15`; `UpgradeRequest{version u16, new_pub str,
+requested_caps u32}` `0x16` -> `UpgradeResult{status u8, detail str, new_id str,
+old_id str}` `0x17` (section 2.1). `UpgradeResult.status`: `0 pending`,
+`1 refused`, `10 unsupported`.
 
 `SessionReady.state`: `0 ready`, `1 needs_pair`, `2 pending_device`,
 `3 pending_caps`, `4 revoked`. In states 1-4 only `Ping`, `PairRequest` (state
@@ -246,7 +267,7 @@ Requests (client `req` >= 1, except Ping):
 | type | request | reply |
 | --- | --- | --- |
 | `0x10/0x11` | `Ping{nonce}` (req 0) | `Pong{nonce}` (sseq 0) |
-| `0x20` | `ExecStart{req, req_id [16], argv str[], cwd, timeout_ms u32, max_output u32}` | `ExecStarted{req, req_id}` `0x21`, then `ExecOutput{req_id, stream u8, offset u64, data bytes}` `0x22` repeated, then `ExecExit{req_id, code i32, cancelled bool, truncated bool}` `0x23` |
+| `0x20` | `ExecStart{req, req_id [16], argv str[], cwd, timeout_ms u32, max_output u32, env str[] ("NAME=VALUE"), has_stdin bool, stdin str}` | `ExecStarted{req, req_id}` `0x21`, then `ExecOutput{req_id, stream u8, offset u64, data bytes}` `0x22` repeated, then `ExecExit{req_id, code i32, cancelled bool, truncated bool}` `0x23` |
 | `0x24` | `ExecCancel{req, req_id}` | `ExecCancelAck{req, req_id, found bool}` `0x25` |
 | `0x26` | `FileList{req, path}` | `FileListResult{req, entries [{name, kind u8, size u64}]}` `0x27` |
 | `0x28` | `FileRead{req, path, offset u64, max u32}` | `FileChunk{req, offset u64, total u64, eof bool, data}` `0x29` |
@@ -295,6 +316,8 @@ lease_expired`, `10 unsupported`, `11 approval_denied`, `12 approval_timeout`,
 | argv | 64 items, 4096 bytes each, 32768 total |
 | exec cwd | 1024 bytes |
 | exec timeout | 1..600000 ms (default 120000) |
+| exec env | 32 entries, name 1..128 `[A-Za-z_][A-Za-z0-9_]*`, value <= 8192 bytes, no NUL, 64 KiB total |
+| exec stdin | 65536 bytes, no NUL; delivered through a pipe, never argv |
 | exec output | 4 MiB max (default 1 MiB); chunk 16384 bytes; overflow kills and truncates |
 | file path | 1024 bytes, inside a policy root, no symlink escape |
 | file list | 2048 entries |
@@ -330,11 +353,12 @@ which an exec is paused (not read) rather than buffered without bound.
    code), consumes the code, closes the pairing window, registers the device
    as `pending` with `granted_caps = 0` and its tailnet identity in tailnet
    mode, adds its key to `authorized_keys`, and returns `pending_device` with
-   the node host public key, node ID and phrase. Nothing is approved yet.
+   the node host public key, node ID and the six-word phrase. Nothing is
+   approved yet.
 4. The workspace closes SSH politely, verifies `known_hosts` against the
-   reported host key, computes the phrase locally from the two key blobs, and
-   saves the computer entry with the pin. Bad key/ID/phrase: pairing refused
-   and the pin removed.
+   reported host key, computes the six-word phrase locally from the two key
+   blobs, and saves the computer entry with the pin. Bad key/ID/phrase:
+   pairing refused and the pin removed.
 5. Device approval happens only on the node: `bloody node pending` shows the
    phrase and device ID; `bloody node approve <device>` moves `pending` to
    `approved` (no capabilities); `bloody node approve <device> --caps
@@ -342,13 +366,25 @@ which an exec is paused (not read) rather than buffered without bound.
    `devices.json`; the running node reloads the file and rewrites
    `authorized_keys`, so the next session sees the change. A pending device
    gets `SessionReady.state = pending_device`.
-6. A device approved for `exec,files` that meets a node offering
+6. **Secrets in commands.** `ExecStart` carries the extra environment as
+   validated `NAME=VALUE` entries and optional stdin inside the SSH-protected
+   record. The node builds the child's environment from its inherited
+   environment plus those entries (replacing same-named variables), passes
+   the entries to `posix_spawn` (never through a shell command string or
+   `argv`), and feeds stdin through a non-blocking pipe pumped by the exec
+   loop so a child that never reads cannot stall the daemon. Neither values
+   nor stdin are logged, stored in the node's files, or written to argv; the
+   node's exec approval shows only `argv`. Output returns over SSH and the
+   workspace passes every tool result through `secrets_redact` before the
+   journal or model sees it. A secure-form field bound to a command on a node
+   additionally says “This value goes to <machine>, a paired node on another
+   machine, over SSH.” (section 8).
    `exec,files,screen,input` gets `pending_caps`: `granted_caps = exec|files`,
    `approval_needed = screen|input`. The extra capabilities stay `Off` until
    the owner runs `bloody node approve <device> --caps
    exec,files,screen,input` (or `--caps all`). Nothing is ever auto-granted
    because the node grew.
-7. `bloody node revoke <device>` marks it revoked, clears capabilities, removes
+8. `bloody node revoke <device>` marks it revoked, clears capabilities, removes
    its key from `authorized_keys` and the next check (every request, every
    `SessionOpen`, every resume) answers `SessionReady.state = revoked` or
    `Error{code: not_approved}` and closes the session; running execs are
@@ -432,7 +468,10 @@ list` prints them with the workspace policy and “sign-in not yet ready” when
 Ed25519 was used. `bloody computer ping` opens a session over SSH and reports
 the node's ready state and RTT. The workspace asks the node for no more than
 its own policy level; the node enforces the minimum (or Full when both sides
-allow it as described above).
+allow it as described above). When a secret request is destined for a command on a node, the field metadata
+carries the node's name (`"node": true, "machine": "studio"`) and the secure
+form shows “This value goes to studio, a paired node on another machine,
+over SSH.” in addition to the shared-computer warning.
 
 ## 9. Operator setup
 
@@ -481,7 +520,23 @@ benchmark test: real SSH pairing and session, three synthetic frames cycling at
 15 fps for five seconds, printing achieved fps, capture-to-receipt delay,
 inter-frame gap, ping RTT and CPU time of the node process tree and ssh client.
 
-## 10. Out of scope for v1
+## 10. Linux
+
+The node daemon, its own sshd, pairing, policy, exec, files, sessions and
+leases are platform-neutral Blood and run on Linux as on macOS: OS SHA-256
+comes from OpenSSL `libcrypto` via `dlopen` (`libcrypto.so.3`, `.so.1.1` or
+`.so`), and OpenSSH 9.9+ / 10.x supplies `mlkem768x25519-sha256`. Older
+OpenSSH is refused with a clear upgrade instruction. **Screen capture and
+input on Linux are not implemented yet**: a Linux node currently offers only
+`exec|files`, and `Screenshot`/`WatchStart`/`InputEvent` fail with
+`NODE_E_UNSUPPORTED` (or `node_have_screen` reports none). The planned design
+is X11 with XShm capture and XTest input plus takeover and overlay, and
+Wayland through the RemoteDesktop and ScreenCast portals with PipeWire
+(Hyprland's portal first); neither is wired in this branch, so nothing here
+claims or fakes them. The macOS `bagdesktop` capture/input helper remains the
+only screen/input backend.
+
+## 11. Out of scope for v1
 
 Audio, clipboard, multiple screens per node, file transfer larger than one
 request via streaming upload, Windows nodes, remote wake, H.264/H.265 video
