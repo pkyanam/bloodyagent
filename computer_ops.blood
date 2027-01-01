@@ -33,6 +33,11 @@ struct CompRunOptions {
     cancel_from_ns: u64 = 0u64,
     poll_ms: u64 = 150u64,
     tool: str = "run_command",
+    // Optional for this one command only: environment variables and stdin.
+    // Secret values resolved at the last moment travel here, never in command.
+    env: Map<str, str> = Map.new<str, str>(),
+    stdin: str = "",
+    has_stdin: bool = false,
 }
 
 struct CompRunOutcome {
@@ -163,7 +168,7 @@ fn comp_run_detached(c: CompClient, dir: str, sandbox_id: str, command: str, opt
     if comp_cancel_matches(dir, opts.agent, opts.cancel_from_ns) || comp_stop_active_near(dir, opts.cancel_from_ns) {
         return CompRunOutcome { reason: "cancelled", message: "cancelled before the command started", duration_ms: 0u64 }
     }
-    let started = try { comp_command_detach(c, sandbox_id, command, opts.cwd)? } catch {
+    let started = try { comp_command_detach(c, sandbox_id, command, opts.cwd, opts.env.clone(), opts.stdin.clone(), opts.has_stdin)? } catch {
         CompFailure { message, .. } => return CompRunOutcome { reason: "failed", message, duration_ms: (std.sys.Clock.now() - start) / 1_000_000u64 }
     }
     let process_id = started.process_id
