@@ -2,9 +2,17 @@
 
 A local workspace belongs to one trusted operating-system user. Use a separate account and data directory per person. Names separate context within the workspace. They do not provide tenant isolation.
 `agent add NAME ROLE [DESCRIPTION]` creates a teammate. `agent edit NAME NEW_NAME ROLE DESCRIPTION`
-updates its role and description and, when the name changes, moves its notes, routines, open
-requests and history to the new name. `agent list` includes the description, last message preview
-and time for the chat window.
+updates its role and description and, when the name changes, moves its notes, routines, queued
+handoffs and history to the new name. Names stay unique lowercase slugs and `shared` is reserved.
+Renaming closes any pending approval request for the old bot name so it cannot be granted under
+the new name; editing a bot in place keeps only its own request. `agent list` includes the
+description, last message preview and time for the chat window.
+
+Approvals are never triggered by text. Only a direct user command (`bloody approve ID` or `/approve ID`
+typed in the requesting bot's own chat) can approve an open one-time request within its five-minute
+window; the parser checks the request id, kind, expiry and chat owner, and the request is removed on
+use. Model replies, handoff bodies and routine prompts are stored and displayed as inert text; they
+never enter the command parser, so writing `/approve ID` there does nothing.
 
 ## Start a conversation
 

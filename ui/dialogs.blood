@@ -8,6 +8,8 @@ const PALETTE_W: f64 = 500.0
 const PALETTE_H: f64 = 420.0
 
 fn close_overlay(mut chat: Chat, mut ui: UiState) needs { Mac } {
+    clear_hover(mut ui)
+    clear_focus_ring(mut ui)
     if chat.sheet_view is .Some(v) { Mac.remove(v) }
     if chat.palette_view is .Some(v) { Mac.remove(v) }
     chat.sheet_view = .None
@@ -77,7 +79,7 @@ fn open_sheet(mut chat: Chat, mut ui: UiState, mode: str, w: f64, h: f64) needs 
     Mac.shadow_alpha(Mac.layer(card), 0.55f32)
     Mac.add(chat.root, card)
     chat.sheet_view = Option.Some(card)
-    ui_overlay_button(mut ui, "sheet-dismiss", chat.scrim_hit)
+    ui_overlay_button_plain(mut ui, "sheet-dismiss", chat.scrim_hit)
     // header
     let badge = tbox(card, rect(24.0, SHEET_H - 24.0 - 36.0, 36.0, 36.0), 11.0, t.accent_soft, with_alpha(t.accent, 0.35), 0.8)
     let _ = tglyph(badge, rect(10.0, 10.0, 16.0, 16.0), if mode == "new" { "plus" } else { "pencil" }, "Bot editor", t.accent)
@@ -89,7 +91,7 @@ fn open_sheet(mut chat: Chat, mut ui: UiState, mode: str, w: f64, h: f64) needs 
     // name
     let _ = tlabel(card, rect(24.0, 306.0, 200.0, 14.0), "NAME", 10.0, 0.30, t.secondary, 0i64)
     let name_box = tbox(card, rect(24.0, 268.0, SHEET_W - 48.0, 32.0), 10.0, t.field, t.field_border, 0.8)
-    let name_field = tfield(name_box, rect(12.0, 5.0, SHEET_W - 72.0, 22.0), "lowercase, e.g. nova", "Bot name", 13.5, t.text)
+    let name_field = tfield(name_box, rect(12.0, 6.5, SHEET_W - 72.0, 16.0), "lowercase, e.g. nova", "Bot name", 13.5, t.text)
     if !ui.sheet_name_text.is_empty() { Mac.value(name_field, ns(ui.sheet_name_text.clone())) }
     ui.sheet_name = Option.Some(name_field)
     ui_overlay_focus(mut ui, "sheet-name", name_box, Option.Some(name_field))
@@ -97,7 +99,7 @@ fn open_sheet(mut chat: Chat, mut ui: UiState, mode: str, w: f64, h: f64) needs 
     // role
     let _ = tlabel(card, rect(24.0, 226.0, 200.0, 14.0), "ROLE", 10.0, 0.30, t.secondary, 0i64)
     let role_box = tbox(card, rect(24.0, 188.0, SHEET_W - 48.0, 32.0), 10.0, t.field, t.field_border, 0.8)
-    let role_field = tfield(role_box, rect(12.0, 5.0, SHEET_W - 72.0, 22.0), "what should they help with?", "Bot role", 13.5, t.text)
+    let role_field = tfield(role_box, rect(12.0, 6.5, SHEET_W - 72.0, 16.0), "what should they help with?", "Bot role", 13.5, t.text)
     if !ui.sheet_role_text.is_empty() { Mac.value(role_field, ns(ui.sheet_role_text.clone())) }
     ui.sheet_role = Option.Some(role_field)
     ui_overlay_focus(mut ui, "sheet-role", role_box, Option.Some(role_field))
@@ -125,15 +127,15 @@ fn open_sheet(mut chat: Chat, mut ui: UiState, mode: str, w: f64, h: f64) needs 
     ui.focus_key = "sheet-name"
 }
 
-fn palette_row(mut ui: UiState, row_id: str, agent: Agent, selected: bool, doc_w: f64, t: Theme) -> ListRow needs { Mac } {
+fn palette_row(mut ui: UiState, row_id: str, agent: Agent, index: u64, selected: bool, doc_w: f64, t: Theme) -> ListRow needs { Mac } {
     let h = 54.0
     let row = view(Mac.view(), rect(0.0, 0.0, doc_w, h))
     if selected { let _ = tbox(row, rect(4.0, 2.0, doc_w - 8.0, h - 4.0), 11.0, t.selected, t.divider, 0.7) }
-    let _ = sidebar_avatar(row, 14.0, 10.0, 34.0, agent.name, t)
+    let _ = sidebar_avatar(row, 14.0, 10.0, 34.0, agent.name, index, t)
     let _ = tlabel(row, rect(58.0, 27.0, doc_w - 76.0, 19.0), agent.name, 13.5, 0.28, t.text, 0i64)
     let sub = if !agent.role.is_empty() { agent.role.clone() } else if !agent.preview.is_empty() { first_line(agent.preview) } else { "Bot" }
     let _ = tlabel(row, rect(58.0, 10.0, doc_w - 76.0, 15.0), sub, 11.5, 0.0, t.secondary, 0i64)
-    let hit = thit(row, rect(0.0, 0.0, doc_w, h), "Open ${agent.name}")
+    let hit = thit_round(row, rect(0.0, 0.0, doc_w, h), "Open ${agent.name}", 11.0)
     let key = "palette-pick:${agent.name}"
     ui_overlay_button(mut ui, key.clone(), hit)
     ui_overlay_focus(mut ui, key, hit, Option.None)
@@ -143,6 +145,8 @@ fn palette_row(mut ui: UiState, row_id: str, agent: Agent, selected: bool, doc_w
 
 fn rebuild_palette(mut chat: Chat, mut ui: UiState, t: Theme) needs { Mac } {
     if chat.palette_doc is .None { return }
+    clear_hover(mut ui)
+    clear_focus_ring(mut ui)
     let doc = chat.palette_doc ?? return
     for old in chat.palette_rows { Mac.remove(old) }
     chat.palette_rows.clear()
@@ -150,7 +154,7 @@ fn rebuild_palette(mut chat: Chat, mut ui: UiState, t: Theme) needs { Mac } {
     let doc_w = doc_frame.w
     let scroll_h = doc_frame.h
     clear_overlay_lists(mut ui)
-    ui_overlay_button(mut ui, "palette-dismiss", chat.scrim_hit)
+    ui_overlay_button_plain(mut ui, "palette-dismiss", chat.scrim_hit)
     if chat.palette_field is .Some(field) {
         ui_overlay_focus(mut ui, "palette-search", field, Option.Some(field))
     }
@@ -159,6 +163,7 @@ fn rebuild_palette(mut chat: Chat, mut ui: UiState, t: Theme) needs { Mac } {
         let msg = if ui.palette_query.trim().is_empty() { "No bots yet." } else { "No bots match “${ui.palette_query.trim()}”." }
         let _ = tlabel(doc, rect(0.0, scroll_h - 46.0, doc_w, 20.0), msg, 12.5, 0.0, t.secondary, 1i64)
         Mac.frame(doc, rect(0.0, 0.0, doc_w, scroll_h))
+        ui.mouse_valid = false
         return
     }
     if ui.palette_index >= matches.len() { ui.palette_index = matches.len() - 1u64 }
@@ -167,7 +172,8 @@ fn rebuild_palette(mut chat: Chat, mut ui: UiState, t: Theme) needs { Mac } {
     let i = 0u64
     while i < matches.len() {
         let agent = matches[i].clone()
-        let row = palette_row(mut ui, "r${i}", agent, i == ui.palette_index, doc_w, t)
+        let original_index = agent_index_of(ui.agents.view_of(), agent.name)
+        let row = palette_row(mut ui, "r${i}", agent, original_index, i == ui.palette_index, doc_w, t)
         rows.push(row)
         i += 1u64
     }
@@ -184,6 +190,7 @@ fn rebuild_palette(mut chat: Chat, mut ui: UiState, t: Theme) needs { Mac } {
     }
     let max_y = if doc_h > scroll_h { doc_h - scroll_h } else { 0.0 }
     Mac.scroll_to(doc, Point { x: 0.0, y: max_y })
+    ui.mouse_valid = false
 }
 
 fn open_palette(mut chat: Chat, mut ui: UiState, w: f64, h: f64) needs { Mac } {
@@ -202,7 +209,7 @@ fn open_palette(mut chat: Chat, mut ui: UiState, w: f64, h: f64) needs { Mac } {
     chat.palette_view = Option.Some(card)
     let search_box = tbox(card, rect(14.0, PALETTE_H - 58.0, PALETTE_W - 28.0, 40.0), 12.0, t.field, t.field_border, 0.8)
     let _ = tglyph(search_box, rect(12.0, 12.0, 16.0, 16.0), "magnifyingglass", "Search", t.secondary)
-    let field = tfield(search_box, rect(38.0, 9.0, PALETTE_W - 76.0, 22.0), "Search bots", "Search bots", 14.0, t.text)
+    let field = tfield(search_box, rect(38.0, 10.0, PALETTE_W - 76.0, 17.0), "Search bots", "Search bots", 14.0, t.text)
     chat.palette_field = Option.Some(field)
     let parts = tscroll(card, rect(10.0, 32.0, PALETTE_W - 20.0, PALETTE_H - 100.0))
     chat.palette_scroll = Option.Some(parts.scroll)

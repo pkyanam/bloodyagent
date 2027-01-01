@@ -62,10 +62,22 @@ fn tglyph(parent: Id, r: Rect, name: str, desc: str, tone: Ink) -> Id needs { Ma
     v
 }
 
+fn ttext_view() -> Id needs { Mac } {
+    let v = Mac.init(Mac.alloc(Mac.text()), rect(0.0, 0.0, 10.0, 10.0))
+    Mac.bezeled(v, false)
+    Mac.bordered(v, false)
+    Mac.draws(v, false)
+    Mac.editable(v, false)
+    Mac.selectable(v, false)
+    Mac.focus_ring(v, 0u64)
+    v
+}
+
 fn tlabel(parent: Id, r: Rect, text: str, size: f64, weight: f64, tone: Ink, align: i64) -> Id needs { Mac } {
-    let v = Mac.label(Mac.text(), ns(text))
+    let v = ttext_view()
     Mac.frame(v, r)
     Mac.set_font(v, Mac.font(Mac.fonts(), size, weight))
+    Mac.value(v, ns(text))
     Mac.ink(v, ink_id(tone))
     Mac.align(v, align)
     Mac.wrap(v, 4i64)
@@ -75,9 +87,10 @@ fn tlabel(parent: Id, r: Rect, text: str, size: f64, weight: f64, tone: Ink, ali
 }
 
 fn tlabel_wrap(parent: Id, r: Rect, text: str, size: f64, weight: f64, tone: Ink, align: i64) -> Id needs { Mac } {
-    let v = Mac.label(Mac.text(), ns(text))
+    let v = ttext_view()
     Mac.frame(v, r)
     Mac.set_font(v, Mac.font(Mac.fonts(), size, weight))
+    Mac.value(v, ns(text))
     Mac.ink(v, ink_id(tone))
     Mac.align(v, align)
     Mac.wrap(v, 0i64)
@@ -87,9 +100,10 @@ fn tlabel_wrap(parent: Id, r: Rect, text: str, size: f64, weight: f64, tone: Ink
 }
 
 fn tlabel_select(parent: Id, r: Rect, text: str, size: f64, weight: f64, tone: Ink, align: i64) -> Id needs { Mac } {
-    let v = Mac.label(Mac.text(), ns(text))
+    let v = ttext_view()
     Mac.frame(v, r)
     Mac.set_font(v, Mac.font(Mac.fonts(), size, weight))
+    Mac.value(v, ns(text))
     Mac.ink(v, ink_id(tone))
     Mac.align(v, align)
     Mac.wrap(v, 0i64)
@@ -128,11 +142,12 @@ fn tfield_wrap(parent: Id, r: Rect, hint: str, label: str, size: f64, tone: Ink)
 
 fn tfield_box(parent: Id, r: Rect, radius: f64, t: Theme, hint: str, label: str, size: f64) -> FieldBox needs { Mac } {
     let wrap = tbox(parent, r, radius, t.field, t.field_border, 0.8)
-    let field = tfield(wrap, rect(12.0, (r.h - 22.0) * 0.5, r.w - 24.0, 22.0), hint, label, size, t.text)
+    let fh = if size >= 14.0 { 17.0 } else if size >= 13.0 { 16.0 } else { 15.0 }
+    let field = tfield(wrap, rect(12.0, (r.h - fh) * 0.5 - 1.5, r.w - 24.0, fh), hint, label, size, t.text)
     FieldBox { wrap, field }
 }
 
-fn thit(parent: Id, r: Rect, label: str) -> Id needs { Mac } {
+fn thit_round(parent: Id, r: Rect, label: str, radius: f64) -> Id needs { Mac } {
     let v = view(Mac.button(), r)
     Mac.button_type(v, 1u64)
     Mac.bezel(v, 2i64)
@@ -141,8 +156,25 @@ fn thit(parent: Id, r: Rect, label: str) -> Id needs { Mac } {
     Mac.title(v, ns(""))
     Mac.tip(v, ns(label))
     Mac.a11y(v, ns(label))
+    if radius > 0.0 {
+        Mac.wants_layer(v, true)
+        let layer = Mac.layer(v)
+        Mac.radius(layer, radius)
+        Mac.masks(layer, true)
+        Mac.background(layer, Mac.cg(ink_id(ink(0.0, 0.0, 0.0, 0.0))))
+    }
     Mac.add(parent, v)
     v
+}
+
+fn thit(parent: Id, r: Rect, label: str) -> Id needs { Mac } {
+    thit_round(parent, r, label, 10.0)
+}
+
+fn column_width(main_w: f64) -> f64 {
+    let pad = if main_w < 520.0 { 16.0 } else { 24.0 }
+    let w = main_w - pad * 2.0
+    if w > 700.0 { 700.0 } else if w < 180.0 { 180.0 } else { w }
 }
 
 fn tpill(parent: Id, r: Rect, title: str, icon: str, primary: bool, t: Theme, label: str) -> Id needs { Mac } {
@@ -151,16 +183,16 @@ fn tpill(parent: Id, r: Rect, title: str, icon: str, primary: bool, t: Theme, la
     let border = if primary { t.accent } else { t.pill_border }
     let surface = tbox(parent, r, r.h * 0.5, bg, border, 0.8)
     if icon.is_empty() {
-        let v = tlabel(surface, rect(10.0, (r.h - 18.0) * 0.5, r.w - 20.0, 18.0), title, 12.5, 0.23, fg, 1i64)
+        let v = tlabel(surface, rect(10.0, (r.h - 18.0) * 0.5, r.w - 20.0, 18.0), title, 12.5, 0.0, fg, 1i64)
         Mac.lines(v, 1i64)
     } else if title.is_empty() {
         let _ = tglyph(surface, rect((r.w - 14.0) * 0.5, (r.h - 14.0) * 0.5, 14.0, 14.0), icon, label, fg)
     } else {
         let sz = 13.0
         let _ = tglyph(surface, rect(12.0, (r.h - sz) * 0.5, sz, sz), icon, label, fg)
-        let _ = tlabel(surface, rect(30.0, (r.h - 18.0) * 0.5, r.w - 38.0, 18.0), title, 12.5, 0.23, fg, 0i64)
+        let _ = tlabel(surface, rect(30.0, (r.h - 18.0) * 0.5, r.w - 38.0, 18.0), title, 12.5, 0.0, fg, 0i64)
     }
-    thit(parent, r, label)
+    thit_round(parent, r, label, r.h * 0.5)
 }
 
 fn ticon_button(parent: Id, r: Rect, icon: str, label: str, t: Theme, primary: bool) -> Id needs { Mac } {
@@ -168,9 +200,9 @@ fn ticon_button(parent: Id, r: Rect, icon: str, label: str, t: Theme, primary: b
     let fg = if primary { t.accent_text } else { t.text }
     let border = if primary { t.accent } else { t.pill_border }
     let surface = tbox(parent, r, r.h * 0.5, bg, border, 0.8)
-    let size = if r.w < 34.0 { 14.0 } else { 16.0 }
+    let size = if r.w < 32.0 { 15.0 } else if r.w < 44.0 { 16.0 } else { 18.0 }
     let _ = tglyph(surface, rect((r.w - size) * 0.5, (r.h - size) * 0.5, size, size), icon, label, fg)
-    thit(parent, r, label)
+    thit_round(parent, r, label, r.h * 0.5)
 }
 
 fn tsegment(mut ui: UiState, parent: Id, r: Rect, labels: [str], active: u64, t: Theme, prefix: str) needs { Mac } {
@@ -184,8 +216,8 @@ fn tsegment(mut ui: UiState, parent: Id, r: Rect, labels: [str], active: u64, t:
             let _ = tbox(parent, rect(r.x + x, r.y + 2.0, w, r.h - 4.0), 8.0, t.bg, t.pill_border, 0.7)
         }
         let tone = if i == active { t.text } else { t.secondary }
-        let _ = tlabel(parent, rect(r.x + x, r.y + (r.h - 17.0) * 0.5, w, 17.0), labels[i], 11.5, if i == active { 0.26 } else { 0.0 }, tone, 1i64)
-        let hit = thit(parent, rect(r.x + x, r.y, w, r.h), labels[i])
+        let _ = tlabel(parent, rect(r.x + x, r.y + (r.h - 17.0) * 0.5, w, 17.0), labels[i], 11.5, 0.0, tone, 1i64)
+        let hit = thit_round(parent, rect(r.x + x, r.y, w, r.h), labels[i], 8.0)
         let key = "${prefix}:${i}"
         ui_add_button(mut ui, key.clone(), hit)
         ui_focus(mut ui, key, hit, Option.None)
@@ -217,12 +249,13 @@ fn select_measure(text: str, size: f64, weight: f64, tone: Ink, max_w: f64, mono
 }
 
 fn measure_label(text: str, size: f64, weight: f64, tone: Ink, max_w: f64, mono: bool, selectable: bool) -> Measured needs { Mac } {
-    let v = Mac.label(Mac.text(), ns(text))
+    let v = ttext_view()
     if mono {
         Mac.set_font(v, Mac.mono_font(Mac.fonts(), size, weight))
     } else {
         Mac.set_font(v, Mac.font(Mac.fonts(), size, weight))
     }
+    Mac.value(v, ns(text))
     Mac.ink(v, ink_id(tone))
     Mac.align(v, 0i64)
     Mac.wrap(v, 0i64)

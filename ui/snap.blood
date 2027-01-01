@@ -55,7 +55,15 @@ fn load_sync(dir: str, mut ui: UiState, now: u64) needs { std.sys.Process, std.s
 
 fn write_png(root: Id, w: f64, h: f64, path: str) -> bool needs { Mac } {
     let area = rect(0.0, 0.0, w, h)
-    let rep = Mac.cache_rep(root, area)
+    let rep_cls = Mac.class_named(c"NSBitmapImageRep") ?? return false
+    let rep = Mac.bitmap_init(
+        Mac.alloc(rep_cls),
+        Option<std.ffi.Ptr<u8>>.None,
+        (w * 2.0).to_i64(),
+        (h * 2.0).to_i64(),
+        8i64, 4i64, true, false, ns("NSDeviceRGBColorSpace"), 0i64, 0i64
+    )
+    Mac.rep_size(rep, Size { w: w, h: h })
     Mac.cache_into(root, area, rep)
     let dict_cls = Mac.class_named(c"NSDictionary") ?? return false
     let props = Mac.dictionary(dict_cls)
@@ -80,6 +88,9 @@ pub fn dev_snapshot(args: Vec<str>) -> u8 needs { Mac, std.sys.Process, std.sys.
     let editor = arg_value(args.clone(), "--editor")
     let palette = has_flag(args.clone(), "--palette")
     let busy = has_flag(args.clone(), "--busy")
+    let focus_key = arg_value(args.clone(), "--focus-key")
+    let hover_key = arg_value(args.clone(), "--hover-key")
+    let pressed_state = has_flag(args.clone(), "--pressed")
     let select = arg_value(args.clone(), "--select")
     let filename = arg_value(args.clone(), "--name")
     let name = if filename.is_empty() { "shot.png" } else { filename }
@@ -113,6 +124,24 @@ pub fn dev_snapshot(args: Vec<str>) -> u8 needs { Mac, std.sys.Process, std.sys.
         open_sheet(mut chat, mut ui, editor, w, h)
     } else if palette {
         open_palette(mut chat, mut ui, w, h)
+    }
+    if !focus_key.is_empty() {
+        ui.ring_on = true
+        ui.focus_key = focus_key
+        apply_focus(mut ui, chat)
+    }
+    if !hover_key.is_empty() {
+        let n = if overlay_active(ui) { ui.overlay_buttons.len() } else { ui.buttons.len() }
+        let i = 0u64
+        while i < n {
+            let b = if overlay_active(ui) { ui.overlay_buttons[i].clone() } else { ui.buttons[i].clone() }
+            if b.key == hover_key {
+                let tint = if pressed_state { if ui.dark { ink(1.0, 1.0, 1.0, 0.13) } else { ink(0.0, 0.0, 0.0, 0.10) } }
+                    else if ui.dark { ink(1.0, 1.0, 1.0, 0.075) } else { ink(0.0, 0.0, 0.0, 0.055) }
+                set_hover_tint(b.id, tint)
+            }
+            i += 1u64
+        }
     }
     Mac.layout_subtree(chat.root)
     Mac.display_if_needed(chat.root)

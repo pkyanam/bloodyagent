@@ -17,7 +17,8 @@ struct PartMeasure {
 }
 
 fn keep_row(row: Row, advanced: bool) -> bool {
-    if advanced { return true }
+    // Technical bookkeeping stays in the Activity tab in both modes.
+    let _ = advanced
     let k = row.kind.clone()
     if k == "memory" || k == "forget" || k == "routine" || k == "remove" || k == "agent" || k == "select" || k == "unlink" {
         return false
@@ -175,7 +176,6 @@ fn approval_card(row: Row, col_w: f64, t: Theme, mut ui: UiState) -> Measured ne
     let h = 14.0 + 18.0 + 8.0 + body.h + 12.0 + footer_h + 14.0
     let root = view(Mac.view(), rect(0.0, 0.0, w, h))
     tstyle(root, 16.0, t.card, t.card_border, 0.8)
-    let _ = tbox(root, rect(0.0, 0.0, 4.0, h), 2.0, t.accent, t.accent, 0.0)
     let header_y = h - 14.0 - 18.0
     let _ = tglyph(root, rect(14.0, header_y + 1.0, 16.0, 16.0), "checkmark.shield.fill", "Approval", t.accent)
     let _ = tlabel(root, rect(38.0, header_y, w - 130.0, 18.0), "Approval needed", 13.0, 0.28, t.text, 0i64)
@@ -196,9 +196,10 @@ fn approval_card(row: Row, col_w: f64, t: Theme, mut ui: UiState) -> Measured ne
     Measured { id: root, w, h }
 }
 
-fn empty_state(parent: Id, area: Rect, selected: str, role: str, description: str, col_w: f64, t: Theme, doc_h: f64) needs { Mac } {
+fn empty_state(parent: Id, area: Rect, selected: str, role: str, description: str, col_w: f64, t: Theme, doc_h: f64, index: u64) needs { Mac } {
     let mid = doc_h * 0.5
-    let avatar = tbox(parent, rect((area.w - 64.0) * 0.5, mid + 20.0, 64.0, 64.0), 20.0, avatar_ink(t, selected), avatar_ink(t, selected), 0.0)
+    let tone = avatar_ink(t, selected, index)
+    let avatar = tbox(parent, rect((area.w - 64.0) * 0.5, mid + 20.0, 64.0, 64.0), 20.0, tone, tone, 0.0)
     let _ = tlabel(avatar, rect(0.0, 18.0, 64.0, 28.0), avatar_letter(selected), 24.0, 0.34, ink(1.0, 1.0, 1.0, 1.0), 1i64)
     let _ = tlabel(parent, rect((area.w - col_w) * 0.5, mid - 28.0, col_w, 28.0), "Message ${selected}", 20.0, 0.32, t.text, 1i64)
     let line = if !description.is_empty() { description.clone() } else if !role.is_empty() { "${role} · Ask a question or hand off work." } else { "Ask a question or hand off work." }
@@ -224,9 +225,8 @@ fn build_row(row: Row, max_bubble: f64, col_w: f64, t: Theme, mut ui: UiState) -
 
 fn build_messages(parent: Id, area: Rect, t: Theme, now: u64, mut ui: UiState) -> ScrollParts needs { Mac } {
     let parts = tscroll(parent, area)
-    let pad = if area.w < 460.0 { 16.0 } else { 28.0 }
-    let col_raw = if area.w - pad * 2.0 > 180.0 { area.w - pad * 2.0 } else { 180.0 }
-    let col_w = if col_raw > 760.0 { 760.0 } else { col_raw }
+    let pad = if area.w < 520.0 { 16.0 } else { 24.0 }
+    let col_w = column_width(area.w)
     let col_x = (area.w - col_w) * 0.5
     let wide = col_w - 40.0
     let share_cap = if wide > 560.0 { 560.0 } else if wide < 220.0 { if col_w > 220.0 { 220.0 } else { col_w } } else { wide }
@@ -238,7 +238,7 @@ fn build_messages(parent: Id, area: Rect, t: Theme, now: u64, mut ui: UiState) -
         vi += 1u64
     }
     let placed: Vec<Placed> = []
-    let cursor: f64 = 0.0
+    let cursor: f64 = pad
     let first = true
     // one quiet date/time line above the transcript
     let first_at = 0u64
@@ -254,8 +254,8 @@ fn build_messages(parent: Id, area: Rect, t: Theme, now: u64, mut ui: UiState) -
         let root = view(Mac.view(), rect(0.0, 0.0, col_w, 20.0))
         let _ = tlabel(root, rect(0.0, 1.0, col_w, 18.0), stamp, 11.5, 0.0, t.secondary, 1i64)
         let _ = m
-        placed.push(Placed { root, x: 0.0, top: 0.0, w: col_w, h: 20.0 })
-        cursor += 20.0 + 12.0
+        placed.push(Placed { root, x: 0.0, top: pad, w: col_w, h: 20.0 })
+        cursor = pad + 20.0 + 12.0
         first = false
     }
     let count = visible.len()
@@ -296,12 +296,12 @@ fn build_messages(parent: Id, area: Rect, t: Theme, now: u64, mut ui: UiState) -
         cursor += row_h
     }
     let is_empty = visible.is_empty() && !(ui.busy && ui.selected == ui.busy_agent)
-    let doc_h = if is_empty { area.h } else if cursor + 18.0 > area.h { cursor + 18.0 } else { area.h }
+    let doc_h = if is_empty { area.h } else if cursor + 16.0 > area.h { cursor + 16.0 } else { area.h }
     if is_empty {
         let agent = find_agent(ui.agents.view_of(), ui.selected)
         let role = if agent is .Some(a) { a.role.clone() } else { "" }
         let desc = if agent is .Some(a) { a.description.clone() } else { "" }
-        empty_state(parts.doc, area, ui.selected.clone(), role, desc, col_w, t, doc_h)
+        empty_state(parts.doc, area, ui.selected.clone(), role, desc, col_w, t, doc_h, selected_agent_index(ui))
     } else {
         for item in placed {
             let y = doc_h - item.top - item.h
@@ -317,11 +317,11 @@ fn build_messages(parent: Id, area: Rect, t: Theme, now: u64, mut ui: UiState) -
     parts
 }
 
-test "simple mode hides technical activity rows" {
+test "transcripts hide technical bookkeeping rows" {
     let quiet = Row { kind: "memory", agent: "atlas", text: "Saved atlas/tone", id: 1u64, at: 0u64 }
     let reply = Row { kind: "reply", agent: "atlas", text: "Hello", id: 2u64, at: 0u64 }
     let request = Row { kind: "request", agent: "atlas", text: "Open notes", id: 3u64, at: 0u64 }
-    assert !keep_row(quiet, false) && keep_row(quiet, true)
+    assert !keep_row(quiet, false) && !keep_row(quiet, true)
     assert keep_row(reply, false) && keep_row(request, false)
     assert request_goal("Open notes\n/approve 3  ·  /deny 3") == "Open notes"
 }

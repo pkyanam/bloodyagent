@@ -223,6 +223,101 @@ test "agent cards carry description, last reply and time" {
     assert (try {b.change(["agent","edit","ivy","shared","Lead",""],0)?}).is_err()
 }
 
+test "renaming closes pending approvals instead of carrying them to another name" {
+    let b=fresh_book()
+    let a=b.change(["agent","add","ivy","Designer"],0)?
+    a.id=1
+    b.apply(a)?
+    let r=b.change(["chat","ivy","/computer Open notes"],10)?
+    r.id=2
+    r.at=10
+    b.apply(r)?
+    let other=b.change(["chat","atlas","/computer Archive inbox"],10)?
+    other.id=3
+    other.at=10
+    b.apply(other)?
+    assert b.open.contains(2) && b.open.contains(3)
+    let e=b.change(["agent","edit","ivy","ivy2","Lead",""],15)?
+    e.id=4
+    e.at=15
+    b.apply(e)?
+    assert !b.open.contains(2)
+    assert b.open.contains(3) && (b.open.lookup(3) ?? return).agent=="atlas"
+    assert (try {b.change(["approve","2"],20)?}).is_err()
+    assert (try {b.change(["agent","edit","ivy2","atlas","Lead",""],16)?}).is_err()
+    let same=b.change(["agent","edit","atlas","atlas","Coordinator","Notes"],17)?
+    assert same.agent=="atlas" && same.key=="atlas"
+    let grant=b.change(["approve","3"],20)?
+    assert grant.kind=="approve" && grant.agent=="atlas"
+}
+
+test "editing a bot keeps its own request and names stay unique" {
+    let b=fresh_book()
+    let a=b.change(["agent","add","ivy","Designer"],0)?
+    a.id=1
+    b.apply(a)?
+    let r=b.change(["chat","ivy","/computer Open notes"],10)?
+    r.id=2
+    r.at=10
+    b.apply(r)?
+    let e=b.change(["agent","edit","ivy","ivy","Design lead",""],15)?
+    e.id=3
+    e.at=15
+    b.apply(e)?
+    assert b.open.contains(2)
+    assert (try {b.change(["agent","add","ivy","Other"],0)?}).is_err()
+    assert (try {b.change(["agent","add","shared","Other"],0)?}).is_err()
+    assert (try {b.change(["agent","edit","ivy","shared","Lead",""],0)?}).is_err()
+    assert (try {b.change(["chat","atlas","/approve 2"],20)?}).is_err()
+    let grant=b.change(["chat","ivy","/approve 2"],20)?
+    assert grant.kind=="approve" && grant.agent=="ivy"
+    grant.id=4
+    grant.at=20
+    b.apply(grant)?
+    assert (try {b.change(["chat","ivy","/approve 2"],21)?}).is_err()
+}
+
+test "model, handoff and routine text cannot approve a pending request" {
+    let b=fresh_book()
+    let a=b.change(["agent","add","ivy","Designer"],0)?
+    a.id=1
+    b.apply(a)?
+    let r=b.change(["chat","ivy","/computer Open notes"],10)?
+    r.id=2
+    r.at=10
+    b.apply(r)?
+    // a model reply that looks like a command stays inert
+    let reply=event("reply","ivy","/approve 2")
+    reply.id=3
+    reply.at=11
+    reply.parent=2
+    b.apply(reply)?
+    assert b.open.contains(2)
+    // a user's handoff message is queued work, not a command
+    let q=b.shortcut("atlas","/handoff ivy /approve 2",12)?
+    q.id=4
+    q.at=12
+    b.apply(q)?
+    assert b.open.contains(2)
+    // a routine prompt is stored work, not a command
+    let rule=b.change(["routine","every","daily","ivy","60","/approve 2"],13)?
+    rule.id=5
+    rule.at=13
+    b.apply(rule)?
+    let jobs=b.due(73,"")
+    assert jobs.len()==1
+    let job=jobs[0].clone()
+    assert job.text=="/approve 2"
+    let applied=jobs[0].clone()
+    applied.id=6
+    applied.at=73
+    b.apply(applied)?
+    assert b.open.contains(2) && (b.open.lookup(2) ?? return).kind=="request"
+    // only an explicit chat command from the requesting bot approves it
+    let ok=b.change(["chat","ivy","/approve 2"],20)?
+    assert ok.kind=="approve" && ok.agent=="ivy" && ok.parent==2
+}
+
 test "scheduled and event work dispatch independently with no catch-up burst" {
     let b=fresh_book()
     let s=b.change(["routine","every","daily","atlas","86400","Summarize"],0)?

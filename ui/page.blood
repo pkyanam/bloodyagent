@@ -75,11 +75,78 @@ fn capture_drafts(mut ui: UiState, chat: Chat) needs { Mac } {
     }
 }
 
-fn hide_ring(chat: Chat) needs { Mac } {
-    Mac.hidden(chat.ring, true)
+fn set_hover_tint(id: Id, tone: Ink) needs { Mac } {
+    Mac.background(Mac.layer(id), Mac.cg(ink_id(tone)))
 }
 
-fn apply_focus(ui: UiState, chat: Chat) needs { Mac } {
+fn clear_hover(mut ui: UiState) needs { Mac } {
+    if ui.hover_id is .Some(old) {
+        set_hover_tint(old, ink(0.0, 0.0, 0.0, 0.0))
+    }
+    ui.hover_id = Option.None
+    ui.mouse_valid = false
+}
+
+fn apply_hover(mut ui: UiState, chat: Chat) needs { Mac } {
+    let p = Mac.mouse_in_window(chat.window)
+    let down = (Mac.pressed_buttons(Mac.event()) & 1u64) != 0u64
+    if ui.mouse_valid && p.x == ui.mouse_x && p.y == ui.mouse_y && ui.hover_down == down { return }
+    ui.mouse_valid = true
+    ui.mouse_x = p.x
+    ui.mouse_y = p.y
+    ui.hover_down = down
+    let found: Option<Id> = Option.None
+    let n = if overlay_active(ui) { ui.overlay_buttons.len() } else { ui.buttons.len() }
+    let i = 0u64
+    while i < n {
+        let b = if overlay_active(ui) { ui.overlay_buttons[i].clone() } else { ui.buttons[i].clone() }
+        if b.hover && !(ui.busy && b.key == "send") {
+            let fr = Mac.bounds(b.id)
+            let wr = Mac.convert_rect(b.id, rect(0.0, 0.0, fr.w, fr.h), Option<Id>.None)
+            if p.x >= wr.x && p.x <= wr.x + wr.w && p.y >= wr.y && p.y <= wr.y + wr.h {
+                found = Option.Some(b.id)
+            }
+        }
+        i += 1u64
+    }
+    let old_raw = 0u64
+    let had_old = false
+    if ui.hover_id is .Some(old) {
+        had_old = true
+        old_raw = old.raw
+    }
+    let new_raw = 0u64
+    if found is .Some(id) { new_raw = id.raw }
+    if had_old && (!(found is .Some) || old_raw != new_raw) {
+        if ui.hover_id is .Some(old) { set_hover_tint(old, ink(0.0, 0.0, 0.0, 0.0)) }
+    }
+    if found is .Some(id) {
+        let tint = if down { if ui.dark { ink(1.0, 1.0, 1.0, 0.13) } else { ink(0.0, 0.0, 0.0, 0.10) } }
+            else if ui.dark { ink(1.0, 1.0, 1.0, 0.075) } else { ink(0.0, 0.0, 0.0, 0.055) }
+        set_hover_tint(id, tint)
+        ui.hover_id = Option.Some(id)
+    } else {
+        ui.hover_id = Option.None
+    }
+}
+
+fn clear_focus_ring(mut ui: UiState) needs { Mac } {
+    if ui.ring_target is .Some(old) {
+        let layer = Mac.layer(old)
+        if ui.ring_field {
+            let t = theme_for(ui.dark)
+            Mac.border_width(layer, 0.8)
+            Mac.border_color(layer, Mac.cg(ink_id(t.field_border)))
+        } else {
+            Mac.border_width(layer, 0.0)
+            Mac.border_color(layer, Mac.cg(ink_id(ink(0.0, 0.0, 0.0, 0.0))))
+        }
+    }
+    ui.ring_target = Option.None
+    ui.ring_field = false
+}
+
+fn apply_focus(mut ui: UiState, chat: Chat) needs { Mac } {
     let entry_opt: Option<FocusEntry> = Option.None
     let n = active_focus_count(ui)
     let i = 0u64
@@ -91,7 +158,7 @@ fn apply_focus(ui: UiState, chat: Chat) needs { Mac } {
         i += 1u64
     }
     if entry_opt is .None {
-        hide_ring(chat)
+        clear_focus_ring(mut ui)
         return
     }
     let entry = entry_opt ?? return
@@ -101,21 +168,24 @@ fn apply_focus(ui: UiState, chat: Chat) needs { Mac } {
         let _ = Mac.first_responder(chat.window, Option<Id>.None)
     }
     if !ui.ring_on {
-        hide_ring(chat)
+        clear_focus_ring(mut ui)
         return
     }
-    let bounds = Mac.bounds(entry.target)
-    let win = Mac.convert_rect(entry.target, bounds, Option<Id>.None)
-    let rr = rect(win.x - 3.0, win.y - 3.0, win.w + 6.0, win.h + 6.0)
-    Mac.frame(chat.ring, rr)
-    let radius = if rr.h * 0.5 < 15.0 { rr.h * 0.5 } else { 15.0 }
-    Mac.radius(chat.ring, radius)
-    Mac.hidden(chat.ring, false)
+    let is_field = entry.field is .Some
+    if ui.ring_target is .Some(old) && old.raw == entry.target.raw && ui.ring_field == is_field { return }
+    clear_focus_ring(mut ui)
+    Mac.wants_layer(entry.target, true)
+    let layer = Mac.layer(entry.target)
+    Mac.border_width(layer, 2.0)
+    Mac.border_color(layer, Mac.cg(ink_id(theme_for(ui.dark).accent)))
+    ui.ring_target = Option.Some(entry.target)
+    ui.ring_field = is_field
 }
 
 fn build_header(mut ui: UiState, page: Id, sx: f64, mw: f64, h: f64, t: Theme) needs { Mac } {
     let name = ui.selected.clone()
-    let center_room = mw - 240.0
+    let toggle_w = if ui.advanced { 112.0 } else { 34.0 }
+    let center_room = mw - 2.0 * (toggle_w + 16.0)
     let pill_room = if center_room > 100.0 { center_room } else { 100.0 }
     let m = styled_measure(name, 13.5, 0.30, t.text, pill_room - 78.0, false)
     let want = m.w + 78.0
@@ -123,38 +193,45 @@ fn build_header(mut ui: UiState, page: Id, sx: f64, mw: f64, h: f64, t: Theme) n
     let px = sx + (mw - pill_w) * 0.5
     let py = h - 49.0
     let pill = tbox(page, rect(px, py, pill_w, 34.0), 17.0, t.pill, t.pill_border, 0.8)
-    let avatar = tbox(pill, rect(10.0, 7.0, 20.0, 20.0), 6.0, avatar_ink(t, name), avatar_ink(t, name), 0.0)
+    let tone = avatar_ink(t, name, selected_agent_index(ui))
+    let avatar = tbox(pill, rect(10.0, 7.0, 20.0, 20.0), 6.0, tone, tone, 0.0)
     let _ = tlabel(avatar, rect(0.0, 4.0, 20.0, 13.0), avatar_letter(name), 10.5, 0.32, ink(1.0, 1.0, 1.0, 1.0), 1i64)
     let _ = tlabel(pill, rect(36.0, 8.0, pill_w - 64.0, 18.0), name, 13.5, 0.30, t.text, 0i64)
     let _ = tglyph(pill, rect(pill_w - 24.0, 12.0, 10.0, 10.0), "chevron.down", "Edit bot", t.secondary)
-    let hit = thit(pill, rect(0.0, 0.0, pill_w, 34.0), "Edit ${name}")
+    let hit = thit_round(pill, rect(0.0, 0.0, pill_w, 34.0), "Edit ${name}", 17.0)
     ui_add_button(mut ui, "edit-bot", hit)
     ui_focus(mut ui, "edit-bot", hit, Option.None)
-    build_mode_control(mut ui, page, sx + mw - 8.0 - 112.0, h - 48.0, false, t)
+    build_mode_control(mut ui, page, sx + mw - 8.0 - toggle_w, h - 49.0, false, t)
     let _ = tdivider(page, rect(sx, h - HEADER_H, mw, 1.0), t.divider)
 }
 
 fn build_composer(mut ui: UiState, chat: Chat, page: Id, sx: f64, mw: f64, t: Theme) needs { Mac } {
-    let want = mw - 40.0
-    let comp_w = if want > 760.0 { 760.0 } else if want < 200.0 { 200.0 } else { want }
+    let comp_w = column_width(mw)
     let comp_x = sx + (mw - comp_w) * 0.5
     let box = tbox(page, rect(comp_x, COMPOSER_Y, comp_w, COMPOSER_H), 26.0, t.composer, t.composer_border, 0.9)
     Mac.shadow_color(Mac.layer(box), Mac.cg(ink_id(ink(0.0, 0.0, 0.0, if t.dark { 0.42 } else { 0.10 }))))
     Mac.shadow_size(Mac.layer(box), 12.0)
     Mac.shadow_alpha(Mac.layer(box), 0.5f32)
     let label = "Message ${ui.selected}"
-    let field = tfield(box, rect(20.0, 15.0, comp_w - 78.0, 22.0), "${label}…", label.clone(), 15.0, t.text)
+    let field = tfield(box, rect(20.0, 15.5, comp_w - 78.0, 18.0), "${label}…", label.clone(), 15.0, t.text)
     Mac.value(field, ns(ui.input_text.clone()))
     ui.input = Option.Some(field)
     let _ = chat
     ui_focus(mut ui, "composer", box, Option.Some(field))
-    let send = ticon_button(box, rect(comp_w - 48.0, 7.0, 38.0, 38.0), "arrow.up", "Send message", t, true)
+    let busy = ui.busy
+    let send_bg = if busy { with_alpha(t.accent, 0.38) } else { t.accent }
+    let send_fg = if busy { with_alpha(t.accent_text, 0.85) } else { t.accent_text }
+    let send_surface = tbox(box, rect(comp_w - 48.0, 7.0, 38.0, 38.0), 19.0, send_bg, send_bg, 0.0)
+    let _ = tglyph(send_surface, rect(11.0, 11.0, 16.0, 16.0), "arrow.up", "Send message", send_fg)
+    let send = thit_round(box, rect(comp_w - 48.0, 7.0, 38.0, 38.0), if busy { "Sending…" } else { "Send message" }, 19.0)
+    Mac.enable(send, !busy)
     ui_add_button(mut ui, "send", send)
     ui_focus(mut ui, "send", send, Option.None)
 }
 
 fn rebuild_page(mut ui: UiState, mut chat: Chat, w: f64, h: f64, now: u64) needs { Mac } {
     let old_focus = focused_key(chat, ui)
+    clear_focus_ring(mut ui)
     let t = theme_for(ui.dark)
     if chat.page is .Some(old) { Mac.remove(old) }
     let page = view(Mac.view(), rect(0.0, 0.0, w, h))
@@ -164,6 +241,8 @@ fn rebuild_page(mut ui: UiState, mut chat: Chat, w: f64, h: f64, now: u64) needs
     chat.msg_scroll = .None
     ui.buttons.clear()
     ui.focus.clear()
+    ui.hover_id = Option.None
+    ui.mouse_valid = false
     ui.input = .None
     ui.mem_key = .None
     ui.mem_value = .None
@@ -186,19 +265,26 @@ fn rebuild_page(mut ui: UiState, mut chat: Chat, w: f64, h: f64, now: u64) needs
     chat.msg_scroll = Option.Some(parts.scroll)
     if has_notice {
         let tone = if ui.notice_error { t.danger } else { t.secondary }
-        let comp_x = sw + (main_w - (if main_w - 40.0 > 760.0 { 760.0 } else if main_w - 40.0 < 200.0 { 200.0 } else { main_w - 40.0 })) * 0.5
-        let comp_w = if main_w - 40.0 > 760.0 { 760.0 } else if main_w - 40.0 < 200.0 { 200.0 } else { main_w - 40.0 }
-        let _ = tlabel(page, rect(comp_x, 78.0, comp_w, 16.0), ui.notice.clone(), 11.5, 0.23, tone, 1i64)
+        let comp_w = column_width(main_w)
+        let comp_x = sw + (main_w - comp_w) * 0.5
+        let _ = tlabel(page, rect(comp_x, 78.0, comp_w, 16.0), ui.notice.clone(), 11.5, 0.0, tone, 1i64)
     }
     if ui.advanced {
         build_inspector(mut ui, page, sw + main_w, iw, h, now)
     }
     if !overlay_active(ui) {
         if !old_focus.is_empty() { ui.focus_key = old_focus.clone() }
-        apply_focus(ui, chat)
+        apply_focus(mut ui, chat)
     } else {
-        apply_focus(ui, chat)
+        apply_focus(mut ui, chat)
     }
+}
+
+test "conversation column caps near 700 and stays centered" {
+    assert column_width(900.0) == 700.0
+    assert column_width(804.0) == 700.0
+    assert column_width(508.0) == 476.0
+    assert column_width(364.0) == 332.0
 }
 
 test "sidebar and inspector widths preserve chat space at 720" {
