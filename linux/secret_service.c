@@ -124,17 +124,6 @@ static bool copy_attr(const uint8_t *in, uint64_t len, char *out, size_t cap) {
     return true;
 }
 
-// 1 when libsecret loads and a Secret Service is reachable on the session bus.
-// SECRET_SERVICE_NONE (0) only connects; it never opens a session or prompts.
-uint64_t blood_ss_available(void) {
-    if (!ss_open()) return 0u;
-    GError *err = NULL;
-    SecretService *svc = g_ss.service_get(0, NULL, &err);
-    if (!svc) return 0u;
-    g_ss.object_unref(svc);
-    return 1u;
-}
-
 // Picks an unlocked collection and copies its D-Bus object path into out.
 // Never unlocks or prompts: a locked collection is skipped.
 static bool pick_collection(SecretService *svc, char *out, size_t cap) {
@@ -168,6 +157,21 @@ static bool pick_collection(SecretService *svc, char *out, size_t cap) {
     }
     if (cols) g_ss.list_free(cols);
     return found;
+}
+
+// 1 when libsecret loads and a Secret Service with at least one unlocked,
+// persistent collection is reachable on the session bus. Asking for
+// collections only connects and lists; it never opens a session or prompts.
+uint64_t blood_ss_available(void) {
+    if (!ss_open()) return 0u;
+    GError *err = NULL;
+    // SECRET_SERVICE_LOAD_COLLECTIONS = 2.
+    SecretService *svc = g_ss.service_get(2, NULL, &err);
+    if (!svc) return 0u;
+    char collection[512];
+    bool have = pick_collection(svc, collection, sizeof collection);
+    g_ss.object_unref(svc);
+    return have ? 1u : 0u;
 }
 
 // Stores value at (service, account). Returns 1 on success.
