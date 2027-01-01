@@ -1,6 +1,9 @@
 namespace bloodyagent
 
-struct Turn { parent:u64, agent:str, prompt:str }
+// allowed_tool_ids is the per-turn tool narrowing hook: empty means no narrowing;
+// otherwise only tools whose registry id (source/name) is listed may be offered or run.
+// allowed_tools keeps the skill's own text so command rules are checked at call time.
+struct Turn { parent:u64, agent:str, prompt:str, direct:bool = true, origin:str = "outside", allowed_tool_ids:Vec<str> = [], skill:str = "", allowed_tools:str = "" }
 
 fn emit_row(r:Row) needs {std.sys.Stdio} fails {std.sys.IoError} {
     std.sys.Stdio.write_out("${std.json.encode(r)}\n")?
@@ -22,13 +25,13 @@ fn Book.agent_card(b:Book,name:str,e:Entry) -> AgentCard {
     AgentCard { kind:"agent", agent:name.clone(), text:e.text.clone(), id:e.id, description:e.description.clone(), preview, at }
 }
 
-fn Book.read_command(b:Book,a:Vec<str>) -> bool needs {std.sys.Stdio} fails {std.sys.IoError} {
+fn Book.read_command(b:Book,a:Vec<str>) -> bool needs {std.sys.Stdio,std.sys.Clock} fails {std.sys.IoError} {
     if a==["agent","list"] {
         for name in b.agents.keys_view() {
             let e=b.agents.lookup(name) ?? continue
             std.sys.Stdio.write_out("${std.json.encode(b.agent_card(name,e))}\n")?
         }
-    } else if a.len()==2 && a[0]=="history" {
+    } else if (a.len()==2 || a.len()==3) && a[0]=="history" && (a.len()==2 || a[2]=="--text") {
         require_agent(b,a[1])?
         let start=b.entries.len()
         let n=0u64
@@ -36,9 +39,18 @@ fn Book.read_command(b:Book,a:Vec<str>) -> bool needs {std.sys.Stdio} fails {std
             start-=1
             if b.entries[start].agent==a[1] { n+=1 }
         }
-        for i in start..b.entries.len() {
-            let e=b.entries[i]
-            if b.activity(e,a[1]) is .Some(row) { emit_row(row)? }
+        if a.len()==3 {
+            let rows:Vec<Row>=[]
+            for i in start..b.entries.len() {
+                let e=b.entries[i]
+                if b.activity(e,a[1]) is .Some(row) { rows.push(row) }
+            }
+            std.sys.Stdio.write_out("${gen_history_text(rows,seconds(),88u64)}\n")?
+        } else {
+            for i in start..b.entries.len() {
+                let e=b.entries[i]
+                if b.activity(e,a[1]) is .Some(row) { emit_row(row)? }
+            }
         }
     } else if a==["pending"] {
         for id in b.open.keys_view() {
@@ -66,17 +78,60 @@ fn Book.read_command(b:Book,a:Vec<str>) -> bool needs {std.sys.Stdio} fails {std
     true
 }
 
-fn Book.turn(b:Book,job:Entry) -> Turn {
+const UI_ORIGIN_DEPTH: u64 = 32
+
+// The job whose reply carried the newest interface before this press.
+fn Book.ui_source(b:Book,press:Entry) -> Option<Entry> {
+    let i=b.entries.len()
+    while i>0 {
+        i-=1
+        let e=b.entries[i]
+        if (press.id>0 && e.id>=press.id) || e.agent!=press.agent || e.kind!="reply" || e.ui.is_empty() { continue }
+        for j in 0u64..i { if b.entries[j].id==e.parent && e.parent>0 { return .Some(b.entries[j].clone()) } }
+        return .None
+    }
+    .None
+}
+
+fn Book.job_origin(b:Book,job:Entry,depth:u64) -> str {
+    if !job.ui_action.is_empty() {
+        if depth>=UI_ORIGIN_DEPTH { return "outside" }
+        let source=b.ui_source(job) ?? return "outside"
+        return b.job_origin(source,depth+1)
+    }
+    if job.kind=="skill" { return if job.parent==0 {"person"} else {"routine"} }
+    if job.kind=="user" && job.parent==0 && job.key.is_empty() { return "person" }
+    if job.parent>0 { return "routine" }
+    if job.kind=="queued" && !job.key.is_empty() { return "handoff" }
+    "outside"
+}
+
+fn Book.job_direct(b:Book,job:Entry,depth:u64) -> bool { b.job_origin(job,depth)=="person" }
+
+fn Book.turn(b:Book,job:Entry,home:str) -> Turn needs {std.sys.Fs,std.Unsafe,SystemCryptoOs} {
+    let is_skill=job.kind=="skill"
     let prompt=b.context(job.agent,job.id)
-    if job.parent==0 && !job.key.is_empty() { prompt.push("Handed off by @${job.key}\n") }
+    if is_skill { prompt.push("Slash skill requested: /${job.key}\n") }
+    else if job.parent==0 && !job.key.is_empty() { prompt.push("Handed off by @${job.key}\n") }
     prompt.push("Current user request: ${std.json.encode(job.text)}")
-    Turn {agent:job.agent.clone(),parent:job.id,prompt:move prompt}
+    // Model input: no known secret value (or common encoding) may be in it.
+    prompt=secrets_redact(home.clone(),secrets_prod_vault(home.clone()),prompt)
+    // Only a direct user chat turn (or a slash skill typed in chat) is "person".
+    // Routines (parent rule), handoffs from another bot (queued with a key) and
+    // posted/external work are tracked separately; outside work stays at the
+    // normal permission level even under full access.
+    // A press in a bot-made interface is the person's click but the bot's words,
+    // so it keeps the trust of the work that produced that interface.
+    let direct=b.job_direct(job,0u64)
+    let origin=b.job_origin(job,0u64)
+    let skill=if is_skill { job.key.clone() } else { "" }
+    Turn {agent:job.agent.clone(),parent:job.id,prompt:move prompt,direct,origin,skill}
 }
 
 // Persist the claim before releasing the lock. Neither a second worker nor
 // crash recovery can silently repeat a provider request or a desktop action.
 fn Book.prepare(mut b:Book,path:str,a:Vec<str>) -> Option<Turn>
-    needs { std.sys.Fs,std.sys.Clock,std.sys.Stdio } fails {std.sys.IoError} {
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.Unsafe,SystemCryptoOs } fails {std.sys.IoError} {
     let lock=std.sys.Fs.lock_path(path)?
     defer std.sys.Fs.Lock.release(move lock)
     b.refresh(path)?
@@ -98,31 +153,54 @@ fn Book.prepare(mut b:Book,path:str,a:Vec<str>) -> Option<Turn>
         let claim=event("claim",job.agent,"provider")
         claim.parent=target
         b.append(path,move claim)?
-        return .Some(b.turn(job))
+        return .Some(b.turn(job,std.path.parent(path) ?? "."))
+    }
+    if a.len()==3 && a[0]=="ui-action" {
+        let e=b.ui_action(a[1].clone(),a[2].clone(),seconds())?
+        b.append(path,move e)?
+        return .Some(b.turn(b.entries[b.entries.len()-1],std.path.parent(path) ?? "."))
     }
     let next=b.change(a,seconds())?
     b.append(path,move next)?
     let e=b.entries[b.entries.len()-1]
-    if e.kind=="user" { return .Some(b.turn(e)) }
+    if e.kind=="user" || e.kind=="skill" { return .Some(b.turn(e,std.path.parent(path) ?? ".")) }
     emit_row(e.row())?
     .None
 }
 
 fn Book.finish(mut b:Book,path:str,job:Turn,kind:str,reply:str,elapsed:u64)
-    needs {NetworkNative,std.sys.Fs,std.sys.Clock,std.sys.Stdio} fails {std.sys.IoError} {
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.Unsafe,SystemCryptoOs} fails {std.sys.IoError} {
     let lock=std.sys.Fs.lock_path(path)?
     defer std.sys.Fs.Lock.release(move lock)
     b.refresh(path)?
-    let response=event(kind,job.agent,reply)
+    let home=std.path.parent(path) ?? "."
+    // Redact first: the interface is cut from this same text.
+    let clean=secrets_redact(home.clone(),secrets_prod_vault(home),reply)
+    let split=genui_split_reply(clean,seconds())
+    let response=event(kind,job.agent,split.prose.clone())
+    if split.has_ui {
+        if split.error.is_empty() {
+            response.ui=split.stream.clone()
+            if response.text.is_empty() { response.text="Here is an interface." }
+        } else {
+            response.ui_error=genui_fallback_text(split.error)
+        }
+    }
     response.parent=job.parent
     response.elapsed_ms=elapsed
     b.append(path,move response)?
     emit_row(b.entries[b.entries.len()-1].row())?
 }
 
-fn team_cli(args:Vec<str>) needs {NetworkNative,std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.sys.Process} fails {std.sys.IoError} {
+fn team_cli(args:Vec<str>) needs {NetworkNative,std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.sys.Process,std.sys.Random,std.Unsafe,SystemCryptoOs} fails {std.sys.IoError} {
     let vendor=if args[0]=="ask" {arg_at(args,1)} else {""}
     let a=args.clone()
+    if args[0]=="ui-text" {
+        if args.len()!=2 { fail team_error("Use ui-text FILE") }
+        let stream=std.sys.Fs.read_text(args[1]) ?? fail team_error("Cannot read interface file")
+        std.sys.Stdio.write_out("${gen_stream_text(stream,seconds(),88u64)}\n")?
+        return
+    }
     if args[0]=="ask" {
         let _=vendor_args(vendor)?
         if args.len()!=4 { fail team_error("Use ask codex|grok NAME MESSAGE") }
@@ -136,14 +214,43 @@ fn team_cli(args:Vec<str>) needs {NetworkNative,std.sys.Fs,std.sys.Clock,std.sys
     let once=args==["daemon","--once"]
     if daemon && !once && args.len()!=1 { fail team_error("Use daemon [--once]") }
     let path=journal_path(team_home()?)?
+    // A long-running daemon is a "run": full access granted "until quit" is
+    // bound to this run id and expires when the next run starts.
+    if daemon && !once {
+        let _=access_run_id_write(std.path.parent(path) ?? ".")
+    }
     let b=fresh_book()
     loop {
         let job=b.prepare(path,a)?
         if job is .Some(turn) {
             let start=std.sys.Clock.now()
+            let home=std.path.parent(path) ?? "."
+            // `/skill-name` in chat: load the approved instructions for this bot.
+            // A skill that is not enabled for the bot, or changed since review,
+            // is refused here before any model call.
+            let work=turn.clone()
+            if !work.skill.is_empty() {
+                let loaded:Result<SkillTurn, SkillFailure> = skill_activate(home.clone(),work.agent.clone(),work.skill.clone())
+                match loaded {
+                    .Ok(skill) => {
+                        let joined="${skill_render_turn(skill.clone())}\n\n${work.prompt}"
+                        work.prompt=secrets_redact(home.clone(),secrets_prod_vault(home.clone()),joined)
+                        work.allowed_tools=skill.allowed_tools.clone()
+                        work.allowed_tool_ids=skill_turn_tool_ids(skill.allowed_tools.clone(),comp_agent_tool_ids())
+                    }
+                    .Err(SkillFailure { message }) => {
+                        b.finish(path,work.clone(),"error","Skill /${work.skill} is not available: ${message}",0u64)?
+                        if !daemon || once { std.sys.Process.exit(1) }
+                        continue
+                    }
+                }
+            }
             let result:Option<str> = try {
-                if vendor.is_empty() { bagvision.teammate(turn.prompt)? }
-                else { vendor_reply(vendor,turn.prompt)? }
+                if vendor.is_empty() {
+                    if computer_agent_handles(home.clone(),work.agent.clone()) { computer_agent_turn(home.clone(),work.clone())? }
+                    else { bagvision.teammate(work.prompt)? }
+                }
+                else { vendor_reply(vendor,work.prompt)? }
             }
             let elapsed=(std.sys.Clock.now()-start)/1_000_000
             if result is .Some(answer) {

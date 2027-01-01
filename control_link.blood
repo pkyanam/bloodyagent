@@ -51,6 +51,12 @@ fn join_control(mut s:Session) needs {std.sys.Fs,std.sys.Env,std.sys.Clock,std.s
 }
 
 fn Link.record(mut link:Link,kind:str,text:str,ms:u64) needs {std.sys.Fs,std.sys.Clock} fails {std.sys.IoError} {
+    link.record_full(kind,text,ms,false)?
+}
+
+// Journal record with the `fullAccess` mark when the dispatch was done under
+// Full access (no prompts).
+fn Link.record_full(mut link:Link,kind:str,text:str,ms:u64,full_access:bool) needs {std.sys.Fs,std.sys.Clock} fails {std.sys.IoError} {
     if link.path.is_empty() { return }
     let lock=std.sys.Fs.lock_path(link.path)?
     defer std.sys.Fs.Lock.release(move lock)
@@ -58,6 +64,7 @@ fn Link.record(mut link:Link,kind:str,text:str,ms:u64) needs {std.sys.Fs,std.sys
     let e=event(kind,link.name,text)
     e.parent=link.request
     e.elapsed_ms=ms
+    e.full_access=full_access
     link.journal.append(link.path,move e)?
 }
 

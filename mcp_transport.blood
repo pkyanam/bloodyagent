@@ -1,0 +1,649 @@
+namespace bloodyagent
+
+// JSON-RPC framing, Streamable HTTP through the shared network layer (no
+// secrets in argv), SSE parsing, redirect/private-address rechecks and stdio.
+
+struct McpHeader {
+    name: str,
+    value: str,
+}
+
+struct McpSseEvent {
+    event: str,
+    data: str,
+    id: str,
+    retry_ms: u64,
+}
+
+struct McpHttpResponse {
+    status: u16 = 0,
+    headers: Vec<McpHeader> = [],
+    content_type: str = "",
+    body: str = "",
+    sse_events: Vec<McpSseEvent> = [],
+    timed_out: bool = false,
+    truncated: bool = false,
+}
+
+fn mcp_header(name: str, value: str) -> McpHeader {
+    McpHeader { name: name.clone(), value: value.clone() }
+}
+
+fn mcp_header_value(headers: Vec<McpHeader>, name: str) -> Option<str> {
+    for h in headers {
+        if std.text.eq_ignore_ascii_case(h.name, name) {
+            return .Some(h.value.clone())
+        }
+    }
+    .None
+}
+
+fn mcp_headers_have(headers: Vec<McpHeader>, name: str) -> bool {
+    mcp_header_value(headers, name) is .Some
+}
+
+fn mcp_header_valid_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 128 { return false }
+    let i: u64 = 0
+    while i < name.len() {
+        let c = name.byte(i)
+        let ok = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+            || (c >= 48u8 && c <= 57u8) || c == 45u8
+        if !ok { return false }
+        i += 1
+    }
+    true
+}
+
+fn mcp_header_valid_value(value: str) -> bool {
+    if value.len() > 16_384 { return false }
+    let i: u64 = 0
+    while i < value.len() {
+        let c = value.byte(i)
+        if c < 32u8 || c == 127u8 { return false }
+        i += 1
+    }
+    true
+}
+
+fn mcp_validate_headers(headers: Vec<McpHeader>) fails { McpFailure } {
+    for h in headers {
+        if !mcp_header_valid_name(h.name) {
+            fail mcp_failure("invalid HTTP header name")
+        }
+        if !mcp_header_valid_value(h.value) {
+            fail mcp_failure("invalid HTTP header value for ${h.name}")
+        }
+    }
+}
+
+fn mcp_jsonrpc_request(id: u64, method: str, params_json: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    b.push_u64(id)
+    mcp_put_key(mut b, "method")
+    b.push_str(std.json.encode(method))
+    if !params_json.is_empty() && params_json != "{}" {
+        b.push_byte(44)
+        mcp_put_raw(mut b, "params", params_json)
+    }
+    b.push_byte(125)
+    b.to_str() ?? ""
+}
+
+fn mcp_jsonrpc_notification(method: str, params_json: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"jsonrpc\":\"2.0\"")
+    mcp_put_key(mut b, "method")
+    b.push_str(std.json.encode(method))
+    if !params_json.is_empty() && params_json != "{}" {
+        b.push_byte(44)
+        mcp_put_raw(mut b, "params", params_json)
+    }
+    b.push_byte(125)
+    b.to_str() ?? ""
+}
+
+fn mcp_jsonrpc_result_response(id: u64, result_json: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    b.push_u64(id)
+    b.push_byte(44)
+    mcp_put_raw(mut b, "result", result_json)
+    b.push_byte(125)
+    b.to_str() ?? ""
+}
+
+fn mcp_jsonrpc_error_response(id: i64, code: i64, message: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    b.push_i64(id)
+    b.push_str(",\"error\":{\"code\":")
+    b.push_i64(code)
+    b.push_byte(44)
+    mcp_put_str(mut b, "message", message)
+    b.push_str("}}")
+    b.to_str() ?? ""
+}
+
+// ---- SSE parsing ------------------------------------------------------------
+
+fn mcp_parse_sse(text: str, require_terminal_blank: bool) -> Vec<McpSseEvent> {
+    let out = Vec.new<McpSseEvent>()
+    let event = ""
+    let data = std.bytes.Bytes.new()
+    let has_data = false
+    let id = ""
+    let retry: u64 = 0
+    let line = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let n = text.len()
+    while i <= n {
+        let at_end = i == n
+        let c: u8 = if at_end { 10u8 } else { text.byte(i) }
+        if c != 10u8 && c != 13u8 {
+            if line.len() < 1_048_576u64 { line.push_byte(c) }
+            i += 1
+            if i > n { break }
+            continue
+        }
+        // End of line (handle CRLF by skipping LF after CR).
+        if c == 13u8 && i + 1 < n && text.byte(i + 1) == 10u8 { i += 1 }
+        let l = line.to_str() ?? ""
+        line.clear()
+        if l.is_empty() {
+            if has_data || !event.is_empty() || !id.is_empty() {
+                out.push(McpSseEvent { event: event.clone(), data: data.to_str() ?? "", id: id.clone(), retry_ms: retry })
+                event = ""
+                data.clear()
+                has_data = false
+                id = ""
+                retry = 0
+            }
+        } else if l.starts_with(":") {
+            // comment / keep-alive
+        } else {
+            let colon = std.text.find_byte_in(l, 0, l.len(), 58)
+            let field = if colon < l.len() { l[0..colon].clone() } else { l.clone() }
+            let raw = if colon < l.len() {
+                let rest = l[colon + 1..]
+                if rest.starts_with(" ") { rest[1..].clone() } else { rest.clone() }
+            } else { "" }
+            if field == "event" {
+                event = raw.clone()
+            } else if field == "data" {
+                if has_data { data.push_byte(10) }
+                data.push_str(raw)
+                has_data = true
+            } else if field == "id" {
+                id = raw.clone()
+            } else if field == "retry" {
+                retry = std.num.parse_u64(raw) ?? 0
+            }
+        }
+        if at_end { break }
+        i += 1
+    }
+    out
+}
+
+fn mcp_sse_event_count(text: str) -> u64 {
+    mcp_parse_sse(text, false).len()
+}
+
+// ---- HTTP response helpers --------------------------------------------------
+
+fn mcp_find_bytes(haystack: [u8], needle: str, from: u64) -> u64 {
+    let n = needle.len()
+    if n == 0 || haystack.len() < n { return haystack.len() }
+    let i: u64 = from
+    while i + n <= haystack.len() {
+        let same = true
+        let j: u64 = 0
+        while j < n {
+            if haystack[i + j] != needle.byte(j) {
+                same = false
+                break
+            }
+            j += 1
+        }
+        if same { return i }
+        i += 1
+    }
+    haystack.len()
+}
+
+fn mcp_sse_event_is_response(ev: McpSseEvent, expect_id: str) -> bool {
+    let doc = try { std.json.Doc.parse(ev.data) ? } catch {
+        std.json.Bad { .. } => return false
+    }
+    let root = doc.root()
+    if !root.is_object() { return false }
+    if root.get("method") is .Some { return false }
+    if root.get("id") is .Some(id) {
+        if root.get("result") is .Some || root.get("error") is .Some {
+            if expect_id.is_empty() { return true }
+            if id.as_u64() is .Some(n) {
+                return "${n}" == expect_id
+            }
+            if id.as_str() is .Some(s) {
+                return s == expect_id
+            }
+        }
+    }
+    false
+}
+
+fn mcp_http_exchange_once(
+    method: str,
+    url: str,
+    headers: Vec<McpHeader>,
+    body: str,
+    has_body: bool,
+    timeout_ms: u64,
+    expect_id: str,
+    max_sse_events: u64,
+) -> McpHttpResponse needs { NetworkNative, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { McpFailure } {
+    let net_headers: Vec<NetworkHeader> = []
+    for h in headers {
+        net_headers.push(NetworkHeader { name: h.name.clone(), value: h.value.clone() })
+    }
+    let req = NetworkRequest {
+        method: method.clone(),
+        url: url.clone(),
+        headers: net_headers,
+        body: if has_body { std.bytes.of_str(body) } else { Vec.new<u8>() },
+        upload_file: "",
+        timeout_ms: timeout_ms,
+        max_bytes: MCP_MAX_RESPONSE,
+        follow_redirects: 0u32,
+        allow_plain_http_local: url.starts_with("http://"),
+    }
+    let stream = try { network_open(req)? } catch {
+        NetworkFailure { kind, .. } => {
+            if kind == .Timeout { fail mcp_failure("HTTP request timed out") }
+            if kind == .TooLarge { fail mcp_failure("HTTP response exceeded the size limit") }
+            fail mcp_failure("could not send HTTP request")
+        }
+        std.sys.IoError { .. } => fail mcp_failure("could not send HTTP request")
+    }
+    defer network_close(move stream)
+    let meta = network_stream_response(stream)
+    if meta.status == 0u16 {
+        fail mcp_failure("HTTP response was malformed")
+    }
+    let resp = McpHttpResponse {}
+    resp.status = meta.status
+    let out_headers: Vec<McpHeader> = []
+    for h in meta.headers {
+        out_headers.push(McpHeader { name: h.name.clone(), value: h.value.clone() })
+    }
+    resp.headers = out_headers
+    resp.content_type = std.text.ascii_lower_str(mcp_header_value(resp.headers, "Content-Type") ?? "")
+    let semi = std.text.find_byte_in(resp.content_type, 0, resp.content_type.len(), 59)
+    if semi < resp.content_type.len() {
+        resp.content_type = resp.content_type[0..semi].trim().clone()
+    }
+    let is_sse = resp.content_type == "text/event-stream"
+    let raw = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    let done = false
+    while !done {
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail mcp_failure("HTTP request timed out") }
+        let remaining_ms = ((deadline - now) + 999_999u64) / 1_000_000u64
+        let slice_ms = if remaining_ms < 1u64 { 1u64 } else { remaining_ms }
+        let chunk_opt = try { network_next(mut stream, slice_ms)? } catch {
+            NetworkFailure { kind, .. } => {
+                if kind == .Timeout {
+                    if std.sys.Clock.now() >= deadline { fail mcp_failure("HTTP request timed out") }
+                    continue
+                }
+                if kind == .TooLarge { fail mcp_failure("HTTP response exceeded the size limit") }
+                fail mcp_failure("HTTP transport failed")
+            }
+        }
+        if chunk_opt is .Some(chunk) {
+            if raw.len() + chunk.len() > MCP_MAX_RESPONSE {
+                fail mcp_failure("HTTP response exceeded the size limit")
+            }
+            raw.push_bytes(chunk)
+            if is_sse {
+                let body_text = std.text.from_utf8_slice(raw.view_of()) ?? continue
+                let events = mcp_parse_sse(body_text, false)
+                if max_sse_events > 0u64 && events.len() >= max_sse_events {
+                    done = true
+                    break
+                }
+                if !expect_id.is_empty() {
+                    let found = false
+                    for ev in events {
+                        if mcp_sse_event_is_response(ev, expect_id) {
+                            found = true
+                            break
+                        }
+                    }
+                    if found {
+                        done = true
+                        break
+                    }
+                }
+            }
+        } else {
+            done = true
+        }
+    }
+    let body_bytes = raw.view_of()
+    resp.body = std.text.from_utf8_slice(body_bytes) ?? fail mcp_failure("HTTP response is not UTF-8")
+    if is_sse {
+        resp.sse_events = mcp_parse_sse(resp.body, false)
+    }
+    resp
+}
+
+fn mcp_url_is_cross_origin(a: str, b: str) -> bool {
+    let ua = try { mcp_url_parse(a)? } catch { McpFailure { .. } => return true }
+    let ub = try { mcp_url_parse(b)? } catch { McpFailure { .. } => return true }
+    ua.scheme != ub.scheme || ua.host != ub.host || ua.port != ub.port
+}
+
+fn mcp_headers_for_redirect(headers: Vec<McpHeader>) -> Vec<McpHeader> {
+    let out = Vec.new<McpHeader>()
+    for h in headers {
+        let low = std.text.ascii_lower_str(h.name)
+        if low == "accept" || low == "content-type" || low == "user-agent"
+            || low.starts_with("mcp-") {
+            out.push(h.clone())
+        }
+    }
+    out
+}
+
+
+fn mcp_http_request(
+    method: str,
+    url: str,
+    headers: Vec<McpHeader>,
+    body: str,
+    has_body: bool,
+    timeout_ms: u64,
+    allow_private: bool,
+    expect_id: str,
+    max_sse_events: u64,
+) -> McpHttpResponse needs {std.sys.Fs, bloodyagent.NetworkNative,  std.sys.Process, std.sys.Clock, std.sys.Dns } fails { McpFailure } {
+    mcp_validate_headers(headers)?
+    let cur_method = method.clone()
+    let cur_url = url.clone()
+    let cur_headers = headers.clone()
+    let cur_body = body.clone()
+    let cur_has_body = has_body
+    let t_ms: u64 = if timeout_ms == 0 { MCP_DEFAULT_TIMEOUT_MS } else if timeout_ms > MCP_MAX_TIMEOUT_MS { MCP_MAX_TIMEOUT_MS } else { timeout_ms }
+    let hops: u64 = 0
+    loop {
+        if hops > MCP_MAX_REDIRECTS {
+            fail mcp_failure("too many redirects")
+        }
+        let u = mcp_validate_url(cur_url, allow_private)?
+        let resp = mcp_http_exchange_once(cur_method, cur_url, cur_headers, cur_body, cur_has_body,
+            t_ms, expect_id, max_sse_events)?
+        if resp.status == 301 || resp.status == 302 || resp.status == 303
+            || resp.status == 307 || resp.status == 308 {
+            if mcp_header_value(resp.headers, "Location") is .Some(loc) {
+                let next_url = mcp_redirect_target(u, loc)?
+                let cross = mcp_url_is_cross_origin(cur_url, next_url)
+                let next_headers = if cross { mcp_headers_for_redirect(cur_headers) } else { cur_headers.clone() }
+                if resp.status == 303 || ((resp.status == 301 || resp.status == 302) && cur_method == "POST") {
+                    cur_method = "GET"
+                    cur_has_body = false
+                    cur_body = ""
+                }
+                cur_url = next_url
+                cur_headers = next_headers
+                hops += 1
+                continue
+            }
+        }
+        return resp
+    }
+}
+
+fn mcp_http_get(url: str, headers: Vec<McpHeader>, timeout_ms: u64, allow_private: bool) -> McpHttpResponse needs {std.sys.Fs, bloodyagent.NetworkNative,  std.sys.Process, std.sys.Clock, std.sys.Dns } fails { McpFailure } {
+    mcp_http_request("GET", url, headers, "", false, timeout_ms, allow_private, "", 0)?
+}
+
+fn mcp_http_post(
+    url: str,
+    headers: Vec<McpHeader>,
+    body: str,
+    timeout_ms: u64,
+    allow_private: bool,
+    expect_id: str,
+    max_sse_events: u64,
+) -> McpHttpResponse needs {std.sys.Fs, bloodyagent.NetworkNative,  std.sys.Process, std.sys.Clock, std.sys.Dns } fails { McpFailure } {
+    let h = Vec.new<McpHeader>()
+    let has_ct = false
+    for x in headers {
+        if std.text.eq_ignore_ascii_case(x.name, "content-type") { has_ct = true }
+        h.push(x.clone())
+    }
+    if !has_ct { h.push(mcp_header("Content-Type", "application/json")) }
+    mcp_http_request("POST", url, h, body, true, timeout_ms, allow_private, expect_id, max_sse_events)?
+}
+
+// ---- JSON-RPC result envelope helpers --------------------------------------
+
+struct McpRpcResult {
+    ok: bool = false,
+    result_json: str = "",
+    error_code: i64 = 0,
+    error_message: str = "",
+    error_data_json: str = "",
+    result_type: str = "complete",
+    id: u64 = 0,
+}
+
+fn mcp_rpc_from_response_text(text: str, expect_id: u64) -> McpRpcResult fails { McpFailure } {
+    let doc = mcp_parse_doc(text)?
+    let root = doc.root()
+    let out = McpRpcResult {}
+    if !root.is_object() { fail mcp_failure("JSON-RPC response is not an object") }
+    if root.get("id") is .Some(id) {
+        if id.as_u64() is .Some(n) { out.id = n }
+    }
+    if root.get("error") is .Some(err) {
+        if err.is_object() {
+            out.ok = false
+            out.error_code = mcp_json_i64_field(err, "code") ?? -32603
+            out.error_message = mcp_sanitize(mcp_json_object_field(err, "message") ?? "server error", 512)
+            if err.get("data") is .Some(d) {
+                out.error_data_json = mcp_sanitize(std.text.from_utf8_slice(d.raw_bytes()) ?? "", 4096)
+            }
+            return out
+        }
+    }
+    if root.get("result") is .Some(res) {
+        out.ok = true
+        out.result_json = std.text.from_utf8_slice(res.raw_bytes()) ?? fail mcp_failure("result is not UTF-8")
+        if res.get("resultType") is .Some(rt) {
+            if rt.as_str() is .Some(s) {
+                out.result_type = s.clone()
+            } else {
+                fail mcp_failure("resultType is not a string")
+            }
+        } else {
+            out.result_type = "complete".clone()
+        }
+        return out
+    }
+    fail mcp_failure("JSON-RPC response has neither result nor error")
+}
+
+fn mcp_extract_id_from_sse(events: Vec<McpSseEvent>, expect_id: u64) -> Option<str> {
+    let want = "${expect_id}"
+    let i: u64 = 0
+    while i < events.len() {
+        let ev = events[i]
+        let doc = try { std.json.Doc.parse(ev.data) ? } catch { std.json.Bad { .. } => { i += 1; continue } }
+        let root = doc.root()
+        if root.is_object() {
+            if root.get("method") is .None {
+                if root.get("id") is .Some(id) {
+                    if id.as_u64() is .Some(n) && "${n}" == want {
+                        return .Some(ev.data.clone())
+                    }
+                    if id.as_str() is .Some(s) && s == want {
+                        return .Some(ev.data.clone())
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+// ---- Legacy HTTP+SSE (2024-11-05) ------------------------------------------
+
+// Opens the old GET stream, reads the endpoint event, posts one JSON-RPC
+// message, then waits for the matching response on the stream.
+fn mcp_http_sse_rpc(
+    server_url: str,
+    headers: Vec<McpHeader>,
+    request_json: str,
+    expect_id: u64,
+    timeout_ms: u64,
+    allow_private: bool,
+) -> McpRpcResult needs { NetworkNative, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Dns } fails { McpFailure } {
+    let u = mcp_validate_url(server_url, allow_private)?
+    let get_headers: Vec<NetworkHeader> = []
+    for h in headers {
+        if std.text.eq_ignore_ascii_case(h.name, "content-type") { continue }
+        get_headers.push(NetworkHeader { name: h.name.clone(), value: h.value.clone() })
+    }
+    get_headers.push(NetworkHeader { name: "Accept".clone(), value: "text/event-stream".clone() })
+    let req = NetworkRequest {
+        method: "GET",
+        url: server_url.clone(),
+        headers: get_headers,
+        body: Vec.new<u8>(),
+        upload_file: "",
+        timeout_ms: timeout_ms,
+        max_bytes: MCP_MAX_RESPONSE,
+        follow_redirects: 0u32,
+        allow_plain_http_local: server_url.starts_with("http://"),
+    }
+    let stream = try { network_open(req)? } catch {
+        NetworkFailure { kind, .. } => {
+            if kind == .Timeout { fail mcp_failure("SSE request timed out") }
+            fail mcp_failure("could not open SSE stream")
+        }
+        std.sys.IoError { .. } => fail mcp_failure("could not open SSE stream")
+    }
+    defer network_close(move stream)
+    let meta = network_stream_response(stream)
+    if meta.status == 405u16 || meta.status == 404u16 || meta.status == 400u16 {
+        return McpRpcResult { ok: false, error_code: -32601, error_message: "server does not use HTTP+SSE" }
+    }
+    if meta.status < 200u16 || meta.status >= 300u16 {
+        fail mcp_failure("SSE endpoint returned HTTP ${meta.status}")
+    }
+    let raw = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
+    let endpoint = ""
+    let post_done = false
+    let response_text = ""
+    let loop_done = false
+    while !loop_done {
+        let now = std.sys.Clock.now()
+        if now >= deadline { fail mcp_failure("SSE request timed out") }
+        let remaining_ms = ((deadline - now) + 999_999u64) / 1_000_000u64
+        let slice_ms = if remaining_ms < 1u64 { 1u64 } else { remaining_ms }
+        let chunk_opt = try { network_next(mut stream, slice_ms)? } catch {
+            NetworkFailure { kind, .. } => {
+                if kind == .Timeout {
+                    if std.sys.Clock.now() >= deadline { fail mcp_failure("SSE request timed out") }
+                    continue
+                }
+                fail mcp_failure("SSE stream failed")
+            }
+        }
+        if chunk_opt is .None { break }
+        let chunk = chunk_opt.unwrap_or(Vec.new<u8>())
+        if raw.len() + chunk.len() > MCP_MAX_RESPONSE {
+            fail mcp_failure("SSE stream exceeded the size limit")
+        }
+        raw.push_bytes(chunk)
+        let body_text = std.text.from_utf8_slice(raw.view_of()) ?? continue
+        let events = mcp_parse_sse(body_text, false)
+        if endpoint.is_empty() {
+            for ev in events {
+                if ev.event == "endpoint" || (ev.event.is_empty() && ev.data.starts_with("/")) {
+                    endpoint = ev.data.trim().clone()
+                    break
+                }
+            }
+            if !endpoint.is_empty() {
+                let target = mcp_redirect_target(u, endpoint)?
+                mcp_validate_url(target, allow_private)?
+                let post_headers = Vec.new<McpHeader>()
+                for h in headers { post_headers.push(h.clone()) }
+                post_headers.push(mcp_header("Content-Type", "application/json"))
+                post_headers.push(mcp_header("Accept", "application/json, text/event-stream"))
+                let post_resp = mcp_http_post(target, post_headers, request_json, timeout_ms, allow_private, "", 0)?
+                if post_resp.status < 200 || post_resp.status >= 300 {
+                    fail mcp_failure("SSE POST endpoint returned HTTP ${post_resp.status}")
+                }
+                post_done = true
+            }
+        }
+        if post_done {
+            for ev in events {
+                if ev.event == "message" || ev.event.is_empty() {
+                    let doc = try { std.json.Doc.parse(ev.data) ? } catch { std.json.Bad { .. } => continue }
+                    let root = doc.root()
+                    if root.is_object() && root.get("method") is .None {
+                        if root.get("id") is .Some(id) {
+                            let matches = if id.as_u64() is .Some(n) { n == expect_id } else { false }
+                            if matches {
+                                response_text = ev.data.clone()
+                                loop_done = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if loop_done { break }
+    }
+    if response_text.is_empty() {
+        fail mcp_failure("SSE stream closed without a response")
+    }
+    mcp_rpc_from_response_text(response_text, expect_id)?
+}
+
+test "MCP SSE parser handles comments, multiple data lines and event ids" {
+    let raw = ": keepalive\n\nevent: message\nid: 7\ndata: {\"a\":\ndata: 1}\n\ndata: [DONE]\n\n"
+    let events = mcp_parse_sse(raw, false)
+    assert events.len() == 2
+    assert events[0].event == "message" && events[0].id == "7"
+    assert events[0].data == "{\"a\":\n1}"
+    assert events[1].data == "[DONE]"
+}
+
+test "MCP redirect target resolution" {
+    let next = mcp_redirect_target(mcp_url_parse("https://a.example/mcp")?, "/v2/mcp")?
+    assert next == "https://a.example/v2/mcp"
+}
+
+test "MCP JSON-RPC framing and response parsing" {
+    let req = mcp_jsonrpc_request(3, "tools/list", "{\"cursor\":\"\"}")
+    assert req.contains("\"id\":3") && req.contains("\"method\":\"tools/list\"")
+    let notif = mcp_jsonrpc_notification("notifications/cancelled", "{\"requestId\":3}")
+    assert !notif.contains("\"id\"")
+    let r = mcp_rpc_from_response_text("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[]}}", 1)?
+    assert r.ok && r.result_type == "complete"
+    let ir = mcp_rpc_from_response_text("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"resultType\":\"input_required\",\"requestState\":\"x\"}}", 1)?
+    assert ir.ok && ir.result_type == "input_required"
+    let e = mcp_rpc_from_response_text("{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32022,\"message\":\"bad\",\"data\":{\"supported\":[\"2026-07-28\"]}}}", 1)?
+    assert !e.ok && e.error_code == -32022 && e.error_data_json.contains("2026-07-28")
+}

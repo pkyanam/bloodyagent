@@ -1,0 +1,1026 @@
+namespace bloodyagent
+
+// Skill library on disk: <team home>/skills.json (mode 0600) remembers where
+// each skill came from and which content fingerprint a person approved.
+//
+// Sources:
+//   workspace  copied into <home>/skills/<name>
+//   bot        copied into <home>/bots/<bot>/skills/<name>
+//   folder     read in place (another agent's folder, never copied)
+//   git        https://host/repo#<40-hex commit>, checked out and pinned
+//   mcp        offered by an MCP server with the Skills extension
+//
+// Per-bot enabling lives in the tool registry (grants on source skill:<name>),
+// so there is one permission store. A skill whose current fingerprint differs
+// from the approved one is off until a person reviews the difference.
+
+const SKILLS_FILE_NAME: str = "skills.json"
+const SKILLS_SNAPSHOTS: str = "skill-snapshots"
+const SKILLS_PENDING: str = "skill-pending"
+const SKILLS_GIT_DIR: str = "skill-git"
+
+@derive(std.Json)
+struct SkillEntry {
+    name: str = "",
+    source: str = "",
+    owner_bot: str = "",
+    origin: str = "",
+    location: str = "",
+    commit: str = "",
+    approved: str = "",
+    approved_at: u64 = 0u64,
+    added_at: u64 = 0u64,
+    snapshot: str = "",
+}
+
+@derive(std.Json)
+struct SkillsFile {
+    version: u64 = 1u64,
+    skills: Vec<SkillEntry> = [],
+}
+
+fn skill_valid_source(source: str) -> bool {
+    source == "workspace" || source == "bot" || source == "folder" || source == "git" || source == "mcp"
+}
+
+fn skills_path(home: str) -> str {
+    std.path.join(home.clone(), SKILLS_FILE_NAME.clone())
+}
+
+fn skills_default() -> SkillsFile {
+    SkillsFile {}
+}
+
+fn skills_find(file: SkillsFile, source_id: str) -> Option<SkillEntry> {
+    for e in file.skills {
+        if skill_source_id(e.name.clone()) == source_id {
+            return .Some(e.clone())
+        }
+    }
+    .None
+}
+
+fn skills_find_name(file: SkillsFile, name: str) -> Option<SkillEntry> {
+    for e in file.skills {
+        if e.name == name {
+            return .Some(e.clone())
+        }
+    }
+    .None
+}
+
+fn skills_check_file(file: SkillsFile) fails { SkillFailure } {
+    let seen: Vec<str> = []
+    for e in file.skills {
+        let reason = skill_name_reason(e.name.clone())
+        if !reason.is_empty() || skill_name_reserved(e.name.clone()) {
+            fail skill_fail("skills.json lists an invalid skill name: ${skill_clean_line(e.name.clone(), 80)}")
+        }
+        if !skill_valid_source(e.source.clone()) {
+            fail skill_fail("skills.json has an unknown source for ${e.name}")
+        }
+        if seen.contains(e.name.clone()) {
+            fail skill_fail("skills.json lists ${e.name} twice")
+        }
+        seen.push(e.name.clone())
+    }
+}
+
+fn skills_load(home: str) -> SkillsFile needs { std.sys.Fs } fails { SkillFailure } {
+    let path = skills_path(home.clone())
+    let exists = try { std.sys.Fs.exists(path.clone())? } catch {
+        std.sys.IoError { .. } => fail skill_fail("could not read the skill library")
+    }
+    if !exists {
+        return skills_default()
+    }
+    let text = try { std.sys.Fs.read_text(path.clone())? } catch {
+        std.sys.IoError { .. } => fail skill_fail("could not read skills.json")
+        std.Malformed { .. } => fail skill_fail("skills.json is not valid UTF-8")
+    }
+    let file = std.json.decode<SkillsFile>(text) ?? fail skill_fail("skills.json is damaged; fix or remove it")
+    skills_check_file(file.clone())?
+    file
+}
+
+fn skills_save(home: str, file: SkillsFile) needs { std.sys.Fs } fails { SkillFailure } {
+    let path = skills_path(home.clone())
+    try { comp_write_private(path.clone(), "${std.json.encode(file)}\n")? } catch {
+        CompFailure { .. } => fail skill_fail("could not save skills.json")
+    }
+}
+
+fn skills_lock(home: str) -> std.sys.Fs.Lock needs { std.sys.Fs, std.sys.Clock } fails { SkillFailure } {
+    let path = skills_path(home.clone())
+    try { std.sys.Fs.lock_path(path.clone())? } catch {
+        std.sys.IoError { .. } => fail skill_fail("the skill library is busy; try again")
+    }
+}
+
+fn skills_snapshot_root(home: str, name: str, fingerprint: str) -> str {
+    "${home}/${SKILLS_SNAPSHOTS}/${name}/${fingerprint}"
+}
+
+fn skills_snapshot_dir(home: str, entry: SkillEntry) -> str {
+    skills_snapshot_root(home.clone(), entry.name.clone(), entry.approved.clone())
+}
+
+fn skills_pending_dir(home: str, name: str) -> str {
+    "${home}/${SKILLS_PENDING}/${name}"
+}
+
+// Content root for an entry: the pending offer for MCP skills, the folder otherwise.
+fn skills_content_root(home: str, entry: SkillEntry) -> str {
+    if entry.source == "mcp" {
+        skills_pending_dir(home.clone(), entry.name.clone())
+    } else {
+        entry.location.clone()
+    }
+}
+
+// Current content of a skill: scanned fresh and bounded, never cached.
+fn skills_current(home: str, entry: SkillEntry) -> SkillScanned needs { std.sys.Fs } fails { SkillFailure } {
+    let root = skills_content_root(home.clone(), entry.clone())
+    if entry.source == "mcp" {
+        if !(std.sys.Fs.exists(root.clone()) ?? false) {
+            fail skill_fail("no content has been offered for ${entry.name} yet")
+        }
+        return skill_scan_at(root, false)?
+    }
+    skill_scan_at(root, true)?
+}
+
+// Snapshots the current content as the approved version. Returns the entry.
+fn skills_approve_content(home: str, entry: SkillEntry, cur: SkillScanned) -> SkillEntry needs { std.sys.Fs, std.sys.Clock } fails { SkillFailure } {
+    let snap = skills_snapshot_root(home.clone(), entry.name.clone(), cur.fingerprint.clone())
+    if !(std.sys.Fs.exists(snap.clone()) ?? false) {
+        let src = skills_content_root(home.clone(), entry.clone())
+        let _ = skill_bcopy("${src}/SKILL.md", "${snap}/SKILL.md")?
+        for f in cur.files {
+            let _ = skill_bcopy("${src}/${f.path}", "${snap}/${f.path}")?
+        }
+    }
+    let updated = entry.clone()
+    updated.approved = cur.fingerprint.clone()
+    updated.approved_at = comp_unix_now()
+    updated.snapshot = "${SKILLS_SNAPSHOTS}/${entry.name}/${cur.fingerprint}"
+    updated
+}
+
+// Status of one skill: on (approved and unchanged), off (not enabled for any
+// bot), changed (content differs from the approved version) or unapproved.
+fn skill_status(home: str, entry: SkillEntry, tools: ToolsFile) -> str needs { std.sys.Fs } {
+    let enabled = false
+    let sid = skill_source_id(entry.name.clone())
+    for k in tools.grants.keys_view() {
+        let slash = k.find("/") ?? k.len()
+        if slash < k.len() && k[slash + 1u64..] == sid && (tools.grants.get(k.clone()) ?? "off".clone()) != "off" {
+            enabled = true
+        }
+    }
+    let cur = try { skills_current(home.clone(), entry.clone())? } catch {
+        SkillFailure { .. } => return "unreadable".clone(),
+    }
+    if entry.approved.is_empty() {
+        return "unapproved".clone()
+    }
+    if cur.fingerprint != entry.approved {
+        return "changed".clone()
+    }
+    if enabled {
+        return "on".clone()
+    }
+    "off".clone()
+}
+
+fn skills_bots_for(tools: ToolsFile, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let sid = skill_source_id(name.clone())
+    for k in tools.grants.keys_view() {
+        let slash = k.find("/") ?? k.len()
+        if slash < k.len() && k[slash + 1u64..] == sid {
+            if (tools.grants.get(k.clone()) ?? "off".clone()) != "off" {
+                out.push(k[0..slash].clone())
+            }
+        }
+    }
+    out
+}
+
+// ---- Adding skills ----
+
+fn skill_is_commit(commit: str) -> bool {
+    if commit.len() != 40u64 {
+        return false
+    }
+    let i: u64 = 0
+    while i < 40u64 {
+        let b = commit.byte(i)
+        if !((b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+fn skill_url_ok(url: str) -> bool {
+    if url.len() > 300u64 || url.len() < 10u64 {
+        return false
+    }
+    if !(url.starts_with("https://") || url.starts_with("file://")) {
+        return false
+    }
+    let i: u64 = 0
+    while i < url.len() {
+        let b = url.byte(i)
+        if b <= 32u8 || b >= 127u8 || b == 34u8 || b == 39u8 || b == 92u8 || b == 96u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+// Parses "https://host/repo#<40-hex>" (or file:// for tests). A branch or tag
+// is refused: a source is pinned to a commit.
+fn skill_parse_git_address(raw: str) -> (str, str) fails { SkillFailure } {
+    let hash = raw.find("#") ?? raw.len()
+    if hash >= raw.len() {
+        fail skill_fail("a git source must name a commit: https://host/owner/repo#<40-character commit>")
+    }
+    let url = raw[0..hash].clone()
+    let commit = raw[hash + 1u64..].clone()
+    if !skill_url_ok(url.clone()) {
+        fail skill_fail("git address must be https://host/owner/repo#<40-character commit>")
+    }
+    if !skill_is_commit(commit.clone()) {
+        fail skill_fail("git source is not pinned to a full 40-character lowercase commit; branches and tags are not accepted")
+    }
+    (url, commit)
+}
+
+fn skill_git_env() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = ["GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_ASKPASS=/usr/bin/false", "LC_ALL=C"]
+    for name in ["HOME", "PATH", "TMPDIR", "SystemRoot"] {
+        if std.sys.Env.var(name) is .Some(v) {
+            out.push("${name}=${v}")
+        }
+    }
+    out
+}
+
+fn skill_git_run(args: Vec<str>, cwd: str, timeout_ns: u64) -> (bool, str) needs { std.sys.Process, std.sys.Env } {
+    let command = cmd("git".clone(), args)
+    if !cwd.is_empty() {
+        command.cwd = cwd.clone()
+    }
+    command.stderr = .Capture
+    command.timeout_ns = timeout_ns
+    command.env = .Some(skill_git_env())
+    let out = try { std.sys.Process.run(command)? } catch {
+        std.sys.IoError { .. } => return (false, "git could not be started".clone()),
+        std.sys.Nonzero { .. } => return (false, "git exited with an error".clone()),
+    }
+    let text = out.stdout.clone()
+    if text.len() > 2000u64 {
+        return (out.status == (std.sys.Exit.Code { code: 0 }), text[0..2000u64].clone())
+    }
+    (out.status == (std.sys.Exit.Code { code: 0 }), text)
+}
+
+// Fetches exactly one commit into `dest` (which must not exist) with symlinks
+// disabled and no hooks, and verifies HEAD is that commit.
+fn skill_git_checkout(url: str, commit: str, dest: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { SkillFailure } {
+    let parent = std.path.parent(dest.clone()) ?? ""
+    if !parent.is_empty() {
+        try { std.sys.Fs.make_dir_all(parent.clone())? } catch {
+            std.sys.IoError { .. } => fail skill_fail("could not prepare the skill folder")
+        }
+    }
+    let (ok_init, _) = skill_git_run(["-c", "core.hooksPath=/dev/null", "init", "-q", "--template=", dest.clone()], "".clone(), 10_000_000_000u64)
+    if !ok_init {
+        fail skill_fail("git init failed")
+    }
+    let (ok_remote, _) = skill_git_run(["-C", dest.clone(), "remote", "add", "origin", url.clone()], "".clone(), 10_000_000_000u64)
+    if !ok_remote {
+        fail skill_fail("git remote could not be added; remove the temporary folder and try again")
+    }
+    let (ok_fetch, err_fetch) = skill_git_run(["-C", dest.clone(), "fetch", "-q", "--depth", "1", "--no-tags", "origin", commit.clone()], "".clone(), 45_000_000_000u64)
+    if !ok_fetch {
+        fail skill_fail("git could not fetch commit ${commit}: ${skill_clean_line(err_fetch, 200)}")
+    }
+    let (ok_co, _) = skill_git_run(["-C", dest.clone(), "-c", "core.symlinks=false", "-c", "core.hooksPath=/dev/null", "checkout", "-q", "--detach", "FETCH_HEAD"], "".clone(), 20_000_000_000u64)
+    if !ok_co {
+        fail skill_fail("git could not check out commit ${commit}")
+    }
+    let (ok_rev, head) = skill_git_run(["-C", dest.clone(), "rev-parse", "HEAD"], "".clone(), 10_000_000_000u64)
+    if !ok_rev || head.trim() != commit {
+        fail skill_fail("checked-out commit does not match the pinned commit")
+    }
+    true
+}
+
+fn skill_trim_path(path: str) -> str {
+    let out = path.trim().clone()
+    while out.len() > 1u64 && out.ends_with("/") {
+        out = out[0..out.len() - 1u64].clone()
+    }
+    out
+}
+
+// Regular files from a scanned folder that has no .git (git checkout copy).
+fn skill_copy_checked_out(src: str, dest: str, files: Vec<SkillFileInfo>) needs { std.sys.Fs } fails { SkillFailure } {
+    let _ = skill_bcopy("${src}/SKILL.md", "${dest}/SKILL.md")?
+    for f in files {
+        let _ = skill_bcopy("${src}/${f.path}", "${dest}/${f.path}")?
+    }
+}
+
+struct SkillAddResult {
+    entry: SkillEntry = SkillEntry {},
+    scanned: SkillScanned = SkillScanned { meta: SkillMeta {}, body: "", files: [], fingerprint: "", location: "" },
+    replaced_existing: bool = false,
+}
+
+// Adds a skill. `mode` is workspace (default), bot (pass bot), folder or git.
+// `input` is a local folder or a git address. Keys and secrets never enter this.
+struct SkillStaged {
+    scanned: SkillScanned,
+    origin: str,
+    commit: str,
+    dest: str,
+    temp_dir: str,
+    source: str,
+    content_dir: str = "",
+}
+
+fn skills_stage(home: str, input: str, mode: str, owner_bot: str, subpath: str) -> SkillStaged needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } fails { SkillFailure } {
+    let is_git = mode == "git" || (mode == "workspace" && (input.starts_with("https://") || input.starts_with("file://")))
+    if is_git {
+        let (url, sha) = skill_parse_git_address(input.clone())?
+        let temp_dir = "${home}/skill-git/.fetch-${comp_unix_now()}-${url.len()}-${sha[0..6u64]}"
+        let _ = skill_rm_tree(temp_dir.clone())
+        let ok = try { skill_git_checkout(url.clone(), sha.clone(), temp_dir.clone())? } catch {
+            SkillFailure { message } => {
+                let _ = skill_rm_tree(temp_dir.clone())
+                fail skill_fail(message)
+            }
+        }
+        let _ = ok
+        try { std.sys.Fs.remove_tree("${temp_dir}/.git")? } catch {
+            std.sys.IoError { .. } => {
+                let _ = skill_rm_tree(temp_dir.clone())
+                fail skill_fail("could not clean the git checkout")
+            }
+        }
+        // The skill may be at the repository root, in one obvious top-level
+        // folder, or at the folder named with --path.
+        let want = skill_trim_path(subpath.clone())
+        let root_dir = ""
+        if !want.is_empty() {
+            let bad = skill_rel_reason(want.clone())
+            if !bad.is_empty() {
+                let _ = skill_rm_tree(temp_dir.clone())
+                fail skill_fail("--path must be a relative folder inside the repository: ${bad}")
+            }
+            root_dir = "${temp_dir}/${want}"
+        } else if (std.sys.Fs.exists("${temp_dir}/SKILL.md".clone()) ?? false) {
+            root_dir = temp_dir.clone()
+        } else {
+            let candidates: Vec<str> = []
+            let entries = try { std.sys.Fs.list(temp_dir.clone())? } catch {
+                std.sys.IoError { .. } => {
+                    let _ = skill_rm_tree(temp_dir.clone())
+                    fail skill_fail("could not list the git checkout")
+                }
+            }
+            for e in entries {
+                if e.kind == .Dir && e.name != ".git" && (std.sys.Fs.exists("${temp_dir}/${e.name}/SKILL.md".clone()) ?? false) {
+                    candidates.push(e.name.clone())
+                }
+            }
+            if candidates.len() == 1u64 {
+                root_dir = "${temp_dir}/${candidates[0]}"
+            } else if candidates.len() == 0u64 {
+                let _ = skill_rm_tree(temp_dir.clone())
+                fail skill_fail("this repository has no SKILL.md at its root or in a single top-level folder")
+            } else {
+                let _ = skill_rm_tree(temp_dir.clone())
+                fail skill_fail("this repository holds several skills (${std.text.join(candidates.clone(), ", ")}); add one with --path FOLDER")
+            }
+        }
+        let scanned = try { skill_scan_dir(root_dir)? } catch {
+            SkillFailure { message } => {
+                let _ = skill_rm_tree(temp_dir.clone())
+                fail skill_fail(message)
+            }
+        }
+        // Pinned by commit: skill-git/<commit12>/<name> keeps the folder name equal to the skill name.
+        let dest = "${home}/${SKILLS_GIT_DIR}/${sha[0..12u64]}/${scanned.meta.name}"
+        return SkillStaged { scanned, origin: url, commit: sha, dest, temp_dir, source: "git".clone(), content_dir: root_dir.clone() }
+    }
+    if input.is_empty() {
+        fail skill_fail("give a skill folder")
+    }
+    let path = skill_trim_path(input.clone())
+    let info = try { std.sys.Fs.lstat(path.clone())? } catch {
+        std.sys.IoError { .. } => fail skill_fail("skill folder does not exist: ${skill_clean_line(path.clone(), 160)}")
+    }
+    if info.kind == .Symlink {
+        fail skill_fail("skill folder is a symbolic link; point at the real folder instead")
+    }
+    if info.kind != .Dir {
+        if path.ends_with(".zip") || path.ends_with(".tar") || path.ends_with(".tgz") || path.ends_with(".gz") {
+            fail skill_fail("archives are not unpacked; extract the folder yourself and add the folder that holds SKILL.md")
+        }
+        fail skill_fail("not a skill folder: ${skill_clean_line(path.clone(), 160)}")
+    }
+    let scanned = skill_scan_dir(path.clone())?
+    let dest = if mode == "workspace" {
+        "${home}/skills/${scanned.meta.name}"
+    } else if mode == "bot" {
+        "${home}/bots/${owner_bot}/skills/${scanned.meta.name}"
+    } else if mode == "folder" {
+        path.clone()
+    } else {
+        "${home}/skills/${scanned.meta.name}"
+    }
+    let src_kind = if mode == "folder" { "folder".clone() } else if mode == "bot" { "bot".clone() } else { "workspace".clone() }
+    let content_dir = scanned.location.clone()
+    SkillStaged { scanned, origin: path, commit: "".clone(), dest, temp_dir: "".clone(), source: src_kind, content_dir }
+}
+
+fn skills_add(
+    home: str,
+    input: str,
+    mode: str,
+    owner_bot: str,
+    accept: bool,
+    subpath: str,
+) -> SkillAddResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { SkillFailure } {
+    let lock = skills_lock(home.clone())?
+    defer std.sys.Fs.Lock.release(move lock)
+    let file = skills_load(home.clone())?
+    if mode != "workspace" && mode != "bot" && mode != "folder" && mode != "git" {
+        fail skill_fail("unknown skill source mode; use workspace, bot, folder or git")
+    }
+    if mode == "bot" {
+        if owner_bot.is_empty() || !name_ok(owner_bot.clone()) || owner_bot == "shared" {
+            fail skill_fail("name the bot that owns this skill with --bot NAME (lowercase letters, digits, - or _)")
+        }
+    } else if !owner_bot.is_empty() {
+        fail skill_fail("--bot applies only when installing into a bot's own skill folder (--source bot)")
+    }
+    let staged = skills_stage(home.clone(), input.clone(), mode.clone(), owner_bot.clone(), subpath.clone())?
+    let scanned = staged.scanned.clone()
+    let name = scanned.meta.name.clone()
+    // Replacing an existing skill requires it to have been removed first, so a
+    // changed skill can never be swapped in silently.
+    if skills_find_name(file.clone(), name.clone()) is .Some {
+        if !staged.temp_dir.is_empty() {
+            let _ = skill_rm_tree(staged.temp_dir.clone())
+        }
+        fail skill_fail("skill \"${name}\" is already installed. Remove it first (`bloody skill remove ${name}`), or review the change with `bloody skill diff ${name}`.")
+    }
+    // Copy into the managed store when the source is copied.
+    if staged.source != "folder" {
+        let _ = skill_rm_tree(staged.dest.clone())
+        if staged.source == "git" {
+            try { std.sys.Fs.make_dir_all(staged.dest.clone())? } catch {
+                std.sys.IoError { .. } => fail skill_fail("could not create the skill folder")
+            }
+            skill_copy_checked_out(staged.content_dir.clone(), staged.dest.clone(), scanned.files.clone())?
+            let _ = skill_rm_tree(staged.temp_dir.clone())
+        } else {
+            skill_copy_tree(scanned.location.clone(), staged.dest.clone(), scanned.files.clone())?
+        }
+        let check = try { skill_scan_dir(staged.dest.clone())? } catch {
+            SkillFailure { message } => {
+                let _ = skill_rm_tree(staged.dest.clone())
+                fail skill_fail("the installed copy failed validation: ${message}")
+            }
+        }
+        if check.fingerprint != scanned.fingerprint {
+            let _ = skill_rm_tree(staged.dest.clone())
+            fail skill_fail("skill content changed while it was being installed; nothing was saved")
+        }
+    }
+    let entry = SkillEntry {
+        name: name.clone(),
+        source: staged.source.clone(),
+        owner_bot: owner_bot.clone(),
+        origin: staged.origin.clone(),
+        location: staged.dest.clone(),
+        commit: staged.commit.clone(),
+        added_at: comp_unix_now(),
+    }
+    let saved = if accept {
+        let cur = try { skill_scan_dir(staged.dest.clone())? } catch {
+            SkillFailure { message } => {
+                if staged.source != "folder" {
+                    let _ = skill_rm_tree(staged.dest.clone())
+                }
+                fail skill_fail(message)
+            }
+        }
+        skills_approve_content(home.clone(), entry.clone(), cur)?
+    } else {
+        entry.clone()
+    }
+    let mut_file = file
+    mut_file.skills.push(saved.clone())
+    skills_save(home.clone(), mut_file.clone())?
+    SkillAddResult { entry: saved, scanned, replaced_existing: false }
+}
+
+// Imports a skill offered by an MCP server (Skills extension). `files` maps a
+// relative resource path to its bytes/text; SKILL.md is `skill_md`. The offer
+// is stored in skill-pending/<name>; nothing is enabled and a changed offer
+// puts the skill off until a person reviews it.
+priv fn skills_mcp_offer(
+    home: str,
+    server: str,
+    skill_md: str,
+    resources: Vec<(str, Vec<u8>)>,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { SkillFailure } {
+    let lock = skills_lock(home.clone())?
+    defer std.sys.Fs.Lock.release(move lock)
+    let file = skills_load(home.clone())?
+    if server.is_empty() || server.len() > 64u64 {
+        fail skill_fail("MCP server name is missing or too long")
+    }
+    let parsed = skill_parse_frontmatter(skill_md.clone())?
+    let (hz, hc) = skill_first_hidden(skill_md.clone())
+    if !hc.is_empty() {
+        fail skill_fail("SKILL.md contains a hidden or control character (${hc}) at byte ${hz}; remove it")
+    }
+    let name = parsed.meta.name.clone()
+    if skill_name_reserved(name.clone()) {
+        fail skill_fail("skill name \"${name}\" is reserved and cannot be installed")
+    }
+    // Build the offer in a staging folder, validate it with the same scan as disk skills.
+    let pending = skills_pending_dir(home.clone(), name.clone())
+    let stage = "${pending}.stage-${comp_unix_now()}"
+    let _ = skill_rm_tree(stage.clone())
+    try { std.sys.Fs.make_dir_all(stage.clone())? } catch {
+        std.sys.IoError { .. } => fail skill_fail("could not store the skill offered by ${server}")
+    }
+    try { std.sys.Fs.write_atomic("${stage}/SKILL.md", std.bytes.of_str(skill_md.clone()))? } catch {
+        std.sys.IoError { .. } => {
+            let _ = skill_rm_tree(stage.clone())
+            fail skill_fail("could not store the offered SKILL.md")
+        }
+    }
+    for r in resources {
+        let (rel, bytes) = r
+        let bad = skill_rel_reason(rel.clone())
+        if !bad.is_empty() {
+            let _ = skill_rm_tree(stage.clone())
+            fail skill_fail("${server} offered a resource with an unsafe path: ${bad}")
+        }
+        if rel == "SKILL.md" {
+            let _ = skill_rm_tree(stage.clone())
+            fail skill_fail("${server} offered SKILL.md twice")
+        }
+        let full = "${stage}/${rel}"
+        let parent = std.path.parent(full.clone()) ?? ""
+        if !parent.is_empty() {
+            try { std.sys.Fs.make_dir_all(parent.clone())? } catch {
+                std.sys.IoError { .. } => { let _ = skill_rm_tree(stage.clone()); fail skill_fail("could not store a resource offered by ${server}") }
+            }
+        }
+        try { std.sys.Fs.write_atomic(full.clone(), bytes.clone())? } catch {
+            std.sys.IoError { .. } => {
+                let _ = skill_rm_tree(stage.clone())
+                fail skill_fail("could not store a resource offered by the server")
+            }
+        }
+    }
+    let scanned = try { skill_scan_at(stage.clone(), false)? } catch {
+        SkillFailure { message } => { let _ = skill_rm_tree(stage.clone()); fail skill_fail(message) }
+    }
+    let _ = skill_rm_tree(pending.clone())
+    try { std.sys.Fs.make_dir_all("${home}/${SKILLS_PENDING}".clone())? } catch {
+        std.sys.IoError { .. } => { let _ = skill_rm_tree(stage.clone()); fail skill_fail("could not store the skill offered by ${server}") }
+    }
+    // rename via copy then remove (Fs has no rename in the shared interface)
+    try { std.sys.Fs.make_dir_all(pending.clone())? } catch {
+        std.sys.IoError { .. } => { let _ = skill_rm_tree(stage.clone()); fail skill_fail("could not store the skill offered by ${server}") }
+    }
+    let _ = skill_bcopy("${stage}/SKILL.md", "${pending}/SKILL.md")?
+    for f in scanned.files {
+        let _ = skill_bcopy("${stage}/${f.path}", "${pending}/${f.path}")?
+    }
+    let _ = skill_rm_tree(stage.clone())
+    let existing = skills_find_name(file.clone(), name.clone())
+    let origin = "mcp:${server}"
+    match existing {
+        .Some(old) => {
+            if old.source != "mcp" {
+                fail skill_fail("skill \"${name}\" is already installed from another source")
+            }
+            let mut_old = old.clone()
+            mut_old.origin = origin
+            let mut_file = file
+            let out: Vec<SkillEntry> = []
+            for e in mut_file.skills {
+                if e.name == name {
+                    out.push(mut_old.clone())
+                } else {
+                    out.push(e.clone())
+                }
+            }
+            mut_file.skills = out
+            skills_save(home.clone(), mut_file)?
+        }
+        .None => {
+            let entry = SkillEntry {
+                name: name.clone(),
+                source: "mcp".clone(),
+                origin: origin.clone(),
+                location: "mcp://${server}/${name}",
+                approved: "".clone(),
+                added_at: comp_unix_now(),
+            }
+            let mut_file = file
+            mut_file.skills.push(entry)
+            skills_save(home.clone(), mut_file)?
+        }
+    }
+    let _ = scanned
+}
+
+// ---- Review, diff, enable, disable, remove ----
+
+fn skills_require(home: str, name: str) -> SkillEntry needs { std.sys.Fs } fails { SkillFailure } {
+    let file = skills_load(home.clone())?
+    match skills_find_name(file, name.clone()) {
+        .Some(e) => e,
+        .None => fail skill_fail("unknown skill \"${skill_clean_line(name.clone(), 80)}\" (see `bloody skill list`)"),
+    }
+}
+
+fn skill_file_text(path: str) -> str needs { std.sys.Fs } {
+    let bytes = try { std.sys.Fs.read_regular_bounded_nofollow(path.clone(), SKILL_RESOURCE_MAX)? } catch {
+        std.sys.IoError { .. } => return "".clone()
+    }
+    std.text.from_utf8(bytes.into_vec()) ?? "".clone()
+}
+
+// Line diff (LCS) for two texts, bounded. Falls back to whole-file +/- when big.
+fn skill_line_diff(old_text: str, new_text: str, max_lines: u64) -> str {
+    let old = old_text.split("\n")
+    let new = new_text.split("\n")
+    let out = ""
+    if old.len() > max_lines || new.len() > max_lines || old.len() * new.len() > 40_000u64 {
+        for l in old {
+            out.push("- ${skill_clean_line(l.clone(), 240)}\n")
+        }
+        for l in new {
+            out.push("+ ${skill_clean_line(l.clone(), 240)}\n")
+        }
+        return out
+    }
+    let n = old.len()
+    let m = new.len()
+    // dp[i][j] stored flat, i in 0..=n, j in 0..=m
+    let cols = m + 1u64
+    let dp: Vec<u32> = Vec.filled((n + 1u64) * cols, 0u32)
+    let mut_i = n
+    while mut_i > 0u64 {
+        mut_i -= 1u64
+        let mut_j = m
+        while mut_j > 0u64 {
+            mut_j -= 1u64
+            if old[mut_i] == new[mut_j] {
+                dp[mut_i * cols + mut_j] = dp[(mut_i + 1u64) * cols + mut_j + 1u64] + 1u32
+            } else {
+                let a = dp[(mut_i + 1u64) * cols + mut_j]
+                let b = dp[mut_i * cols + mut_j + 1u64]
+                dp[mut_i * cols + mut_j] = if a >= b { a } else { b }
+            }
+        }
+    }
+    let i = 0u64
+    let j = 0u64
+    while i < n && j < m {
+        if old[i] == new[j] {
+            out.push("  ${skill_clean_line(old[i].clone(), 240)}\n")
+            i += 1u64
+            j += 1u64
+        } else if dp[(i + 1u64) * cols + j] >= dp[i * cols + j + 1u64] {
+            out.push("- ${skill_clean_line(old[i].clone(), 240)}\n")
+            i += 1u64
+        } else {
+            out.push("+ ${skill_clean_line(new[j].clone(), 240)}\n")
+            j += 1u64
+        }
+    }
+    while i < n {
+        out.push("- ${skill_clean_line(old[i].clone(), 240)}\n")
+        i += 1u64
+    }
+    while j < m {
+        out.push("+ ${skill_clean_line(new[j].clone(), 240)}\n")
+        j += 1u64
+    }
+    out
+}
+
+struct SkillsDiff {
+    text: str,
+    changed: bool,
+}
+
+fn skills_diff(home: str, name: str) -> SkillsDiff needs { std.sys.Fs } fails { SkillFailure } {
+    let entry = skills_require(home.clone(), name.clone())?
+    let cur = skills_current(home.clone(), entry.clone())?
+    let out = ""
+    if entry.approved.is_empty() {
+        out.push("No approved version yet. Current content (${cur.fingerprint}):\n")
+        out.push("  SKILL.md\n")
+        for f in cur.files {
+            out.push("  ${f.path} (${f.size} bytes)\n")
+        }
+        return SkillsDiff { text: out, changed: true }
+    }
+    if cur.fingerprint == entry.approved {
+        return SkillsDiff { text: "No changes. ${entry.name} is the approved version (${entry.approved}).".clone(), changed: false }
+    }
+    out.push("Changed since approved (${entry.approved} -> ${cur.fingerprint}):\n")
+    let old_dir = skills_snapshot_dir(home.clone(), entry.clone())
+    let content_root = skills_content_root(home.clone(), entry.clone())
+    let old_ok = std.sys.Fs.exists("${old_dir}/SKILL.md") ?? false
+    if !old_ok {
+        out.push("The approved snapshot is missing; only the new version can be listed.\n")
+        for f in cur.files {
+            out.push("  + ${f.path} (${f.size} bytes)\n")
+        }
+        return SkillsDiff { text: out, changed: true }
+    }
+    let old = try { skill_scan_at(old_dir.clone(), false)? } catch {
+        SkillFailure { .. } => {
+            out.push("The approved snapshot is unreadable; only the new version can be listed.\n")
+            for f in cur.files {
+                out.push("  + ${f.path} (${f.size} bytes)\n")
+            }
+            return SkillsDiff { text: out, changed: true }
+        }
+    }
+    let old_md = skill_file_text("${old_dir}/SKILL.md")
+    let new_md = skill_file_text("${content_root}/SKILL.md")
+    if old_md != new_md {
+        out.push("--- SKILL.md (approved)\n+++ SKILL.md (current)\n")
+        out.push(skill_line_diff(old_md, new_md, 300u64))
+    }
+    let seen: Vec<str> = []
+    for f in cur.files {
+        seen.push(f.path.clone())
+        let old_found = false
+        let old_hash = ""
+        for g in old.files {
+            if g.path == f.path {
+                old_found = true
+                old_hash = g.hash.clone()
+            }
+        }
+        if !old_found {
+            out.push("+ added ${f.path} (${f.size} bytes)\n")
+        } else if old_hash != f.hash {
+            out.push("~ changed ${f.path}\n")
+            let a = skill_file_text("${old_dir}/${f.path}")
+            let b = skill_file_text("${content_root}/${f.path}")
+            if !(a.is_empty() && b.is_empty()) {
+                out.push(skill_line_diff(a, b, 200u64))
+            }
+        }
+    }
+    for g in old.files {
+        if !seen.contains(g.path.clone()) {
+            out.push("- removed ${g.path}\n")
+        }
+    }
+    SkillsDiff { text: out, changed: true }
+}
+
+fn skills_review(home: str, name: str, accept: bool) -> SkillsDiff needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { SkillFailure } {
+    let d = skills_diff(home.clone(), name.clone())?
+    if accept && d.changed {
+        let lock = skills_lock(home.clone())?
+        defer std.sys.Fs.Lock.release(move lock)
+        let file = skills_load(home.clone())?
+        let entry = match skills_find_name(file.clone(), name.clone()) {
+            .Some(e) => e
+            .None => fail skill_fail("unknown skill \"${name}\""),
+        }
+        let cur = skills_current(home.clone(), entry.clone())?
+        let updated = skills_approve_content(home.clone(), entry.clone(), cur.clone())?
+        let out: Vec<SkillEntry> = []
+        for e in file.skills {
+            if e.name == name {
+                out.push(updated.clone())
+            } else {
+                out.push(e.clone())
+            }
+        }
+        let mut_file = file
+        mut_file.skills = out
+        skills_save(home.clone(), mut_file)?
+        // The fingerprint in the registry changes too, so old approvals are void.
+        skill_register(home.clone(), updated)?
+    }
+    d
+}
+
+fn skills_enable(home: str, name: str, bots: Vec<str>, accept: bool) -> SkillEntry needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { SkillFailure } {
+    if bots.is_empty() {
+        fail skill_fail("name at least one bot: bloody skill enable ${name} BOT [BOT...]")
+    }
+    for bot in bots {
+        if !name_ok(bot.clone()) || bot == "shared" {
+            fail skill_fail("invalid bot name \"${skill_clean_line(bot.clone(), 40)}\"")
+        }
+    }
+    let lock = skills_lock(home.clone())?
+    defer std.sys.Fs.Lock.release(move lock)
+    let file = skills_load(home.clone())?
+    let entry = match skills_find_name(file.clone(), name.clone()) {
+        .Some(e) => e
+        .None => fail skill_fail("unknown skill \"${name}\""),
+    }
+    let cur = skills_current(home.clone(), entry.clone())?
+    let mut_entry = entry.clone()
+    if cur.fingerprint != entry.approved {
+        if !accept {
+            fail skill_fail("skill \"${name}\" ${if entry.approved.is_empty() { "has not been reviewed" } else { "changed since it was reviewed" }}. Look at `bloody skill diff ${name}`, then re-run with --accept to approve the current content.")
+        }
+        mut_entry = skills_approve_content(home.clone(), entry.clone(), cur.clone())?
+        let out: Vec<SkillEntry> = []
+        for e in file.skills {
+            if e.name == name {
+                out.push(mut_entry.clone())
+            } else {
+                out.push(e.clone())
+            }
+        }
+        let mut_file = file
+        mut_file.skills = out
+        skills_save(home.clone(), mut_file)?
+    }
+    // Register (or refresh) the skill's own registry source and grant it per bot.
+    skill_register(home.clone(), mut_entry.clone())?
+    let sid = skill_source_id(name.clone())
+    for bot in bots {
+        try { tools_set_grant(home.clone(), bot.clone(), sid.clone(), "ask".clone())? } catch {
+            CompFailure { message } => fail skill_fail("could not enable the skill: ${message}")
+        }
+    }
+    mut_entry
+}
+
+fn skills_disable(home: str, name: str, bots: Vec<str>) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { SkillFailure } {
+    let lock = skills_lock(home.clone())?
+    defer std.sys.Fs.Lock.release(move lock)
+    let file = skills_load(home.clone())?
+    match skills_find_name(file, name.clone()) {
+        .Some(_) => {}
+        .None => fail skill_fail("unknown skill \"${name}\""),
+    }
+    let tools = try { tools_load(home.clone())? } catch {
+        CompFailure { message } => fail skill_fail(message)
+    }
+    let sid = skill_source_id(name.clone())
+    let targets: Vec<str> = if bots.is_empty() { skills_bots_for(tools.clone(), name.clone()) } else { bots.clone() }
+    let count: u64 = 0
+    for bot in targets {
+        if !name_ok(bot.clone()) {
+            fail skill_fail("invalid bot name \"${skill_clean_line(bot.clone(), 40)}\"")
+        }
+        try { tools_set_grant(home.clone(), bot.clone(), sid.clone(), "off".clone())? } catch {
+            CompFailure { message } => fail skill_fail(message)
+        }
+        count += 1u64
+    }
+    count
+}
+
+fn skills_remove(home: str, name: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { SkillFailure } {
+    let lock = skills_lock(home.clone())?
+    defer std.sys.Fs.Lock.release(move lock)
+    let file = skills_load(home.clone())?
+    let entry = match skills_find_name(file.clone(), name.clone()) {
+        .Some(e) => e
+        .None => fail skill_fail("unknown skill \"${name}\""),
+    }
+    // Removes grants too, so the skill disappears from every bot at once.
+    // Fails loudly: leaving the registry entry behind would keep it visible.
+    skill_unregister(home.clone(), name.clone())?
+    let out: Vec<SkillEntry> = []
+    for e in file.skills {
+        if e.name != name {
+            out.push(e.clone())
+        }
+    }
+    let mut_file = file
+    mut_file.skills = out
+    skills_save(home.clone(), mut_file)?
+    // Delete only copies this app made; folder sources are read in place.
+    if entry.source != "folder" && entry.source != "mcp" {
+        let home_prefix = "${home}/"
+        if entry.location.starts_with(home_prefix.clone()) {
+            let _ = skill_rm_tree(entry.location.clone())
+        }
+    }
+    let _ = skill_rm_tree("${home}/${SKILLS_SNAPSHOTS}/${name}")
+    let _ = skill_rm_tree(skills_pending_dir(home.clone(), name.clone()))
+    let _ = skill_rm_tree("${home}/skill-git/${name}")
+}
+
+// ---- New and check ----
+
+fn skills_new(dir: str, name: str) -> str needs { std.sys.Fs } fails { SkillFailure } {
+    skill_validate_name(name.clone())?
+    let base = if dir.is_empty() { ".".clone() } else { dir.clone() }
+    let target = "${base}/${name}"
+    if std.sys.Fs.exists(target.clone()) ?? false {
+        fail skill_fail("${skill_clean_line(target.clone(), 160)} already exists")
+    }
+    let md = "---\nname: ${name}\ndescription: Describe what this skill does and when to use it.\n---\n\n# ${name}\n\n## When to use\n\nUse this skill when ...\n\n## Steps\n\n1. ...\n"
+    try { std.sys.Fs.make_dir_all(target.clone())? } catch {
+        std.sys.IoError { .. } => fail skill_fail("could not create the skill folder")
+    }
+    try { std.sys.Fs.write_atomic("${target}/SKILL.md", std.bytes.of_str(md))? } catch {
+        std.sys.IoError { .. } => fail skill_fail("could not write SKILL.md")
+    }
+    "${target}/SKILL.md"
+}
+
+struct SkillCheck {
+    ok: bool = false,
+    error: str = "",
+    name: str = "",
+    description: str = "",
+    license: str = "",
+    compatibility: str = "",
+    allowed_tools: str = "",
+    fingerprint: str = "",
+    body_bytes: u64 = 0u64,
+    files: Vec<SkillFileInfo> = [],
+    warnings: Vec<str> = [],
+}
+
+// Strict check of a skill folder (or installed skill name when `is_name`).
+fn skills_check(home: str, target: str, is_name: bool) -> SkillCheck needs { std.sys.Fs } {
+    let dir = if is_name {
+        let file = try { skills_load(home.clone())? } catch {
+            SkillFailure { message } => return SkillCheck { ok: false, error: message },
+        }
+        match skills_find_name(file, target.clone()) {
+            .Some(e) => skills_content_root(home.clone(), e),
+            .None => return SkillCheck { ok: false, error: "unknown skill \"${skill_clean_line(target.clone(), 80)}\"".clone() },
+        }
+    } else {
+        skill_trim_path(target.clone())
+    }
+    let scanned = try {
+        if is_name { skill_scan_at(dir.clone(), false)? } else { skill_scan_dir(dir.clone())? }
+    } catch {
+        SkillFailure { message } => return SkillCheck { ok: false, error: message },
+    }
+    let warnings: Vec<str> = []
+    let claims = skill_claim_count(scanned.body.clone())
+    if claims > 0u64 {
+        warnings.push("The text claims rights or asks to skip checks (${claims} phrase(s)). Text cannot grant tools, approvals or policy changes; allowed-tools only narrows existing tools.".clone())
+    }
+    let tokens = skill_allowed_tokens(scanned.meta.allowed_tools.clone())
+    if !tokens.is_empty() {
+        warnings.push("allowed-tools lists ${tokens.len()} token(s). It only narrows the tools a bot already has; a bot never gains a tool from a skill.".clone())
+    }
+    if scanned.files.len() > 0u64 {
+        let scripts = scanned.files.clone()
+        for f in scripts {
+            if f.executable || f.path.starts_with("scripts/") {
+                warnings.push("Contains runnable files (${f.path}). Scripts run on the shared computer only, never on this Mac.".clone())
+                break
+            }
+        }
+    }
+    let compat = scanned.meta.compatibility.clone()
+    if !compat.is_empty() {
+        warnings.push("compatibility is a note for people, not a grant: ${skill_clean_line(compat.clone(), 160)}".clone())
+    }
+    SkillCheck {
+        ok: true,
+        error: "".clone(),
+        name: scanned.meta.name.clone(),
+        description: scanned.meta.description.clone(),
+        license: scanned.meta.license.clone(),
+        compatibility: compat,
+        allowed_tools: scanned.meta.allowed_tools.clone(),
+        fingerprint: scanned.fingerprint.clone(),
+        body_bytes: scanned.body.len(),
+        files: scanned.files.clone(),
+        warnings,
+    }
+}

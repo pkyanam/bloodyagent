@@ -10,10 +10,13 @@ Release verification: `verify.blood` and `make sign-manifest`.
 Everything in the product uses `network.blood`:
 
 - `NetworkRequest`: `method`, `url`, `headers`, `body`, `upload_file`,
-  `timeout_ms`, `max_bytes`, `follow_redirects` (default 0), and
-  `require_post_quantum` (default false). `NetworkRequest` fields have defaults;
-  build with `network_request(method, url)`, `network_header(name, value)` and
-  struct literal fields.
+  `timeout_ms`, `max_bytes`, `follow_redirects` (default 0),
+  `require_post_quantum` (default false), and `allow_plain_http_local` (default
+  false). Plain `http://` is refused unless a caller explicitly opts in and the
+  URL is loopback; MCP's `--allow-private`, Monid's local test base, and tests
+  do that explicitly. `NetworkRequest` fields have defaults; build with
+  `network_request(method, url)`, `network_header(name, value)` and struct
+  literal fields.
 - `network_send(req) -> NetworkResponse`: collects a bounded body and returns
   status, headers, body, final URL, protocol, TLS version/cipher, key-exchange
   report, remote address, redirect list, elapsed and first-byte milliseconds.
@@ -22,8 +25,7 @@ Everything in the product uses `network.blood`:
   as soon as bytes arrive and `.None` at clean end; errors and timeouts fail
   with `NetworkFailure`. `network_close(move stream)` releases the task/session
   (or temp files on Linux); `network_cancel(stream)` aborts an active call.
-- `network_download(req, path) -> NetworkResponse`: streams the response body
-  directly to a file; `upload_file` streams a file upload.
+  `upload_file` streams a file upload.
 - `network_probe(url) -> NetworkResponse`: short HEAD handshake probe used by
   `bloody security`.
 - `network_header_value(headers, name)`: case-insensitive response header lookup.
@@ -55,7 +57,8 @@ the default no-follow mode and inspect each `Location` themselves.
   config (`--config -`), never argv; temp directories are created mode `0700`
   and removed on close. Error messages never include header values or bodies;
   validation errors name only the invalid field class (`invalid header value`).
-  Secrets are not logged by the network layer.
+  Secrets are not logged by the network layer. No main Blood file invokes
+  `/usr/bin/curl`; only the Linux backend of `network.blood` calls curl.
 - **Limits:** request timeout is an overall deadline (`timeout_ms`); response
   size is enforced as bytes arrive (`max_bytes`) and the task is cancelled as
   soon as the cap is exceeded. Linux curl additionally gets `--max-time`,
@@ -104,20 +107,24 @@ Configuration:
   showed `h2` for Boat/OpenAI/Anthropic/opencode and `h3` for some Cloudflare
   fronted hosts. No HTTP/1.1 downgrade is requested by this layer.
 
-**What macOS does not expose:** `NSURLSessionTaskTransactionMetrics` and
+**Key exchange on macOS:** `NSURLSessionTaskTransactionMetrics` and
 Security.framework protocol metadata expose the TLS version and cipher suite
 (`negotiatedTLSProtocolVersion`, `negotiatedTLSCipherSuite`) but **not the
-negotiated key-exchange group**. `network.blood` therefore reports
-`key_exchange = "not exposed by macOS system TLS"`, never a guessed name.
-Tests verify the agreed exchange instead: an `openssl s_server` restricted to
-`-groups X25519MLKEM768` reaches certificate verification with NSURLSession
-(proving the hybrid was offered and accepted), while a server restricted to
-`-groups X25519` also reaches certificate verification — the system prefers
-the hybrid but the public API cannot refuse a classical-only server. A caller
-can set `require_post_quantum = true`; on macOS this fails closed before
-connecting with `NetworkErrorKind.Unsupported` rather than silently lowering
-the policy. Strict post-quantum enforcement on macOS is therefore an OpenSSH
-node / Linux path, or a future system API.
+negotiated key-exchange group**. Checked the macOS 26.5 SDK (26.5):
+`SecProtocolOptions.h` has no group-restrict API (only min/max TLS version and
+ciphersuite lists) and `SecProtocolMetadata.h` has no group getter, so there is
+no documented public hook to use. `network.blood` therefore reports
+`key_exchange = "offered and preferred; macOS does not let us confirm or
+require it"`, never a guessed name. Tests verify the agreed exchange instead:
+an `openssl s_server` restricted to `-groups X25519MLKEM768` reaches
+certificate verification with NSURLSession (proving the hybrid was offered and
+accepted), while a server restricted to `-groups X25519` also reaches
+certificate verification — the system prefers the hybrid but the public API
+cannot refuse a classical-only server. A caller can set
+`require_post_quantum = true`; on macOS this fails closed before connecting
+with `NetworkErrorKind.Unsupported` rather than silently lowering the policy.
+Strict post-quantum enforcement on macOS is therefore an OpenSSH node / Linux
+path, or a future system API.
 
 ## Linux
 
@@ -140,29 +147,48 @@ and passes it via `OPENSSL_CONF` to curl, with curl options `-q`, `--silent`,
 `--max-time`, `--connect-timeout`, `--max-filesize`, and config on stdin.
 The group list contains only hybrid/post-quantum groups (hybrid first), so a
 successful TLS 1.3 handshake cannot be a classical-only exchange. `protocol` is
-from curl `%{http_version}`; `key_exchange` reports the required group list.
-Older builds are reported by `bloody security` as not ready. Curl's temp
-header/body files live only inside the `0700` directory and are removed on
-close; no secret enters argv. Streaming on Linux uses the same `network_open` /
-`network_next` interface; the implementation buffers the curl response in the
-private temp folder and serves bounded chunks to the caller (SSE consumers get
-the same data, though not live pushback while the server is still sending).
+parsed from the response status line; `key_exchange` reports the required group
+list. Older builds are reported by `bloody security` as not ready.
+
+**Live streaming:** curl runs without a shell and writes headers to
+`$dir/headers`, body bytes to `$dir/body` as they arrive (`--output` plus
+`--no-buffer`), and `STATUS <http-code> <exitcode>` to `$dir/status`
+(`--stderr` plus `%{stderr}` in `--write-out`). `network_open` returns as soon
+as the complete response head is in the headers file; it does not wait for the
+body. `network_next` reads newly appended bytes from the body file at the
+caller's offset and yields them immediately, blocking only up to its timeout
+until more bytes arrive or the status marker appears. This is live streaming,
+not a buffered response. Temp files live only inside the `0700` directory,
+are removed on close, and on close/cancel an unfinished curl PID is signalled
+with `std.sys.Process.kill`. No secret enters argv.
 
 ## System cryptography
 
-`system_crypto.blood` provides SHA-256, SHA-384, SHA-512, HMAC (SHA-256/384/512),
-HKDF (SHA-256/384/512), AES-256-GCM seal/open, OS random bytes, and
-constant-time equality. macOS uses CommonCrypto (`CC_SHA*`, `CCHmac`,
-`CCCryptorGCMOneshotEncrypt/Decrypt`, exported by libSystem) and Security's
-`SecRandomCopyBytes` (with `timingsafe_bcmp` from libSystem for constant-time
-comparison). The macOS 26 SDK headers do not declare CommonCrypto GCM or HKDF;
-HKDF is composed from the documented `CCHmac` API, and GCM uses the exported
-`CCCryptorGCMOneshot*` symbols in libSystem. Linux uses libcrypto (`SHA*`,
-`EVP_sha*`, `HMAC`, `EVP_aes_256_gcm`/`EVP_CIPHER_CTX`, `RAND_bytes`,
-`CRYPTO_memcmp`). No Blood cryptography is used; `std.crypto` is not used for
-protection. Tests cross-check published SHA/HMAC/HKDF/AES-GCM vectors.
+One shared file, `system_crypto.blood` (also used by MCP sign-ins and the
+Keychain/file vault), provides SHA-256, SHA-384, SHA-512, HMAC (SHA-256/384/512),
+HKDF (SHA-256/384/512), AES-256-GCM seal/open, AES-256-CBC + HMAC seal/open,
+OS random bytes, constant-time equality, macOS Keychain read/write/delete, and
+the owner-only encrypted file vault. One implementation per algorithm.
 
-**ML-KEM and ML-DSA on macOS 26+:** checked the macOS 26/27 SDK headers.
+- **macOS:** CommonCrypto `CC_SHA*`, `CCHmac`, `CCCrypt` and Security
+  `SecRandomCopyBytes` (with `timingsafe_bcmp` for constant-time comparison).
+  HKDF is composed from documented `CCHmac`. AES-256-CBC + HMAC uses public
+  `CCCrypt` + `CCHmac` with HKDF-SHA256 key separation and a 32-byte HMAC-SHA256
+  tag over AAD plus ciphertext (encrypt-then-authenticate). CommonCrypto GCM is
+  not used: it is not declared in the public macOS SDK headers, so it is treated
+  as non-public. Linux `aes256_gcm_*` calls fail on macOS and point callers to
+  `aes256_cbc_hmac_*`.
+- **Linux:** libcrypto (`SHA*`, `EVP_sha*`, `HMAC`, `EVP_aes_256_gcm` /
+  `EVP_CIPHER_CTX`, `RAND_bytes`, `CRYPTO_memcmp`).
+- **Vault:** macOS production path is Keychain (device-only, non-synchronised
+  items); Linux uses an owner-only (0600) file encrypted with AES-256-GCM and a
+  separate 0600 key file from OS random. Tests cover both plus known-answer
+  vectors for SHA-256/384/512, HMAC, HKDF, AES-GCM (Linux) and AES-CBC+HMAC
+  (macOS).
+
+No Blood cryptography is used; `std.crypto` is not used for protection.
+
+**ML-KEM and ML-DSA on macOS 26+:** checked the macOS 26/26.5 SDK headers.
 `Security.framework` has no ML-KEM or ML-DSA API; `CryptoKit` exposes
 `MLKEM768`, `MLDSA65`/`MLDSA87` and Secure Enclave variants, but those are
 Swift-only symbols with no documented C interface. Network.framework's
@@ -176,11 +202,12 @@ release signing with `mlkem768x25519-sha256` and `ssh-mldsa44-ed25519`.
 Runs real HEAD handshakes through `network.blood` to the seven services the
 workspace uses (`opencode.ai`, `boat.dev`, `api.monid.ai`, `mcp.monid.ai`,
 `openrouter.ai`, `api.openai.com`, `api.anthropic.com`), lists the negotiated
-protocol/TLS version/cipher, and reports `key exchange: not exposed` on macOS.
-It also reads `ssh -Q kex`, `ssh -Q sig` and `ssh -Q key`, runs system crypto
-self-checks (including AES-256-GCM and HKDF round trips), and prints policy rows
-marked **ready**, **partly ready**, or **not ready** in plain words. `--json`
-emits the same data as one JSON object.
+protocol/TLS version/cipher, and on macOS reports the plain wording
+`key exchange: offered and preferred; macOS does not let us confirm or require
+it`. It also reads `ssh -Q kex`, `ssh -Q sig` and `ssh -Q key`, runs system
+crypto self-checks (AES-256-GCM on Linux, AES-256-CBC + HMAC on macOS, plus
+HKDF and random), and prints policy rows marked **ready**, **partly ready**, or
+**not ready** in plain words. `--json` emits the same data as one JSON object.
 
 ## Release signing and verification
 
@@ -216,49 +243,33 @@ are no longer supported; keep the old public key available for verifying
 archived releases. A compromise is handled by replacing both keys and
 `allowed_signers` in the same release, and re-signing the manifest.
 
-## Drop-in for `computer_http.blood` and other branches
+## Integration notes
 
-`computer_http_dropin.blood` is the complete `computer_http.blood` transport
-from `shared-computer` with only the curl transport replaced by
-`network.blood`. Its public types and helpers (`CompRequestSpec`,
-`CompHttpResponse`, `CompFailure`, `comp_http_once`, `comp_api`, validation,
-retry/backoff, Retry-After parsing) are unchanged. In the COMPUTER branch,
-replace `computer_http.blood` with this file (keeping its `needs` row plus
-`NetworkNative`, `std.sys.Fs` and `std.sys.Process`), and add `NetworkNative`
-to the package's `provide` at the root. `comp_http_once` maps `NetworkFailure`
-kinds back to `timeout`, `too_large`, `invalid`, and `transport` codes and reads
-`Retry-After` from `NetworkResponse.headers` without temp header files.
-
-Branch guidance (do not edit those branches here):
-
-- **MCP:** replace HTTP/SSE and Streamable HTTP curl shells with `network_open`
-  / `network_next` (SSE) and `network_send`; keep `follow_redirects = 0` and
-  validate every `Location` against tool address rules before a manual follow.
-  OAuth tokens stay in headers and are never logged.
-- **SKILLS:** fetch Git/skill metadata and archives with `network_send` using
-  explicit `max_bytes` and timeouts; reject non-HTTPS except loopback, never
-  shell out to curl, and verify downloaded files before installing.
-- **NODE:** `bloody node` uses OpenSSH only. Offer
-  `KexAlgorithms mlkem768x25519-sha256` (no classical fallback) and
-  `ssh-mldsa44-ed25519` device keys; where the peer lacks them show
-  "sign-in not yet ready".
-- **SECRETS:** pass secret header values only through `NetworkRequest.headers`
-  (in memory; stdin config on Linux), never argv/env/error text; use
-  `system_crypto.blood` for AES-256-GCM/HKDF at rest and `bloody verify` for
-  download manifests.
-- **COMPUTER:** copy `computer_http_dropin.blood` over `computer_http.blood` as
-  above; keep the same public structs/functions and retry semantics. No
-  `/usr/bin/curl` is used in any main-branch Blood file.
+The merged tree has one transport path: `computer_http.blood` (replacing the
+duplicate drop-in file), `computer_cli.blood`, `monid.blood`,
+`mcp_transport.blood` (Streamable HTTP and legacy HTTP+SSE), `boat_http.blood`
+and `vision/src/main.blood` all use `network.blood`. MCP keeps
+`follow_redirects = 0` and validates every `Location` manually with its
+address rules and cross-origin header stripping; tokens stay in headers.
+Monid keeps idempotency keys and the never-repeat-a-paid-run ledger, and
+streams command output through `network_open`/`network_next` on the computer
+CLI. No main Blood file calls `/usr/bin/curl`; loopback plain HTTP requires an
+explicit `allow_plain_http_local` opt-in at the caller and is only granted to
+loopback URLs (MCP `--allow-private`, Monid local test base, computer tests,
+and network tests).
 
 ## Testing
 
 `make check` runs `blood check` and `blood lint`; `make test` runs `blood test`
-for root, voice, desktop, ui and benchmarks. `network_tests.blood` covers
-loopback HTTP, no-follow and followed redirects, timeouts, size limits, cut-off
-responses, streaming SSE chunks, file upload/download, canary secrets not
-appearing in validation/errors, strict post-quantum refusal, and (macOS, using
-Homebrew `openssl s_server` with throwaway certs in a temporary folder) bad
-certificate, wrong host, expired certificate, TLS 1.2-only refusal, and
-PQ-only vs classical-only group probes. `system_crypto_tests.blood` checks
-published vectors; `verify.blood` verifies a throwaway `ssh-mldsa44-ed25519`
-manifest end to end.
+for root, voice, desktop, ui, benchmarks, secureform and `tests/fake_monid`,
+then `bash tests/monid-race.sh`. `network_tests.blood` covers loopback HTTP,
+no-follow and followed redirects, timeouts, size limits, cut-off responses,
+live streaming SSE chunks, file upload, canary secrets not appearing in
+validation/errors, strict post-quantum refusal, and (macOS, using Homebrew
+`openssl s_server` with throwaway certs in a temporary folder) bad certificate,
+wrong host, expired certificate, TLS 1.2-only refusal, and PQ-only vs
+classical-only group probes. Monid tests use the fake server over explicit
+loopback opt-in and cover 402/408/502, lost responses, price changes, huge
+results and hostile output. `system_crypto_tests.blood` checks published vectors
+and Keychain/vault round trips; `verify.blood` verifies a throwaway
+`ssh-mldsa44-ed25519` manifest end to end.

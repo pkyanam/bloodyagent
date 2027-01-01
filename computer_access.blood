@@ -1,0 +1,925 @@
+namespace bloodyagent
+
+// Boat API v1 files, hosted ports, desktop/browser/terminal links, network
+// policy and saved snapshots for the shared computer. These endpoints are
+// documented in the same OpenAPI file as computer_boat.blood. Secret-bearing
+// values (hosted-port URLs, desktop/browser URLs, terminal tickets) stay in
+// their structs and are only printed by explicit user commands.
+
+struct CompFileRead {
+    path: str,
+    encoding: str,
+    size: u64,
+    content: str,
+}
+
+struct CompFileWrite {
+    path: str,
+    encoding: str,
+    size: u64,
+}
+
+struct CompFileEntry {
+    name: str,
+    path: str,
+    is_dir: bool,
+    is_symlink: bool,
+    size: u64,
+    mode: str,
+    modified_at: str,
+}
+
+struct CompFileList {
+    path: str,
+    files: Vec<CompFileEntry>,
+    truncated: bool,
+}
+
+struct CompFileMove {
+    path: str,
+    destination: str,
+}
+
+struct CompSearchResult {
+    files: Vec<str>,
+    truncated: bool,
+}
+
+struct CompFindMatch {
+    file: str,
+    line: u64,
+    content: str,
+}
+
+struct CompFindResult {
+    matches: Vec<CompFindMatch>,
+    truncated: bool,
+}
+
+struct CompReplaceItem {
+    file: str,
+    success: bool,
+    replacements: u64,
+    error: str,
+}
+
+struct CompFileUrl {
+    url: str,
+    method: str,
+    path: str,
+    expires_at: str,
+}
+
+struct CompPortLink {
+    port: u64,
+    url: str,
+    is_protected: bool,
+    access: str,
+    localhost: bool,
+}
+
+struct CompPortInfo {
+    port: u64,
+    url: str,
+    is_protected: bool,
+    access: str,
+    localhost: bool,
+    title: str,
+    created_at: str,
+}
+
+struct CompDesktop {
+    url: str,
+    provisioning: bool,
+    mode: str,
+    message: str,
+}
+
+struct CompTerminal {
+    session_id: str,
+    url: str,
+    ticket: str,
+    expires_at: str,
+}
+
+struct CompNetworkPolicy {
+    mode: str,
+    status: str,
+    allow: Vec<str>,
+    inbound: str,
+    inbound_allow: Vec<str>,
+    https_allow: Vec<str>,
+    source: str,
+    updated_at: str,
+}
+
+struct CompSavedSnapshot {
+    name: str,
+    status: str,
+    error: str,
+    source_sandbox_id: str,
+    snapshot_id: str,
+    type_name: str,
+    size_bytes: u64,
+    created_at: str,
+    has_size: bool,
+}
+
+struct CompSavedAllowance {
+    included: u64,
+    used: u64,
+    extra: u64,
+}
+
+struct CompSavedList {
+    snapshots: Vec<CompSavedSnapshot>,
+    allowance_included: u64,
+    allowance_used: u64,
+    allowance_extra: u64,
+    has_allowance: bool,
+}
+
+// ---- File parsing and JSON ----
+
+fn comp_parse_file_entry(node: std.json.DocNode) -> CompFileEntry fails { CompFailure } {
+    if !node.is_object() {
+        fail comp_fail("Boat file entry is invalid", 0, "bad_response")
+    }
+    let name = comp_doc_str(node, "name") ?? fail comp_fail("Boat file entry is missing name", 0, "bad_response")
+    let path = comp_doc_str(node, "path") ?? fail comp_fail("Boat file entry is missing path", 0, "bad_response")
+    CompFileEntry {
+        name,
+        path,
+        is_dir: comp_doc_bool(node, "isDir", false),
+        is_symlink: comp_doc_bool(node, "isSymlink", false),
+        size: comp_doc_u64_or(node, "size", 0),
+        mode: comp_doc_str(node, "mode") ?? "",
+        modified_at: comp_doc_str(node, "modifiedAt") ?? "",
+    }
+}
+
+fn comp_file_entry_json(entry: CompFileEntry) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"name\":")
+    b.push_str(std.json.encode(entry.name))
+    b.push_str(",\"path\":")
+    b.push_str(std.json.encode(entry.path))
+    b.push_str(",\"isDir\":")
+    b.push_str(if entry.is_dir { "true" } else { "false" })
+    b.push_str(",\"isSymlink\":")
+    b.push_str(if entry.is_symlink { "true" } else { "false" })
+    b.push_str(",\"size\":${entry.size},\"mode\":")
+    b.push_str(std.json.encode(entry.mode))
+    b.push_str(",\"modifiedAt\":")
+    b.push_str(std.json.encode(entry.modified_at))
+    b.push_byte(125)
+    b.to_str() ?? ""
+}
+
+fn comp_file_list_json(list: CompFileList) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"path\":")
+    b.push_str(std.json.encode(list.path))
+    b.push_str(",\"truncated\":")
+    b.push_str(if list.truncated { "true" } else { "false" })
+    b.push_str(",\"files\":[")
+    let i: u64 = 0
+    for entry in list.files {
+        if i > 0 {
+            b.push_byte(44)
+        }
+        b.push_str(comp_file_entry_json(entry))
+        i += 1
+    }
+    b.push_str("]}")
+    b.to_str() ?? ""
+}
+
+fn comp_file_read_json(read: CompFileRead) -> str {
+    "{\"path\":${std.json.encode(read.path)},\"encoding\":${std.json.encode(read.encoding)},\"size\":${read.size},\"content\":${std.json.encode(read.content)}}"
+}
+
+fn comp_search_json(result: CompSearchResult) -> str {
+    "{\"files\":${comp_string_array_json(result.files)},\"truncated\":${if result.truncated { "true" } else { "false" }}}"
+}
+
+fn comp_find_json(result: CompFindResult) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"truncated\":")
+    b.push_str(if result.truncated { "true" } else { "false" })
+    b.push_str(",\"matches\":[")
+    let i: u64 = 0
+    for m in result.matches {
+        if i > 0 {
+            b.push_byte(44)
+        }
+        b.push_str("{\"file\":")
+        b.push_str(std.json.encode(m.file))
+        b.push_str(",\"line\":${m.line},\"content\":")
+        b.push_str(std.json.encode(m.content))
+        b.push_str("}")
+        i += 1
+    }
+    b.push_str("]}")
+    b.to_str() ?? ""
+}
+
+fn comp_replace_json(items: Vec<CompReplaceItem>) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"results\":[")
+    let i: u64 = 0
+    for item in items {
+        if i > 0 {
+            b.push_byte(44)
+        }
+        b.push_str("{\"file\":")
+        b.push_str(std.json.encode(item.file))
+        b.push_str(",\"success\":")
+        b.push_str(if item.success { "true" } else { "false" })
+        b.push_str(",\"replacements\":${item.replacements},\"error\":")
+        b.push_str(comp_opt_str_json(item.error))
+        b.push_str("}")
+        i += 1
+    }
+    b.push_str("]}")
+    b.to_str() ?? ""
+}
+
+// ---- Files ----
+
+fn comp_file_read(c: CompClient, id: str, path: str, encoding: str) -> CompFileRead needs { bloodyagent.NetworkNative, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { CompFailure } {
+    let enc = if encoding == "base64" { "base64" } else { "utf8" }
+    let full = boat_with_query("/sandboxes/${id}/files", "path", path)
+    let url_path = boat_with_query(full, "encoding", enc)
+    let resp = comp_api(c, CompCall {
+        path: url_path,
+        what: "Boat file read",
+        idempotent: true,
+        attempts: 3u64,
+        max_wait_s: 6u64,
+    })?
+    let doc = comp_ok_doc("Boat file read", resp)?
+    let root = doc.root()
+    CompFileRead {
+        path: comp_doc_str(root, "path") ?? path.clone(),
+        encoding: comp_doc_str(root, "encoding") ?? enc.clone(),
+        size: comp_doc_u64_or(root, "size", 0),
+        content: comp_doc_str(root, "content") ?? fail comp_fail("Boat file read is missing content", 0, "bad_response"),
+    }
+}
+
+fn comp_file_write(c: CompClient, id: str, path: str, content: str, encoding: str) -> CompFileWrite needs { bloodyagent.NetworkNative, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { CompFailure } {
+    let enc = if encoding == "base64" { "base64" } else { "utf8" }
+    let body = "{\"path\":${std.json.encode(path)},\"content\":${std.json.encode(content)},\"encoding\":${std.json.encode(enc)}}"
+    let resp = comp_api(c, CompCall {
+        method: "PUT",
+        path: "/sandboxes/${id}/files",
+        what: "Boat file write",
+        body,
+        has_body: true,
+        attempts: 2u64,
+        max_wait_s: 4u64,
+    })?
+    let doc = comp_ok_doc("Boat file write", resp)?
+    let root = doc.root()
+    CompFileWrite {
+        path: comp_doc_str(root, "path") ?? path.clone(),
+        encoding: comp_doc_str(root, "encoding") ?? enc.clone(),
+        size: comp_doc_u64_or(root, "size", 0),
+    }
+}
+
+fn comp_file_list(c: CompClient, id: str, path: str) -> CompFileList needs { bloodyagent.NetworkNative, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { CompFailure } {
+    let full = boat_with_query("/sandboxes/${id}/files/list", "path", path)
+    let resp = comp_api(c, CompCall {
+        path: full,
+        what: "Boat file list",
+        idempotent: true,
+        attempts: 3u64,
+        max_wait_s: 6u64,
+    })?
+    let doc = comp_ok_doc("Boat file list", resp)?
+    let root = doc.root()
+    let out: Vec<CompFileEntry> = []
+    if root.get("files") is .Some(list_node) {
+        if list_node.is_array() {
+            let elems = list_node.elems()
+            loop {
+                let next = elems.next(list_node)
+                if next is .Some(item) {
+                    out.push(comp_parse_file_entry(item)?)
+                } else {
+                    break
+                }
+            }
+        }
+    }
+    CompFileList {
+        path: comp_doc_str(root, "path") ?? path.clone(),
+        files: out,
+        truncated: comp_doc_bool(root, "truncated", false),
+    }
+}
+
+fn comp_file_info(c: CompClient, id: str, path: str) -> CompFileEntry needs { bloodyagent.NetworkNative, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { CompFailure } {
+    let full = boat_with_query("/sandboxes/${id}/files/info", "path", path)
+    let resp = comp_api(c, CompCall {
+        path: full,
+        what: "Boat file info",
+        idempotent: true,
+        attempts: 3u64,
+        max_wait_s: 6u64,
+    })?
+    let doc = comp_ok_doc("Boat file info", resp)?
+    comp_parse_file_entry(doc.root())?
+}
+
+fn comp_file_delete(c: CompClient, id: str, path: str, recursive: bool) -> str needs { bloodyagent.NetworkNative, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { CompFailure } {
+    let full = boat_with_query("/sandboxes/${id}/files", "path", path)
+    let with_recursive = if recursive { boat_with_query(full, "recursive", "true") } else { full }
+    let resp = comp_api(c, CompCall {
+        method: "DELETE",
+        path: with_recursive,
+        what: "Boat file delete",
+        idempotent: true,
+        attempts: 2u64,
+        max_wait_s: 4u64,
+    })?
+    let doc = comp_ok_doc("Boat file delete", resp)?
+    comp_doc_str(doc.root(), "path") ?? path.clone()
+}
+
+fn comp_file_folder(c: CompClient, id: str, path: str, mode: str) -> str needs { bloodyagent.NetworkNative, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { CompFailure } {
+    let body = if mode.is_empty() {
+        "{\"path\":${std.json.encode(path)}}"
+    } else {
+        "{\"path\":${std.json.encode(path)},\"mode\":${std.json.encode(mode)}}"
+    }
+    let resp = comp_api(c, CompCall {
+        method: "POST",
+        path: "/sandboxes/${id}/files/folder",
+        what: "Boat folder create",
+        body,
+        has_body: true,
+        attempts: 2u64,
+        max_wait_s: 4u64,
+    })?
+    let doc = comp_ok_doc("Boat folder create", resp)?
+    comp_doc_str(doc.root(), "path") ?? path.clone()
+}
+
+fn comp_file_move(c: CompClient, id: str, source: str, destination: str, overwrite: bool) -> CompFileMove needs { bloodyagent.NetworkNative, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { CompFailure } {
+    let body = "{\"source\":${std.json.encode(source)},\"destination\":${std.json.encode(destination)},\"overwrite\":${if overwrite { "true" } else { "false" }}}"
+    let resp = comp_api(c, CompCall {
+        method: "POST",
+        path: "/sandboxes/${id}/files/move",
+        what: "Boat file move",
+        body,
+        has_body: true,
+        attempts: 2u64,
+        max_wait_s: 4u64,
+    })?
+    let doc = comp_ok_doc("Boat file move", resp)?
+    let root = doc.root()
+    CompFileMove {
+        path: comp_doc_str(root, "path") ?? source.clone(),
+        destination: comp_doc_str(root, "destination") ?? destination.clone(),
+    }
+}
+
+fn comp_file_permissions(c: CompClient, id: str, path: str, mode: str) -> str needs { bloodyagent.NetworkNative, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { CompFailure } {
+    let body = "{\"path\":${std.json.encode(path)},\"mode\":${std.json.encode(mode)}}"
+    let resp = comp_api(c, CompCall {
+        method: "POST",
+        path: "/sandboxes/${id}/files/permissions",
+        what: "Boat file permissions",
+        body,
+        has_body: true,
+        attempts: 2u64,
+        max_wait_s: 4u64,
+    })?
+    let doc = comp_ok_doc("Boat file permissions", resp)?
+    comp_doc_str(doc.root(), "path") ?? path.clone()
+}
+
+fn comp_file_replace(c: CompClient, id: str, paths: Vec<str>, pattern: str, new_value: str) -> Vec<CompReplaceItem> needs { bloodyagent.NetworkNative, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { CompFailure } {
+    let body = "{\"paths\":${comp_string_array_json(paths)},\"pattern\":${std.json.encode(pattern)},\"newValue\":${std.json.encode(new_value)}}"
+    let resp = comp_api(c, CompCall {
+        method: "POST",
+        path: "/sandboxes/${id}/files/replace",
+        what: "Boat file replace",
+        body,
+        has_body: true,
+        attempts: 1u64,
+    })?
+    let doc = comp_ok_doc("Boat file replace", resp)?
+    let root = doc.root()
+    let out: Vec<CompReplaceItem> = []
+    if root.get("results") is .Some(list_node) {
+        if list_node.is_array() {
+            let elems = list_node.elems()
+            loop {
+                let next = elems.next(list_node)
+                if next is .Some(item) {
+                    out.push(CompReplaceItem {
+                        file: comp_doc_str(item, "file") ?? "",
+                        success: comp_doc_bool(item, "success", false),
+                        replacements: comp_doc_u64_or(item, "replacements", 0),
+                        error: comp_doc_str(item, "error") ?? "",
+                    })
+                } else {
+                    break
+                }
+            }
+        }
+    }
+    out
+}
+
+fn comp_file_search(c: CompClient, id: str, path: str, pattern: str) -> CompSearchResult needs { bloodyagent.NetworkNative, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { CompFailure } {
+    let full = boat_with_query("/sandboxes/${id}/files/search", "path", path)
+    let with_pattern = boat_with_query(full, "pattern", pattern)
+    let resp = comp_api(c, CompCall {
+        path: with_pattern,
+        what: "Boat file search",
+        idempotent: true,
+        attempts: 2u64,
+        max_wait_s: 4u64,
+    })?
+    let doc = comp_ok_doc("Boat file search", resp)?
+    let root = doc.root()
+    let out: Vec<str> = []
+    if root.get("files") is .Some(list_node) {
+        if list_node.is_array() {
+            let elems = list_node.elems()
+            loop {
+                let next = elems.next(list_node)
+                if next is .Some(item) {
+                    if item.as_str() is .Some(s) {
+                        out.push(s)
+                    }
+                } else {
+                    break
+                }
+            }
+        }
+    }
+    CompSearchResult { files: out, truncated: comp_doc_bool(root, "truncated", false) }
+}
+
+fn comp_file_find(c: CompClient, id: str, path: str, pattern: str, regex: bool) -> CompFindResult needs { bloodyagent.NetworkNative, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { CompFailure } {
+    let full = boat_with_query("/sandboxes/${id}/files/find", "path", path)
+    let with_pattern = boat_with_query(full, "pattern", pattern)
+    let with_regex = if regex { boat_with_query(with_pattern, "regex", "true") } else { with_pattern }
+    let resp = comp_api(c, CompCall {
+        path: with_regex,
+        what: "Boat file find",
+        idempotent: true,
+        attempts: 2u64,
+        max_wait_s: 4u64,
+    })?
+    let doc = comp_ok_doc("Boat file find", resp)?
+    let root = doc.root()
+    let out: Vec<CompFindMatch> = []
+    if root.get("matches") is .Some(list_node) {
+        if list_node.is_array() {
+            let elems = list_node.elems()
+            loop {
+                let next = elems.next(list_node)
+                if next is .Some(item) {
+                    out.push(CompFindMatch {
+                        file: comp_doc_str(item, "file") ?? "",
+                        line: comp_doc_u64_or(item, "line", 0),
+                        content: comp_doc_str(item, "content") ?? "",
+                    })
+                } else {
+                    break
+                }
+            }
+        }
+    }
+    CompFindResult { matches: out, truncated: comp_doc_bool(root, "truncated", false) }
+}
+
+fn comp_file_url(c: CompClient, id: str, path: str, ttl_seconds: u64, upload: bool) -> CompFileUrl needs { bloodyagent.NetworkNative, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { CompFailure } {
+    let ttl = if ttl_seconds < 1u64 { 900u64 } else if ttl_seconds > 3600u64 { 3600u64 } else { ttl_seconds }
+    let body = "{\"path\":${std.json.encode(path)},\"ttlSeconds\":${ttl}}"
+    let endpoint = if upload { "upload-url" } else { "download-url" }
+    let resp = comp_api(c, CompCall {
+        method: "POST",
+        path: "/sandboxes/${id}/files/${endpoint}",
+        what: "Boat file URL",
+        body,
+        has_body: true,
+        attempts: 2u64,
+        max_wait_s: 4u64,
+    })?
+    let doc = comp_ok_doc("Boat file URL", resp)?
+    let root = doc.root()
+    CompFileUrl {
+        url: comp_doc_str(root, "url") ?? fail comp_fail("Boat file URL is missing url", 0, "bad_response"),
+        method: comp_doc_str(root, "method") ?? if upload { "PUT" } else { "GET" },
+        path: comp_doc_str(root, "path") ?? path.clone(),
+        expires_at: comp_doc_str(root, "expiresAt") ?? "",
+    }
+}
+
+// ---- Hosted ports and links ----
+
+fn comp_host_port(c: CompClient, id: str, port: u64, is_public: bool, localhost: bool, title: str) -> CompPortLink needs { bloodyagent.NetworkNative, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { CompFailure } {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"port\":")
+    b.push_u64(port)
+    if is_public {
+        b.push_str(",\"public\":true")
+    }
+    if localhost {
+        b.push_str(",\"localhost\":true")
+    }
+    if !title.is_empty() {
+        b.push_str(",\"title\":")
+        b.push_str(std.json.encode(title))
+    }
+    b.push_str("}")
+    let resp = comp_api(c, CompCall {
+        method: "POST",
+        path: "/sandboxes/${id}/host",
+        what: "Boat port host",
+        body: b.to_str() ?? "",
+        has_body: true,
+        attempts: 2u64,
+        max_wait_s: 4u64,
+    })?
+    let doc = comp_ok_doc("Boat port host", resp)?
+    let root = doc.root()
+    CompPortLink {
+        port: comp_doc_u64_or(root, "port", port),
+        url: comp_doc_str(root, "url") ?? "",
+        is_protected: comp_doc_bool(root, "isProtected", false),
+        access: comp_doc_str(root, "access") ?? "",
+        localhost: comp_doc_bool(root, "localhost", false),
+    }
+}
+
+fn comp_list_ports(c: CompClient, id: str) -> Vec<CompPortInfo> needs { bloodyagent.NetworkNative, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { CompFailure } {
+    let resp = comp_api(c, CompCall {
+        path: "/sandboxes/${id}/ports",
+        what: "Boat port list",
+        idempotent: true,
+        attempts: 3u64,
+        max_wait_s: 6u64,
+    })?
+    let doc = comp_ok_doc("Boat port list", resp)?
+    let root = doc.root()
+    let out: Vec<CompPortInfo> = []
+    if root.get("ports") is .Some(list_node) {
+        if list_node.is_array() {
+            let elems = list_node.elems()
+            loop {
+                let next = elems.next(list_node)
+                if next is .Some(item) {
+                    out.push(CompPortInfo {
+                        port: comp_doc_u64_or(item, "port", 0),
+                        url: comp_doc_str(item, "url") ?? "",
+                        is_protected: comp_doc_bool(item, "isProtected", false),
+                        access: comp_doc_str(item, "access") ?? "",
+                        localhost: comp_doc_bool(item, "localhost", false),
+                        title: comp_doc_str(item, "title") ?? "",
+                        created_at: comp_doc_str(item, "createdAt") ?? "",
+                    })
+                } else {
+                    break
+                }
+            }
+        }
+    }
+    out
+}
+
+fn comp_unhost_port(c: CompClient, id: str, port: u64) -> u64 needs { bloodyagent.NetworkNative, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { CompFailure } {
+    let resp = comp_api(c, CompCall {
+        method: "DELETE",
+        path: "/sandboxes/${id}/ports/${port}",
+        what: "Boat port close",
+        idempotent: true,
+        attempts: 2u64,
+        max_wait_s: 4u64,
+    })?
+    let doc = comp_ok_doc("Boat port close", resp)?
+    comp_doc_u64_or(doc.root(), "port", port)
+}
+
+fn comp_ports_json(ports: Vec<CompPortInfo>) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(91)
+    let i: u64 = 0
+    for p in ports {
+        if i > 0 {
+            b.push_byte(44)
+        }
+        b.push_str("{\"port\":${p.port},\"url\":${comp_opt_str_json(p.url)},\"isProtected\":${if p.is_protected { "true" } else { "false" }},\"access\":${std.json.encode(p.access)},\"localhost\":${if p.localhost { "true" } else { "false" }},\"title\":${comp_opt_str_json(p.title)},\"createdAt\":${std.json.encode(p.created_at)}}")
+        i += 1
+    }
+    b.push_byte(93)
+    b.to_str() ?? ""
+}
+
+fn comp_desktop(c: CompClient, id: str, vnc: bool) -> CompDesktop needs { bloodyagent.NetworkNative, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { CompFailure } {
+    let path = if vnc { "/sandboxes/${id}/desktop?vnc=1" } else { "/sandboxes/${id}/desktop" }
+    let resp = comp_api(c, CompCall {
+        method: "POST",
+        path,
+        what: "Boat desktop URL",
+        body: "{}",
+        has_body: true,
+        attempts: 2u64,
+        max_wait_s: 4u64,
+    })?
+    let doc = comp_ok_doc("Boat desktop URL", resp)?
+    let root = doc.root()
+    CompDesktop {
+        url: comp_doc_str(root, "desktopUrl") ?? "",
+        provisioning: comp_doc_bool(root, "provisioning", false),
+        mode: comp_doc_str(root, "mode") ?? "",
+        message: comp_doc_str(root, "message") ?? "",
+    }
+}
+
+fn comp_browser(c: CompClient, id: str) -> str needs { bloodyagent.NetworkNative, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { CompFailure } {
+    let resp = comp_api(c, CompCall {
+        method: "POST",
+        path: "/sandboxes/${id}/browser",
+        what: "Boat browser URL",
+        body: "{}",
+        has_body: true,
+        attempts: 2u64,
+        max_wait_s: 4u64,
+    })?
+    let doc = comp_ok_doc("Boat browser URL", resp)?
+    comp_doc_str(doc.root(), "browserUrl") ?? fail comp_fail("Boat browser URL is missing browserUrl", 0, "bad_response")
+}
+
+fn comp_terminal(c: CompClient, id: str) -> CompTerminal needs { bloodyagent.NetworkNative, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { CompFailure } {
+    let resp = comp_api(c, CompCall {
+        method: "POST",
+        path: "/sandboxes/${id}/terminal",
+        what: "Boat terminal",
+        body: "{}",
+        has_body: true,
+        attempts: 2u64,
+        max_wait_s: 4u64,
+    })?
+    let doc = comp_ok_doc("Boat terminal", resp)?
+    let root = doc.root()
+    CompTerminal {
+        session_id: comp_doc_str(root, "sessionId") ?? "",
+        url: comp_doc_str(root, "url") ?? fail comp_fail("Boat terminal is missing url", 0, "bad_response"),
+        ticket: comp_doc_str(root, "ticket") ?? "",
+        expires_at: comp_doc_str(root, "expiresAt") ?? "",
+    }
+}
+
+// ---- Network policy ----
+
+fn comp_parse_string_array_field(root: std.json.DocNode, key: str) -> Vec<str> fails { CompFailure } {
+    let out: Vec<str> = []
+    if root.get(key) is .Some(list_node) {
+        if list_node.is_array() {
+            let elems = list_node.elems()
+            loop {
+                let next = elems.next(list_node)
+                if next is .Some(item) {
+                    if item.as_str() is .Some(s) {
+                        out.push(s)
+                    }
+                } else {
+                    break
+                }
+            }
+        }
+    }
+    out
+}
+
+fn comp_parse_network_policy(what: str, resp: CompHttpResponse) -> CompNetworkPolicy fails { CompFailure } {
+    let doc = comp_ok_doc(what, resp)?
+    let root = doc.root()
+    let net = root.get("network") ?? fail comp_fail("${what} is missing network", resp.status, "bad_response")
+    if !net.is_object() {
+        fail comp_fail("${what} returned an invalid network policy", resp.status, "bad_response")
+    }
+    CompNetworkPolicy {
+        mode: comp_doc_str(net, "mode") ?? "",
+        status: comp_doc_str(net, "status") ?? "",
+        allow: comp_parse_string_array_field(net, "allow")?,
+        inbound: comp_doc_str(net, "inbound") ?? "",
+        inbound_allow: comp_parse_string_array_field(net, "inboundAllow")?,
+        https_allow: comp_parse_string_array_field(net, "httpsAllow")?,
+        source: comp_doc_str(net, "source") ?? "",
+        updated_at: comp_doc_str(net, "updatedAt") ?? "",
+    }
+}
+
+fn comp_get_network(c: CompClient, id: str) -> CompNetworkPolicy needs { bloodyagent.NetworkNative, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { CompFailure } {
+    let resp = comp_api(c, CompCall {
+        path: "/sandboxes/${id}/network?include=inboundAllow,httpsAllow",
+        what: "Boat network policy",
+        idempotent: true,
+        attempts: 3u64,
+        max_wait_s: 6u64,
+    })?
+    comp_parse_network_policy("Boat network policy", resp)?
+}
+
+fn comp_set_network(c: CompClient, id: str, body: str) -> CompNetworkPolicy needs { bloodyagent.NetworkNative, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { CompFailure } {
+    let resp = comp_api(c, CompCall {
+        method: "PUT",
+        path: "/sandboxes/${id}/network?include=inboundAllow,httpsAllow",
+        what: "Boat network policy update",
+        body: body.clone(),
+        has_body: true,
+        attempts: 2u64,
+        max_wait_s: 4u64,
+    })?
+    comp_parse_network_policy("Boat network policy update", resp)?
+}
+
+fn comp_network_policy_json(p: CompNetworkPolicy) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"mode\":")
+    b.push_str(std.json.encode(p.mode))
+    b.push_str(",\"status\":")
+    b.push_str(std.json.encode(p.status))
+    b.push_str(",\"allow\":")
+    b.push_str(comp_string_array_json(p.allow))
+    b.push_str(",\"inbound\":")
+    b.push_str(std.json.encode(p.inbound))
+    b.push_str(",\"inboundAllow\":")
+    b.push_str(comp_string_array_json(p.inbound_allow))
+    b.push_str(",\"httpsAllow\":")
+    b.push_str(comp_string_array_json(p.https_allow))
+    b.push_str(",\"source\":")
+    b.push_str(std.json.encode(p.source))
+    b.push_str(",\"updatedAt\":")
+    b.push_str(comp_opt_str_json(p.updated_at))
+    b.push_byte(125)
+    b.to_str() ?? ""
+}
+
+// ---- Saved snapshots ----
+
+fn comp_parse_saved(node: std.json.DocNode) -> CompSavedSnapshot fails { CompFailure } {
+    if !node.is_object() {
+        fail comp_fail("Boat saved snapshot is invalid", 0, "bad_response")
+    }
+    let name = comp_doc_str(node, "name") ?? fail comp_fail("Boat saved snapshot is missing name", 0, "bad_response")
+    let has_size = false
+    let size_bytes = 0u64
+    if node.get("sizeBytes") is .Some(v) {
+        if v.as_u64() is .Some(n) {
+            has_size = true
+            size_bytes = n
+        }
+    }
+    CompSavedSnapshot {
+        name,
+        status: comp_doc_str(node, "status") ?? "",
+        error: comp_doc_str(node, "error") ?? "",
+        source_sandbox_id: comp_doc_str(node, "sourceSandboxId") ?? "",
+        snapshot_id: comp_doc_str(node, "snapshotId") ?? "",
+        type_name: comp_doc_str(node, "type") ?? "",
+        size_bytes,
+        created_at: comp_doc_str(node, "createdAt") ?? "",
+        has_size,
+    }
+}
+
+fn comp_saved_json(s: CompSavedSnapshot) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"name\":")
+    b.push_str(std.json.encode(s.name))
+    b.push_str(",\"status\":")
+    b.push_str(std.json.encode(s.status))
+    b.push_str(",\"error\":")
+    b.push_str(comp_opt_str_json(s.error))
+    b.push_str(",\"sourceSandboxId\":")
+    b.push_str(comp_opt_str_json(s.source_sandbox_id))
+    b.push_str(",\"snapshotId\":")
+    b.push_str(comp_opt_str_json(s.snapshot_id))
+    b.push_str(",\"type\":")
+    b.push_str(comp_opt_str_json(s.type_name))
+    b.push_str(",\"sizeBytes\":")
+    b.push_str(if s.has_size { "${s.size_bytes}" } else { "null" })
+    b.push_str(",\"createdAt\":")
+    b.push_str(std.json.encode(s.created_at))
+    b.push_byte(125)
+    b.to_str() ?? ""
+}
+
+fn comp_save_snapshot(c: CompClient, id: str, name: str, exact: bool) -> CompSavedSnapshot needs { bloodyagent.NetworkNative, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { CompFailure } {
+    let body = if exact {
+        "{\"sandboxId\":${std.json.encode(id)},\"name\":${std.json.encode(name)},\"exact\":true}"
+    } else {
+        "{\"sandboxId\":${std.json.encode(id)},\"name\":${std.json.encode(name)}}"
+    }
+    let resp = comp_api(c, CompCall {
+        method: "POST",
+        path: "/saved-snapshots",
+        what: "Boat saved snapshot",
+        body,
+        has_body: true,
+        attempts: 2u64,
+        max_wait_s: 4u64,
+    })?
+    let doc = comp_ok_doc("Boat saved snapshot", resp)?
+    let node = doc.root().get("snapshot") ?? fail comp_fail("Boat saved snapshot is missing snapshot", resp.status, "bad_response")
+    comp_parse_saved(node)?
+}
+
+fn comp_list_saved(c: CompClient) -> CompSavedList needs { bloodyagent.NetworkNative, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { CompFailure } {
+    let path = comp_with_org("/saved-snapshots", c.org)
+    let resp = comp_api(c, CompCall {
+        path,
+        what: "Boat saved snapshot list",
+        idempotent: true,
+        attempts: 3u64,
+        max_wait_s: 6u64,
+    })?
+    let doc = comp_ok_doc("Boat saved snapshot list", resp)?
+    let root = doc.root()
+    let out: Vec<CompSavedSnapshot> = []
+    if root.get("snapshots") is .Some(list_node) {
+        if list_node.is_array() {
+            let elems = list_node.elems()
+            loop {
+                let next = elems.next(list_node)
+                if next is .Some(item) {
+                    out.push(comp_parse_saved(item)?)
+                } else {
+                    break
+                }
+            }
+        }
+    }
+    let list = CompSavedList { snapshots: out, allowance_included: 0, allowance_used: 0, allowance_extra: 0, has_allowance: false }
+    if root.get("allowance") is .Some(a) {
+        if a.is_object() {
+            list.allowance_included = comp_doc_u64_or(a, "included", 0)
+            list.allowance_used = comp_doc_u64_or(a, "used", 0)
+            list.allowance_extra = comp_doc_u64_or(a, "extra", 0)
+            list.has_allowance = true
+        }
+    }
+    list
+}
+
+fn comp_get_saved(c: CompClient, name: str) -> CompSavedSnapshot needs { bloodyagent.NetworkNative, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { CompFailure } {
+    let resp = comp_api(c, CompCall {
+        path: "/saved-snapshots/${boat_percent_encode(name)}",
+        what: "Boat saved snapshot info",
+        idempotent: true,
+        attempts: 3u64,
+        max_wait_s: 6u64,
+    })?
+    let doc = comp_ok_doc("Boat saved snapshot info", resp)?
+    let node = doc.root().get("snapshot") ?? fail comp_fail("Boat saved snapshot info is missing snapshot", resp.status, "bad_response")
+    comp_parse_saved(node)?
+}
+
+fn comp_delete_saved(c: CompClient, name: str) -> str needs { bloodyagent.NetworkNative, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { CompFailure } {
+    let resp = comp_api(c, CompCall {
+        method: "DELETE",
+        path: "/saved-snapshots/${boat_percent_encode(name)}",
+        what: "Boat saved snapshot delete",
+        idempotent: true,
+        attempts: 2u64,
+        max_wait_s: 4u64,
+    })?
+    let doc = comp_ok_doc("Boat saved snapshot delete", resp)?
+    comp_doc_str(doc.root(), "status") ?? "deleted"
+}
+
+fn comp_saved_list_fields(list: CompSavedList) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("\"snapshots\":[")
+    let i: u64 = 0
+    for s in list.snapshots {
+        if i > 0 {
+            b.push_byte(44)
+        }
+        b.push_str(comp_saved_json(s))
+        i += 1
+    }
+    b.push_str("],\"allowance\":")
+    if list.has_allowance {
+        b.push_str("{\"included\":${list.allowance_included},\"used\":${list.allowance_used},\"extra\":${list.allowance_extra}}")
+    } else {
+        b.push_str("null")
+    }
+    b.to_str() ?? ""
+}
+
+fn comp_saved_list_json(list: CompSavedList) -> str {
+    let open = "{"
+    "${open}${comp_saved_list_fields(list)}}"
+}

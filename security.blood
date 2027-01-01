@@ -120,7 +120,7 @@ fn security_read_ssh() -> SecuritySsh needs { std.sys.Process } {
     }
 }
 
-fn security_probe_hosts() -> Vec<SecurityService> needs { NetworkNative, std.sys.Fs, std.sys.Process } {
+fn security_probe_hosts() -> Vec<SecurityService> needs {std.sys.Clock,  NetworkNative, std.sys.Fs, std.sys.Process } {
     let out: Vec<SecurityService> = []
     for host in security_hosts() {
         let item = SecurityService { host: host.clone() }
@@ -144,7 +144,7 @@ fn security_probe_hosts() -> Vec<SecurityService> needs { NetworkNative, std.sys
     out
 }
 
-fn security_crypto_self_check() -> str needs { CryptoNative } {
+fn security_crypto_self_check() -> str needs { SystemCryptoOs, std.Unsafe } {
     let h256 = sha256(b"abc") ?? return "SHA-256 self-test failed"
     let h384 = sha384(b"abc") ?? return "SHA-384 self-test failed"
     let h512 = sha512(b"abc") ?? return "SHA-512 self-test failed"
@@ -164,16 +164,25 @@ fn security_crypto_self_check() -> str needs { CryptoNative } {
         return "HKDF self-test returned a wrong length"
     }
     let key: [u8; 32] = [0u8; 32]
-    let nonce: [u8; 12] = [0u8; 12]
-    let sealed = aes256_gcm_seal(key, nonce, b"aad", b"plain") ?? return "AES-256-GCM seal self-test failed"
-    let opened = aes256_gcm_open(key, nonce, b"aad", sealed.clone()) ?? return "AES-256-GCM open self-test failed"
-    if !constant_time_eq(opened, b"plain") {
-        return "AES-256-GCM round trip failed"
+    if std.os.macos() {
+        let iv: [u8; 16] = [0u8; 16]
+        let sealed = aes256_cbc_hmac_seal(key, iv, b"aad", b"plain") ?? return "AES-256-CBC + HMAC seal self-test failed"
+        let opened = aes256_cbc_hmac_open(key, iv, b"aad", sealed.clone()) ?? return "AES-256-CBC + HMAC open self-test failed"
+        if !constant_time_eq(opened, b"plain") {
+            return "AES-256-CBC + HMAC round trip failed"
+        }
+    } else {
+        let nonce: [u8; 12] = [0u8; 12]
+        let sealed = aes256_gcm_seal(key, nonce, b"aad", b"plain") ?? return "AES-256-GCM seal self-test failed"
+        let opened = aes256_gcm_open(key, nonce, b"aad", sealed.clone()) ?? return "AES-256-GCM open self-test failed"
+        if !constant_time_eq(opened, b"plain") {
+            return "AES-256-GCM round trip failed"
+        }
     }
     ""
 }
 
-fn security_random_self_check() -> str needs { CryptoNative } {
+fn security_random_self_check() -> str needs { SystemCryptoOs, std.Unsafe } {
     let r = random_bytes(16u64) ?? return "OS random self-test failed"
     if r.len() != 16u64 {
         return "OS random self-test returned a wrong length"
@@ -181,7 +190,7 @@ fn security_random_self_check() -> str needs { CryptoNative } {
     ""
 }
 
-fn security_rows(services: Vec<SecurityService>, ssh: SecuritySsh, crypto_error: str, random_error: str) -> Vec<SecurityRow> needs { CryptoNative } {
+fn security_rows(services: Vec<SecurityService>, ssh: SecuritySsh, crypto_error: str, random_error: str) -> Vec<SecurityRow> needs { SystemCryptoOs, std.Unsafe } {
     let crypto_ok = crypto_error.is_empty()
     let random_ok = random_error.is_empty()
     let rows: Vec<SecurityRow> = []
@@ -213,15 +222,16 @@ fn security_rows(services: Vec<SecurityService>, ssh: SecuritySsh, crypto_error:
     } else {
         Readiness.Partly
     }
+    let mac_kex = "offered and preferred; macOS does not let us confirm or require it"
     let transport_detail = if reachable == total && tls13 == total && allowed_cipher == total {
         if mac {
-            "${reachable}/${total} services answered with TLS 1.3 and AES-256-GCM/ChaCha20-Poly1305; macOS does not expose the key-exchange group per connection (X25519MLKEM768 verified by test; strict mode refuses)"
+            "${reachable}/${total} services answered with TLS 1.3 and AES-256-GCM/ChaCha20-Poly1305; key exchange: ${mac_kex}"
         } else {
             "${reachable}/${total} services answered with TLS 1.3 and an allowed cipher; curl/OpenSSL group list is enforced"
         }
     } else if reachable == total && tls13 == total {
         if mac {
-            "${reachable}/${total} services answered with TLS 1.3; ${allowed_cipher}/${total} used AES-256-GCM/ChaCha20-Poly1305 (the rest used AES-128-GCM); macOS does not expose the key-exchange group per connection (X25519MLKEM768 verified by test; strict mode refuses)"
+            "${reachable}/${total} services answered with TLS 1.3; ${allowed_cipher}/${total} used AES-256-GCM/ChaCha20-Poly1305 (the rest used AES-128-GCM); key exchange: ${mac_kex}"
         } else {
             "${reachable}/${total} services answered with TLS 1.3; ${allowed_cipher}/${total} used an allowed cipher"
         }
@@ -298,9 +308,9 @@ fn security_rows(services: Vec<SecurityService>, ssh: SecuritySsh, crypto_error:
         algorithm: "${AEAD_AES256_GCM}; ${AEAD_TLS_CHACHA20} inside system TLS",
         readiness: if crypto_ok && allowed_cipher > 0u64 { Readiness.Ready } else if crypto_ok { Readiness.Partly } else { Readiness.NotReady },
         detail: if crypto_ok {
-            "${crypto_backend()} ${crypto_backend_version()}; AES-256-GCM self-test passed; handshakes used allowed ciphers ${allowed_cipher}/${total}"
+            "${crypto_backend()} ${crypto_backend_version()}; ${if std.os.macos() { "AES-256-CBC + HMAC (public CommonCrypto) self-test passed" } else { "AES-256-GCM self-test passed" }}; handshakes used allowed ciphers ${allowed_cipher}/${total}"
         } else {
-            "system AES-256-GCM self-test failed: ${crypto_error}"
+            "system crypto self-test failed: ${crypto_error}"
         },
     })
     rows.push(SecurityRow {
@@ -329,9 +339,9 @@ fn security_rows(services: Vec<SecurityService>, ssh: SecuritySsh, crypto_error:
     })
     rows.push(SecurityRow {
         purpose: "Secrets at rest",
-        algorithm: "Keychain on macOS; AES-256-GCM system crypto",
+        algorithm: if mac { "macOS Keychain; AES-256-CBC + HMAC (public CommonCrypto) file vault" } else { "AES-256-GCM (libcrypto) owner-only file vault" },
         readiness: if crypto_ok { Readiness.Partly } else { Readiness.NotReady },
-        detail: "AES-256-GCM from system crypto is available; secret storage wiring is not part of this transport change",
+        detail: if crypto_ok { "Keychain and the owner-only encrypted file vault are wired; system cipher self-test passed" } else { "system cipher self-test failed: ${crypto_error}" },
     })
     rows.push(SecurityRow {
         purpose: "Downloads",
@@ -439,7 +449,7 @@ fn security_print_human(services: Vec<SecurityService>, ssh: SecuritySsh, rows: 
 }
 
 pub fn security_command(args: Vec<str>) -> u8
-    needs { CryptoNative, NetworkNative, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+    needs {std.sys.Clock,  SystemCryptoOs, std.Unsafe, NetworkNative, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
     fails { std.sys.IoError } {
     let json = false
     let i: u64 = 1u64

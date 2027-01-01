@@ -79,6 +79,7 @@ pub struct NetworkRequest {
     pub max_bytes: u64 = NET_DEFAULT_MAX_BYTES,
     pub follow_redirects: u32 = 0u32,
     pub require_post_quantum: bool = false,
+    pub allow_plain_http_local: bool = false,
 }
 
 pub struct NetworkResponse {
@@ -128,6 +129,8 @@ pub struct NetworkStream {
     linux_exit: i32 = 0i32,
     linux_read_off: u64 = 0u64,
     linux_body_len: u64 = 0u64,
+    linux_pid: u32 = 0u32,
+    linux_eof: bool = false,
 }
 
 fn net_failure(kind: NetworkErrorKind, message: str) -> NetworkFailure {
@@ -320,6 +323,9 @@ fn net_validate(req: NetworkRequest) fails { NetworkFailure } {
     if !net_valid_url(req.url) {
         fail net_failure(.InvalidUrl, "invalid or unsupported URL")
     }
+    if req.url.starts_with("http://") && !req.allow_plain_http_local {
+        fail net_failure(.InvalidUrl, "plain HTTP is refused; use HTTPS (an explicit local test address may opt in)")
+    }
     if req.timeout_ms == 0u64 || req.timeout_ms > 3_600_000u64 {
         fail net_failure(.InvalidRequest, "invalid timeout")
     }
@@ -433,6 +439,8 @@ fn net_redirect_request(req: NetworkRequest, status: u16, location: str) -> Netw
         timeout_ms: req.timeout_ms,
         max_bytes: req.max_bytes,
         follow_redirects: req.follow_redirects,
+        require_post_quantum: req.require_post_quantum,
+        allow_plain_http_local: req.allow_plain_http_local,
     }
     next
 }
@@ -1016,7 +1024,7 @@ fn mac_metadata(s: MacStreamState) -> (str, u16, u16, str, str) needs { NetworkN
     let proto = if s.proto != 0u64 { net_ns_text(oid(s.proto)) } else { "" }
     let tls_ver = s.tls_ver.to_u16()
     let tls_cipher = s.tls_cipher.to_u16()
-    let key_exchange = if tls_ver == 0u16 { "none" } else { "not exposed by macOS system TLS" }
+    let key_exchange = if tls_ver == 0u16 { "none" } else { "offered and preferred; macOS does not let us confirm or require it" }
     let remote = if s.remote_addr != 0u64 {
         let a = net_ns_text(oid(s.remote_addr))
         if s.remote_port != 0u64 { "${a}:${s.remote_port}" } else { a }
@@ -1263,6 +1271,8 @@ fn mac_start_once(req: NetworkRequest) -> NetworkStream needs { NetworkNative } 
         linux_exit: 0i32,
         linux_read_off: 0u64,
         linux_body_len: 0u64,
+        linux_pid: 0u32,
+        linux_eof: false,
     }
 }
 
@@ -1360,7 +1370,11 @@ fn mac_close(move s: NetworkStream) needs { NetworkNative } {
 }
 
 // ---------------------------------------------------------------------------
-// Linux: curl built with OpenSSL 3.5+ and an explicit post-quantum group list.
+// Linux: live streaming curl built with OpenSSL 3.5+ and an explicit
+// post-quantum group list. curl writes headers, body and its final exit
+// status to private temp files; network_open waits only for the response
+// head and network_next returns body bytes as the file grows (--no-buffer),
+// never waiting for the whole response.
 
 fn linux_curl_version() -> str needs { std.sys.Process } {
     let cmd = std.sys.command("curl")
@@ -1425,7 +1439,7 @@ fn linux_temp_dir() -> str needs { std.sys.Fs } {
     dir
 }
 
-fn linux_build_curl_config(req: NetworkRequest, headers_path: str, status_path: str) -> str {
+fn linux_build_curl_config(req: NetworkRequest, dir: str) -> str {
     let b = std.bytes.Bytes.new()
     b.push_str("url = ")
     b.push_str(std.json.encode(req.url))
@@ -1438,6 +1452,7 @@ fn linux_build_curl_config(req: NetworkRequest, headers_path: str, status_path: 
         b.push_str(std.json.encode("${h.name}: ${h.value}"))
         b.push_byte(10u8)
     }
+    b.push_str("header = \"Expect:\"\n")
     if !req.upload_file.is_empty() {
         b.push_str("upload-file = ")
         b.push_str(std.json.encode(req.upload_file))
@@ -1447,111 +1462,126 @@ fn linux_build_curl_config(req: NetworkRequest, headers_path: str, status_path: 
         b.push_str(std.json.encode(req.body))
         b.push_byte(10u8)
     }
+    b.push_str("output = ")
+    b.push_str(std.json.encode("${dir}/body"))
+    b.push_byte(10u8)
     b.push_str("dump-header = ")
-    b.push_str(std.json.encode(headers_path))
+    b.push_str(std.json.encode("${dir}/headers"))
     b.push_byte(10u8)
-    b.push_str("write-out = ")
-    b.push_str(std.json.encode("%{http_code}\\n%{http_version}\\n%{remote_ip}\\n%{remote_port}\\n%{ssl_verify_result}\\n"))
+    b.push_str("stderr = ")
+    b.push_str(std.json.encode("${dir}/status"))
     b.push_byte(10u8)
+    b.push_str("write-out = \"%{stderr}STATUS %{http_code} %{exitcode}\\n\"\n")
     b.to_str() ?? ""
 }
 
-fn linux_run_curl(req: NetworkRequest, dir: str) -> (NetworkResponse, i32) needs { std.sys.Process, std.sys.Fs } {
-    let headers_path = "${dir}/headers"
-    let status_path = "${dir}/status"
-    let conf_path = linux_write_openssl_conf(dir) ?? return (NetworkResponse { status: 0u16, headers: [], body: [], url: req.url.clone() }, -1i32)
-    let cfg = linux_build_curl_config(req, headers_path, status_path)
-    let cmd = std.sys.command("curl")
-    for arg in ["-q", "--silent", "--globoff", "--noproxy", "*", "--max-time", "${req.timeout_ms / 1000u64}.${req.timeout_ms % 1000u64}", "--connect-timeout", "10", "--max-filesize", "${req.max_bytes}", "--proto", "=https,http", "--tlsv1.3", "--tls-max", "1.3", "--no-buffer", "--config", "-"] {
-        std.sys.arg(mut cmd, arg)
+fn linux_find_text(haystack: str, needle: str, from: u64) -> u64 {
+    let n = needle.len()
+    if n == 0u64 || haystack.len() < n {
+        return haystack.len()
     }
-    let env = Vec.new<str>()
-    env.push("OPENSSL_CONF=${conf_path}")
-    env.push("PATH=/usr/local/bin:/usr/bin:/bin")
-    cmd.env = Option.Some(env)
-    let pipe = std.sys.spawn_stdin(cmd) ?? return (NetworkResponse { status: 0u16, headers: [], body: [], url: req.url.clone() }, -1i32)
-    pipe.write_all(std.bytes.of_str(cfg)) ?? { pipe.abort(); return (NetworkResponse { status: 0u16, headers: [], body: [], url: req.url.clone() }, -1i32) }
-    pipe.close_stdin()
-    let out = pipe.close() ?? return (NetworkResponse { status: 0u16, headers: [], body: [], url: req.url.clone() }, -1i32)
-    let code = match out.status { .Code { code } => code.to_i32(), .Signal { number } => 128i32 + number.to_i32(), .Unknown => 255i32 }
-    let response_headers: Vec<NetworkHeader> = []
-    if std.sys.Fs.exists(headers_path) ?? false {
-        let raw = std.sys.Fs.read_text(headers_path) ?? ""
-        let end = std.text.find(raw, "\r\n\r\n") ?? raw.len()
-        let head = if end < raw.len() { raw[0..end].clone() } else { raw.clone() }
-        for line in head.lines() {
-            let clean = line.trim()
-            if clean.is_empty() || clean.starts_with("HTTP/") {
-                continue
+    let i = from
+    while i + n <= haystack.len() {
+        let same = true
+        let j: u64 = 0u64
+        while j < n {
+            if haystack.byte(i + j) != needle.byte(j) {
+                same = false
+                break
             }
-            let colon = std.text.find_byte_in(clean, 0u64, clean.len(), 58u8)
-            if colon < clean.len() {
-                response_headers.push(NetworkHeader {
-                    name: clean[0..colon].trim().clone(),
-                    value: clean[colon + 1u64..].trim().clone(),
-                })
-            }
+            j += 1u64
+        }
+        if same {
+            return i
+        }
+        i += 1u64
+    }
+    haystack.len()
+}
+
+fn linux_parse_status(head: str) -> (u16, str) {
+    let end = std.text.find_byte_in(head, 0u64, head.len(), 10u8)
+    let first = if end < head.len() { head[0..end].clone() } else { head.clone() }
+    let line = first.trim()
+    if !line.starts_with("HTTP/") {
+        return (0u16, "".clone())
+    }
+    let parts = line.split(" ")
+    if parts.len() < 2u64 {
+        return (0u16, "".clone())
+    }
+    let code = std.num.parse_u64(parts.get_cloned(1).unwrap_or("0")) ?? 0u64
+    if code < 100u64 || code > 599u64 {
+        return (0u16, "".clone())
+    }
+    let ver = parts.get_cloned(0).unwrap_or("")
+    let protocol = if ver == "HTTP/2" || ver == "HTTP/2.0" {
+        "h2".clone()
+    } else if ver == "HTTP/3" {
+        "h3".clone()
+    } else if ver == "HTTP/1.0" {
+        "http/1.0".clone()
+    } else {
+        "http/1.1".clone()
+    }
+    (code.to_u16(), protocol)
+}
+
+fn linux_parse_headers(head: str) -> Vec<NetworkHeader> {
+    let out: Vec<NetworkHeader> = []
+    let first = true
+    for line in head.lines() {
+        if first {
+            first = false
+            continue
+        }
+        let clean = line.trim()
+        if clean.is_empty() {
+            continue
+        }
+        let colon = std.text.find_byte_in(clean, 0u64, clean.len(), 58u8)
+        if colon < clean.len() {
+            out.push(NetworkHeader {
+                name: clean[0..colon].trim().clone(),
+                value: clean[colon + 1u64..].trim().clone(),
+            })
         }
     }
-    let body_text = out.stdout
-    let status: u16 = 0u16
-    let proto = ""
-    let remote_addr = ""
-    let remote_port_text = ""
-    // The write-out fields were appended after the body; parse from the end.
-    let lines = body_text.lines()
-    if lines.len() >= 1u64 {
-        let n = lines.len()
-        if n >= 5u64 {
-            let code_line = lines[n - 5u64].trim()
-            let parsed = std.num.parse_u64(code_line) ?? 0u64
-            status = parsed.to_u16()
-            let hv = lines[n - 4u64].trim().clone()
-            if hv == "2" || hv == "2.0" {
-                proto = "h2"
-            } else if hv == "3" {
-                proto = "h3"
-            } else if hv == "1.1" {
-                proto = "http/1.1"
-            } else if hv == "1.0" {
-                proto = "http/1.0"
-            }
-            remote_addr = lines[n - 3u64].trim().clone()
-            remote_port_text = lines[n - 2u64].trim().clone()
-            let body_end = 0u64
-            let count: u64 = 0u64
-            let idx: u64 = 0u64
-            while idx < body_text.len() {
-                if body_text.byte(idx) == 10u8 {
-                    count += 1u64
-                    if count == n - 5u64 {
-                        body_end = idx
-                        break
-                    }
-                }
-                idx += 1u64
-            }
-            let body_bytes = std.bytes.of_str(body_text[0..body_end])
-            let remote = if remote_addr.is_empty() { "" } else if remote_port_text.is_empty() { remote_addr } else { "${remote_addr}:${remote_port_text}" }
-            let key_exchange = if req.url.starts_with("https://") { "${NET_GROUPS_LINUX} (required group list)" } else { "none" }
-            let resp = NetworkResponse {
-                status,
-                headers: response_headers,
-                body: body_bytes,
-                url: req.url.clone(),
-                protocol: proto,
-                tls_version: if req.url.starts_with("https://") { NET_TLS_1_3 } else { 0u16 },
-                tls_cipher: 0u16,
-                key_exchange,
-                remote,
-                redirects: [],
-                elapsed_ms: 0u64,
-                first_byte_ms: 0u64,
-            }
-            return (resp, code)
-        }
+    out
+}
+
+fn linux_status_in_dir(dir: str) -> (bool, i32) needs { std.sys.Fs } {
+    let path = "${dir}/status"
+    if !(std.sys.Fs.exists(path.clone()) ?? false) {
+        return (false, 0i32)
     }
-    (NetworkResponse { status: 0u16, headers: response_headers, body: std.bytes.of_str(body_text), url: req.url.clone() }, code)
+    let text = std.sys.Fs.read_text(path) ?? ""
+    let marker = "STATUS "
+    let at = std.text.rfind(text.clone(), marker) ?? return (false, 0i32)
+    let rest = text[at + marker.len()..].trim()
+    let parts = rest.split(" ")
+    if parts.len() < 2u64 {
+        return (false, 0i32)
+    }
+    let code = std.num.parse_i64(parts.get_cloned(1).unwrap_or("0")) ?? 0i64
+    (true, code.to_i32())
+}
+
+fn linux_exit_failure(code: i32) -> NetworkFailure {
+    if code == 28i32 {
+        return net_failure(.Timeout, "request timed out")
+    }
+    if code == 63i32 {
+        return net_failure(.TooLarge, "response exceeded the size limit")
+    }
+    net_failure_code(.Transport, "network request failed (curl exit ${code})", code.to_i64())
+}
+
+fn linux_kill_pid(pid: u32) needs { std.sys.Process } {
+    if pid == 0u32 {
+        return
+    }
+    let _ = std.sys.Process.kill(pid.to_u64(), std.sys.SIGKILL) ?? ()
 }
 
 fn linux_cleanup_dir(dir: str) needs { std.sys.Fs } {
@@ -1561,7 +1591,9 @@ fn linux_cleanup_dir(dir: str) needs { std.sys.Fs } {
     std.sys.Fs.remove_tree(dir) ?? ()
 }
 
-fn linux_open_unimplemented(req: NetworkRequest) -> NetworkStream needs { std.sys.Process, std.sys.Fs } fails { NetworkFailure } {
+fn linux_open_live(req: NetworkRequest) -> NetworkStream
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock }
+    fails { NetworkFailure } {
     let ok_line = linux_curl_policy_line()
     if !ok_line.0 {
         fail net_failure(.Unsupported, ok_line.1)
@@ -1570,34 +1602,128 @@ fn linux_open_unimplemented(req: NetworkRequest) -> NetworkStream needs { std.sy
     if dir.is_empty() {
         fail net_failure(.Io, "could not create network temp directory")
     }
-    let (resp, code) = linux_run_curl(req, dir)
-    if code == 28i32 {
-        linux_cleanup_dir(dir)
-        fail net_failure(.Timeout, "request timed out")
+    let conf_path = try { linux_write_openssl_conf(dir)? } catch {
+        std.sys.IoError { .. } => {
+            linux_cleanup_dir(dir)
+            fail net_failure(.Io, "could not write TLS policy")
+        }
     }
-    if code == 63i32 {
-        linux_cleanup_dir(dir)
-        fail net_failure(.TooLarge, "response exceeded ${req.max_bytes} bytes")
+    let cfg = linux_build_curl_config(req, dir)
+    let cmd = std.sys.command("curl")
+    for arg in ["-q", "--silent", "--globoff", "--no-buffer", "--noproxy", "*",
+        "--max-time", "${req.timeout_ms / 1000u64}.${req.timeout_ms % 1000u64}",
+        "--connect-timeout", "10", "--max-filesize", "${req.max_bytes}",
+        "--proto", "=https,http", "--tlsv1.3", "--tls-max", "1.3", "--config", "-"] {
+        std.sys.arg(mut cmd, arg)
     }
-    if code != 0i32 {
-        linux_cleanup_dir(dir)
-        fail net_failure_code(.Transport, "network request failed (curl exit ${code})", code.to_i64())
+    let env = Vec.new<str>()
+    env.push("OPENSSL_CONF=${conf_path}")
+    env.push("PATH=/usr/local/bin:/usr/bin:/bin")
+    cmd.env = Option.Some(env)
+    let child = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true
+        })?
+    } catch {
+        std.sys.IoError { .. } => {
+            linux_cleanup_dir(dir)
+            fail net_failure(.Io, "could not start network transport")
+        }
     }
-    let body_path = "${dir}/body"
-    std.sys.Fs.write(body_path, resp.body.clone()) ?? fail net_failure(.Io, "could not store response")
+    try { child.write_all(std.bytes.of_str(cfg).view_of())? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.IoChild.abort(move child)
+            linux_cleanup_dir(dir)
+            fail net_failure(.Io, "could not send request to network transport")
+        }
+    }
+    child.close_stdin()
+    let pid: u32 = 0u32
+    let det = child.detach()
+    match move det {
+        .Ok(detached_pid) => { pid = detached_pid }
+        .Err(fail_det) => {
+            let std.sys.IoDetachError { child: inner, error } = move fail_det
+            let _ = error
+            std.sys.IoChild.abort(move inner)
+            linux_cleanup_dir(dir)
+            fail net_failure(.Io, "could not start network transport")
+        }
+    }
+    let headers_path = "${dir}/headers"
+    let deadline = std.sys.Clock.now() + req.timeout_ms * 1_000_000u64
+    let head_text = ""
+    let status: u16 = 0u16
+    let protocol = ""
+    let headers: Vec<NetworkHeader> = []
+    let found = false
+    while !found {
+        let raw = if std.sys.Fs.exists(headers_path.clone()) ?? false {
+            std.sys.Fs.read_text(headers_path.clone()) ?? ""
+        } else {
+            ""
+        }
+        let base: u64 = 0u64
+        while base < raw.len() {
+            let crlf = linux_find_text(raw.clone(), "\r\n\r\n", base)
+            let lf = linux_find_text(raw.clone(), "\n\n", base)
+            let sep = if crlf < raw.len() { crlf } else { lf }
+            let sep_len: u64 = if crlf < raw.len() { 4u64 } else if lf < raw.len() { 2u64 } else { 0u64 }
+            if sep_len == 0u64 {
+                break
+            }
+            let block = raw[base..sep].clone()
+            let (code, proto) = linux_parse_status(block.clone())
+            if code == 0u16 {
+                linux_kill_pid(pid)
+                linux_cleanup_dir(dir)
+                fail net_failure(.Protocol, "HTTP response was malformed")
+            }
+            let block_headers = linux_parse_headers(block)
+            if code >= 100u16 && code < 200u16 && code != 101u16 {
+                base = sep + sep_len
+                continue
+            }
+            head_text = block
+            status = code
+            protocol = proto
+            headers = block_headers
+            found = true
+            break
+        }
+        if found {
+            break
+        }
+        let (done, exit_code) = linux_status_in_dir(dir)
+        if done {
+            linux_kill_pid(pid)
+            linux_cleanup_dir(dir)
+            if exit_code != 0i32 {
+                fail linux_exit_failure(exit_code)
+            }
+            fail net_failure(.Protocol, "response had no HTTP status")
+        }
+        if std.sys.Clock.now() >= deadline {
+            linux_kill_pid(pid)
+            linux_cleanup_dir(dir)
+            fail net_failure(.Timeout, "request timed out")
+        }
+        std.sys.Clock.sleep(std.time.millis(5i64))
+    }
+    let _ = head_text
     let start_ns = std.perf.now_ns()
     NetworkStream {
         backend: 2u8,
         state: 0u64,
-        url: resp.url,
-        status: resp.status,
-        headers: resp.headers,
-        protocol: resp.protocol,
-        tls_version: resp.tls_version,
-        tls_cipher: resp.tls_cipher,
-        key_exchange: resp.key_exchange,
-        remote: resp.remote,
-        redirects: [],
+        url: req.url.clone(),
+        status,
+        headers,
+        protocol: protocol.clone(),
+        tls_version: if req.url.starts_with("https://") { NET_TLS_1_3 } else { 0u16 },
+        tls_cipher: 0u16,
+        key_exchange: if req.url.starts_with("https://") { "${NET_GROUPS_LINUX} (required group list)".clone() } else { "none".clone() },
+        remote: "".clone(),
+        redirects: Vec.new<NetworkRedirect>(),
         max_bytes: req.max_bytes,
         timeout_ms: req.timeout_ms,
         start_ns,
@@ -1605,17 +1731,63 @@ fn linux_open_unimplemented(req: NetworkRequest) -> NetworkStream needs { std.sy
         first_byte_ms: 0u64,
         closed: false,
         tmp_dir: dir,
-        headers_path: "",
-        status_path: "",
+        headers_path,
+        status_path: "${dir}/status".clone(),
         body_done: false,
         linux_headers: true,
-        linux_status: resp.status,
-        linux_protocol: "",
-        linux_remote: "",
+        linux_status: status,
+        linux_protocol: protocol.clone(),
+        linux_remote: "".clone(),
         linux_curl_error: 0i64,
         linux_exit: 0i32,
         linux_read_off: 0u64,
-        linux_body_len: resp.body.len(),
+        linux_body_len: 0u64,
+        linux_pid: pid,
+        linux_eof: false,
+    }
+}
+
+fn linux_read_body_chunk(dir: str, offset: u64, max: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open("${dir}/body", .Read) ?? return Option.None
+    let buf = std.bytes.Bytes.with_capacity(16384u64)
+    let n = std.sys.Fs.read_at(fd, offset, max, mut buf) ?? 0u64
+    std.sys.Fs.close_quiet(move fd)
+    if n == 0u64 {
+        return Option.None
+    }
+    Option.Some(buf.into_vec())
+}
+
+fn linux_next(mut stream: NetworkStream, timeout_ms: u64) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Clock } fails { NetworkFailure } {
+    if stream.linux_eof {
+        return Option.None
+    }
+    let wait_ms = if timeout_ms == 0u64 { 1u64 } else { timeout_ms }
+    let deadline = std.sys.Clock.now() + wait_ms * 1_000_000u64
+    loop {
+        let chunk_opt = linux_read_body_chunk(stream.tmp_dir.clone(), stream.linux_read_off, 16384u64)
+        if chunk_opt is .Some(chunk) {
+            let got = chunk.len()
+            if stream.linux_body_len + got > stream.max_bytes {
+                fail net_failure(.TooLarge, "response exceeded ${stream.max_bytes} bytes")
+            }
+            stream.linux_read_off += got
+            stream.linux_body_len += got
+            return Option.Some(chunk)
+        }
+        let (done, exit_code) = linux_status_in_dir(stream.tmp_dir.clone())
+        if done {
+            stream.linux_eof = true
+            stream.linux_exit = exit_code
+            if exit_code != 0i32 {
+                fail linux_exit_failure(exit_code)
+            }
+            return Option.None
+        }
+        if std.sys.Clock.now() >= deadline {
+            fail net_failure(.Timeout, "request timed out")
+        }
+        std.sys.Clock.sleep(std.time.millis(5i64))
     }
 }
 
@@ -1623,7 +1795,7 @@ fn linux_open_unimplemented(req: NetworkRequest) -> NetworkStream needs { std.sy
 // Public interface.
 
 pub fn network_open(req: NetworkRequest) -> NetworkStream
-    needs { NetworkNative, std.sys.Fs, std.sys.Process }
+    needs { NetworkNative, std.sys.Fs, std.sys.Process, std.sys.Clock }
     fails { NetworkFailure, std.sys.IoError } {
     net_validate(req)?
     if req.require_post_quantum && std.os.target() is .MacOs {
@@ -1636,7 +1808,7 @@ pub fn network_open(req: NetworkRequest) -> NetworkStream
         let stream = if std.os.target() is .MacOs {
             mac_start_once(current)?
         } else if std.os.target() is .Linux {
-            linux_open_unimplemented(current)?
+            linux_open_live(current)?
         } else {
             fail net_failure(.Unsupported, "network transport is unavailable on this platform")
         }
@@ -1655,6 +1827,10 @@ pub fn network_open(req: NetworkRequest) -> NetworkStream
                 network_close(move stream)
                 fail net_failure(.Redirect, "redirect to an unsupported URL")
             }
+            if target.starts_with("http://") && !current.allow_plain_http_local {
+                network_close(move stream)
+                fail net_failure(.Redirect, "redirect to plain HTTP is refused")
+            }
             redirects.push(NetworkRedirect { status: stream.status, from: current.url.clone(), to: target.clone() })
             let next = net_redirect_request(current, stream.status, location)
             network_close(move stream)
@@ -1671,7 +1847,7 @@ pub fn network_open(req: NetworkRequest) -> NetworkStream
 }
 
 pub fn network_next(mut stream: NetworkStream, timeout_ms: u64) -> Option<Vec<u8>>
-    needs { NetworkNative, std.sys.Fs }
+    needs { NetworkNative, std.sys.Fs, std.sys.Clock }
     fails { NetworkFailure } {
     if std.os.target() is .MacOs {
         if stream.backend == 1u8 {
@@ -1679,38 +1855,24 @@ pub fn network_next(mut stream: NetworkStream, timeout_ms: u64) -> Option<Vec<u8
         }
         return Option.None
     } else if std.os.target() is .Linux {
-        if stream.linux_read_off >= stream.linux_body_len {
-            return Option.None
-        }
-        let take = if stream.linux_body_len - stream.linux_read_off < 16384u64 {
-            stream.linux_body_len - stream.linux_read_off
-        } else {
-            16384u64
-        }
-        let fd = std.sys.Fs.open("${stream.tmp_dir}/body", .Read) ?? return Option.None
-        let buf = std.bytes.Bytes.with_capacity(take)
-        let _ = std.sys.Fs.read_at(fd, stream.linux_read_off, take, mut buf) ?? 0u64
-        std.sys.Fs.close_quiet(move fd)
-        let n = buf.len()
-        if n == 0u64 {
-            return Option.None
-        }
-        stream.linux_read_off += n
-        let out = std.bytes.Bytes.with_capacity(n)
-        out.push_bytes(buf.view_of())
-        Option.Some(out.into_vec())
+        return linux_next(mut stream, timeout_ms)?
     } else {
         Option.None
     }
 }
 
-pub fn network_cancel(mut stream: NetworkStream) needs { NetworkNative } {
+pub fn network_cancel(mut stream: NetworkStream) needs {std.sys.Fs,  NetworkNative, std.sys.Process } {
     if std.os.target() is .MacOs {
         if stream.backend == 1u8 {
             mac_cancel(mut stream)
         }
     } else if std.os.target() is .Linux {
         stream.linux_curl_error = -999i64
+        stream.linux_eof = true
+        let (done, _) = linux_status_in_dir(stream.tmp_dir.clone())
+        if !done {
+            linux_kill_pid(stream.linux_pid)
+        }
     }
 }
 
@@ -1721,6 +1883,10 @@ pub fn network_close(move stream: NetworkStream) needs { NetworkNative, std.sys.
         }
     } else if std.os.target() is .Linux {
         if stream.backend == 2u8 {
+            let (done, _) = linux_status_in_dir(stream.tmp_dir.clone())
+            if !done {
+                linux_kill_pid(stream.linux_pid)
+            }
             linux_cleanup_dir(stream.tmp_dir)
         }
     }
@@ -1744,7 +1910,7 @@ pub fn network_stream_response(stream: NetworkStream) -> NetworkResponse {
 }
 
 pub fn network_send(req: NetworkRequest) -> NetworkResponse
-    needs { NetworkNative, std.sys.Fs, std.sys.Process }
+    needs {std.sys.Clock,  NetworkNative, std.sys.Fs, std.sys.Process }
     fails { NetworkFailure, std.sys.IoError } {
     net_validate(req)?
     let stream = network_open(req)?
@@ -1762,26 +1928,9 @@ pub fn network_send(req: NetworkRequest) -> NetworkResponse
     meta
 }
 
-pub fn network_download(req: NetworkRequest, path: str) -> NetworkResponse
-    needs { NetworkNative, std.sys.Fs, std.sys.Process }
-    fails { NetworkFailure, std.sys.IoError } {
-    net_validate(req)?
-    let stream = network_open(req)?
-    defer network_close(move stream)
-    let fd = std.sys.Fs.open(path, .ReadWriteCreateTrunc)?
-    defer std.sys.Fs.close_quiet(move fd)
-    loop {
-        let chunk = network_next(mut stream, req.timeout_ms)?
-        match chunk {
-            .Some(bytes) => { std.sys.Fs.write_all(fd, bytes)?; }
-            .None => { break; }
-        }
-    }
-    network_stream_response(stream)
-}
 
 pub fn network_probe(url: str) -> NetworkResponse
-    needs { NetworkNative, std.sys.Fs, std.sys.Process }
+    needs {std.sys.Clock,  NetworkNative, std.sys.Fs, std.sys.Process }
     fails { NetworkFailure, std.sys.IoError } {
     let req = NetworkRequest {
         method: "HEAD",

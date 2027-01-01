@@ -1,0 +1,791 @@
+namespace bloodyagent
+
+// Extension support over the common client: Tasks, Skills, Events and
+// subscriptions/listen. Extensions stay off unless enabled in the server
+// configuration or explicitly called by the host.
+
+struct McpTaskState {
+    task_id: str = "",
+    status: str = "",
+    ttl_ms: u64 = 0,
+    poll_interval_ms: u64 = 0,
+    status_message: str = "",
+    result_json: str = "",
+    has_result: bool = false,
+    error_code: i64 = 0,
+    error_message: str = "",
+    input_requests_json: str = "",
+    has_input_requests: bool = false,
+    request_state: str = "",
+    raw_json: str = "",
+}
+
+fn mcp_task_parse(raw: str) -> McpTaskState fails { McpFailure } {
+    let doc = mcp_parse_doc(raw)?
+    let root = doc.root()
+    if !root.is_object() { fail mcp_failure("task result is not an object") }
+    let state = McpTaskState { raw_json: raw.clone() }
+    state.task_id = mcp_json_object_field(root, "taskId") ?? ""
+    if state.task_id.is_empty() { fail mcp_failure("task has no taskId") }
+    state.status = mcp_json_object_field(root, "status") ?? ""
+    if state.status != "working" && state.status != "input_required" && state.status != "completed"
+        && state.status != "failed" && state.status != "cancelled" {
+        fail mcp_failure("task has an unknown status")
+    }
+    state.ttl_ms = mcp_json_u64_field(root, "ttlMs") ?? 0u64
+    state.poll_interval_ms = mcp_json_u64_field(root, "pollIntervalMs") ?? 0u64
+    state.status_message = mcp_sanitize(mcp_json_object_field(root, "statusMessage") ?? "", 300)
+    if root.get("result") is .Some(r) {
+        state.result_json = std.text.from_utf8_slice(r.raw_bytes()) ?? ""
+        state.has_result = true
+    }
+    if root.get("error") is .Some(err) {
+        if err.is_object() {
+            state.error_code = mcp_json_i64_field(err, "code") ?? -32603i64
+            state.error_message = mcp_sanitize(mcp_json_object_field(err, "message") ?? "task failed", 300)
+        }
+    }
+    if root.get("inputRequests") is .Some(ir) {
+        state.input_requests_json = std.text.from_utf8_slice(ir.raw_bytes()) ?? "{}"
+        state.has_input_requests = true
+    }
+    state.request_state = mcp_json_object_field(root, "requestState") ?? ""
+    state
+}
+
+fn mcp_task_params_id(task_id: str, extra_key: str, extra_raw: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(123)
+    mcp_put_str(mut b, "taskId", task_id)
+    if !extra_key.is_empty() {
+        b.push_byte(44)
+        mcp_put_raw(mut b, extra_key, extra_raw)
+    }
+    b.push_byte(125)
+    b.to_str() ?? "{}"
+}
+
+fn mcp_tasks_get(
+    server: McpServer,
+    root: str,
+    task_id: str,
+    ctx: McpRequestContext,
+) -> McpTaskState needs {bloodyagent.NetworkNative,  std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, McpSecrets, SystemCrypto } fails { McpFailure } {
+    let outcome = mcp_client_exchange(server, root, "tasks/get", mcp_task_params_id(task_id, "", ""), ctx)?
+    if outcome.needs_person { fail mcp_failure(outcome.message) }
+    if outcome.limit_reached { fail mcp_failure(outcome.message) }
+    if !outcome.rpc.ok { fail mcp_failure(mcp_error_message(outcome.rpc)) }
+    mcp_task_parse(outcome.rpc.result_json)?
+}
+
+fn mcp_tasks_update(
+    server: McpServer,
+    root: str,
+    task_id: str,
+    input_responses_json: str,
+    ctx: McpRequestContext,
+) -> McpCallOutcome needs {bloodyagent.NetworkNative,  std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, McpSecrets, SystemCrypto } fails { McpFailure } {
+    let params = mcp_task_params_id(task_id, "inputResponses", input_responses_json)
+    mcp_client_exchange(server, root, "tasks/update", params, ctx)?
+}
+
+fn mcp_tasks_cancel(
+    server: McpServer,
+    root: str,
+    task_id: str,
+    ctx: McpRequestContext,
+) -> McpCallOutcome needs {bloodyagent.NetworkNative,  std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, McpSecrets, SystemCrypto } fails { McpFailure } {
+    mcp_client_exchange(server, root, "tasks/cancel", mcp_task_params_id(task_id, "", ""), ctx)?
+}
+
+fn mcp_tasks_wait(
+    server: McpServer,
+    root: str,
+    initial_raw: str,
+    ctx: McpRequestContext,
+) -> McpCallOutcome needs {bloodyagent.NetworkNative,  std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, McpSecrets, SystemCrypto } fails { McpFailure } {
+    let state = mcp_task_parse(initial_raw)?
+    let polls: u64 = 0
+    while polls < 200u64 {
+        if state.status == "completed" {
+            return McpCallOutcome {
+                rpc: McpRpcResult { ok: true, result_json: if state.has_result { state.result_json.clone() } else { "{}".clone() }, result_type: "complete".clone(), id: 0u64 },
+                notifications: Vec.new<McpNotification>(), version: "", era: .Modern,
+            }
+        }
+        if state.status == "failed" {
+            fail mcp_failure("task failed (${state.error_code}): ${state.error_message}")
+        }
+        if state.status == "cancelled" {
+            fail mcp_failure("task was cancelled")
+        }
+        if state.status == "input_required" {
+            if !state.has_input_requests {
+                fail mcp_failure("task needs input but sent no inputRequests")
+            }
+            let synthetic = std.bytes.Bytes.new()
+            synthetic.push_byte(123)
+            mcp_put_key(mut synthetic, "inputRequests")
+            synthetic.push_str(state.input_requests_json)
+            if !state.request_state.is_empty() {
+                synthetic.push_byte(44)
+                mcp_put_str(mut synthetic, "requestState", state.request_state)
+            }
+            synthetic.push_byte(125)
+            let res = mcp_input_resolve(server, ctx, synthetic.to_str() ?? "{}")?
+            if res.needs_person {
+                return McpCallOutcome {
+                    rpc: McpRpcResult { ok: false, result_json: initial_raw.clone(), result_type: "task".clone() },
+                    notifications: Vec.new<McpNotification>(), version: "", era: .Modern,
+                    needs_person: true, limit_reached: false, message: res.reason.clone(),
+                }
+            }
+            if res.limit_reached {
+                return McpCallOutcome {
+                    rpc: McpRpcResult { ok: false, result_json: initial_raw.clone(), result_type: "task".clone() },
+                    notifications: Vec.new<McpNotification>(), version: "", era: .Modern,
+                    needs_person: false, limit_reached: true, message: res.reason.clone(),
+                }
+            }
+            if !res.ok { fail mcp_failure(res.reason) }
+            let upd = mcp_tasks_update(server, root, state.task_id.clone(), res.responses_json, ctx.clone())?
+            if !upd.rpc.ok { fail mcp_failure(mcp_error_message(upd.rpc)) }
+        }
+        let wait_ms = if state.poll_interval_ms == 0u64 { 50u64 }
+            else if state.poll_interval_ms > 5000u64 { 5000u64 }
+            else { state.poll_interval_ms }
+        std.sys.Clock.sleep(std.time.millis(wait_ms.to_i64()))
+        polls += 1
+        let next = mcp_tasks_get(server, root, state.task_id.clone(), ctx.clone())?
+        state = next
+    }
+    fail mcp_failure("task did not finish after 200 polls")
+}
+
+// ---- Skills over MCP -------------------------------------------------------
+
+struct McpSkillFile {
+    uri: str,
+    digest: str,
+    size: u64,
+}
+
+struct McpSkillEntry {
+    uri: str,
+    name: str,
+    description: str,
+    frontmatter_json: str,
+    files: Vec<McpSkillFile> = [],
+    dynamic: bool = false,
+    raw_json: str,
+    fingerprint: str,
+}
+
+struct McpSkillRead {
+    content_text: str = "",
+    mime_type: str = "",
+    digest: str = "",
+    size: u64 = 0,
+    verified: bool = false,
+    frontmatter_ok: bool = true,
+}
+
+fn mcp_skills_parse_entry(raw_node: std.json.DocNode, raw: str) -> McpSkillEntry needs { SystemCrypto } fails { McpFailure } {
+    if !raw_node.is_object() { fail mcp_failure("skill entry is not an object") }
+    let uri = mcp_json_object_field(raw_node, "uri") ?? ""
+    if uri.is_empty() || uri.len() > 2048 { fail mcp_failure("skill entry has no valid uri") }
+    let fm_node = raw_node.get("frontmatter") ?? fail mcp_failure("skill entry has no frontmatter")
+    if !fm_node.is_object() { fail mcp_failure("skill frontmatter is not an object") }
+    let name = mcp_json_object_field(fm_node, "name") ?? ""
+    let description = mcp_json_object_field(fm_node, "description") ?? ""
+    if name.is_empty() || description.is_empty() { fail mcp_failure("skill frontmatter needs name and description") }
+    let entry = McpSkillEntry {
+        uri,
+        name: mcp_sanitize(name, 128),
+        description: mcp_sanitize(description, 1024),
+        frontmatter_json: std.text.from_utf8_slice(fm_node.raw_bytes()) ?? "{}",
+        raw_json: raw.clone(),
+        fingerprint: "",
+    }
+    let res = raw_node.get("resources") ?? fail mcp_failure("skill entry has no resources")
+    if res.is_str() {
+        if (res.as_str() ?? "") != "dynamic" { fail mcp_failure("skill resources string must be dynamic") }
+        entry.dynamic = true
+    } else if res.is_array() {
+        let elems = res.elems()
+        let total: u64 = 0
+        let saw_skill_md = false
+        loop {
+            let next = elems.next(res)
+            if next is .Some(file) {
+                if !file.is_object() { fail mcp_failure("skill file entry is not an object") }
+                let furi = mcp_json_object_field(file, "uri") ?? ""
+                let digest = mcp_json_object_field(file, "digest") ?? ""
+                let size = mcp_json_u64_field(file, "size") ?? 0u64
+                if furi.is_empty() || furi.len() > 2048 { fail mcp_failure("skill file has no uri") }
+                if !mcp_skill_digest_ok(digest) { fail mcp_failure("skill file digest is not sha256:hex") }
+                total += size
+                if furi.ends_with("/SKILL.md") { saw_skill_md = true }
+                entry.files.push(McpSkillFile { uri: furi, digest, size })
+                if entry.files.len() > 512u64 { fail mcp_failure("skill manifest exceeds 512 files") }
+            } else { break }
+        }
+        if total > 16_777_216u64 { fail mcp_failure("skill manifest exceeds 16 MiB") }
+        if !saw_skill_md { fail mcp_failure("skill manifest must include SKILL.md") }
+    } else {
+        fail mcp_failure("skill resources must be a manifest or dynamic")
+    }
+    let fp = try { mcp_sha256_hex(entry.raw_json.clone())? } catch { McpFailure { .. } => fail mcp_failure("could not fingerprint skill") }
+    entry.fingerprint = fp
+    entry
+}
+
+fn mcp_skill_digest_ok(digest: str) -> bool {
+    if !digest.starts_with("sha256:") || digest.len() != 71u64 { return false }
+    let i: u64 = 7u64
+    while i < digest.len() {
+        let c = digest.byte(i)
+        let ok = (c >= 48u8 && c <= 57u8) || (c >= 97u8 && c <= 102u8)
+        if !ok { return false }
+        i += 1
+    }
+    true
+}
+
+fn mcp_skills_list(
+    server: McpServer,
+    root: str,
+    ctx: McpRequestContext,
+) -> Vec<McpSkillEntry> needs {bloodyagent.NetworkNative,  std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, McpSecrets, SystemCrypto } fails { McpFailure } {
+    let out = Vec.new<McpSkillEntry>()
+    let cursor = ""
+    let has_cursor = false
+    let page: u64 = 0
+    while page < 100u64 {
+        let params = mcp_tools_list_request_params(cursor.clone(), has_cursor)
+        let outcome = mcp_client_exchange(server.clone(), root, "skills/list", params, ctx.clone())?
+        if outcome.needs_person { fail mcp_failure(outcome.message) }
+        if outcome.limit_reached { fail mcp_failure(outcome.message) }
+        if !outcome.rpc.ok { fail mcp_failure(mcp_error_message(outcome.rpc)) }
+        let doc = mcp_parse_doc(outcome.rpc.result_json)?
+        let droot = doc.root()
+        if droot.get("skills") is .Some(arr) {
+            if !arr.is_array() { fail mcp_failure("skills/list skills is not an array") }
+            let elems = arr.elems()
+            loop {
+                let next = elems.next(arr)
+                if next is .Some(item) {
+                    let raw = std.text.from_utf8_slice(item.raw_bytes()) ?? ""
+                    out.push(mcp_skills_parse_entry(item, raw)?)
+                } else { break }
+            }
+        }
+        if droot.get("nextCursor") is .Some(nc) {
+            if nc.as_str() is .Some(next) {
+                cursor = next.clone()
+                has_cursor = true
+                page += 1
+                continue
+            }
+        }
+        break
+    }
+    out
+}
+
+fn mcp_skills_get(
+    server: McpServer,
+    root: str,
+    uri: str,
+    ctx: McpRequestContext,
+) -> McpSkillEntry needs {bloodyagent.NetworkNative,  std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, McpSecrets, SystemCrypto } fails { McpFailure } {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(123)
+    mcp_put_str(mut b, "uri", uri)
+    b.push_byte(125)
+    let outcome = mcp_client_exchange(server, root, "skills/get", b.to_str() ?? "{}", ctx)?
+    if outcome.needs_person { fail mcp_failure(outcome.message) }
+    if outcome.limit_reached { fail mcp_failure(outcome.message) }
+    if !outcome.rpc.ok { fail mcp_failure(mcp_error_message(outcome.rpc)) }
+    let doc = mcp_parse_doc(outcome.rpc.result_json)?
+    let skill = doc.root().get("skill") ?? fail mcp_failure("skills/get result has no skill")
+    let raw = std.text.from_utf8_slice(skill.raw_bytes()) ?? ""
+    mcp_skills_parse_entry(skill, raw)?
+}
+
+fn mcp_skill_frontmatter_field(frontmatter_json: str, name: str) -> Option<str> {
+    let doc = try { std.json.Doc.parse(frontmatter_json) ? } catch { std.json.Bad { .. } => return .None }
+    let root = doc.root()
+    if root.get(name) is .Some(v) {
+        if v.as_str() is .Some(s) { return .Some(s.clone()) }
+    }
+    .None
+}
+
+fn mcp_skill_md_validate(entry: McpSkillEntry, text: str) -> bool {
+    if !text.starts_with("---\n") && !text.starts_with("---\r\n") { return false }
+    let rest_start: u64 = if text.starts_with("---\r\n") { 5u64 } else { 4u64 }
+    let rest = text[rest_start..]
+    let close = rest.find("\n---") ?? return false
+    let fm = rest[0..close]
+    let found_name = ""
+    let found_desc = ""
+    for line in fm.lines() {
+        let trimmed = line.trim()
+        if trimmed.starts_with("name:") {
+            found_name = trimmed[5..].trim().clone()
+        } else if trimmed.starts_with("description:") {
+            found_desc = trimmed[12..].trim().clone()
+        }
+    }
+    let want_name = mcp_skill_frontmatter_field(entry.frontmatter_json, "name") ?? ""
+    let want_desc = mcp_skill_frontmatter_field(entry.frontmatter_json, "description") ?? ""
+    found_name == want_name && found_desc == want_desc
+}
+
+fn mcp_read_skill_file(
+    server: McpServer,
+    root: str,
+    entry: McpSkillEntry,
+    file_uri: str,
+    ctx: McpRequestContext,
+) -> McpSkillRead needs {bloodyagent.NetworkNative,  std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, McpSecrets, SystemCrypto } fails { McpFailure } {
+    let expected: Option<McpSkillFile> = .None
+    for f in entry.files {
+        if f.uri == file_uri { expected = .Some(f.clone()) }
+    }
+    if !entry.dynamic && expected is .None {
+        fail mcp_failure("skill file is not in the retained manifest")
+    }
+    let read = mcp_read_resource(server, root, file_uri.clone(), ctx)?
+    if !read.outcome.rpc.ok { fail mcp_failure(mcp_error_message(read.outcome.rpc)) }
+    let doc = mcp_parse_doc(read.outcome.rpc.result_json)?
+    let contents = doc.root().get("contents") ?? fail mcp_failure("skill read returned no contents")
+    if !contents.is_array() { fail mcp_failure("skill read contents is not an array") }
+    let item = contents.at(0) ?? fail mcp_failure("skill read returned no content item")
+    if !item.is_object() { fail mcp_failure("skill content is not an object") }
+    let raw_bytes = std.bytes.Bytes.new()
+    let text = ""
+    let mime = mcp_json_object_field(item, "mimeType") ?? ""
+    if mcp_json_object_field(item, "text") is .Some(t) {
+        text = t
+        raw_bytes.push_str(text)
+    } else if mcp_json_object_field(item, "blob") is .Some(blob) {
+        let decoded = try { std.enc.base64_decode_vec(blob, .Standard)? } catch { std.Malformed { .. } => fail mcp_failure("skill blob is not base64") }
+        raw_bytes.push_bytes(decoded.view_of())
+    } else {
+        fail mcp_failure("skill content has neither text nor blob")
+    }
+    let bytes = raw_bytes.view_of()
+    let digest = mcp_sha256_hex_bytes(bytes)?
+    let result = McpSkillRead { content_text: text.clone(), mime_type: mime, digest: "sha256:${digest}".clone(), size: bytes.len() }
+    if expected is .Some(f) {
+        if result.digest != f.digest || result.size != f.size {
+            fail mcp_failure("skill file did not match its manifest digest or size")
+        }
+    }
+    if file_uri.ends_with("/SKILL.md") && !entry.dynamic {
+        if !mcp_skill_md_validate(entry.clone(), text) {
+            fail mcp_failure("SKILL.md frontmatter did not match the skill entry")
+        }
+    } else if file_uri.ends_with("/SKILL.md") {
+        result.frontmatter_ok = mcp_skill_md_validate(entry.clone(), text)
+        if !result.frontmatter_ok { fail mcp_failure("SKILL.md frontmatter did not match the skill entry") }
+    }
+    result.verified = true
+    result
+}
+
+fn mcp_sha256_hex_bytes(bytes: [u8]) -> str needs { SystemCrypto } fails { McpFailure } {
+    let digest = try { SystemCrypto.sha256(bytes)? } catch { CryptFailure { message } => fail mcp_failure(message) }
+    let arr: [u8] = digest
+    std.enc.hex_str(arr)
+}
+
+// ---- Events extension ------------------------------------------------------
+
+struct McpEventType {
+    name: str,
+    input_schema_json: str,
+    payload_schema_json: str,
+    delivery: Vec<str> = [],
+    raw_json: str,
+}
+
+struct McpEventOccurrence {
+    event_id: str = "",
+    name: str = "",
+    timestamp: str = "",
+    data_json: str = "",
+    cursor: str = "",
+}
+
+struct McpEventPoll {
+    outcome: McpCallOutcome,
+    events: Vec<McpEventOccurrence> = [],
+    cursor: str = "",
+    has_cursor: bool = false,
+    next_poll_ms: u64 = 0,
+    truncated: bool = false,
+}
+
+fn mcp_events_list(
+    server: McpServer,
+    root: str,
+    ctx: McpRequestContext,
+) -> Vec<McpEventType> needs {bloodyagent.NetworkNative,  std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, McpSecrets, SystemCrypto } fails { McpFailure } {
+    let outcome = mcp_client_exchange(server, root, "events/list", "{}", ctx)?
+    if outcome.needs_person { fail mcp_failure(outcome.message) }
+    if outcome.limit_reached { fail mcp_failure(outcome.message) }
+    if !outcome.rpc.ok { fail mcp_failure(mcp_error_message(outcome.rpc)) }
+    let doc = mcp_parse_doc(outcome.rpc.result_json)?
+    let droot = doc.root()
+    let arr = if droot.get("events") is .Some(e) {
+        e
+    } else if droot.is_array() {
+        droot
+    } else {
+        fail mcp_failure("events/list result has no events array")
+    }
+    if !arr.is_array() { fail mcp_failure("events/list events is not an array") }
+    let out = Vec.new<McpEventType>()
+    let elems = arr.elems()
+    loop {
+        let next = elems.next(arr)
+        if next is .Some(item) {
+            if !item.is_object() { fail mcp_failure("event type is not an object") }
+            let name = mcp_json_object_field(item, "name") ?? ""
+            if name.is_empty() || name.len() > 128 { fail mcp_failure("event type has an invalid name") }
+            let ev = McpEventType {
+                name,
+                input_schema_json: if item.get("inputSchema") is .Some(s) { std.text.from_utf8_slice(s.raw_bytes()) ?? "{}" } else { "{}".clone() },
+                payload_schema_json: if item.get("payloadSchema") is .Some(s) { std.text.from_utf8_slice(s.raw_bytes()) ?? "{}" } else { "{}".clone() },
+                raw_json: std.text.from_utf8_slice(item.raw_bytes()) ?? "",
+            }
+            try { mcp_check_schema(ev.input_schema_json.clone(), true)? } catch { McpFailure { .. } => fail mcp_failure("event inputSchema is invalid") }
+            if item.get("delivery") is .Some(d) {
+                if !d.is_array() { fail mcp_failure("event delivery must be an array") }
+                let de = d.elems()
+                loop {
+                    let dnext = de.next(d)
+                    if dnext is .Some(mode) {
+                        if mode.as_str() is .Some(m) {
+                            if m == "poll" || m == "push" || m == "webhook" { ev.delivery.push(m.clone()) }
+                            else { fail mcp_failure("event delivery has an unknown mode") }
+                        }
+                    } else { break }
+                }
+            }
+            if ev.delivery.is_empty() { fail mcp_failure("event type lists no delivery mode") }
+            out.push(ev)
+        } else { break }
+    }
+    out
+}
+
+fn mcp_events_cursor_key(name: str, arguments_json: str) -> str needs { SystemCrypto } fails { McpFailure } {
+    mcp_sha256_hex("${name}\n${arguments_json}")?
+}
+
+fn mcp_events_load_cursor(root: str, server_id: str, name: str, arguments_json: str) -> Option<str> needs { std.sys.Fs, SystemCrypto } fails { McpFailure } {
+    let path = "${root}/events/${server_id}.json"
+    if !mcp_fs_exists(path)? { return .None }
+    let doc = mcp_parse_doc(mcp_fs_read_text(path)?)?
+    let droot = doc.root()
+    let key = mcp_events_cursor_key(name, arguments_json)?
+    if droot.get("cursors") is .Some(cursors) {
+        if cursors.get(key) is .Some(v) {
+            if v.as_str() is .Some(s) { return .Some(s.clone()) }
+        }
+    }
+    .None
+}
+
+fn mcp_events_save_cursor(root: str, server_id: str, name: str, arguments_json: str, cursor: str) needs { std.sys.Fs, SystemCrypto } fails { McpFailure } {
+    let path = "${root}/events/${server_id}.json"
+    let file = McpEventCursors {}
+    if mcp_fs_exists(path)? {
+        let text_saved = mcp_fs_read_text(path)?
+        let doc = try { std.json.Doc.parse(text_saved)? } catch { std.json.Bad { .. } => std.json.Doc.new() }
+        let droot = doc.root()
+        if droot.get("cursors") is .Some(cursors) {
+            if cursors.is_object() {
+                let fields = cursors.fields()
+                loop {
+                    let next = fields.next(cursors)
+                    if next is .Some(f) {
+                        if f.value.as_str() is .Some(s) { file.entries.push(McpEventCursor { key: f.key_str(), cursor: s.clone() }) }
+                    } else { break }
+                }
+            }
+        }
+    }
+    let key = mcp_events_cursor_key(name, arguments_json)?
+    let replaced = false
+    let i: u64 = 0
+    while i < file.entries.len() {
+        if file.entries[i].key == key {
+            file.entries[i].cursor = cursor.clone()
+            replaced = true
+        }
+        i += 1
+    }
+    if !replaced { file.entries.push(McpEventCursor { key, cursor: cursor.clone() }) }
+    let dir = "${root}/events"
+    mcp_private_dir(dir)?
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"version\":1,\"cursors\":{")
+    let j: u64 = 0
+    for e in file.entries {
+        if j > 0 { b.push_byte(44) }
+        mcp_put_str(mut b, e.key.clone(), e.cursor)
+        j += 1
+    }
+    b.push_str("}}\n")
+    mcp_fs_write_private(path, b.to_str() ?? "", 384u32)?
+}
+
+struct McpEventCursor { key: str, cursor: str }
+struct McpEventCursors { entries: Vec<McpEventCursor> = [] }
+
+fn mcp_events_poll(
+    server: McpServer,
+    root: str,
+    name: str,
+    arguments_json: str,
+    cursor_arg: str,
+    max_age_ms: u64,
+    use_saved_cursor: bool,
+    ctx: McpRequestContext,
+) -> McpEventPoll needs {bloodyagent.NetworkNative,  std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, McpSecrets, SystemCrypto } fails { McpFailure } {
+    let args = if arguments_json.trim().is_empty() { "{}".clone() } else { arguments_json.clone() }
+    let adoc = try { std.json.Doc.parse(args)? } catch { std.json.Bad { .. } => fail mcp_failure("event arguments are not valid JSON") }
+    if !adoc.root().is_object() { fail mcp_failure("event arguments must be a JSON object") }
+    let cursor = cursor_arg.clone()
+    let has_cursor = !cursor.is_empty()
+    if use_saved_cursor && cursor.is_empty() {
+        if mcp_events_load_cursor(root, server.id.clone(), name.clone(), args.clone())? is .Some(saved) {
+            cursor = saved
+            has_cursor = true
+        }
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_byte(123)
+    mcp_put_str(mut b, "name", name)
+    b.push_byte(44)
+    mcp_put_raw(mut b, "arguments", args)
+    b.push_byte(44)
+    mcp_put_key(mut b, "cursor")
+    if has_cursor { b.push_str(std.json.encode(cursor)) } else { b.push_str("null") }
+    if max_age_ms > 0u64 {
+        b.push_byte(44)
+        mcp_put_u64(mut b, "maxAgeMs", max_age_ms)
+    }
+    b.push_byte(125)
+    let outcome = mcp_client_exchange(server.clone(), root, "events/poll", b.to_str() ?? "{}", ctx.clone())?
+    let result = McpEventPoll { outcome: outcome.clone() }
+    if outcome.needs_person || outcome.limit_reached || !outcome.rpc.ok { return result }
+    let doc = mcp_parse_doc(outcome.rpc.result_json)?
+    let droot = doc.root()
+    result.next_poll_ms = mcp_json_u64_field(droot, "nextPollMs") ?? 0u64
+    result.truncated = mcp_json_bool_field(droot, "truncated") ?? false
+    if droot.get("cursor") is .Some(c) {
+        if c.as_str() is .Some(s) { result.cursor = s.clone(); result.has_cursor = true }
+    }
+    let seen = Vec.new<str>()
+    if droot.get("events") is .Some(events) {
+        if !events.is_array() { fail mcp_failure("events/poll events is not an array") }
+        let elems = events.elems()
+        loop {
+            let next = elems.next(events)
+            if next is .Some(item) {
+                if !item.is_object() { fail mcp_failure("event occurrence is not an object") }
+                let ev = McpEventOccurrence {}
+                ev.event_id = mcp_sanitize(mcp_json_object_field(item, "eventId") ?? "", 256)
+                ev.name = mcp_sanitize(mcp_json_object_field(item, "name") ?? "", 128)
+                ev.timestamp = mcp_sanitize(mcp_json_object_field(item, "timestamp") ?? "", 100)
+                if item.get("data") is .Some(d) { ev.data_json = std.text.from_utf8_slice(d.raw_bytes()) ?? "null" }
+                if mcp_json_object_field(item, "cursor") is .Some(c) { ev.cursor = c.clone() }
+                if !ev.event_id.is_empty() && !seen.contains(ev.event_id.clone()) {
+                    seen.push(ev.event_id.clone())
+                    result.events.push(ev)
+                }
+            } else { break }
+        }
+    }
+    if result.has_cursor && !result.cursor.is_empty() {
+        mcp_events_save_cursor(root, server.id.clone(), name, args, result.cursor.clone())?
+    }
+    result
+}
+
+// ---- 2026 subscriptions/listen and legacy resource subscriptions ----------
+
+struct McpSubscriptionResult {
+    status: u16 = 0,
+    subscription_id: u64 = 0,
+    acknowledged_json: str = "",
+    ack_filter_json: str = "{}",
+    events: Vec<McpNotification> = [],
+    closed_gracefully: bool = false,
+    timed_out: bool = false,
+}
+
+fn mcp_subscription_filter_valid(filter_json: str) -> bool {
+    let doc = try { std.json.Doc.parse(filter_json) ? } catch { std.json.Bad { .. } => return false }
+    let root = doc.root()
+    if !root.is_object() { return false }
+    if root.get("toolsListChanged") is .Some(v) { if v.as_bool() is .None { return false } }
+    if root.get("promptsListChanged") is .Some(v) { if v.as_bool() is .None { return false } }
+    if root.get("resourcesListChanged") is .Some(v) { if v.as_bool() is .None { return false } }
+    if root.get("resourceSubscriptions") is .Some(v) {
+        if !v.is_array() { return false }
+        let elems = v.elems()
+        loop {
+            let next = elems.next(v)
+            if next is .Some(item) {
+                if item.as_str() is .None { return false }
+            } else { break }
+        }
+    }
+    true
+}
+
+fn mcp_ack_filter_subset(requested_json: str, acked_json: str) -> bool {
+    let rdoc = try { std.json.Doc.parse(requested_json) ? } catch { std.json.Bad { .. } => return false }
+    let adoc = try { std.json.Doc.parse(acked_json) ? } catch { std.json.Bad { .. } => return false }
+    let rroot = rdoc.root()
+    let aroot = adoc.root()
+    if !aroot.is_object() { return false }
+    for key in ["toolsListChanged", "promptsListChanged", "resourcesListChanged"] {
+        if aroot.get(key) is .Some(v) {
+            if v.as_bool() is .Some(b) && b {
+                if rroot.get(key) is .None { return false }
+                if mcp_json_bool_field(rroot, key) is .Some(rb) && !rb { return false }
+            }
+        }
+    }
+    if aroot.get("resourceSubscriptions") is .Some(a) {
+        if a.is_array() {
+            if rroot.get("resourceSubscriptions") is .Some(r) {
+                if !r.is_array() { return false }
+                let allowed = Vec.new<str>()
+                let re = r.elems()
+                loop {
+                    let next = re.next(r)
+                    if next is .Some(item) {
+                        if item.as_str() is .Some(s) { allowed.push(s.clone()) }
+                    } else { break }
+                }
+                let ae = a.elems()
+                loop {
+                    let next = ae.next(a)
+                    if next is .Some(item) {
+                        if item.as_str() is .None { return false }
+                        if item.as_str() is .Some(s) && !allowed.contains(s) { return false }
+                    } else { break }
+                }
+            } else { return false }
+        }
+    }
+    true
+}
+
+fn mcp_subscription_id_matches(node: std.json.DocNode, want: u64) -> bool {
+    if node.get("params") is .Some(params) {
+        if params.get("_meta") is .Some(meta) {
+            if meta.get("io.modelcontextprotocol/subscriptionId") is .Some(id) {
+                if id.as_u64() is .Some(n) { return n == want }
+                if id.as_str() is .Some(s) { return s == "${want}" }
+            }
+        }
+    }
+    false
+}
+
+fn mcp_subscriptions_listen(
+    server_in: McpServer,
+    root: str,
+    filter_json: str,
+    max_events: u64,
+    timeout_ms: u64,
+    ctx: McpRequestContext,
+) -> McpSubscriptionResult needs {bloodyagent.NetworkNative,  std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, McpSecrets, SystemCrypto } fails { McpFailure } {
+    if !mcp_subscription_filter_valid(filter_json) { fail mcp_failure("subscription filter is invalid") }
+    if max_events == 0u64 { fail mcp_failure("max_events must be at least 1") }
+    let (initial_server, initial_headers) = mcp_http_auth_headers(server_in.clone(), root, server_in.timeout_ms)?
+    let neg = mcp_http_negotiate(initial_server, root, ctx.clone(), initial_headers.clone())?
+    if neg.version != MCP_VERSION_2026 { fail mcp_failure("subscriptions/listen requires protocol 2026-07-28") }
+    if neg.transport_mode != "streamable" { fail mcp_failure("subscriptions/listen requires Streamable HTTP") }
+    let req_id: u64 = 77u64
+    let meta = mcp_meta_for_request(neg.server, neg.version, ctx.clone())
+    let params = mcp_add_meta_to_object(filter_json, meta)
+    let body = mcp_jsonrpc_request(req_id, "subscriptions/listen", params)
+    let headers = mcp_exchange_headers(initial_headers, neg.server, neg.version, "subscriptions/listen", filter_json, "", ctx.clone())
+    let t_ms = if timeout_ms == 0u64 { neg.server.timeout_ms } else if timeout_ms > MCP_MAX_TIMEOUT_MS { MCP_MAX_TIMEOUT_MS } else { timeout_ms }
+    let resp = mcp_http_post(neg.server.url, headers, body, t_ms, neg.server.allow_private, "", max_events)?
+    let out = McpSubscriptionResult { status: resp.status, subscription_id: req_id }
+    if resp.status == 401 || resp.status == 403 { fail mcp_failure(mcp_auth_challenge_failure(resp, neg.server).message) }
+    if resp.status != 200 { fail mcp_failure("subscriptions/listen returned HTTP ${resp.status}") }
+    if resp.content_type != "text/event-stream" { fail mcp_failure("subscriptions/listen did not return an event stream") }
+    let index: u64 = 0
+    for ev in resp.sse_events {
+        if ev.data.trim().is_empty() { continue }
+        let doc = try { std.json.Doc.parse(ev.data) ? } catch { std.json.Bad { .. } => fail mcp_failure("subscription stream sent invalid JSON") }
+        let node = doc.root()
+        if !node.is_object() { continue }
+        if index == 0u64 {
+            let method = mcp_json_object_field(node, "method") ?? ""
+            if method != "notifications/subscriptions/acknowledged" {
+                fail mcp_failure("subscription stream did not begin with an acknowledgment")
+            }
+            if !mcp_subscription_id_matches(node, req_id) {
+                fail mcp_failure("subscription acknowledgment had the wrong subscriptionId")
+            }
+            let ack_params = node.get("params") ?? fail mcp_failure("subscription acknowledgment has no params")
+            let acked_filter = if ack_params.get("notifications") is .Some(n) { std.text.from_utf8_slice(n.raw_bytes()) ?? "{}" } else { "{}".clone() }
+            if !mcp_ack_filter_subset(filter_json, acked_filter) {
+                fail mcp_failure("server acknowledged a filter it was not offered")
+            }
+            out.acknowledged_json = ev.data.clone()
+            out.ack_filter_json = acked_filter
+            index += 1
+            continue
+        }
+        if node.get("method") is .Some(mnode) {
+            if !mcp_subscription_id_matches(node, req_id) {
+                fail mcp_failure("subscription notification had the wrong subscriptionId")
+            }
+            let m = mnode.as_str() ?? ""
+            if m == "notifications/subscriptions/acknowledged" { continue }
+            out.events.push(McpNotification {
+                method: m.clone(),
+                params_json: if node.get("params") is .Some(p) { std.text.from_utf8_slice(p.raw_bytes()) ?? "{}" } else { "{}".clone() },
+            })
+            index += 1
+        } else if node.get("id") is .Some(id) {
+            if id.as_u64() is .Some(n) && n == req_id {
+                out.closed_gracefully = true
+                break
+            }
+        }
+    }
+    if index == 0u64 { fail mcp_failure("subscription stream ended without acknowledgment") }
+    out
+}
+
+fn mcp_resources_subscribe(
+    server: McpServer,
+    root: str,
+    uri: str,
+    subscribe: bool,
+    ctx: McpRequestContext,
+) -> McpCallOutcome needs {bloodyagent.NetworkNative,  std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, McpSecrets, SystemCrypto } fails { McpFailure } {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(123)
+    mcp_put_str(mut b, "uri", uri)
+    b.push_byte(125)
+    let method = if subscribe { "resources/subscribe".clone() } else { "resources/unsubscribe".clone() }
+    mcp_client_exchange(server, root, method, b.to_str() ?? "{}", ctx)?
+}
+

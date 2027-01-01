@@ -1,7 +1,7 @@
 namespace bloodyagent
 
 test "system crypto matches published SHA HMAC HKDF AES-GCM and random vectors" {
-    provide { CryptoNative } {
+    provide { SystemCryptoOs, std.Unsafe, NetworkNative} {
         let abc = b"abc"
         assert std.enc.hex_str(sha256(abc)?) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         assert std.enc.hex_str(sha384(abc)?) == "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7"
@@ -22,20 +22,36 @@ test "system crypto matches published SHA HMAC HKDF AES-GCM and random vectors" 
         assert std.enc.hex_str(hkdf_sha512(salt, ikm, info, 42u64)?) == "832390086cda71fb47625bb5ceb168e4c8e26a1a16ed34d9fc7fe92c1481579338da362cb8d9f925d7cb"
 
         let aes_key = std.enc.hex_decode_vec("0000000000000000000000000000000000000000000000000000000000000000")?
-        let nonce = std.enc.hex_decode_vec("000000000000000000000000")?
         let plain = std.enc.hex_decode_vec("00000000000000000000000000000000")?
-        let sealed = aes256_gcm_seal(aes_key, nonce, [], plain)?
-        assert std.enc.hex_str(sealed[0..16]) == "cea7403d4d606b6e074ec5d3baf39d18"
-        assert std.enc.hex_str(sealed[16..32]) == "d0d1c8a799996bf0265b98b5d48ab919"
-        let opened = aes256_gcm_open(aes_key, nonce, [], sealed)?
-        assert opened == plain
-        let tampered = sealed.clone()
-        tampered[0] = tampered[0] ^ 1u8
-        assert (try { aes256_gcm_open(aes_key, nonce, [], tampered)? }).is_err()
-        let aad = b"header"
-        let sealed_aad = aes256_gcm_seal(aes_key, nonce, aad, plain)?
-        assert aes256_gcm_open(aes_key, nonce, aad, sealed_aad)? == plain
-        assert (try { aes256_gcm_open(aes_key, nonce, b"other", sealed_aad)? }).is_err()
+        if std.os.macos() {
+            let iv = std.enc.hex_decode_vec("00000000000000000000000000000000")?
+            let sealed = aes256_cbc_hmac_seal(aes_key, iv, [], plain)?
+            assert sealed.len() == 64u64
+            let opened = aes256_cbc_hmac_open(aes_key, iv, [], sealed)?
+            assert opened == plain
+            let tampered = sealed.clone()
+            tampered[0] = tampered[0] ^ 1u8
+            assert (try { aes256_cbc_hmac_open(aes_key, iv, [], tampered)? }).is_err()
+            let aad = b"header"
+            let sealed_aad = aes256_cbc_hmac_seal(aes_key, iv, aad, plain)?
+            assert aes256_cbc_hmac_open(aes_key, iv, aad, sealed_aad)? == plain
+            assert (try { aes256_cbc_hmac_open(aes_key, iv, b"other", sealed_aad)? }).is_err()
+            assert (try { aes256_gcm_seal(aes_key, iv[0..12], [], plain)? }).is_err()
+        } else {
+            let nonce = std.enc.hex_decode_vec("000000000000000000000000")?
+            let sealed = aes256_gcm_seal(aes_key, nonce, [], plain)?
+            assert std.enc.hex_str(sealed[0..16]) == "cea7403d4d606b6e074ec5d3baf39d18"
+            assert std.enc.hex_str(sealed[16..32]) == "d0d1c8a799996bf0265b98b5d48ab919"
+            let opened = aes256_gcm_open(aes_key, nonce, [], sealed)?
+            assert opened == plain
+            let tampered = sealed.clone()
+            tampered[0] = tampered[0] ^ 1u8
+            assert (try { aes256_gcm_open(aes_key, nonce, [], tampered)? }).is_err()
+            let aad = b"header"
+            let sealed_aad = aes256_gcm_seal(aes_key, nonce, aad, plain)?
+            assert aes256_gcm_open(aes_key, nonce, aad, sealed_aad)? == plain
+            assert (try { aes256_gcm_open(aes_key, nonce, b"other", sealed_aad)? }).is_err()
+        }
 
         let r1 = random_bytes(32u64)?
         let r2 = random_bytes(32u64)?

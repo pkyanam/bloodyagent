@@ -1,0 +1,64 @@
+namespace bloodyagent
+
+// Bridge from MCP's Skills extension (mcp_ext.blood: skills/list, skills/get,
+// skills/get-file through mcp_skills_list and mcp_read_skill_file) into the
+// skill library. What a server offers goes through exactly the same strict
+// scan and approval rules as a skill from disk: a new or changed offer is
+// unapproved until a person reviews it, and its files are only read from the
+// approved snapshot afterwards.
+
+// Pulls every skill a server offers (including the Skills extension) into
+// skill-pending/<name>, validating SKILL.md and every resource. Returns the
+// skill names it offered. Nothing is enabled.
+fn skills_sync_mcp(home: str, server: McpServer, root: str, ctx: McpRequestContext) -> Result<Vec<str>, SkillFailure> needs {bloodyagent.NetworkNative,  std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, McpSecrets, SystemCrypto } {
+    let entries = try { mcp_skills_list(server.clone(), root.clone(), ctx.clone())? } catch {
+        McpFailure { message, .. } => return .Err(skill_fail("MCP skills/list failed: ${message}")),
+    }
+    let offered: Vec<str> = []
+    for entry in entries {
+        // Find the manifest's SKILL.md file and its base uri.
+        let md_uri = ""
+        let base = ""
+        for f in entry.files.clone() {
+            if f.uri.ends_with("/SKILL.md") {
+                md_uri = f.uri.clone()
+                base = f.uri[0..f.uri.len() - 10u64].clone()
+            }
+        }
+        if md_uri.is_empty() {
+            return .Err(skill_fail("MCP skill ${skill_clean_line(entry.name.clone(), 60)} has no SKILL.md in its manifest"))
+        }
+        let read = try { mcp_read_skill_file(server.clone(), root.clone(), entry.clone(), md_uri.clone(), ctx.clone())? } catch {
+            McpFailure { message, .. } => return .Err(skill_fail("MCP skill ${skill_clean_line(entry.name.clone(), 60)}: ${message}")),
+        }
+        // Resources: every other file in the manifest, read by uri and checked
+        // against the manifest digest by MCP's reader.
+        let resources: Vec<(str, Vec<u8>)> = []
+        for f in entry.files.clone() {
+            if f.uri == md_uri {
+                continue
+            }
+            if !f.uri.starts_with("${base}/") {
+                return .Err(skill_fail("MCP skill ${skill_clean_line(entry.name.clone(), 60)} offered a file outside its folder"))
+            }
+            let rel = f.uri[base.len() + 1u64..].clone()
+            let bad = skill_rel_reason(rel.clone())
+            if !bad.is_empty() {
+                return .Err(skill_fail("MCP skill ${skill_clean_line(entry.name.clone(), 60)} offered an unsafe path: ${bad}"))
+            }
+            let got = try { mcp_read_skill_file(server.clone(), root.clone(), entry.clone(), f.uri.clone(), ctx.clone())? } catch {
+                McpFailure { message, .. } => return .Err(skill_fail("MCP skill ${skill_clean_line(entry.name.clone(), 60)}: ${message}")),
+            }
+            if got.size > SKILL_RESOURCE_MAX {
+                return .Err(skill_fail("MCP skill ${skill_clean_line(entry.name.clone(), 60)} offered a file larger than 256 KiB"))
+            }
+            resources.push((rel, std.bytes.of_str(got.content_text.clone())))
+        }
+        let offered_ok = try { skills_mcp_offer(home.clone(), server.id.clone(), read.content_text.clone(), resources)?; true } catch {
+            SkillFailure { message } => return .Err(skill_fail(message)),
+        }
+        let _ = offered_ok
+        offered.push(entry.name.clone())
+    }
+    .Ok(offered)
+}

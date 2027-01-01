@@ -1,0 +1,977 @@
+namespace bloodyagent
+
+// Local MCP state: server records, per-bot enables, remembered protocol versions,
+// tool approvals, and secrets (macOS Keychain through Security.framework, owner-only
+// file on Linux). Secrets never live in servers.json or appear in --json listings.
+
+struct McpServer {
+    id: str,
+    name: str,
+    transport: str = "http",
+    url: str = "",
+    command: Vec<str> = [],
+    cwd: str = "",
+    env_names: Vec<str> = [],
+    header_names: Vec<str> = [],
+    auth: str = "none",
+    client_id: str = "",
+    issuer: str = "",
+    resource: str = "",
+    scopes: str = "",
+    api_key_header: str = "Authorization",
+    api_key_scheme: str = "Bearer",
+    allow_private: bool = false,
+    protocol: str = "auto",
+    cached_version: str = "",
+    cached_era: str = "",
+    timeout_ms: u64 = MCP_DEFAULT_TIMEOUT_MS,
+    sampling: bool = false,
+    sampling_limit: u64 = 0,
+    roots_enabled: bool = false,
+    elicitation: bool = true,
+    extensions: Vec<str> = [],
+    tools: Vec<McpToolApproval> = [],
+    command_approval: str = "",
+    command_approval_text: str = "",
+    source: str = "manual",
+    device_client_id: str = "",
+    token_auth_method: str = "",
+    registration_issuer: str = "",
+    pre_registered: bool = false,
+    basic_user: str = "",
+    idp_issuer: str = "",
+    enterprise_subject_token_type: str = "urn:ietf:params:oauth:token-type:id_token",
+    client_assertion_alg: str = "EdDSA",
+    log_level: str = "",
+    roots_json: str = "[]",
+}
+
+struct McpToolApproval {
+    name: str,
+    fingerprint: str,
+}
+
+struct McpTokenMeta {
+    server_id: str = "",
+    issuer: str = "",
+    resource: str = "",
+    token_type: str = "Bearer",
+    expires_at_ms: u64 = 0,
+    scopes: str = "",
+    has_refresh: bool = false,
+    client_id: str = "",
+    authorization_server: str = "",
+    obtained_at_ms: u64 = 0,
+    client_assertion_alg: str = "",
+}
+
+struct McpBotGrant {
+    bot: str,
+    servers: Vec<str>,
+}
+
+fn mcp_state_dir() -> str needs { std.sys.Env } fails { McpFailure } {
+    let home = try { team_home() ? } catch {
+        std.sys.IoError { .. } => fail mcp_failure("MCP state needs a home directory")
+    }
+    "${home}/mcp"
+}
+
+fn mcp_with_root_name(root: str, name: str) -> str {
+    if root.is_empty() { name.clone() } else { "${root}/${name}" }
+}
+
+fn mcp_server_path(root: str) -> str { mcp_with_root_name(root, "servers.json") }
+fn mcp_bots_path(root: str) -> str { mcp_with_root_name(root, "bots.json") }
+fn mcp_tokens_dir(root: str) -> str { mcp_with_root_name(root, "tokens") }
+priv fn mcp_secrets_dir(root: str) -> str { mcp_with_root_name(root, "secrets") }
+fn mcp_locks_dir(root: str) -> str { mcp_with_root_name(root, "locks") }
+
+fn mcp_fs_exists(path: str) -> bool needs { std.sys.Fs } fails { McpFailure } {
+    try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => fail mcp_failure("could not inspect local MCP state")
+    }
+}
+
+fn mcp_fs_read_text(path: str) -> str needs { std.sys.Fs } fails { McpFailure } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => fail mcp_failure("could not read local MCP state")
+        std.Malformed { .. } => fail mcp_failure("local MCP state is not valid UTF-8")
+    }
+}
+
+fn mcp_private_dir(path: str) needs { std.sys.Fs } fails { McpFailure } {
+    if path.is_empty() { fail mcp_failure("MCP state path is empty") }
+    if mcp_fs_exists(path)? {
+        let info = try { std.sys.Fs.lstat(path)? } catch {
+            std.sys.IoError { .. } => fail mcp_failure("could not inspect MCP state directory")
+        }
+        if info.kind != .Dir {
+            fail mcp_failure("MCP state path is not a directory")
+        }
+        if !std.os.windows() && (info.mode & 63u16) != 0 {
+            fail mcp_failure("Use a private MCP state directory (chmod 700)")
+        }
+        return
+    }
+    let parent = std.path.parent(path) ?? ""
+    if !parent.is_empty() {
+        try { std.sys.Fs.make_dir_all(parent)? } catch {
+            std.sys.IoError { .. } => fail mcp_failure("could not create MCP state directory")
+        }
+    }
+    try { std.sys.Fs.create_dir_mode(path, 448u32)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind != .Exists { fail mcp_failure("could not create MCP state directory") }
+        }
+    }
+}
+
+fn mcp_fs_write_private(path: str, text: str, mode: u32) needs { std.sys.Fs } fails { McpFailure } {
+    let parent = std.path.parent(path) ?? ""
+    if !parent.is_empty() {
+        let p = try { std.sys.Fs.exists(parent)? } catch {
+            std.sys.IoError { .. } => fail mcp_failure("could not inspect MCP state directory")
+        }
+        if !p {
+            try { std.sys.Fs.make_dir_all(parent)? } catch {
+                std.sys.IoError { .. } => fail mcp_failure("could not prepare MCP state directory")
+            }
+        }
+    }
+    let file = std.sys.AtomicFile.create(path, mode) ?? fail mcp_failure("could not create private MCP state")
+    try { file.write_all(std.bytes.of_str(text).view_of())? } catch {
+        std.sys.IoError { .. } => {
+            file.abort()
+            fail mcp_failure("could not write private MCP state")
+        }
+    }
+    file.commit_durable(.Stable) ?? fail mcp_failure("could not save private MCP state")
+}
+
+fn mcp_fs_remove(path: str) needs { std.sys.Fs } fails { McpFailure } {
+    if mcp_fs_exists(path)? {
+        try { std.sys.Fs.remove(path)? } catch {
+            std.sys.IoError { .. } => fail mcp_failure("could not remove MCP state file")
+        }
+    }
+}
+
+fn mcp_now_ms() -> u64 needs { std.sys.Clock } {
+    (std.sys.Clock.wall().ns / 1_000_000i64).to_u64()
+}
+
+// ---- Secrets service --------------------------------------------------------
+
+service McpSecrets {
+    fn get(account: str) -> Option<str> fails { McpFailure };
+    fn set(account: str, secret: str) -> () fails { McpFailure };
+    fn delete(account: str) -> () fails { McpFailure };
+}
+
+service McpSecretsControl {
+    fn account_count() -> u64;
+}
+
+layer McpSecrets.Live: McpSecrets, McpSecretsControl needs { SystemSecrets } {
+    fn get(account: str) -> Option<str> fails { McpFailure } {
+        try { SystemSecrets.get(account)? } catch {
+            CryptFailure { message } => fail mcp_failure(message)
+        }
+    }
+    fn set(account: str, secret: str) -> () fails { McpFailure } {
+        try { SystemSecrets.set(account, secret)? } catch {
+            CryptFailure { message } => fail mcp_failure(message)
+        }
+    }
+    fn delete(account: str) -> () fails { McpFailure } {
+        try { SystemSecrets.delete(account)? } catch {
+            CryptFailure { message } => fail mcp_failure(message)
+        }
+    }
+    fn account_count() -> u64 { 0u64 }
+}
+
+// File-backed owner-only store used on Linux and in tests. `root` is explicit so
+// tests never touch the real workspace directory.
+layer McpSecrets.File(move root: str): McpSecrets, McpSecretsControl needs { std.sys.Fs, SystemCrypto } {
+    fn get(account: str) -> Option<str> fails { McpFailure } {
+        let dir = mcp_secrets_dir(root)
+        let name = mcp_sha256_hex(account)?
+        let path = "${dir}/${name}.sec"
+        if !mcp_fs_exists(path)? { return .None }
+        let info = try { std.sys.Fs.lstat(path)? } catch {
+            std.sys.IoError { .. } => fail mcp_failure("could not inspect secret file")
+        }
+        if !std.os.windows() && (info.mode & 63u16) != 0 {
+            fail mcp_failure("secret file must be owner-only (chmod 600)")
+        }
+        .Some(mcp_fs_read_text(path)?)
+    }
+    fn set(account: str, secret: str) -> () fails { McpFailure } {
+        let dir = mcp_secrets_dir(root)
+        mcp_private_dir(dir)?
+        let name = mcp_sha256_hex(account)?
+        mcp_fs_write_private("${dir}/${name}.sec", secret, 384u32)?
+    }
+    fn delete(account: str) -> () fails { McpFailure } {
+        let dir = mcp_secrets_dir(root)
+        let name = mcp_sha256_hex(account)?
+        mcp_fs_remove("${dir}/${name}.sec")?
+    }
+    fn account_count() -> u64 {
+        let dir = mcp_secrets_dir(root)
+        let entries = std.sys.Fs.list(dir) ?? return 0u64
+        entries.len()
+    }
+}
+
+struct McpMemorySecret {
+    account: str,
+    value: str,
+}
+
+struct McpSecretsMemoryState {
+    entries: Vec<McpMemorySecret> = [],
+}
+
+priv fn mcp_memory_get(state: McpSecretsMemoryState, account: str) -> Option<str> {
+    for e in state.entries {
+        if e.account == account { return .Some(e.value.clone()) }
+    }
+    .None
+}
+
+priv fn mcp_memory_set(mut state: McpSecretsMemoryState, account: str, secret: str) {
+    let i: u64 = 0
+    while i < state.entries.len() {
+        if state.entries[i].account == account {
+            state.entries[i].value = secret.clone()
+            return
+        }
+        i += 1
+    }
+    state.entries.push(McpMemorySecret { account: account.clone(), value: secret.clone() })
+}
+
+priv fn mcp_memory_delete(mut state: McpSecretsMemoryState, account: str) {
+    let out = Vec.new<McpMemorySecret>()
+    for e in state.entries {
+        if e.account != account { out.push(e.clone()) }
+    }
+    state.entries = out
+}
+
+// In-memory layer for tests: no keychain or filesystem secrets.
+layer McpSecrets.Memory: McpSecrets, McpSecretsControl {
+    let state: std.sync.Shared<std.sync.Mutex<McpSecretsMemoryState>> =
+        std.sync.Shared.new_mutex<McpSecretsMemoryState>(McpSecretsMemoryState {})
+    fn get(account: str) -> Option<str> fails { McpFailure } {
+        state.with_mutex { mut st => mcp_memory_get(st, account) }
+    }
+    fn set(account: str, secret: str) -> () fails { McpFailure } {
+        state.with_mutex { mut st => mcp_memory_set(mut st, account, secret) }
+    }
+    fn delete(account: str) -> () fails { McpFailure } {
+        state.with_mutex { mut st => mcp_memory_delete(mut st, account) }
+    }
+    fn account_count() -> u64 {
+        state.with_mutex { st => st.entries.len() }
+    }
+}
+
+// Secret account names are stable per server and purpose.
+fn mcp_secret_account(server_id: str, purpose: str) -> str {
+    "mcp:${server_id}:${purpose}"
+}
+
+fn mcp_secret_get(server_id: str, purpose: str) -> Option<str> needs { McpSecrets } fails { McpFailure } {
+    McpSecrets.get(mcp_secret_account(server_id, purpose))?
+}
+
+fn mcp_secret_set(server_id: str, purpose: str, value: str) needs { McpSecrets } fails { McpFailure } {
+    McpSecrets.set(mcp_secret_account(server_id, purpose), value)?
+}
+
+fn mcp_secret_delete(server_id: str, purpose: str) needs { McpSecrets } fails { McpFailure } {
+    McpSecrets.delete(mcp_secret_account(server_id, purpose))?
+}
+
+// ---- Server record encoding -------------------------------------------------
+
+fn mcp_put_str_array(mut b: std.bytes.Bytes, key: str, items: Vec<str>) {
+    mcp_put_key(mut b, key)
+    b.push_byte(91)
+    let i: u64 = 0
+    for item in items {
+        if i > 0 { b.push_byte(44) }
+        b.push_str(std.json.encode(item))
+        i += 1
+    }
+    b.push_byte(93)
+}
+
+fn mcp_encode_server(s: McpServer) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(123)
+    mcp_put_str(mut b, "id", s.id)
+    b.push_byte(44)
+    mcp_put_str(mut b, "name", s.name)
+    b.push_byte(44)
+    mcp_put_str(mut b, "transport", s.transport)
+    b.push_byte(44)
+    mcp_put_str(mut b, "url", s.url)
+    b.push_byte(44)
+    mcp_put_str_array(mut b, "command", s.command)
+    b.push_byte(44)
+    mcp_put_str(mut b, "cwd", s.cwd)
+    b.push_byte(44)
+    mcp_put_str_array(mut b, "envNames", s.env_names)
+    b.push_byte(44)
+    mcp_put_str_array(mut b, "headerNames", s.header_names)
+    b.push_byte(44)
+    mcp_put_str(mut b, "auth", s.auth)
+    b.push_byte(44)
+    mcp_put_str(mut b, "clientId", s.client_id)
+    b.push_byte(44)
+    mcp_put_str(mut b, "issuer", s.issuer)
+    b.push_byte(44)
+    mcp_put_str(mut b, "resource", s.resource)
+    b.push_byte(44)
+    mcp_put_str(mut b, "scopes", s.scopes)
+    b.push_byte(44)
+    mcp_put_str(mut b, "apiKeyHeader", s.api_key_header)
+    b.push_byte(44)
+    mcp_put_str(mut b, "apiKeyScheme", s.api_key_scheme)
+    b.push_byte(44)
+    mcp_put_bool(mut b, "allowPrivate", s.allow_private)
+    b.push_byte(44)
+    mcp_put_str(mut b, "protocol", s.protocol)
+    b.push_byte(44)
+    mcp_put_str(mut b, "cachedVersion", s.cached_version)
+    b.push_byte(44)
+    mcp_put_str(mut b, "cachedEra", s.cached_era)
+    b.push_byte(44)
+    mcp_put_u64(mut b, "timeoutMs", s.timeout_ms)
+    b.push_byte(44)
+    mcp_put_bool(mut b, "sampling", s.sampling)
+    b.push_byte(44)
+    mcp_put_u64(mut b, "samplingLimit", s.sampling_limit)
+    b.push_byte(44)
+    mcp_put_bool(mut b, "rootsEnabled", s.roots_enabled)
+    b.push_byte(44)
+    mcp_put_bool(mut b, "elicitation", s.elicitation)
+    b.push_byte(44)
+    mcp_put_str_array(mut b, "extensions", s.extensions)
+    b.push_byte(44)
+    mcp_put_key(mut b, "toolApprovals")
+    b.push_byte(91)
+    let i: u64 = 0
+    for t in s.tools {
+        if i > 0 { b.push_byte(44) }
+        b.push_byte(123)
+        mcp_put_str(mut b, "name", t.name)
+        b.push_byte(44)
+        mcp_put_str(mut b, "fingerprint", t.fingerprint)
+        b.push_byte(125)
+        i += 1
+    }
+    b.push_byte(93)
+    b.push_byte(44)
+    mcp_put_str(mut b, "commandApproval", s.command_approval)
+    b.push_byte(44)
+    mcp_put_str(mut b, "commandApprovalText", s.command_approval_text)
+    b.push_byte(44)
+    mcp_put_str(mut b, "source", s.source)
+    b.push_byte(44)
+    mcp_put_str(mut b, "deviceClientId", s.device_client_id)
+    b.push_byte(44)
+    mcp_put_str(mut b, "tokenAuthMethod", s.token_auth_method)
+    b.push_byte(44)
+    mcp_put_str(mut b, "registrationIssuer", s.registration_issuer)
+    b.push_byte(44)
+    mcp_put_bool(mut b, "preRegistered", s.pre_registered)
+    b.push_byte(44)
+    mcp_put_str(mut b, "basicUser", s.basic_user)
+    b.push_byte(44)
+    mcp_put_str(mut b, "idpIssuer", s.idp_issuer)
+    b.push_byte(44)
+    mcp_put_str(mut b, "enterpriseSubjectTokenType", s.enterprise_subject_token_type)
+    b.push_byte(44)
+    mcp_put_str(mut b, "clientAssertionAlg", s.client_assertion_alg)
+    b.push_byte(44)
+    mcp_put_str(mut b, "logLevel", s.log_level)
+    b.push_byte(44)
+    mcp_put_str(mut b, "rootsJson", s.roots_json)
+    b.push_byte(125)
+    b.to_str() ?? ""
+}
+
+fn mcp_decode_str_array(node: std.json.DocNode, key: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    if node.get(key) is .Some(arr) {
+        if arr.is_array() {
+            let elems = arr.elems()
+            loop {
+                let next = elems.next(arr)
+                if next is .Some(item) {
+                    if item.as_str() is .Some(s) { out.push(s.clone()) }
+                } else { break }
+            }
+        }
+    }
+    out
+}
+
+fn mcp_decode_server(node: std.json.DocNode) -> McpServer fails { McpFailure } {
+    let id = mcp_json_object_field(node, "id") ?? fail mcp_failure("MCP server record has no id")
+    if !name_ok(id) { fail mcp_failure("MCP server id is invalid") }
+    let s = McpServer {
+        id: id.clone(),
+        name: mcp_json_object_field(node, "name") ?? id.clone(),
+        transport: mcp_json_object_field(node, "transport") ?? "http",
+        url: mcp_json_object_field(node, "url") ?? "",
+        command: mcp_decode_str_array(node, "command"),
+        cwd: mcp_json_object_field(node, "cwd") ?? "",
+        env_names: mcp_decode_str_array(node, "envNames"),
+        header_names: mcp_decode_str_array(node, "headerNames"),
+        auth: mcp_json_object_field(node, "auth") ?? "none",
+        client_id: mcp_json_object_field(node, "clientId") ?? "",
+        issuer: mcp_json_object_field(node, "issuer") ?? "",
+        resource: mcp_json_object_field(node, "resource") ?? "",
+        scopes: mcp_json_object_field(node, "scopes") ?? "",
+        api_key_header: mcp_json_object_field(node, "apiKeyHeader") ?? "Authorization",
+        api_key_scheme: mcp_json_object_field(node, "apiKeyScheme") ?? "Bearer",
+        allow_private: mcp_json_bool_field(node, "allowPrivate") ?? false,
+        protocol: mcp_json_object_field(node, "protocol") ?? "auto",
+        cached_version: mcp_json_object_field(node, "cachedVersion") ?? "",
+        cached_era: mcp_json_object_field(node, "cachedEra") ?? "",
+        timeout_ms: mcp_json_u64_field(node, "timeoutMs") ?? MCP_DEFAULT_TIMEOUT_MS,
+        sampling: mcp_json_bool_field(node, "sampling") ?? false,
+        sampling_limit: mcp_json_u64_field(node, "samplingLimit") ?? 0,
+        roots_enabled: mcp_json_bool_field(node, "rootsEnabled") ?? false,
+        elicitation: mcp_json_bool_field(node, "elicitation") ?? true,
+        extensions: mcp_decode_str_array(node, "extensions"),
+        tools: [],
+        command_approval: mcp_json_object_field(node, "commandApproval") ?? "",
+        command_approval_text: mcp_json_object_field(node, "commandApprovalText") ?? "",
+        source: mcp_json_object_field(node, "source") ?? "manual",
+        device_client_id: mcp_json_object_field(node, "deviceClientId") ?? "",
+        token_auth_method: mcp_json_object_field(node, "tokenAuthMethod") ?? "",
+        registration_issuer: mcp_json_object_field(node, "registrationIssuer") ?? "",
+        pre_registered: mcp_json_bool_field(node, "preRegistered") ?? false,
+        basic_user: mcp_json_object_field(node, "basicUser") ?? "",
+        idp_issuer: mcp_json_object_field(node, "idpIssuer") ?? "",
+        enterprise_subject_token_type: mcp_json_object_field(node, "enterpriseSubjectTokenType") ?? "urn:ietf:params:oauth:token-type:id_token",
+        client_assertion_alg: mcp_json_object_field(node, "clientAssertionAlg") ?? "EdDSA",
+        log_level: mcp_json_object_field(node, "logLevel") ?? "",
+        roots_json: mcp_json_object_field(node, "rootsJson") ?? "[]",
+    }
+    if s.transport != "http" && s.transport != "stdio" {
+        fail mcp_failure("MCP server ${id} has an unknown transport")
+    }
+    if node.get("toolApprovals") is .Some(arr) {
+        if arr.is_array() {
+            let elems = arr.elems()
+            loop {
+                let next = elems.next(arr)
+                if next is .Some(item) {
+                    if item.is_object() {
+                        let name = mcp_json_object_field(item, "name") ?? ""
+                        let fp = mcp_json_object_field(item, "fingerprint") ?? ""
+                        if !name.is_empty() && !fp.is_empty() {
+                            s.tools.push(McpToolApproval { name, fingerprint: fp })
+                        }
+                    }
+                } else { break }
+            }
+        }
+    }
+    if s.timeout_ms == 0 || s.timeout_ms > MCP_MAX_TIMEOUT_MS {
+        s.timeout_ms = MCP_DEFAULT_TIMEOUT_MS
+    }
+    s
+}
+
+fn mcp_load_servers(root: str) -> Vec<McpServer> needs { std.sys.Fs } fails { McpFailure } {
+    let path = mcp_server_path(root)
+    if !mcp_fs_exists(path)? { return Vec.new<McpServer>() }
+    let text = mcp_fs_read_text(path)?
+    let doc = mcp_parse_doc(text)?
+    let docroot = doc.root()
+    if !docroot.is_object() { fail mcp_failure("servers.json is not an object") }
+    let out = Vec.new<McpServer>()
+    if docroot.get("servers") is .Some(arr) {
+        if !arr.is_array() { fail mcp_failure("servers.json servers must be an array") }
+        let elems = arr.elems()
+        loop {
+            let next = elems.next(arr)
+            if next is .Some(item) {
+                if !item.is_object() { fail mcp_failure("servers.json entry must be an object") }
+                out.push(mcp_decode_server(item)?)
+            } else { break }
+        }
+    }
+    out
+}
+
+fn mcp_save_servers(root: str, servers: Vec<McpServer>) needs { std.sys.Fs } fails { McpFailure } {
+    mcp_private_dir(root)?
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"version\":1,\"servers\":[")
+    let i: u64 = 0
+    for s in servers {
+        if i > 0 { b.push_byte(44) }
+        b.push_str(mcp_encode_server(s))
+        i += 1
+    }
+    b.push_str("]}\n")
+    mcp_fs_write_private(mcp_server_path(root), b.to_str() ?? "", 384u32)?
+}
+
+fn mcp_find_server(servers: Vec<McpServer>, id: str) -> Option<McpServer> {
+    for s in servers {
+        if s.id == id { return .Some(s.clone()) }
+    }
+    .None
+}
+
+fn mcp_server_index(servers: Vec<McpServer>, id: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < servers.len() {
+        if servers[i].id == id { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+fn mcp_upsert_server(root: str, server: McpServer) needs { std.sys.Fs } fails { McpFailure } {
+    let servers = mcp_load_servers(root)?
+    if mcp_server_index(servers, server.id) is .Some(idx) {
+        let found = servers[idx].clone()
+        servers[idx] = server.clone()
+        // Preserve approvals only if the same server record is edited.
+        if found.tools.len() > 0 {
+            // caller decided tools; keep new value
+        }
+    } else {
+        servers.push(server.clone())
+    }
+    mcp_save_servers(root, servers)?
+}
+
+fn mcp_update_server(root: str, server: McpServer) needs { std.sys.Fs } fails { McpFailure } {
+    let servers = mcp_load_servers(root)?
+    let idx = mcp_server_index(servers, server.id) ?? fail mcp_failure("unknown MCP server ${server.id}")
+    let old = servers[idx].clone()
+    let updated = server.clone()
+    updated.tools = old.tools.clone()
+    servers[idx] = updated
+    mcp_save_servers(root, servers)?
+}
+
+fn mcp_remove_server(root: str, id: str) -> bool needs { std.sys.Fs, McpSecrets } fails { McpFailure } {
+    let servers = mcp_load_servers(root)?
+    let idx = mcp_server_index(servers, id) ?? return false
+    let old = servers[idx].clone()
+    let kept = Vec.new<McpServer>()
+    let i: u64 = 0
+    while i < servers.len() {
+        if i != idx { kept.push(servers[i].clone()) }
+        i += 1
+    }
+    mcp_save_servers(root, kept)?
+    // Delete every known secret for this server.
+    let purposes = ["access_token", "refresh_token", "client_secret", "api_key", "password", "private_key",
+        "device_code", "id_token", "enterprise_assertion"]
+    for p in purposes { mcp_secret_delete(id, p)? }
+    for h in old.header_names { mcp_secret_delete(id, "header:${h}")? }
+    for e in old.env_names { mcp_secret_delete(id, "env:${e}")? }
+    mcp_fs_remove("${mcp_tokens_dir(root)}/${id}.json")?
+    // Remove per-bot grants.
+    let grants = mcp_load_grants(root)?
+    for g in grants {
+        let _ = mcp_grants_remove_server(g, id)
+    }
+    mcp_save_grants(root, grants)?
+    true
+}
+
+// ---- Per-bot enables --------------------------------------------------------
+
+fn mcp_load_grants(root: str) -> Vec<McpBotGrant> needs { std.sys.Fs } fails { McpFailure } {
+    let path = mcp_bots_path(root)
+    if !mcp_fs_exists(path)? { return Vec.new<McpBotGrant>() }
+    let text = mcp_fs_read_text(path)?
+    let doc = mcp_parse_doc(text)?
+    let docroot = doc.root()
+    let out = Vec.new<McpBotGrant>()
+    if docroot.get("grants") is .Some(arr) {
+        if arr.is_array() {
+            let elems = arr.elems()
+            loop {
+                let next = elems.next(arr)
+                if next is .Some(item) {
+                    if item.is_object() {
+                        let bot = mcp_json_object_field(item, "bot") ?? ""
+                        if name_ok(bot) {
+                            out.push(McpBotGrant { bot, servers: mcp_decode_str_array(item, "servers") })
+                        }
+                    }
+                } else { break }
+            }
+        }
+    }
+    out
+}
+
+fn mcp_save_grants(root: str, grants: Vec<McpBotGrant>) needs { std.sys.Fs } fails { McpFailure } {
+    mcp_private_dir(root)?
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"version\":1,\"grants\":[")
+    let i: u64 = 0
+    for g in grants {
+        if i > 0 { b.push_byte(44) }
+        b.push_byte(123)
+        mcp_put_str(mut b, "bot", g.bot)
+        b.push_byte(44)
+        mcp_put_str_array(mut b, "servers", g.servers)
+        b.push_byte(125)
+        i += 1
+    }
+    b.push_str("]}\n")
+    mcp_fs_write_private(mcp_bots_path(root), b.to_str() ?? "", 384u32)?
+}
+
+fn mcp_grants_remove_server(g: McpBotGrant, server_id: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for s in g.servers {
+        if s != server_id { out.push(s.clone()) }
+    }
+    out
+}
+
+fn mcp_bot_enabled(root: str, bot: str, server_id: str) -> bool needs { std.sys.Fs } fails { McpFailure } {
+    if !name_ok(bot) { return false }
+    let grants = mcp_load_grants(root)?
+    for g in grants {
+        if g.bot == bot {
+            return g.servers.contains(server_id)
+        }
+    }
+    false
+}
+
+fn mcp_set_bot_enabled(root: str, bot: str, server_id: str, enabled: bool) needs { std.sys.Fs } fails { McpFailure } {
+    if !name_ok(bot) { fail mcp_failure("Choose a teammate name for the bot grant") }
+    let grants = mcp_load_grants(root)?
+    let found = false
+    let i: u64 = 0
+    while i < grants.len() {
+        if grants[i].bot == bot {
+            found = true
+            let servers = grants[i].servers.clone()
+            let next = Vec.new<str>()
+            let present = false
+            for s in servers {
+                if s == server_id { present = true }
+                if s != server_id { next.push(s.clone()) }
+            }
+            if enabled && !present { next.push(server_id.clone()) }
+            grants[i].servers = next
+        }
+        i += 1
+    }
+    if !found && enabled {
+        let servers = Vec.new<str>()
+        servers.push(server_id.clone())
+        grants.push(McpBotGrant { bot: bot.clone(), servers })
+    }
+    mcp_save_grants(root, grants)?
+}
+
+// ---- Remembered protocol and tool approvals --------------------------------
+
+fn mcp_remember_protocol(root: str, server_id: str, version: str, era: str) needs { std.sys.Fs } fails { McpFailure } {
+    if !mcp_known_version(version) { return }
+    let servers = mcp_load_servers(root)?
+    let idx = mcp_server_index(servers, server_id) ?? return
+    let s = servers[idx].clone()
+    s.cached_version = version.clone()
+    s.cached_era = era.clone()
+    servers[idx] = s
+    mcp_save_servers(root, servers)?
+}
+
+fn mcp_approve_tool(root: str, server_id: str, tool: str, fingerprint: str) needs { std.sys.Fs } fails { McpFailure } {
+    let servers = mcp_load_servers(root)?
+    let idx = mcp_server_index(servers, server_id) ?? fail mcp_failure("unknown MCP server ${server_id}")
+    let s = servers[idx].clone()
+    let replaced = false
+    let i: u64 = 0
+    while i < s.tools.len() {
+        if s.tools[i].name == tool {
+            s.tools[i].fingerprint = fingerprint.clone()
+            replaced = true
+        }
+        i += 1
+    }
+    if !replaced {
+        s.tools.push(McpToolApproval { name: tool.clone(), fingerprint: fingerprint.clone() })
+    }
+    servers[idx] = s
+    mcp_save_servers(root, servers)?
+}
+
+fn mcp_approved_fingerprint(server: McpServer, tool: str) -> Option<str> {
+    for t in server.tools {
+        if t.name == tool { return .Some(t.fingerprint.clone()) }
+    }
+    .None
+}
+
+fn mcp_tool_approved(server: McpServer, tool: str, fingerprint: str) -> bool {
+    mcp_approved_fingerprint(server, tool) is .Some(fp) && fp == fingerprint
+}
+
+fn mcp_approve_command(root: str, server_id: str, text: str, fingerprint: str) needs { std.sys.Fs } fails { McpFailure } {
+    let servers = mcp_load_servers(root)?
+    let idx = mcp_server_index(servers, server_id) ?? fail mcp_failure("unknown MCP server ${server_id}")
+    let s = servers[idx].clone()
+    s.command_approval = fingerprint.clone()
+    s.command_approval_text = text.clone()
+    servers[idx] = s
+    mcp_save_servers(root, servers)?
+}
+
+// ---- Token metadata ---------------------------------------------------------
+
+fn mcp_token_path(root: str, server_id: str) -> str {
+    "${mcp_tokens_dir(root)}/${server_id}.json"
+}
+
+fn mcp_load_token_meta(root: str, server_id: str) -> McpTokenMeta needs { std.sys.Fs } fails { McpFailure } {
+    let path = mcp_token_path(root, server_id)
+    if !mcp_fs_exists(path)? { return McpTokenMeta { server_id: server_id.clone() } }
+    let text = mcp_fs_read_text(path)?
+    let doc = mcp_parse_doc(text)?
+    let node = doc.root()
+    if !node.is_object() { fail mcp_failure("token metadata is invalid") }
+    McpTokenMeta {
+        server_id: server_id.clone(),
+        issuer: mcp_json_object_field(node, "issuer") ?? "",
+        resource: mcp_json_object_field(node, "resource") ?? "",
+        token_type: mcp_json_object_field(node, "tokenType") ?? "Bearer",
+        expires_at_ms: mcp_json_u64_field(node, "expiresAtMs") ?? 0,
+        scopes: mcp_json_object_field(node, "scopes") ?? "",
+        has_refresh: mcp_json_bool_field(node, "hasRefresh") ?? false,
+        client_id: mcp_json_object_field(node, "clientId") ?? "",
+        authorization_server: mcp_json_object_field(node, "authorizationServer") ?? "",
+        obtained_at_ms: mcp_json_u64_field(node, "obtainedAtMs") ?? 0,
+        client_assertion_alg: mcp_json_object_field(node, "clientAssertionAlg") ?? "",
+    }
+}
+
+fn mcp_save_token_meta(root: str, meta: McpTokenMeta) needs { std.sys.Fs } fails { McpFailure } {
+    let dir = mcp_tokens_dir(root)
+    mcp_private_dir(dir)?
+    let b = std.bytes.Bytes.new()
+    b.push_byte(123)
+    mcp_put_str(mut b, "serverId", meta.server_id)
+    b.push_byte(44)
+    mcp_put_str(mut b, "issuer", meta.issuer)
+    b.push_byte(44)
+    mcp_put_str(mut b, "resource", meta.resource)
+    b.push_byte(44)
+    mcp_put_str(mut b, "tokenType", meta.token_type)
+    b.push_byte(44)
+    mcp_put_u64(mut b, "expiresAtMs", meta.expires_at_ms)
+    b.push_byte(44)
+    mcp_put_str(mut b, "scopes", meta.scopes)
+    b.push_byte(44)
+    mcp_put_bool(mut b, "hasRefresh", meta.has_refresh)
+    b.push_byte(44)
+    mcp_put_str(mut b, "clientId", meta.client_id)
+    b.push_byte(44)
+    mcp_put_str(mut b, "authorizationServer", meta.authorization_server)
+    b.push_byte(44)
+    mcp_put_u64(mut b, "obtainedAtMs", meta.obtained_at_ms)
+    b.push_byte(44)
+    mcp_put_str(mut b, "clientAssertionAlg", meta.client_assertion_alg)
+    b.push_byte(125)
+    b.push_byte(10)
+    mcp_fs_write_private(mcp_token_path(root, meta.server_id), b.to_str() ?? "", 384u32)?
+}
+
+// ---- Minimal import from other apps ----------------------------------------
+
+struct McpImportEntry {
+    id: str,
+    name: str,
+    transport: str,
+    url: str,
+    command: Vec<str>,
+    env_names: Vec<str>,
+    env_values: Vec<(str, str)>,
+    header_names: Vec<str>,
+    header_values: Vec<(str, str)>,
+}
+
+fn mcp_import_read(path: str) -> Vec<McpImportEntry> needs { std.sys.Fs } fails { McpFailure } {
+    let text = mcp_fs_read_text(path)?
+    let doc = mcp_parse_doc(text)?
+    let root = doc.root()
+    let servers_node = if root.get("mcpServers") is .Some(v) {
+        v
+    } else if root.get("servers") is .Some(v) {
+        // VS Code style: {"mcp":{"servers":{...}}} or {"servers":{...}}
+        v
+    } else if root.get("mcp") is .Some(m) {
+        if m.get("servers") is .Some(v) { v } else { fail mcp_failure("no MCP servers found in ${path}") }
+    } else {
+        fail mcp_failure("no MCP servers found in ${path}")
+    }
+    if !servers_node.is_object() { fail mcp_failure("MCP servers must be an object") }
+    let out = Vec.new<McpImportEntry>()
+    let fields = servers_node.fields()
+    loop {
+        let next = fields.next(servers_node)
+        if next is .Some(f) {
+            let raw_id = f.key_str()
+            let id = mcp_sanitize_id(raw_id)
+            if id.is_empty() { continue }
+            let node = f.value
+            if !node.is_object() { continue }
+            let entry = McpImportEntry {
+                id: id.clone(),
+                name: raw_id.clone(),
+                transport: if mcp_json_object_field(node, "url") is .Some { "http" } else { "stdio" },
+                url: mcp_json_object_field(node, "url") ?? "",
+                command: [],
+                env_names: [],
+                env_values: [],
+                header_names: [],
+                header_values: [],
+            }
+            if entry.transport == "stdio" {
+                let cmd = mcp_json_object_field(node, "command") ?? ""
+                if !cmd.is_empty() { entry.command.push(cmd) }
+                if node.get("args") is .Some(args) {
+                    if args.is_array() {
+                        let elems = args.elems()
+                        loop {
+                            let a = elems.next(args)
+                            if a is .Some(v) {
+                                if v.as_str() is .Some(st) { entry.command.push(st.clone()) }
+                            } else { break }
+                        }
+                    }
+                }
+                if node.get("env") is .Some(env) {
+                    if env.is_object() {
+                        let ef = env.fields()
+                        loop {
+                            let e = ef.next(env)
+                            if e is .Some(ev) {
+                                let k = ev.key_str()
+                                if ev.value.as_str() is .Some(val) {
+                                    entry.env_names.push(k.clone())
+                                    entry.env_values.push((k.clone(), val.clone()))
+                                }
+                            } else { break }
+                        }
+                    }
+                }
+            } else {
+                if node.get("headers") is .Some(h) {
+                    if h.is_object() {
+                        let hf = h.fields()
+                        loop {
+                            let e = hf.next(h)
+                            if e is .Some(ev) {
+                                let k = ev.key_str()
+                                if ev.value.as_str() is .Some(val) {
+                                    entry.header_names.push(k.clone())
+                                    entry.header_values.push((k.clone(), val.clone()))
+                                }
+                            } else { break }
+                        }
+                    }
+                }
+            }
+            out.push(entry)
+        } else { break }
+    }
+    out
+}
+
+fn mcp_sanitize_id(raw: str) -> str {
+    let b = std.bytes.Bytes.new()
+    let limit = if raw.len() > 64 { 64u64 } else { raw.len() }
+    let i: u64 = 0
+    while i < limit {
+        let c = raw.byte(i)
+        let lower = if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+        let ok = (lower >= 97u8 && lower <= 122u8) || (lower >= 48u8 && lower <= 57u8)
+            || lower == 45u8 || lower == 95u8
+        if ok && (b.len() > 0 || (lower >= 97u8 && lower <= 122u8)) { b.push_byte(lower) }
+        else if ok && b.len() == 0 { b.push_byte(lower) }
+        else if b.len() > 0 && b.byte(b.len() - 1) != 45u8 && b.byte(b.len() - 1) != 95u8 { b.push_byte(45u8) }
+        i += 1
+    }
+    let text = b.to_str() ?? ""
+    text.trim().clone()
+}
+
+test "MCP server records round trip without secrets" {
+    let s = McpServer {
+        id: "weather",
+        name: "Weather",
+        transport: "http",
+        url: "https://example.com/mcp",
+        auth: "oauth",
+        scopes: "read",
+        extensions: ["io.modelcontextprotocol/tasks".clone()],
+    }
+    let encoded = mcp_encode_server(s)
+    assert !encoded.contains("secret")
+    let doc = mcp_parse_doc(encoded)?
+    let decoded = mcp_decode_server(doc.root())?
+    assert decoded.id == "weather" && decoded.url == "https://example.com/mcp"
+    assert decoded.extensions == ["io.modelcontextprotocol/tasks"]
+    assert decoded.timeout_ms == MCP_DEFAULT_TIMEOUT_MS
+    assert decoded.tools.is_empty()
+}
+
+test "MCP tool approvals bind to fingerprints" {
+    let s = McpServer { id: "s", name: "S", tools: [McpToolApproval { name: "read", fingerprint: "aaa" }] }
+    assert mcp_tool_approved(s, "read", "aaa")
+    assert !mcp_tool_approved(s, "read", "bbb")
+    assert !mcp_tool_approved(s, "write", "aaa")
+}
+
+test "MCP import parses common mcpServers shape and enables nothing" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/other.json", std.bytes.of_str("{\"mcpServers\":{\"Weather\":{\"url\":\"https://w.example/mcp\",\"headers\":{\"X-Key\":\"s3cret\"}},\"Local\":{\"command\":\"node\",\"args\":[\"server.js\"],\"env\":{\"TOKEN\":\"abc\"}}}}"))?
+        let entries = mcp_import_read("/other.json")?
+        assert entries.len() == 2
+        assert entries[0].id == "weather" && entries[0].url == "https://w.example/mcp"
+        assert entries[0].header_values[0].1 == "s3cret"
+        assert entries[1].command == ["node", "server.js"]
+        assert entries[1].env_names == ["TOKEN"]
+        assert mcp_load_grants("/state/mcp")?.is_empty()
+    }
+}
+
+test "MCP file secret layer is owner-only and round trips" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("mcp-secrets")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        provide { McpSecrets.File(std.test.TempDir.path(tmp)), SystemCrypto.Live, SystemCryptoOs, std.Unsafe, NetworkNative} {
+            McpSecrets.set("mcp:a:token", "value")?
+            assert (McpSecrets.get("mcp:a:token")? ?? "") == "value"
+            McpSecrets.delete("mcp:a:token")?
+            assert McpSecrets.get("mcp:a:token")?.is_none()
+        }
+    }
+}

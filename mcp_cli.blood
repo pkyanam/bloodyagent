@@ -1,0 +1,986 @@
+namespace bloodyagent
+
+// `bloody mcp` commands. Every command accepts --json and prints one JSON
+// object; secrets are read from stdin/environment, stored in the OS secret
+// store, and never printed or placed in argv.
+
+fn mcp_cli_stdout(text: str) -> () needs { std.sys.Stdio } fails { McpFailure } {
+    try { std.sys.Stdio.write_out(std.bytes.of_str(text).view_of())? } catch {
+        std.sys.IoError { .. } => fail mcp_failure("could not write output")
+    }
+}
+
+fn mcp_cli_json_str(s: str) -> str {
+    std.json.encode(s)
+}
+
+fn mcp_cli_error(json: bool, message: str) -> () needs { std.sys.Stdio } {
+    if json {
+        let _ = try { mcp_cli_stdout("{\"ok\":false,\"error\":${std.json.encode(message)}}\n")?; 0u64 } catch { McpFailure { .. } => 0u64 }
+    } else {
+        let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("mcp: ${message}\n").view_of())?; 0u64 } catch { std.sys.IoError { .. } => 0u64 }
+    }
+}
+
+fn mcp_cli_has(args: Vec<str>, flag: str) -> bool {
+    for a in args { if a == flag { return true } }
+    false
+}
+
+fn mcp_cli_strip_flag(args: Vec<str>, flag: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for a in args { if a != flag { out.push(a.clone()) } }
+    out
+}
+
+fn mcp_cli_option(args: Vec<str>, flag: str) -> Option<str> {
+    let i: u64 = 0
+    while i + 1u64 < args.len() {
+        if args[i] == flag { return .Some(args[i + 1u64].clone()) }
+        i += 1
+    }
+    .None
+}
+
+fn mcp_cli_options(args: Vec<str>, flag: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    while i + 1u64 < args.len() {
+        if args[i] == flag { out.push(args[i + 1u64].clone()); i += 2u64 } else { i += 1u64 }
+    }
+    out
+}
+
+fn mcp_cli_read_stdin_lines() -> Vec<str> needs { std.sys.Stdio } fails { McpFailure } {
+    let raw = try { std.sys.Stdio.read_all_bytes(262_144u64)? } catch {
+        std.sys.IoError { .. } => fail mcp_failure("could not read secret from stdin")
+    }
+    let text = raw.to_str() ?? fail mcp_failure("stdin secrets are not UTF-8")
+    let out = Vec.new<str>()
+    for line in text.lines() {
+        let l = if line.ends_with("\r") { line[0..line.len() - 1].clone() } else { line.clone() }
+        out.push(l)
+    }
+    out
+}
+
+fn mcp_cli_bool_json(value: bool) -> str {
+    if value { "true" } else { "false" }
+}
+
+fn mcp_cli_header_json(json: bool, key: str, value: str) -> str {
+    if json { "\"${key}\":${std.json.encode(value)}" } else { "${key}: ${value}" }
+}
+
+fn mcp_cli_server_json(server: McpServer, root: str, detailed: bool) -> str needs { std.sys.Fs, McpSecrets } fails { McpFailure } {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(123)
+    mcp_put_str(mut b, "id", server.id)
+    b.push_byte(44)
+    mcp_put_str(mut b, "name", server.name)
+    b.push_byte(44)
+    mcp_put_str(mut b, "transport", server.transport)
+    b.push_byte(44)
+    mcp_put_str(mut b, "auth", server.auth)
+    if server.transport == "stdio" {
+        b.push_byte(44)
+        mcp_put_key(mut b, "command")
+        b.push_byte(91)
+        let i: u64 = 0
+        for c in server.command {
+            if i > 0 { b.push_byte(44) }
+            b.push_str(std.json.encode(c))
+            i += 1
+        }
+        b.push_byte(93)
+        if !server.cwd.is_empty() { b.push_byte(44); mcp_put_str(mut b, "cwd", server.cwd) }
+        b.push_byte(44)
+        mcp_put_bool(mut b, "commandApproved", !server.command_approval.is_empty())
+    } else {
+        b.push_byte(44)
+        mcp_put_str(mut b, "url", server.url)
+    }
+    if !server.client_id.is_empty() { b.push_byte(44); mcp_put_str(mut b, "clientId", server.client_id) }
+    if !server.issuer.is_empty() { b.push_byte(44); mcp_put_str(mut b, "issuer", server.issuer) }
+    if !server.scopes.is_empty() { b.push_byte(44); mcp_put_str(mut b, "scopes", server.scopes) }
+    if !server.cached_version.is_empty() { b.push_byte(44); mcp_put_str(mut b, "protocolVersion", server.cached_version) }
+    if !server.cached_era.is_empty() { b.push_byte(44); mcp_put_str(mut b, "era", server.cached_era) }
+    if !server.token_auth_method.is_empty() { b.push_byte(44); mcp_put_str(mut b, "tokenAuthMethod", server.token_auth_method) }
+    if !server.client_assertion_alg.is_empty() { b.push_byte(44); mcp_put_str(mut b, "clientAssertionAlg", server.client_assertion_alg) }
+    if detailed {
+        b.push_byte(44)
+        mcp_put_bool(mut b, "allowPrivate", server.allow_private)
+        b.push_byte(44)
+        mcp_put_str(mut b, "protocol", server.protocol)
+        b.push_byte(44)
+        mcp_put_u64(mut b, "timeoutMs", server.timeout_ms)
+        b.push_byte(44)
+        mcp_put_bool(mut b, "sampling", server.sampling)
+        b.push_byte(44)
+        mcp_put_u64(mut b, "samplingLimit", server.sampling_limit)
+        b.push_byte(44)
+        mcp_put_bool(mut b, "rootsEnabled", server.roots_enabled)
+        b.push_byte(44)
+        mcp_put_bool(mut b, "elicitation", server.elicitation)
+        b.push_byte(44)
+        mcp_put_str_array(mut b, "extensions", server.extensions)
+        b.push_byte(44)
+        mcp_put_str(mut b, "source", server.source)
+        if !server.log_level.is_empty() { b.push_byte(44); mcp_put_str(mut b, "logLevel", server.log_level) }
+        b.push_byte(44)
+        mcp_put_key(mut b, "toolApprovals")
+        b.push_byte(91)
+        let ti: u64 = 0
+        for t in server.tools {
+            if ti > 0 { b.push_byte(44) }
+            b.push_byte(123)
+            mcp_put_str(mut b, "name", t.name)
+            b.push_byte(44)
+            mcp_put_str(mut b, "fingerprint", t.fingerprint)
+            b.push_byte(125)
+            ti += 1
+        }
+        b.push_byte(93)
+        if !server.header_names.is_empty() {
+            b.push_byte(44)
+            mcp_put_str_array(mut b, "headerNames", server.header_names)
+        }
+        if !server.env_names.is_empty() {
+            b.push_byte(44)
+            mcp_put_str_array(mut b, "envNames", server.env_names)
+        }
+        let meta = mcp_load_token_meta(root, server.id.clone())?
+        if !meta.issuer.is_empty() {
+            b.push_byte(44)
+            mcp_put_key(mut b, "token")
+            b.push_byte(123)
+            mcp_put_str(mut b, "issuer", meta.issuer.clone())
+            b.push_byte(44)
+            mcp_put_str(mut b, "resource", meta.resource.clone())
+            b.push_byte(44)
+            mcp_put_u64(mut b, "expiresAtMs", meta.expires_at_ms)
+            b.push_byte(44)
+            mcp_put_bool(mut b, "hasRefresh", meta.has_refresh)
+            if !meta.scopes.is_empty() { b.push_byte(44); mcp_put_str(mut b, "scopes", meta.scopes.clone()) }
+            if !meta.client_assertion_alg.is_empty() { b.push_byte(44); mcp_put_str(mut b, "clientAssertionAlg", meta.client_assertion_alg.clone()) }
+            b.push_byte(125)
+        }
+    }
+    b.push_byte(125)
+    b.to_str() ?? "{}"
+}
+
+fn mcp_cli_load_server(root: str, id: str) -> McpServer needs { std.sys.Fs } fails { McpFailure } {
+    if id.is_empty() { fail mcp_failure("MCP server id is required") }
+    let servers = mcp_load_servers(root)?
+    mcp_find_server(servers, id) ?? fail mcp_failure("unknown MCP server ${id}")
+}
+
+fn mcp_cli_write_server(root: str, server: McpServer) needs { std.sys.Fs } fails { McpFailure } {
+    mcp_upsert_server(root, server)?
+}
+
+fn mcp_cli_default_ctx(server: McpServer) -> McpRequestContext needs { std.sys.Env } {
+    let ctx = McpRequestContext { bot: "".clone(), origin: "person".clone() }
+    ctx.traceparent = std.sys.Env.var("TRACEPARENT") ?? ""
+    ctx.tracestate = std.sys.Env.var("TRACESTATE") ?? ""
+    ctx.baggage = std.sys.Env.var("BAGGAGE") ?? ""
+    ctx
+}
+
+fn mcp_cli_write_secret(server_id: str, purpose: str, value: str) needs { McpSecrets } fails { McpFailure } {
+    mcp_secret_set(server_id, purpose, value)?
+}
+
+fn mcp_cli_add(args_in: Vec<str>, root: str, json: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, McpSecrets, SystemCrypto } fails { McpFailure } {
+    if args_in.len() < 3u64 { fail mcp_failure("usage: bloody mcp add ID URL|--stdio CMD... [options]") }
+    let id = args_in[1].clone()
+    if !name_ok(id) { fail mcp_failure("MCP server id must be a lowercase slug (1-32 chars)") }
+    let server = McpServer { id: id.clone(), name: id.clone() }
+    let auth_set = false
+    let pending_client_secret = false
+    let pending_api_key = false
+    let pending_password = false
+    let pending_private_key_path = ""
+    let pending_env = Vec.new<str>()
+    let pending_headers = Vec.new<str>()
+    let generate_key = false
+    let approve_command = false
+        let start = 2u64
+    let url_set = false
+    if !args_in[2].starts_with("--") {
+        server.transport = "http".clone()
+        server.url = args_in[2].clone()
+        url_set = true
+        start = 3u64
+    }
+    let i = start
+    while i < args_in.len() {
+        let a = args_in[i]
+        if a == "--stdio" {
+            server.transport = "stdio".clone()
+            i += 1
+            if i < args_in.len() && args_in[i] == "--" { i += 1 }
+            while i < args_in.len() {
+                server.command.push(args_in[i].clone())
+                i += 1
+            }
+            break
+        } else if a == "--name" && i + 1u64 < args_in.len() { server.name = args_in[i + 1u64].clone(); i += 2u64 }
+        else if a == "--auth" && i + 1u64 < args_in.len() { server.auth = args_in[i + 1u64].clone(); auth_set = true; i += 2u64 }
+        else if a == "--client-id" && i + 1u64 < args_in.len() { server.client_id = args_in[i + 1u64].clone(); i += 2u64 }
+        else if a == "--issuer" && i + 1u64 < args_in.len() { server.issuer = args_in[i + 1u64].clone(); i += 2u64 }
+        else if a == "--idp-issuer" && i + 1u64 < args_in.len() { server.idp_issuer = args_in[i + 1u64].clone(); i += 2u64 }
+        else if a == "--scopes" && i + 1u64 < args_in.len() { server.scopes = args_in[i + 1u64].clone(); i += 2u64 }
+        else if a == "--api-key-header" && i + 1u64 < args_in.len() { server.api_key_header = args_in[i + 1u64].clone(); i += 2u64 }
+        else if a == "--api-key-scheme" && i + 1u64 < args_in.len() { server.api_key_scheme = args_in[i + 1u64].clone(); i += 2u64 }
+        else if a == "--basic-user" && i + 1u64 < args_in.len() { server.basic_user = args_in[i + 1u64].clone(); i += 2u64 }
+        else if a == "--protocol" && i + 1u64 < args_in.len() { server.protocol = args_in[i + 1u64].clone(); i += 2u64 }
+        else if a == "--timeout-ms" && i + 1u64 < args_in.len() {
+            let n = std.num.parse_u64(args_in[i + 1u64]) ?? fail mcp_failure("--timeout-ms must be a number")
+            if n == 0u64 || n > MCP_MAX_TIMEOUT_MS { fail mcp_failure("--timeout-ms is out of range") }
+            server.timeout_ms = n
+            i += 2u64
+        }
+        else if a == "--extension" && i + 1u64 < args_in.len() { server.extensions.push(args_in[i + 1u64].clone()); i += 2u64 }
+        else if a == "--sampling-limit" && i + 1u64 < args_in.len() {
+            server.sampling_limit = std.num.parse_u64(args_in[i + 1u64]) ?? fail mcp_failure("--sampling-limit must be a number")
+            if server.sampling_limit > 0u64 { server.sampling = true }
+            i += 2u64
+        }
+        else if a == "--roots-enabled" { server.roots_enabled = true; i += 1u64 }
+        else if a == "--roots-json" && i + 1u64 < args_in.len() { server.roots_json = args_in[i + 1u64].clone(); server.roots_enabled = true; i += 2u64 }
+        else if a == "--log-level" && i + 1u64 < args_in.len() { server.log_level = args_in[i + 1u64].clone(); i += 2u64 }
+        else if a == "--cwd" && i + 1u64 < args_in.len() { server.cwd = args_in[i + 1u64].clone(); i += 2u64 }
+        else if a == "--allow-private" { server.allow_private = true; i += 1u64 }
+        else if a == "--pre-registered" { server.pre_registered = true; i += 1u64 }
+        else if a == "--client-secret-stdin" { pending_client_secret = true; i += 1u64 }
+        else if a == "--api-key-stdin" { pending_api_key = true; i += 1u64 }
+        else if a == "--password-stdin" { pending_password = true; i += 1u64 }
+        else if a == "--private-key-file" && i + 1u64 < args_in.len() { pending_private_key_path = args_in[i + 1u64].clone(); i += 2u64 }
+        else if a == "--generate-key" { generate_key = true; i += 1u64 }
+        else if a == "--env" && i + 1u64 < args_in.len() { pending_env.push(args_in[i + 1u64].clone()); i += 2u64 }
+        else if a == "--header" && i + 1u64 < args_in.len() { pending_headers.push(args_in[i + 1u64].clone()); i += 2u64 }
+        else if a == "--approve-command" { approve_command = true; i += 1u64 }
+        else if a == "--source" && i + 1u64 < args_in.len() { server.source = args_in[i + 1u64].clone(); i += 2u64 }
+        else { fail mcp_failure("unknown option ${a}") }
+    }
+    if server.transport == "http" && !url_set {
+        // URL may have appeared after options.
+        let url = mcp_cli_option(args_in, "--url") ?? fail mcp_failure("HTTP MCP server needs a URL or --stdio CMD")
+        server.url = url
+    }
+    if server.transport == "http" && server.url.is_empty() { fail mcp_failure("HTTP MCP server needs a URL") }
+    if server.transport == "stdio" && server.command.is_empty() { fail mcp_failure("--stdio needs a command") }
+    if !auth_set && server.transport == "stdio" { server.auth = if pending_env.len() > 0u64 { "env".clone() } else { "none".clone() } }
+    if !auth_set && pending_api_key { server.auth = "api_key".clone() }
+    if !auth_set && pending_password { server.auth = "basic".clone() }
+    if pending_client_secret && (server.auth == "none" || server.auth == "oauth" || server.auth == "pre_registered" || server.auth == "client_credentials" || server.auth == "enterprise") {
+        if server.auth == "none" { server.auth = "oauth".clone() }
+    }
+    if pending_private_key_path.is_empty() == false || generate_key {
+        if server.auth == "none" || server.auth == "oauth" { server.auth = "client_credentials".clone() }
+        server.token_auth_method = "private_key_jwt".clone()
+    }
+    if server.auth == "pre_registered" { server.auth = "oauth".clone(); server.pre_registered = true }
+    if server.auth == "basic" && server.basic_user.is_empty() { fail mcp_failure("basic auth needs --basic-user") }
+
+    // Collect stdin lines only if any secret is requested from stdin.
+    let need_stdin = pending_client_secret || pending_api_key || pending_password
+        || pending_env.len() > 0u64 || pending_headers.len() > 0u64
+    let lines = if need_stdin { mcp_cli_read_stdin_lines()? } else { Vec.new<str>() }
+    let line_index: u64 = 0
+    if pending_client_secret {
+        if line_index >= lines.len() { fail mcp_failure("--client-secret-stdin needs one line on stdin") }
+        mcp_cli_write_secret(id.clone(), "client_secret", lines[line_index])?
+        line_index += 1u64
+    }
+    if pending_api_key {
+        if line_index >= lines.len() { fail mcp_failure("--api-key-stdin needs one line on stdin") }
+        mcp_cli_write_secret(id.clone(), "api_key", lines[line_index])?
+        line_index += 1u64
+    }
+    if pending_password {
+        if line_index >= lines.len() { fail mcp_failure("--password-stdin needs one line on stdin") }
+        mcp_cli_write_secret(id.clone(), "password", lines[line_index])?
+        line_index += 1u64
+    }
+    for name in pending_env {
+        let value = if line_index < lines.len() { let v = lines[line_index].clone(); line_index += 1u64; v } else { std.sys.Env.var(name.clone()) ?? fail mcp_failure("environment value ${name} is missing (pipe one line per --env on stdin)") }
+        server.env_names.push(name.clone())
+        mcp_cli_write_secret(id.clone(), "env:${name}", value)?
+    }
+    for name in pending_headers {
+        let value = if line_index < lines.len() { let v = lines[line_index].clone(); line_index += 1u64; v } else { std.sys.Env.var("MCP_HEADER_${name}") ?? fail mcp_failure("header value ${name} is missing (pipe one line per --header on stdin)") }
+        server.header_names.push(name.clone())
+        mcp_cli_write_secret(id.clone(), "header:${name}", value)?
+    }
+    if !pending_private_key_path.is_empty() {
+        let raw = try { std.sys.Fs.read_text(pending_private_key_path.clone())? } catch {
+            std.sys.IoError { .. } => fail mcp_failure("could not read private key file")
+            std.Malformed { .. } => fail mcp_failure("private key file is not UTF-8")
+        }
+        let key_text = raw.trim()
+        let key = if mcp_assertion_key_alg(key_text.clone()).is_empty() {
+            "${SystemCrypto.key_algorithm()}:${key_text}"
+        } else { key_text.clone() }
+        let kd = mcp_assertion_key_alg(key.clone())
+        if kd.is_empty() || !SystemCrypto.alg_supported(kd.clone()) { fail mcp_failure("private key algorithm is not supported on this system") }
+        mcp_cli_write_secret(id.clone(), "private_key", key)?
+        server.client_assertion_alg = kd
+    }
+    if generate_key {
+        let (secret_key, public_key) = mcp_keygen_default_checked()?
+        mcp_cli_write_secret(id.clone(), "private_key", secret_key)?
+        let kd = mcp_assertion_key_alg(mcp_secret_get(id.clone(), "private_key")? ?? "") 
+        server.client_assertion_alg = kd
+        let _ = public_key
+    }
+    if server.auth == "oauth" && server.client_id.is_empty() && server.pre_registered {
+        fail mcp_failure("pre-registered OAuth needs --client-id")
+    }
+    if server.auth == "oauth" && server.pre_registered && server.registration_issuer.is_empty() {
+        // Bound to the configured issuer when given; otherwise to the discovered issuer at login.
+        server.registration_issuer = server.issuer.clone()
+    }
+    if server.transport == "stdio" && approve_command {
+        let fp = mcp_command_fingerprint(server.clone(), root)?
+        server.command_approval = fp
+        server.command_approval_text = mcp_command_approval_text(server.clone())
+    }
+    mcp_cli_write_server(root, server.clone())?
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":true,\"server\":")
+    out.push_str(mcp_cli_server_json(server.clone(), root, true)?)
+    if server.transport == "stdio" && !server.command_approval.is_empty() {
+        out.push_str(",\"approvedCommand\":${std.json.encode(server.command_approval_text.clone())}")
+    }
+    out.push_byte(125)
+    if json {
+        mcp_cli_stdout("${out.to_str() ?? "{}"}\n")?
+    } else {
+        mcp_cli_stdout("Added ${id} (${server.transport})\n")?
+        if server.transport == "stdio" && server.command_approval.is_empty() {
+            mcp_cli_stdout("Command approval is required on macOS before this server can run: bloody mcp add ${id} ... --approve-command\n")?
+        }
+    }
+}
+
+fn mcp_cli_list(root: str, json: bool) needs { std.sys.Fs, std.sys.Stdio, McpSecrets, std.sys.Env } fails { McpFailure } {
+    let servers = mcp_load_servers(root)?
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"ok\":true,\"servers\":[")
+    let i: u64 = 0
+    for s in servers {
+        if i > 0 { b.push_byte(44) }
+        b.push_str(mcp_cli_server_json(s, root, false)?)
+        i += 1
+    }
+    b.push_str("]}")
+    if json { mcp_cli_stdout("${b.to_str() ?? "{}"}\n")? }
+    else {
+        if servers.is_empty() { mcp_cli_stdout("No MCP servers.\n")? }
+        for s in servers {
+            let target = if s.transport == "stdio" { s.command[0].clone() } else { s.url.clone() }
+            mcp_cli_stdout("${s.id}\t${s.name}\t${s.transport}\t${s.auth}\t${target}\n")?
+        }
+    }
+}
+
+fn mcp_cli_show(root: str, id: str, json: bool) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, McpSecrets } fails { McpFailure } {
+    let server = mcp_cli_load_server(root, id)?
+    let grants = mcp_load_grants(root)?
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"ok\":true,\"server\":")
+    b.push_str(mcp_cli_server_json(server, root, true)?)
+    b.push_str(",\"enabledBots\":[")
+    let i: u64 = 0
+    for g in grants {
+        for s in g.servers {
+            if s == id {
+                if i > 0 { b.push_byte(44) }
+                b.push_str(std.json.encode(g.bot))
+                i += 1
+            }
+        }
+    }
+    b.push_str("]}")
+    if json { mcp_cli_stdout("${b.to_str() ?? "{}"}\n")? }
+    else {
+        mcp_cli_stdout("${mcp_cli_server_json(server, root, true)?}\n")?
+    }
+}
+
+fn mcp_cli_login(args: Vec<str>, root: str, json: bool) needs {bloodyagent.NetworkNative,  std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, McpSecrets, SystemCrypto } fails { McpFailure } {
+    if args.len() < 3u64 { fail mcp_failure("usage: bloody mcp login ID [options]") }
+    let id = args[2].clone()
+    let server = mcp_cli_load_server(root, id.clone())?
+    // Optional secret input before the network flow.
+    let pending_client_secret = mcp_cli_has(args.clone(), "--client-secret-stdin")
+    let pending_api_key = mcp_cli_has(args.clone(), "--api-key-stdin") || mcp_cli_has(args.clone(), "--bearer-stdin")
+    let pending_password = mcp_cli_has(args.clone(), "--password-stdin")
+    let generate_key = mcp_cli_has(args.clone(), "--generate-key")
+    let scopes_opt = mcp_cli_option(args.clone(), "--scopes")
+    let client_id_opt = mcp_cli_option(args.clone(), "--client-id")
+    let issuer_opt = mcp_cli_option(args.clone(), "--issuer")
+    let basic_user_opt = mcp_cli_option(args.clone(), "--basic-user")
+    let alg_opt = mcp_cli_option(args.clone(), "--alg")
+    let private_key_file = mcp_cli_option(args.clone(), "--private-key-file") ?? ""
+    if scopes_opt is .Some(s) { server.scopes = s }
+    if client_id_opt is .Some(c) { server.client_id = c }
+    if issuer_opt is .Some(i) { server.issuer = i }
+    if basic_user_opt is .Some(u) { server.basic_user = u }
+    if mcp_cli_has(args.clone(), "--pre-registered") {
+        server.pre_registered = true
+        if server.registration_issuer.is_empty() { server.registration_issuer = server.issuer.clone() }
+    }
+    let lines = if pending_client_secret || pending_api_key || pending_password { mcp_cli_read_stdin_lines()? } else { Vec.new<str>() }
+    let line_index: u64 = 0
+    if pending_client_secret {
+        if line_index >= lines.len() { fail mcp_failure("--client-secret-stdin needs one line on stdin") }
+        mcp_cli_write_secret(id.clone(), "client_secret", lines[line_index])?
+        line_index += 1u64
+    }
+    if pending_api_key {
+        if line_index >= lines.len() { fail mcp_failure("--api-key-stdin needs one line on stdin") }
+        mcp_cli_write_secret(id.clone(), "api_key", lines[line_index])?
+        line_index += 1u64
+        if mcp_cli_has(args.clone(), "--bearer-stdin") && server.auth == "none" { server.auth = "bearer".clone() }
+        if server.auth == "none" { server.auth = "api_key".clone() }
+    }
+    if pending_password {
+        if line_index >= lines.len() { fail mcp_failure("--password-stdin needs one line on stdin") }
+        mcp_cli_write_secret(id.clone(), "password", lines[line_index])?
+        line_index += 1u64
+        if server.auth == "none" { server.auth = "basic".clone() }
+    }
+    if !private_key_file.is_empty() {
+        let raw = try { std.sys.Fs.read_text(private_key_file.clone())? } catch {
+            std.sys.IoError { .. } => fail mcp_failure("could not read private key file")
+            std.Malformed { .. } => fail mcp_failure("private key file is not UTF-8")
+        }
+        let key_text = raw.trim()
+        let key = if mcp_assertion_key_alg(key_text.clone()).is_empty() { "${SystemCrypto.key_algorithm()}:${key_text}" } else { key_text }
+        let kd = mcp_assertion_key_alg(key.clone())
+        if kd.is_empty() || !SystemCrypto.alg_supported(kd.clone()) { fail mcp_failure("private key algorithm is not supported") }
+        mcp_cli_write_secret(id.clone(), "private_key", key)?
+        server.token_auth_method = "private_key_jwt".clone()
+        server.client_assertion_alg = kd
+    }
+    if generate_key {
+        // Discover what the server accepts so ML-DSA is offered when listed.
+        let preferred = if alg_opt is .Some(a) { a } else {
+            if server.transport == "http" {
+                let prm = try { mcp_discover_protected_resource(server.url.clone(), McpWwwAuthenticate {}, server.timeout_ms, server.allow_private)? } catch { McpFailure { .. } => McpProtectedResource { resource: "".clone(), authorization_servers: Vec.new<str>(), scopes_supported: Vec.new<str>() } }
+                if prm.authorization_servers.len() > 0u64 {
+                    let meta_opt: Option<McpAuthMetadata> = try { .Some(mcp_discover_auth_server(prm.authorization_servers[0].clone(), server.timeout_ms, server.allow_private)?) } catch { McpFailure { .. } => .None }
+                    match meta_opt {
+                        .Some(meta) => mcp_pick_assertion_alg(meta.signing_algs)?,
+                        .None => SystemCrypto.key_algorithm(),
+                    }
+                } else { SystemCrypto.key_algorithm() }
+            } else { SystemCrypto.key_algorithm() }
+        }
+        let (secret_key, public_key) = mcp_keygen_checked(preferred.clone())?
+        mcp_cli_write_secret(id.clone(), "private_key", secret_key)?
+        server.token_auth_method = "private_key_jwt".clone()
+        server.client_assertion_alg = preferred.clone()
+        let _ = public_key
+    }
+    mcp_cli_write_server(root, server.clone())?
+    let result_meta: McpTokenMeta = if server.auth == "oauth" || server.auth == "api_key" || server.auth == "bearer" || server.auth == "basic" || server.auth == "custom_headers" || server.auth == "env" || server.auth == "none" {
+        if server.auth == "oauth" {
+            mcp_oauth_login(server.clone(), root, 300_000u64)?
+        } else {
+            if server.auth == "api_key" || server.auth == "bearer" {
+                let _ = mcp_secret_get(id.clone(), "api_key")? ?? fail mcp_failure("no API key was provided; use --api-key-stdin")
+            }
+            if server.auth == "basic" {
+                let _ = mcp_secret_get(id.clone(), "password")? ?? fail mcp_failure("no password was provided; use --password-stdin")
+            }
+            McpTokenMeta { server_id: id.clone() }
+        }
+    } else if server.auth == "client_credentials" {
+        let _ = mcp_client_credentials_token(server.clone(), root)?
+        mcp_load_token_meta(root, id.clone())?
+    } else if server.auth == "device_code" {
+        let device = mcp_device_request_code(server.clone(), root, server.timeout_ms)?
+        std.sys.Stdio.eprintln("Open ${device.verification_uri} and enter code ${device.user_code}")
+        let _ = mcp_open_browser(device.verification_uri.clone())
+        let deadline = std.sys.Clock.now() + device.expires_in * 1_000_000_000u64
+        let interval = if device.interval == 0u64 { 5u64 } else { device.interval }
+        let done = false
+        let meta = McpTokenMeta { server_id: id.clone() }
+        while !done {
+            if std.sys.Clock.now() >= deadline { fail mcp_failure("device code expired; start sign-in again") }
+            std.sys.Clock.sleep(std.time.seconds(interval.to_i64()))
+            match mcp_device_poll_once(server.clone(), root, device.clone())? {
+                .Some(m) => { meta = m; done = true }
+                .None => { }
+            }
+        }
+        meta
+    } else if server.auth == "enterprise" {
+        mcp_enterprise_login(server.clone(), root, 300_000u64)?
+    } else {
+        fail mcp_failure("unsupported auth method ${server.auth}")
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":true,\"server\":${std.json.encode(id.clone())},\"auth\":${std.json.encode(server.auth.clone())}")
+    if !result_meta.issuer.is_empty() {
+        out.push_str(",\"issuer\":${std.json.encode(result_meta.issuer.clone())}")
+        out.push_str(",\"resource\":${std.json.encode(result_meta.resource.clone())}")
+        out.push_str(",\"expiresAtMs\":${result_meta.expires_at_ms}")
+        out.push_str(",\"hasRefresh\":${mcp_cli_bool_json(result_meta.has_refresh)}")
+        if !result_meta.client_assertion_alg.is_empty() {
+            out.push_str(",\"clientAssertionAlg\":${std.json.encode(result_meta.client_assertion_alg.clone())}")
+        }
+    }
+    out.push_byte(125)
+    if json { mcp_cli_stdout("${out.to_str() ?? "{}"}\n")? }
+    else { mcp_cli_stdout("Signed in ${id} (${server.auth})\n")? }
+}
+
+fn mcp_cli_logout(root: str, id: str, json: bool) needs { std.sys.Fs, std.sys.Stdio, McpSecrets, std.sys.Env } fails { McpFailure } {
+    let _ = mcp_cli_load_server(root, id.clone())?
+    mcp_secret_delete(id.clone(), "access_token")?
+    mcp_secret_delete(id.clone(), "refresh_token")?
+    mcp_secret_delete(id.clone(), "id_token")?
+    mcp_secret_delete(id.clone(), "device_code")?
+    mcp_secret_delete(id.clone(), "enterprise_assertion")?
+    mcp_fs_remove(mcp_token_path(root, id.clone()))?
+    if json { mcp_cli_stdout("{\"ok\":true,\"server\":${std.json.encode(id)},\"signedOut\":true}\n")? }
+    else { mcp_cli_stdout("Signed out ${id}\n")? }
+}
+
+fn mcp_cli_test(root: str, id: str, json: bool) needs {bloodyagent.NetworkNative,  std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio, McpSecrets, SystemCrypto } fails { McpFailure } {
+    let server = mcp_cli_load_server(root, id.clone())?
+    let ctx = mcp_cli_default_ctx(server.clone())
+    let list = mcp_list_tools(server.clone(), root.clone(), ctx)?
+    let reloaded = mcp_cli_load_server(root, id.clone())?
+    let b = std.bytes.Bytes.new()
+    b.push_byte(123)
+    mcp_put_key(mut b, "ok")
+    b.push_str("true")
+    b.push_byte(44)
+    mcp_put_str(mut b, "server", id.clone())
+    b.push_byte(44)
+    mcp_put_str(mut b, "version", if reloaded.cached_version.is_empty() { "unknown".clone() } else { reloaded.cached_version.clone() })
+    b.push_byte(44)
+    mcp_put_str(mut b, "era", if reloaded.cached_era.is_empty() { "unknown".clone() } else { reloaded.cached_era.clone() })
+    b.push_byte(44)
+    mcp_put_str(mut b, "auth", server.auth.clone())
+    b.push_byte(44)
+    mcp_put_key(mut b, "tools")
+    b.push_u64(list.tools.len())
+    b.push_byte(44)
+    mcp_put_key(mut b, "skippedTools")
+    b.push_u64(list.skipped)
+    b.push_byte(44)
+    mcp_put_str(mut b, "serverName", server.name.clone())
+    b.push_byte(125)
+    if json { mcp_cli_stdout("${b.to_str() ?? "{}"}\n")? }
+    else { mcp_cli_stdout("${id}: ${reloaded.cached_version} (${reloaded.cached_era}), ${list.tools.len()} tools, auth ${server.auth}\n")? }
+}
+
+fn mcp_cli_tools(root: str, args: Vec<str>, json: bool) needs {bloodyagent.NetworkNative,  std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio, McpSecrets, SystemCrypto } fails { McpFailure } {
+    let id = args[2].clone()
+    let approve = mcp_cli_has(args.clone(), "--approve")
+    let server = mcp_cli_load_server(root, id.clone())?
+    let ctx = mcp_cli_default_ctx(server.clone())
+    let list = mcp_list_tools(server.clone(), root.clone(), ctx.clone())?
+    let home = try { team_home()? } catch { std.sys.IoError { .. } => fail mcp_failure("workspace home is unavailable") }
+    let source = try { mcp_tools_source(home, root.clone(), server.clone(), ctx)? } catch { McpFailure { .. } => tools_make_source(mcp_tools_source_id(id.clone()), "mcp", server.name.clone(), true, "1".clone(), Vec.new<ToolDef>()) ?? fail mcp_failure("could not sync tools") }
+    let _ = source
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"ok\":true,\"server\":${std.json.encode(id.clone())},\"approved\":${mcp_cli_bool_json(approve)},\"tools\":[")
+    let i: u64 = 0
+    for tool in list.tools {
+        if approve {
+            mcp_approve_tool(root, id.clone(), tool.name.clone(), tool.fingerprint.clone())?
+        }
+        if i > 0 { out.push_byte(44) }
+        out.push_byte(123)
+        mcp_put_str(mut out, "name", tool.name.clone())
+        out.push_byte(44)
+        mcp_put_str(mut out, "title", tool.title.clone())
+        out.push_byte(44)
+        mcp_put_str(mut out, "description", tool.description.clone())
+        out.push_byte(44)
+        mcp_put_str(mut out, "fingerprint", tool.fingerprint.clone())
+        out.push_byte(44)
+        mcp_put_str(mut out, "registryName", mcp_tools_registry_name(tool.name.clone())?)
+        out.push_byte(44)
+        mcp_put_bool(mut out, "approved", approve || mcp_approved_fingerprint(server.clone(), tool.name.clone()).is_some())
+        out.push_byte(125)
+        i += 1
+    }
+    out.push_byte(93)
+    out.push_byte(125)
+    if json { mcp_cli_stdout("${out.to_str() ?? "{}"}\n")? }
+    else {
+        if approve { mcp_cli_stdout("Approved ${list.tools.len()} tool fingerprints for ${id}\n")? }
+        for tool in list.tools {
+            let mark = if mcp_tool_approved(mcp_cli_load_server(root, id.clone())?, tool.name.clone(), tool.fingerprint.clone()) { "approved" } else { "needs approval" }
+            mcp_cli_stdout("${tool.name}\t${mark}\t${tool.fingerprint}\n")?
+        }
+    }
+}
+
+fn mcp_cli_call(root: str, args: Vec<str>, json: bool) needs {bloodyagent.NetworkNative,  std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio, McpSecrets, SystemCrypto } fails { McpFailure } {
+    if args.len() < 4u64 { fail mcp_failure("usage: bloody mcp call ID TOOL [--args JSON|--args-stdin]") }
+    let id = args[2].clone()
+    let tool = args[3].clone()
+    let server = mcp_cli_load_server(root, id.clone())?
+    let args_opt = mcp_cli_option(args.clone(), "--args")
+    let args_stdin = mcp_cli_has(args.clone(), "--args-stdin")
+    let arguments_json = if args_stdin {
+        let raw = try { std.sys.Stdio.read_all_bytes(262_144u64)? } catch { std.sys.IoError { .. } => fail mcp_failure("could not read arguments from stdin") }
+        raw.to_str() ?? fail mcp_failure("arguments on stdin are not UTF-8")
+    } else if args_opt is .Some(a) { a } else { "{}".clone() }
+    let answers_opt = mcp_cli_option(args.clone(), "--answers")
+    let answers_stdin = mcp_cli_has(args.clone(), "--answers-stdin")
+    let answers = if answers_stdin {
+        let raw = try { std.sys.Stdio.read_all_bytes(262_144u64)? } catch { std.sys.IoError { .. } => fail mcp_failure("could not read answers") }
+        raw.to_str() ?? "{}"
+    } else if answers_opt is .Some(a) { a } else { "{}".clone() }
+    let ctx = mcp_cli_default_ctx(server.clone())
+    ctx.full_access = mcp_cli_has(args.clone(), "--full-access")
+    ctx.answers_json = answers
+    ctx.url_consent = mcp_cli_has(args.clone(), "--url-consent")
+    ctx.allow_input_rounds = 4u64
+    if mcp_cli_option(args.clone(), "--sampling-limit") is .Some(n) {
+        ctx.sampling_limit = std.num.parse_u64(n) ?? 0u64
+    }
+    if mcp_cli_option(args.clone(), "--progress-token") is .Some(p) { ctx.progress_token = p }
+    let result = mcp_call_tool(server.clone(), root, tool.clone(), arguments_json, ctx)?
+    let out = std.bytes.Bytes.new()
+    out.push_byte(123)
+    mcp_put_key(mut out, "ok")
+    out.push_str(if !result.outcome.needs_person && !result.outcome.limit_reached && result.outcome.rpc.ok && !result.is_error { "true" } else { "false" })
+    out.push_byte(44)
+    mcp_put_str(mut out, "server", id.clone())
+    out.push_byte(44)
+    mcp_put_str(mut out, "tool", tool.clone())
+    out.push_byte(44)
+    mcp_put_str(mut out, "version", result.outcome.version.clone())
+    out.push_byte(44)
+    mcp_put_bool(mut out, "needsPerson", result.outcome.needs_person)
+    out.push_byte(44)
+    mcp_put_bool(mut out, "limitReached", result.outcome.limit_reached)
+    out.push_byte(44)
+    mcp_put_bool(mut out, "isError", result.is_error)
+    if !result.outcome.message.is_empty() { out.push_byte(44); mcp_put_str(mut out, "message", result.outcome.message.clone()) }
+    if !result.text.is_empty() { out.push_byte(44); mcp_put_str(mut out, "text", result.text.clone()) }
+    if !result.structured_json.is_empty() { out.push_byte(44); mcp_put_raw(mut out, "structuredContent", result.structured_json.clone()) }
+    if !result.outcome.rpc.ok { out.push_byte(44); mcp_put_str(mut out, "error", mcp_error_message(result.outcome.rpc)) }
+    out.push_byte(125)
+    if json { mcp_cli_stdout("${out.to_str() ?? "{}"}\n")? }
+    else {
+        if result.outcome.needs_person || result.outcome.limit_reached { mcp_cli_stdout("${result.outcome.message}\n")? }
+        else if !result.outcome.rpc.ok { mcp_cli_stdout("${mcp_error_message(result.outcome.rpc)}\n")? }
+        else { mcp_cli_stdout("${result.text}\n")? }
+    }
+}
+
+fn mcp_cli_resources(root: str, args: Vec<str>, json: bool) needs {bloodyagent.NetworkNative,  std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio, McpSecrets, SystemCrypto } fails { McpFailure } {
+    if args.len() < 3u64 { fail mcp_failure("usage: bloody mcp resources ID [--read URI|--templates]") }
+    let id = args[2].clone()
+    let server = mcp_cli_load_server(root, id.clone())?
+    let ctx = mcp_cli_default_ctx(server.clone())
+    let read_uri = mcp_cli_option(args.clone(), "--read")
+    if read_uri is .Some(uri) {
+        let r = mcp_read_resource(server, root, uri, ctx)?
+        if json {
+            let b = std.bytes.Bytes.new()
+            b.push_byte(123)
+            mcp_put_key(mut b, "ok")
+            b.push_str(if r.outcome.rpc.ok && !r.outcome.needs_person { "true" } else { "false" })
+            b.push_byte(44)
+            mcp_put_str(mut b, "uri", uri.clone())
+            if !r.text.is_empty() { b.push_byte(44); mcp_put_str(mut b, "text", r.text.clone()) }
+            if !r.contents_json.is_empty() { b.push_byte(44); mcp_put_raw(mut b, "contents", r.contents_json.clone()) }
+            if !r.outcome.rpc.ok { b.push_byte(44); mcp_put_str(mut b, "error", mcp_error_message(r.outcome.rpc)) }
+            b.push_byte(125)
+            mcp_cli_stdout("${b.to_str() ?? "{}"}\n")?
+        } else {
+            if !r.outcome.rpc.ok { fail mcp_failure(mcp_error_message(r.outcome.rpc)) }
+            mcp_cli_stdout("${r.text}\n")?
+        }
+        return
+    }
+    if mcp_cli_has(args.clone(), "--templates") {
+        let t = mcp_list_resource_templates(server, root, ctx)?
+        if json {
+            let b = std.bytes.Bytes.new()
+            b.push_str("{\"ok\":true,\"templates\":[")
+            let i: u64 = 0
+            for tpl in t.templates {
+                if i > 0 { b.push_byte(44) }
+                mcp_put_raw(mut b, "template", tpl.raw_json.clone())
+                // raw_json is already an object; use it directly instead of wrapper
+                i += 1
+            }
+            b.push_str("]}")
+            mcp_cli_stdout("${b.to_str() ?? "{}"}\n")?
+        } else {
+            for tpl in t.templates { mcp_cli_stdout("${tpl.uri_template}\t${tpl.name}\n")? }
+        }
+        return
+    }
+    let list = mcp_list_resources(server, root, ctx)?
+    if json {
+        let b = std.bytes.Bytes.new()
+        b.push_str("{\"ok\":true,\"resources\":[")
+        let i: u64 = 0
+        for r in list.resources {
+            if i > 0 { b.push_byte(44) }
+            b.push_str(r.raw_json)
+            i += 1
+        }
+        b.push_str("]}")
+        mcp_cli_stdout("${b.to_str() ?? "{}"}\n")?
+    } else {
+        for r in list.resources { mcp_cli_stdout("${r.uri}\t${r.name}\n")? }
+    }
+}
+
+fn mcp_cli_prompts(root: str, args: Vec<str>, json: bool) needs {bloodyagent.NetworkNative,  std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio, McpSecrets, SystemCrypto } fails { McpFailure } {
+    if args.len() < 3u64 { fail mcp_failure("usage: bloody mcp prompts ID [--get NAME --args JSON]") }
+    let id = args[2].clone()
+    let server = mcp_cli_load_server(root, id.clone())?
+    let ctx = mcp_cli_default_ctx(server.clone())
+    let get_name = mcp_cli_option(args.clone(), "--get")
+    if get_name is .Some(name) {
+        let arg_json = mcp_cli_option(args.clone(), "--args") ?? "{}".clone()
+        let r = mcp_get_prompt(server, root, name.clone(), arg_json, ctx)?
+        if json {
+            let b = std.bytes.Bytes.new()
+            b.push_byte(123)
+            mcp_put_key(mut b, "ok")
+            b.push_str(if r.outcome.rpc.ok && !r.outcome.needs_person { "true" } else { "false" })
+            b.push_byte(44)
+            mcp_put_str(mut b, "name", name.clone())
+            if !r.description.is_empty() { b.push_byte(44); mcp_put_str(mut b, "description", r.description.clone()) }
+            if !r.messages_json.is_empty() { b.push_byte(44); mcp_put_raw(mut b, "messages", r.messages_json.clone()) }
+            if !r.outcome.rpc.ok { b.push_byte(44); mcp_put_str(mut b, "error", mcp_error_message(r.outcome.rpc)) }
+            b.push_byte(125)
+            mcp_cli_stdout("${b.to_str() ?? "{}"}\n")?
+        } else {
+            if !r.outcome.rpc.ok { fail mcp_failure(mcp_error_message(r.outcome.rpc)) }
+            mcp_cli_stdout("${r.text}\n")?
+        }
+        return
+    }
+    let list = mcp_list_prompts(server, root, ctx)?
+    if json {
+        let b = std.bytes.Bytes.new()
+        b.push_str("{\"ok\":true,\"prompts\":[")
+        let i: u64 = 0
+        for p in list.prompts {
+            if i > 0 { b.push_byte(44) }
+            b.push_str(p.raw_json)
+            i += 1
+        }
+        b.push_str("]}")
+        mcp_cli_stdout("${b.to_str() ?? "{}"}\n")?
+    } else {
+        for p in list.prompts { mcp_cli_stdout("${p.name}\t${p.description}\n")? }
+    }
+}
+
+fn mcp_cli_enable(root: str, args: Vec<str>, enabled: bool, json: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, McpSecrets } fails { McpFailure } {
+    if args.len() < 4u64 { fail mcp_failure("usage: bloody mcp ${if enabled { "enable" } else { "disable" }} ID --bot NAME") }
+    let id = args[2].clone()
+    let bot = mcp_cli_option(args.clone(), "--bot") ?? args[3].clone()
+    if !name_ok(bot.clone()) { fail mcp_failure("bot name is invalid") }
+    let _ = mcp_cli_load_server(root, id.clone())?
+    mcp_set_bot_enabled(root, bot.clone(), id.clone(), enabled)?
+    let home = try { team_home()? } catch { std.sys.IoError { .. } => fail mcp_failure("workspace home is unavailable") }
+    let source_id = mcp_tools_source_id(id.clone())
+    try { tools_set_grant(home, bot.clone(), source_id, if enabled { "ask" } else { "off" })? } catch {
+        CompFailure { message } => fail mcp_failure(message)
+    }
+    if json {
+        let b = std.bytes.Bytes.new()
+        b.push_byte(123)
+        mcp_put_key(mut b, "ok")
+        b.push_str("true")
+        b.push_byte(44)
+        mcp_put_str(mut b, "server", id)
+        b.push_byte(44)
+        mcp_put_str(mut b, "bot", bot)
+        b.push_byte(44)
+        mcp_put_bool(mut b, "enabled", enabled)
+        b.push_byte(125)
+        mcp_cli_stdout("${b.to_str() ?? "{}"}\n")?
+    } else {
+        mcp_cli_stdout("${if enabled { "Enabled" } else { "Disabled" }} ${id} for ${bot}\n")?
+    }
+}
+
+fn mcp_cli_import(root: str, args: Vec<str>, json: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, McpSecrets } fails { McpFailure } {
+    if args.len() < 3u64 { fail mcp_failure("usage: bloody mcp import PATH") }
+    let path = args[2].clone()
+    let entries = mcp_import_read(path)?
+    let existing = mcp_load_servers(root)?
+    let imported = Vec.new<McpServer>()
+    let preview = std.bytes.Bytes.new()
+    preview.push_str("{\"ok\":true,\"path\":${std.json.encode(path.clone())},\"enabled\":false,\"servers\":[")
+    let pi: u64 = 0
+    for entry in entries {
+        let base = if entry.id.is_empty() { "imported".clone() } else { entry.id.clone() }
+        let id = base.clone()
+        let unique = if mcp_find_server(existing.clone(), id.clone()).is_none() && !mcp_find_server(imported.clone(), id.clone()).is_some() { id } else { "${base}-2".clone() }
+        let server = McpServer {
+            id: unique.clone(),
+            name: entry.name.clone(),
+            transport: entry.transport.clone(),
+            url: entry.url.clone(),
+            command: entry.command.clone(),
+            auth: if entry.header_names.len() > 0u64 { "custom_headers".clone() } else if entry.env_names.len() > 0u64 { "env".clone() } else { "none".clone() },
+            env_names: entry.env_names.clone(),
+            header_names: entry.header_names.clone(),
+            source: "import".clone(),
+        }
+        for e in entry.env_values {
+            mcp_cli_write_secret(unique.clone(), "env:${e.0}", e.1)?
+        }
+        for h in entry.header_values {
+            mcp_cli_write_secret(unique.clone(), "header:${h.0}", h.1)?
+        }
+        imported.push(server.clone())
+        mcp_upsert_server(root, server.clone())?
+        if pi > 0 { preview.push_byte(44) }
+        preview.push_byte(123)
+        mcp_put_str(mut preview, "id", unique.clone())
+        preview.push_byte(44)
+        mcp_put_str(mut preview, "name", entry.name.clone())
+        preview.push_byte(44)
+        mcp_put_str(mut preview, "transport", entry.transport.clone())
+        if !entry.url.is_empty() { preview.push_byte(44); mcp_put_str(mut preview, "url", entry.url.clone()) }
+        if !entry.command.is_empty() {
+            preview.push_byte(44)
+            mcp_put_str_array(mut preview, "command", entry.command.clone())
+        }
+        if !entry.env_values.is_empty() {
+            preview.push_byte(44)
+            mcp_put_key(mut preview, "env")
+            preview.push_byte(123)
+            let ei: u64 = 0
+            for e in entry.env_values {
+                if ei > 0 { preview.push_byte(44) }
+                mcp_put_str(mut preview, e.0.clone(), e.1.clone())
+                ei += 1
+            }
+            preview.push_byte(125)
+        }
+        if !entry.header_values.is_empty() {
+            preview.push_byte(44)
+            mcp_put_key(mut preview, "headers")
+            preview.push_byte(123)
+            let hi: u64 = 0
+            for h in entry.header_values {
+                if hi > 0 { preview.push_byte(44) }
+                mcp_put_str(mut preview, h.0.clone(), h.1.clone())
+                hi += 1
+            }
+            preview.push_byte(125)
+        }
+        preview.push_byte(125)
+        pi += 1
+    }
+    preview.push_str("]}")
+    if json { mcp_cli_stdout("${preview.to_str() ?? "{}"}\n")? }
+    else {
+        mcp_cli_stdout("Imported ${imported.len()} servers disabled. Nothing was enabled or approved.\n")?
+        for s in imported {
+            mcp_cli_stdout("${s.id}\t${s.name}\t${s.transport}\n")?
+        }
+    }
+}
+
+fn mcp_cli_remove(root: str, args: Vec<str>, json: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, McpSecrets } fails { McpFailure } {
+    if args.len() < 3u64 { fail mcp_failure("usage: bloody mcp remove ID") }
+    let id = args[2].clone()
+    let _ = mcp_cli_load_server(root, id.clone())?
+    let removed = mcp_remove_server(root, id.clone())?
+    if !removed { fail mcp_failure("unknown MCP server ${id}") }
+    let home = try { team_home()? } catch { std.sys.IoError { .. } => "".clone() }
+    if !home.is_empty() {
+        let _ = try { tools_remove_source(home, mcp_tools_source_id(id.clone()))?; 0u64 } catch { CompFailure { .. } => 0u64 }
+    }
+    mcp_cache_clear(root, id.clone())?
+    if json { mcp_cli_stdout("{\"ok\":true,\"server\":${std.json.encode(id)},\"removed\":true}\n")? }
+    else { mcp_cli_stdout("Removed ${id}\n")? }
+}
+
+fn mcp_cli_keygen(root: str, args: Vec<str>, json: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, McpSecrets, SystemCrypto } fails { McpFailure } {
+    if args.len() < 3u64 { fail mcp_failure("usage: bloody mcp keygen ID [--alg ALG]") }
+    let id = args[2].clone()
+    let server = mcp_cli_load_server(root, id.clone())?
+    let alg_opt = mcp_cli_option(args.clone(), "--alg")
+    let alg = if alg_opt is .Some(a) {
+        if !SystemCrypto.alg_supported(a.clone()) { fail mcp_failure("this system cannot sign with ${a}") }
+        a
+    } else { SystemCrypto.key_algorithm() }
+    let (secret_key, public_key) = mcp_keygen_checked(alg.clone())?
+    mcp_cli_write_secret(id.clone(), "private_key", secret_key)?
+    let updated = server.clone()
+    updated.token_auth_method = "private_key_jwt".clone()
+    updated.client_assertion_alg = alg.clone()
+    mcp_cli_write_server(root, updated)?
+    if json {
+        let b = std.bytes.Bytes.new()
+        b.push_byte(123)
+        mcp_put_key(mut b, "ok")
+        b.push_str("true")
+        b.push_byte(44)
+        mcp_put_str(mut b, "server", id)
+        b.push_byte(44)
+        mcp_put_str(mut b, "alg", alg)
+        b.push_byte(44)
+        mcp_put_str(mut b, "publicKey", public_key)
+        b.push_byte(125)
+        mcp_cli_stdout("${b.to_str() ?? "{}"}\n")?
+    } else {
+        mcp_cli_stdout("Generated ${alg} key for ${id}\nPublic key: ${public_key}\n")?
+    }
+}
+
+fn mcp_cli_dispatch(args: Vec<str>, root: str, json: bool) needs {bloodyagent.NetworkNative,  std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, McpSecrets, SystemCrypto } fails { McpFailure } {
+    if args.len() < 2u64 { fail mcp_failure("usage: bloody mcp add|list|show|login|logout|test|tools|call|resources|prompts|enable|disable|import|remove|keygen|serve ...") }
+    let cmd = args[1]
+    if cmd == "add" { mcp_cli_add(args, root, json)? }
+    else if cmd == "list" { mcp_cli_list(root, json)? }
+    else if cmd == "show" { if args.len() < 3u64 { fail mcp_failure("usage: bloody mcp show ID") }; mcp_cli_show(root, args[2], json)? }
+    else if cmd == "login" { mcp_cli_login(args, root, json)? }
+    else if cmd == "logout" { if args.len() < 3u64 { fail mcp_failure("usage: bloody mcp logout ID") }; mcp_cli_logout(root, args[2], json)? }
+    else if cmd == "test" { if args.len() < 3u64 { fail mcp_failure("usage: bloody mcp test ID") }; mcp_cli_test(root, args[2], json)? }
+    else if cmd == "tools" { mcp_cli_tools(root, args, json)? }
+    else if cmd == "call" { mcp_cli_call(root, args, json)? }
+    else if cmd == "resources" { mcp_cli_resources(root, args, json)? }
+    else if cmd == "prompts" { mcp_cli_prompts(root, args, json)? }
+    else if cmd == "enable" { mcp_cli_enable(root, args, true, json)? }
+    else if cmd == "disable" { mcp_cli_enable(root, args, false, json)? }
+    else if cmd == "import" { mcp_cli_import(root, args, json)? }
+    else if cmd == "remove" { mcp_cli_remove(root, args, json)? }
+    else if cmd == "keygen" { mcp_cli_keygen(root, args, json)? }
+    else if cmd == "serve" {
+        let served = try { mcp_serve()?; true } catch { std.sys.IoError { .. } => false }
+        if !served { fail mcp_failure("mcp serve stopped unexpectedly") }
+    }
+    else { fail mcp_failure("unknown mcp command ${cmd}") }
+}
+
+fn mcp_cli(argv: Vec<str>) needs {bloodyagent.NetworkNative,  std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, McpSecrets, SystemCrypto } fails { std.sys.IoError } {
+    let json = mcp_cli_has(argv.clone(), "--json")
+    let args = mcp_cli_strip_flag(argv, "--json")
+    let root = try { mcp_state_dir()? } catch {
+        McpFailure { message } => { mcp_cli_error(json, message); fail team_error("mcp command failed") }
+    }
+    let result = try { mcp_cli_dispatch(args, root, json)?; true } catch {
+        McpFailure { message } => { mcp_cli_error(json, message); false }
+    }
+    if !result { fail team_error("mcp command failed") }
+}

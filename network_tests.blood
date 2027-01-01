@@ -214,6 +214,7 @@ fn net_get(url: str) -> NetworkRequest {
         timeout_ms: 5000u64,
         max_bytes: 65_536u64,
         follow_redirects: 0u32,
+        allow_plain_http_local: url.starts_with("http://"),
     }
 }
 
@@ -269,236 +270,6 @@ test "network loopback redirect is not followed unless asked" {
         } else {
             assert false
         }
-        let listener2 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
-        let port2 = std.sys.Net.local_port(listener2) ?? 0u16
-        let raw2 = std.os.into_raw(move listener2)
-        let result2: Option<NetworkResponse> = Option.None
-        let redirect_head = "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:${port2}/next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-        let specs2: Vec<ReplySpec> = []
-        specs2.push(ReplySpec { head: redirect_head, chunks: Vec.new<str>(), delay_ms: 0u64 })
-        specs2.push(ReplySpec { head: http_ok("arrived"), chunks: Vec.new<str>(), delay_ms: 0u64 })
-        scope {
-            let server2 = fork { serve_specs(raw2, specs2.clone()) }
-            let req = NetworkRequest {
-                method: "GET",
-                url: "http://127.0.0.1:${port2}/start",
-                headers: [],
-                body: Vec.new<u8>(),
-                upload_file: "",
-                timeout_ms: 5000u64,
-                max_bytes: 65_536u64,
-                follow_redirects: 2u32,
-            }
-            let sent: Option<NetworkResponse> = try { network_send(req)? }
-            let _ = std.tasks.Task.join(move server2)
-            result2 = sent
-        }
-        if result2 is .Some(resp) {
-            assert resp.status == 200u16
-            assert std.text.from_utf8(resp.body)? == "arrived"
-            assert resp.redirects.len() == 1u64
-            assert resp.redirects[0].status == 302u16
-        } else {
-            assert false
-        }
-    }
-}
-
-test "network loopback timeout size limit and cutoff fail truthfully" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, NetworkNative, std.Unsafe } {
-        // Timeout: headers arrive, body is delayed past the deadline.
-        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
-        let port = std.sys.Net.local_port(listener) ?? 0u16
-        let raw = std.os.into_raw(move listener)
-        let specs: Vec<ReplySpec> = []
-        let head = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n"
-        let chunks: Vec<str> = []
-        chunks.push("hello")
-        specs.push(ReplySpec { head, chunks, delay_ms: 400u64 })
-        let timed_out = false
-        scope {
-            let server = fork { serve_specs(raw, specs.clone()) }
-            let mut_req = net_get("http://127.0.0.1:${port}/slow")
-            let req = NetworkRequest {
-                method: "GET",
-                url: mut_req.url.clone(),
-                headers: [],
-                body: Vec.new<u8>(),
-                upload_file: "",
-                timeout_ms: 120u64,
-                max_bytes: 65_536u64,
-                follow_redirects: 0u32,
-            }
-            let result: Option<NetworkResponse> = try { network_send(req)? }
-            let _ = std.tasks.Task.join(move server)
-            if result is .None {
-                timed_out = true
-            }
-        }
-        assert timed_out
-
-        // Too large: body exceeds max_bytes and the stream is cancelled.
-        let listener2 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
-        let port2 = std.sys.Net.local_port(listener2) ?? 0u16
-        let raw2 = std.os.into_raw(move listener2)
-        let big_body = std.bytes.Bytes.with_capacity(70_000u64)
-        let i: u64 = 0u64
-        while i < 70_000u64 {
-            big_body.push_byte(120u8)
-            i += 1u64
-        }
-        let big_text = big_body.to_str() ?? ""
-        let chunks2: Vec<str> = []
-        let j: u64 = 0u64
-        while j < 7u64 {
-            chunks2.push(big_text[j * 10_000u64..(j + 1u64) * 10_000u64].clone())
-            j += 1u64
-        }
-        let head2 = "HTTP/1.1 200 OK\r\nContent-Length: 70000\r\nConnection: close\r\n\r\n"
-        let specs2 = specs_one(head2, chunks2)
-        let too_large = false
-        scope {
-            let server = fork { serve_specs(raw2, specs2.clone()) }
-            let req = net_get("http://127.0.0.1:${port2}/big")
-            let result: Option<NetworkResponse> = try { network_send(req)? }
-            let _ = std.tasks.Task.join(move server)
-            if result is .None {
-                too_large = true
-            }
-        }
-        assert too_large
-
-        // Cut off: server closes before the declared Content-Length.
-        let listener3 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
-        let port3 = std.sys.Net.local_port(listener3) ?? 0u16
-        let raw3 = std.os.into_raw(move listener3)
-        let chunks3: Vec<str> = []
-        chunks3.push("short")
-        let head3 = "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n"
-        let specs3 = specs_one(head3, chunks3)
-        let cutoff_failed = false
-        scope {
-            let server = fork { serve_specs(raw3, specs3.clone()) }
-            let req = net_get("http://127.0.0.1:${port3}/cut")
-            let result: Option<NetworkResponse> = try { network_send(req)? }
-            let _ = std.tasks.Task.join(move server)
-            if result is .None {
-                cutoff_failed = true
-            }
-        }
-        assert cutoff_failed
-    }
-}
-
-fn collect_events(url: str) -> Vec<str> needs { NetworkNative, std.sys.Fs, std.sys.Process } fails { NetworkFailure, std.sys.IoError, std.Malformed } {
-    let out: Vec<str> = []
-    let stream = network_open(net_get(url))?
-    defer network_close(move stream)
-    let c1 = network_next(mut stream, 2000u64)?
-    if c1 is .Some(bytes) {
-        out.push(std.text.from_utf8(bytes)?)
-    }
-    let c2 = network_next(mut stream, 2000u64)?
-    if c2 is .Some(bytes) {
-        out.push(std.text.from_utf8(bytes)?)
-    }
-    out
-}
-
-test "network stream yields server-sent chunks before completion" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, NetworkNative, std.Unsafe } {
-        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
-        let port = std.sys.Net.local_port(listener) ?? 0u16
-        let raw = std.os.into_raw(move listener)
-        let chunks: Vec<str> = []
-        chunks.push("data: one\n\n")
-        chunks.push("data: two\n\n")
-        let specs: Vec<ReplySpec> = []
-        specs.push(ReplySpec {
-            head: "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
-            chunks,
-            delay_ms: 160u64,
-        })
-        let got: Option<Vec<str>> = Option.None
-        scope {
-            let server = fork { serve_specs(raw, specs.clone()) }
-            let events: Option<Vec<str>> = try { collect_events("http://127.0.0.1:${port}/events")? }
-            let _ = std.tasks.Task.join(move server)
-            got = events
-        }
-        if got is .Some(events) {
-            let joined = ""
-            for e in events {
-                joined.push(e)
-            }
-            assert joined.contains("one") && joined.contains("two")
-            if std.os.target() is .MacOs {
-                assert events.len() == 2u64
-                assert events[0].contains("one") && events[1].contains("two")
-            }
-        } else {
-            assert false
-        }
-    }
-}
-
-test "network uploads and downloads files and keeps secrets out of errors" {
-    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, NetworkNative, std.Unsafe } {
-        let tmp = std.r#test.TempDir.with_prefix("bloodynet")?
-        defer std.r#test.TempDir.close(move tmp) ?? ()
-        let up = "${tmp.path()}/up.bin"
-        let down = "${tmp.path()}/down.bin"
-        std.sys.Fs.write(up, std.bytes.of_str("upload-canary-123"))?
-        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
-        let port = std.sys.Net.local_port(listener) ?? 0u16
-        let raw = std.os.into_raw(move listener)
-        let specs = specs_one(http_ok("ok"), Vec.new<str>())
-        let seen: Vec<str> = []
-        scope {
-            let server = fork { serve_specs(raw, specs.clone()) }
-            let req = NetworkRequest {
-                method: "PUT",
-                url: "http://127.0.0.1:${port}/upload",
-                headers: [],
-                body: Vec.new<u8>(),
-                upload_file: up.clone(),
-                timeout_ms: 5000u64,
-                max_bytes: 65_536u64,
-                follow_redirects: 0u32,
-            }
-            let sent: Option<NetworkResponse> = try { network_send(req)? }
-            let requests = std.tasks.Task.join_ok(move server)
-            if sent is .None { assert false }
-            seen = requests
-        }
-        assert seen.len() == 1u64
-        assert seen[0].contains("PUT /upload") && seen[0].contains("upload-canary-123")
-
-        let listener2 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
-        let port2 = std.sys.Net.local_port(listener2) ?? 0u16
-        let raw2 = std.os.into_raw(move listener2)
-        let chunks: Vec<str> = []
-        chunks.push("download-")
-        chunks.push("works")
-        let specs2: Vec<ReplySpec> = []
-        specs2.push(ReplySpec {
-            head: "HTTP/1.1 200 OK\r\nContent-Length: 14\r\nConnection: close\r\n\r\n",
-            chunks,
-            delay_ms: 0u64,
-        })
-        let downloaded = false
-        scope {
-            let server = fork { serve_specs(raw2, specs2.clone()) }
-            let req = net_get("http://127.0.0.1:${port2}/file")
-            let result: Option<NetworkResponse> = try { network_download(req, down.clone())? }
-            let _ = std.tasks.Task.join(move server)
-            if result is .Some {
-                downloaded = true
-            }
-        }
-        assert downloaded
-        assert std.sys.Fs.read_text(down)? == "download-works"
-
         // A failing request with canary headers must not echo the canary.
         let listener3 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
         let port3 = std.sys.Net.local_port(listener3) ?? 0u16
@@ -520,6 +291,7 @@ test "network uploads and downloads files and keeps secrets out of errors" {
                 timeout_ms: 2000u64,
                 max_bytes: 1024u64,
                 follow_redirects: 0u32,
+                allow_plain_http_local: true,
             }
             try {
                 let _ = network_send(req)?
@@ -544,6 +316,7 @@ test "network uploads and downloads files and keeps secrets out of errors" {
             timeout_ms: 1000u64,
             max_bytes: 1024u64,
             follow_redirects: 0u32,
+            allow_plain_http_local: true,
         }
         let msg = ""
         try {

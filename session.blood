@@ -96,13 +96,14 @@ fn enact(mut s: Session, cfg: Setup, proposal: Action) needs { std.sys.Stdio, st
     let end = std.sys.Clock.now()
     let target = if a.kind=="click" { "(${a.x}, ${a.y})" } else { plain_line(a.value) }
     let label = if a.kind=="open" { "Open" } else if a.kind=="scroll" { "Scroll" } else { a.kind.clone() }
-    log("${if s.simulate { "preview" } else { "executed" }} · ${label} ${target}")
+    let full_note = if s.state.full_access { " (full access, no prompt)" } else { "" }
+    log("${if s.simulate { "preview" } else { "executed" }} · ${label} ${target}${full_note}")
     log("Dispatch · ${(end-start)/1000} µs")
     if !s.state.goal.is_empty() && s.state.count>=7 {
         log("Blocked · Reached the step limit. Check the last action before continuing.")
     }
     if !s.link.path.is_empty() {
-        s.link.record("dispatch",a.kind,(end-start)/1_000_000) ?? log("Could not save activity")
+        s.link.record_full("dispatch",a.kind,(end-start)/1_000_000,s.state.full_access) ?? log("Could not save activity")
     }
     s.state.executed(a,end)
     s.state.hold_batch(std.sys.Clock.now())
@@ -115,8 +116,22 @@ fn review_prompt(c: Controller) needs { std.sys.Stdio } {
     }
 }
 
+// Refresh the Full access mark before every pump iteration, so turning it off
+// takes effect before the next action and takeover keys keep working.
+fn refresh_full_access(mut s: Session) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    s.state.full_access = false
+    if s.link.name.is_empty() {
+        return
+    }
+    let home = try { team_home()? } catch { std.sys.IoError { .. } => return }
+    let state = try { access_load(home.clone())? } catch { CompFailure { .. } => return }
+    let info = access_full_info(state, s.link.name.clone(), "person", comp_unix_now(), access_current_run_id(home))
+    s.state.full_access = info.active
+}
+
 fn pump(mut s: Session, cfg: Setup, mut keys: Lines, mut watch: std.sys.IoChild, mut mic: std.sys.IoChild, mut hex: std.sys.IoChild)
-    needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    refresh_full_access(mut s)
     let cancels = s.state.cancel_count
     let ctl = controls(mut s.state,mut keys,mut watch)?
     report_controls(ctl)
