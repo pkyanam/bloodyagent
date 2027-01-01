@@ -292,7 +292,7 @@ sf_home="$OUT/home-secureform"; rm -rf "$sf_home"; mkdir -m 700 "$sf_home"
 broker_log="$OUT/log-secureform-broker.txt"
 env -u WAYLAND_DISPLAY DISPLAY=$DISPLAY BLOODYAGENT_HOME="$sf_home" setsid "$BLOODY" secret form > "$broker_log" 2>&1 < /dev/null &
 broker_pid=$!
-for _ in $(seq 1 50); do [ -S "$sf_home/secret.sock" ] && break; sleep 0.1; done
+for _ in $(seq 1 80); do [ -S "$sf_home/core.sock" ] && break; sleep 0.1; done
 printf 'sentinel-clipboard' | timeout 2 xclip -selection clipboard -i >/dev/null 2>&1 </dev/stdin || true
 sleep 0.3
 env -u WAYLAND_DISPLAY DISPLAY=$DISPLAY BLOODYAGENT_HOME="$sf_home" "$BLOODY" secret request --bot ivy --label "GitHub login" --reason "Sign in to push the branch" \

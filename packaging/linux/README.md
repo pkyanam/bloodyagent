@@ -63,10 +63,10 @@ make linux TARGET=arm64         # -> .build/linux/bloodyagent-linux-arm64/
 
 | Concern | Where |
 | --- | --- |
-| Platform layer (appearance, contrast, motion, window-button side, menus, clipboard, links, file chooser, notifications, font fallbacks, UI scale, XDG paths) | `ui/platform_linux.blood` + `ui/linux/platform_linux.c`; C entry points are `Mac.plat_*` in `ui/native.blood` (dead code on macOS, linked only on Linux) |
+| Platform layer (appearance, contrast, motion, window-button side, menus, clipboard, links, file chooser, notifications, font fallbacks, UI scale, XDG paths) | `ui/platform_linux.blood` — pure Blood; every helper runs through `std.sys.Process` with an argv list (never a shell), a timeout, bounded stdout and stdin bytes where needed |
 | Hooks in the window | `ui/w2.blood` (`plat_app/pool/drain`, `plat_open_url`, `plat_prefs_path`, `ui scale`), `ui/components.blood` `read_variants`, `ui/chat.blood` `is_system_dark`, `ui/main.blood` opens the window by default |
-| Build manifest | `ui/package.blood` (`linux: Link` for `platform_linux.c`, `blood_plat_*` symbols) |
-| Vault | `linux/secret_service.c` + `keychain.blood`: Secret Service via libsecret loaded with `dlopen`; the owner-only encrypted file is the fallback. `bloody` still links only libc/libdl/OpenSSL-at-runtime |
+| Build manifest | `ui/package.blood` — no Linux C sources; the product is 100% Blood (`.github/ci/policy.sh`) |
+| Vault | `secret_service.blood` + `keychain.blood`: Secret Service through `secret-tool` (value on stdin, never argv; timeout; no unlock prompt) with the owner-only encrypted file as fallback. `bloody` still links only libc/libdl/OpenSSL-at-runtime |
 | Secure form | `secureform/linux/` (`secureform_linux` package): own pkg/ui window, masked values kept only in `SecretValue` buffers, no clipboard/undo/a11y path, X11 warning |
 | Bundle + launcher + desktop + fonts | `packaging/linux/` |
 | Scripts | `scripts/linux/{vm-provision,setup-arm64-cross,build-bundle,ui-tests,ci,ci-remote}.sh` |
@@ -76,7 +76,10 @@ Details that differ from macOS:
 - **Appearance**: dark/light, contrast and reduce-motion come from the XDG
   desktop portal (`org.freedesktop.appearance` through `gdbus`), then
   `gsettings` (GNOME color-scheme, gtk-theme, high-contrast,
-  enable-animations), then `GTK_THEME`; otherwise light. `--theme dark|light`,
+  enable-animations), then `GTK_THEME`; otherwise light. It is read once at
+  start and then at most every 2 seconds in the window loop (never from draw,
+  never per frame); each reading starts a few short-lived helpers with 700 ms
+  timeouts. `--theme dark|light`,
   `--light`, `--dark`, `--contrast`, `--solid`, `--reduced-motion` and
   `BLOODYAGENT_THEME`/`BLOODYAGENT_SOLID`/`BLOODYAGENT_GLASS` still override or
   force values as on macOS.
@@ -124,14 +127,17 @@ Details that differ from macOS:
 ## Secrets
 
 - **Vault backend** (`vault_backend`): explicit `cfg.backend` wins; otherwise
-  macOS Keychain on macOS, and on Linux the **Secret Service** (default keyring
-  collection) when libsecret loads and an unlocked persistent collection
-  exists. Otherwise, or if a store is refused, the **owner-only encrypted file**
-  (AES-256-GCM via OpenSSL libcrypto, 0600 vault + key) is used. Reads check
-  the keyring first, then the file; deletes clear both. libsecret is loaded
-  with `dlopen`, so the headless `bloody` binary gains no build- or link-time
-  dependency; `ldd libexec/bloody` shows libc only. With a locked or absent
-  keyring the backend fails fast to the encrypted file instead of prompting.
+  macOS Keychain on macOS, and on Linux the **Secret Service** when
+  `secret-tool` (package `libsecret-tools`) is installed and the session bus
+  (`org.freedesktop.secrets`, asked through `gdbus` with read-only queries)
+  lists an unlocked persistent collection. A locked keyring, a missing tool or
+  a tool that stays silent until the 1.5 s timeout all fall back to the
+  **owner-only encrypted file** (AES-256-GCM via OpenSSL libcrypto, 0600 vault
+  + key); nothing ever asks to unlock a keyring. Stores put the value on
+  `secret-tool store`'s stdin (attributes only in argv); lookups read a bounded
+  64 KiB of stdout; clears remove the item. Reads check the keyring first, then
+  the file; deletes clear both. All of it is Blood (`secret_service.blood`);
+  `ldd libexec/bloody` shows libc only.
 - **Secure form** (`secureform/linux`, installed as `libexec/secureform` next
   to `bloody`, which `bloody secret form` already spawns): its own 580×620
   pkg/ui window. Typed values live only in `SecretValue` byte buffers, drawn as

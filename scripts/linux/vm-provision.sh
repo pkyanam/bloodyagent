@@ -11,7 +11,7 @@ export DEBIAN_FRONTEND=noninteractive
 
 sudo apt-get update -qq
 sudo apt-get install -y -qq --no-install-recommends \
-  clang-20 lld-20 libxcb-randr0-dev libsecret-1-dev libdbus-1-dev libssl-dev \
+  clang-20 lld-20 libxcb-randr0-dev libsecret-tools libglib2.0-bin libdbus-1-dev libssl-dev \
   libwayland-dev libxkbcommon-dev libxcb1-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev pkg-config \
   mesa-vulkan-drivers libvulkan1 vulkan-tools mesa-utils \
   sway weston xwayland grim wl-clipboard wtype xclip xdotool wmctrl scrot imagemagick x11-utils x11-xserver-utils \

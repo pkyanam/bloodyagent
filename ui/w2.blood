@@ -2541,8 +2541,10 @@ pub fn window_main() -> u8 needs { Mac, ui.WindowHost, std.sys.Process, std.sys.
     let dir = if exe.is_empty() { ".".clone() } else { std.path.parent(exe) ?? ".".clone() }
     let sample = has_flag(args.clone(), "--sample") || std.sys.Env.var("BLOODYAGENT_SAMPLE").unwrap_or("") == "1"
     let forced = has_flag(args.clone(), "--theme") || has_flag(args.clone(), "--light") || has_flag(args.clone(), "--dark") || has_flag(args.clone(), "--contrast") || has_flag(args.clone(), "--solid") || has_flag(args.clone(), "--reduced-motion") || std.sys.Env.var("BLOODYAGENT_SOLID").unwrap_or("") == "1" || std.sys.Env.var("BLOODYAGENT_GLASS").unwrap_or("") != ""
-    let dark0 = is_system_dark(app)
-    let v0 = read_variants(dark0)
+    // Start-up appearance read: one reading on Linux (portal/gsettings/GTK_THEME),
+    // AppKit's own appearance on macOS.
+    let v0 = if std.os.linux() { plat_appearance(true) } else { read_variants(is_system_dark(app)) }
+    let dark0 = v0.dark
     let w_parm = arg_value(args.clone(), "--width")
     let h_parm = arg_value(args.clone(), "--height")
     let req_w: f32 = if w_parm.is_empty() { 1180.0 } else { (std.num.parse_f64(w_parm) ?? 1180.0).to_f32() }
@@ -2651,11 +2653,13 @@ pub fn window_main() -> u8 needs { Mac, ui.WindowHost, std.sys.Process, std.sys.
     while !state.quit && sh.is_open() {
         let now_ns = std.perf.now_ns()
         state.wall_now = clock_now()
-        // Live system appearance and accessibility following.
-        if !forced && now_ns - last_variant > 250_000_000u64 {
+        // Live system appearance and accessibility following. On Linux this
+        // starts a helper process (portal/gsettings), so it runs at most once
+        // every 2 seconds, here in the loop — never from draw.
+        let variant_gap_ns: u64 = if std.os.linux() { 2_000_000_000u64 } else { 250_000_000u64 }
+        if !forced && now_ns - last_variant > variant_gap_ns {
             last_variant = now_ns
-            let dark_now = is_system_dark(app)
-            let v = read_variants(dark_now)
+            let v = if std.os.linux() { plat_appearance(state.dark) } else { read_variants(is_system_dark(app)) }
             if v.dark != state.dark || v.increased_contrast != state.contrast || v.reduce_transparency != state.reduce_transparency || v.reduce_motion != state.reduce_motion || v.glass_available != state.glass_available || v.force_fallback != state.force_fallback {
                 state.dark = v.dark
                 state.contrast = v.increased_contrast
