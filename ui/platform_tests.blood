@@ -1,0 +1,55 @@
+namespace panel
+
+// Linux platform layer (platform_linux.blood) — pure rules that do not need a
+// display or an XDG portal. Run on every platform; they describe the Linux
+// contract the window relies on.
+
+test "linux platform: XDG paths follow the Base Directory Specification" {
+    // Absolute override wins.
+    assert plat_xdg_resolve("/srv/conf", "/home/ada", ".config") == "/srv/conf"
+    // Unset, empty and relative values fall back under $HOME.
+    assert plat_xdg_resolve("", "/home/ada", ".config") == "/home/ada/.config"
+    assert plat_xdg_resolve("relative/dir", "/home/ada", ".local/share") == "/home/ada/.local/share"
+    assert plat_xdg_resolve("relative/dir", "/home/ada", ".local/state") == "/home/ada/.local/state"
+    assert plat_xdg_resolve("", "/home/ada", ".cache") == "/home/ada/.cache"
+    // $BLOODYAGENT_HOME (tests, portable profiles) wins for prefs.
+    assert plat_prefs_path_for("/tmp/w2", "/xdg/state", "/home/ada") == "/tmp/w2/window2-prefs.txt"
+    assert plat_prefs_path_for("", "/xdg/state", "/home/ada") == "/xdg/state/bloodyagent/window2-prefs.txt"
+    assert plat_prefs_path_for("", "", "/home/ada") == "/home/ada/.local/state/bloodyagent/window2-prefs.txt"
+    assert plat_prefs_path_for("", "rel", "/home/ada") == "/home/ada/.local/state/bloodyagent/window2-prefs.txt"
+}
+
+test "linux platform: only web and mail links are handed to xdg-open" {
+    assert plat_url_allowed("https://bloodyagent.com/docs")
+    assert plat_url_allowed("http://localhost:8080/x?y=1")
+    assert plat_url_allowed("mailto:support@bloodyagent.com")
+    assert plat_url_allowed("HTTPS://EXAMPLE.COM/")
+    assert !plat_url_allowed("")
+    assert !plat_url_allowed("file:///etc/passwd")
+    assert !plat_url_allowed("javascript:alert(1)")
+    assert !plat_url_allowed("--version")
+    assert !plat_url_allowed("https://example.com/a\n--flag")
+    assert !plat_url_allowed("https://example.com/\u{7f}")
+    let long = "https://example.com/" + "a".repeat(2100u64)
+    assert !plat_url_allowed(long)
+}
+
+test "linux platform: bundled fonts come first with named system fallbacks" {
+    assert PLAT_FONT_SANS.starts_with("Inter,")
+    for name in ["Cantarell", "Noto Sans", "DejaVu Sans", "Liberation Sans", "sans-serif"] {
+        assert PLAT_FONT_SANS.contains(name)
+    }
+    assert PLAT_FONT_MONO.starts_with("JetBrains Mono,")
+    for name in ["DejaVu Sans Mono", "Noto Sans Mono", "Liberation Mono", "monospace"] {
+        assert PLAT_FONT_MONO.contains(name)
+    }
+}
+
+test "linux platform: menus live in the window and buttons are compositor-drawn" {
+    // pkg/ui has no global menu bar on Linux and this host does not add one.
+    assert !PLAT_MENU_BAR
+    // Window buttons are server-side decorations; the host only reports the side.
+    assert !PLAT_CLIENT_SIDE_BUTTONS
+    assert PLAT_XDG_CONFIG == 0u64 && PLAT_XDG_DATA == 1u64 && PLAT_XDG_STATE == 2u64
+    assert PLAT_XDG_CACHE == 3u64 && PLAT_XDG_RUNTIME == 4u64
+}

@@ -86,12 +86,39 @@ fn plat_ui_scale_milli() -> u64 needs { Mac } { Mac.plat_scale_milli() }
 
 // ---- XDG paths --------------------------------------------------------------
 
-// XDG Base Directory rule: a variable counts only when it is an absolute path.
+// XDG Base Directory rule: a variable counts only when it is a non-empty
+// absolute path; otherwise the default under $HOME applies. Pure so it can be
+// tested without touching the real environment.
+fn plat_xdg_resolve(value: str, home: str, fallback: str) -> str {
+    if value.starts_with("/") { return value.clone() }
+    if fallback.is_empty() { return home.clone() }
+    "${home}/${fallback}"
+}
+
+// The prefs file: $BLOODYAGENT_HOME/window2-prefs.txt when set (tests, portable
+// profiles), otherwise $XDG_STATE_HOME/bloodyagent/window2-prefs.txt.
+fn plat_prefs_path_for(custom_home: str, xdg_state_home: str, home: str) -> str {
+    if !custom_home.is_empty() { return "${custom_home}/window2-prefs.txt" }
+    "${plat_xdg_resolve(xdg_state_home.clone(), home.clone(), ".local/state")}/bloodyagent/window2-prefs.txt"
+}
+
+// Only web and mail links may be opened externally, and never with control
+// characters (two hex digits or fewer are refused along with CR/LF/NUL).
+fn plat_url_allowed(url: str) -> bool {
+    let lower = std.text.lower(url.clone())
+    let scheme_ok = lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:")
+    if !scheme_ok || url.len > 2048u64 { return false }
+    for i in 0u64..url.len {
+        let b = url.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 { return false }
+    }
+    true
+}
+
 priv fn xdg_or(env: str, fallback: str) -> str needs { std.sys.Env } {
     let v = std.sys.Env.var(env).unwrap_or("")
-    if v.starts_with("/") { return v }
     let home = std.sys.Env.var("HOME").unwrap_or(".")
-    if fallback.is_empty() { home } else { "${home}/${fallback}" }
+    plat_xdg_resolve(v, home, fallback)
 }
 
 // 0 config, 1 data, 2 state, 3 cache, 4 runtime. Empty when unavailable.
@@ -114,10 +141,11 @@ fn plat_xdg_dir(kind: u64) -> str needs { Mac, std.sys.Env } {
 // `$BLOODYAGENT_HOME` wins over XDG so tests and the app can use a throwaway
 // profile; otherwise state lives under $XDG_STATE_HOME/bloodyagent.
 fn plat_prefs_path() -> str needs { std.sys.Env } {
-    let custom = std.sys.Env.var("BLOODYAGENT_HOME").unwrap_or("")
-    if !custom.is_empty() { return "${custom}/window2-prefs.txt" }
-    let state = xdg_or("XDG_STATE_HOME", ".local/state")
-    "${state}/bloodyagent/window2-prefs.txt"
+    plat_prefs_path_for(
+        std.sys.Env.var("BLOODYAGENT_HOME").unwrap_or(""),
+        std.sys.Env.var("XDG_STATE_HOME").unwrap_or(""),
+        std.sys.Env.var("HOME").unwrap_or("."),
+    )
 }
 
 // ---- Clipboard, links, files, notifications ---------------------------------
@@ -142,7 +170,7 @@ fn plat_clipboard_write(text: str) -> bool needs { Mac } {
 /// Opens an http(s) or mailto link with xdg-open (gio open as fallback). Never
 /// goes through a shell; other schemes are refused here and in C.
 fn plat_open_url(url: str) -> bool needs { Mac } {
-    if url.is_empty() { return false }
+    if !plat_url_allowed(url.clone()) { return false }
     let bytes = std.bytes.of_str(url)
     Mac.plat_open_url(bytes.view_of()) == 1u64
 }
