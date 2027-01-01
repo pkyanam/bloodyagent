@@ -105,6 +105,28 @@ Use HTTPS off the local machine. Set `BLOODYAGENT_SKYCUA_KEY` separately if requ
 
 The client requests dual routing, flags repeated actions or unchanged frames and requires native verification for completion. It accepts one supported action at a time. Local approvals still apply. The app does not include SkyCUA weights or a training runtime. See [attribution and changes](NOTICE).
 
+## One core per workspace
+
+The app and every command now talk to one long-lived process, `bloody core`,
+over a private local socket in the workspace folder (`core.sock`, mode 0600,
+same user id only). It owns the journal, turns, screen leases, the secret
+form's socket and timers. It starts on demand, answers in milliseconds, and
+stops by itself when nothing is open, running or scheduled. `bloody daemon`
+stays attached as a daemon client; `bloody core watch` prints journal events.
+
+```sh
+bloody core status          # is a core running, since when, connected clients
+bloody core stop | restart  # restart replaces an idle core, never running work
+bloody core keepalive on|off  # keep it after clients leave (off by default)
+bloody access full --confirm  # raising power asks Touch ID or the login password
+```
+
+Calls that raise power (full access on, limits up, keeping a secret) are asked
+by the core itself through LocalAuthentication, bound to the exact request,
+single use and short-lived; bots cannot ask, and `access.json` carries a seal
+the core checks. The wire protocol, client library and the exact guarantees
+are in [docs/core-protocol.md](docs/core-protocol.md).
+
 ## Development
 
 ```sh
