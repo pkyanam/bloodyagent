@@ -19,7 +19,7 @@
 
 typedef int gboolean;
 typedef char gchar;
-typedef void gpointer;
+typedef void *gpointer;
 typedef struct _GError {
     unsigned int domain;
     int code;
