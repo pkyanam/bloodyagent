@@ -1,0 +1,171 @@
+namespace panel
+
+// Linux (X11 and Wayland) platform layer for the window. This is the one file
+// that holds what differs from macOS: appearance, contrast and motion
+// settings, the side window controls sit on, menus, clipboard, opening links,
+// choosing files, notifications, font fallback, UI scaling (fractional) and
+// XDG paths. The C side is linux/platform_linux.c.
+//
+// pkg/ui's Linux host draws the window (Wayland xdg-shell or X11, wgpu-native
+// Vulkan, Fontconfig/HarfBuzz/FreeType text). It has no native window glass,
+// so plat_variants reports glass_available = false and the window paints the
+// tokens' solid surface; BLOODYAGENT_GLASS=solid|off and BLOODYAGENT_SOLID=1
+// keep working as on macOS.
+
+// XDG base directory kinds (keep in step with blood_plat_xdg_dir).
+const PLAT_XDG_CONFIG: u64 = 0u64
+const PLAT_XDG_DATA: u64 = 1u64
+const PLAT_XDG_STATE: u64 = 2u64
+const PLAT_XDG_CACHE: u64 = 3u64
+const PLAT_XDG_RUNTIME: u64 = 4u64
+
+// Named font fallbacks. The bundle carries Inter and JetBrains Mono (SIL OFL
+// 1.1, see licenses/Inter-OFL.txt and licenses/JetBrainsMono-OFL.txt) and a
+// fonts.conf that prefers them; without the bundle, Fontconfig resolves the
+// system's sans-serif/monospace with these families first.
+const PLAT_FONT_SANS: str = "Inter, Cantarell, Noto Sans, DejaVu Sans, Liberation Sans, sans-serif"
+const PLAT_FONT_MONO: str = "JetBrains Mono, DejaVu Sans Mono, Noto Sans Mono, Liberation Mono, monospace"
+
+// Desktop integration facts that the window/menu layer reads.
+//  * Menus: Linux has no application menu bar owned by the toolkit (pkg/ui has
+//    none and this host does not draw one); File/Edit/View equivalents live
+//    in the window. The .desktop entry supplies desktop actions (New chat).
+//  * Window buttons: drawn by the compositor/WM (server-side decorations for
+//    X11 and for xdg-shell on KDE/sway/Hyprland; pkg/ui negotiates
+//    xdg-decoration). The only difference the app can act on is which side
+//    they sit on, for laying out its own top row.
+const PLAT_MENU_BAR: bool = false
+const PLAT_CLIENT_SIDE_BUTTONS: bool = false
+
+extern service LinuxPlat {
+    fn session() -> u64 = "blood_plat_session"
+    fn dark() -> u64 = "blood_plat_dark"
+    fn contrast() -> u64 = "blood_plat_contrast"
+    fn reduce_transparency() -> u64 = "blood_plat_reduce_transparency"
+    fn reduce_motion() -> u64 = "blood_plat_reduce_motion"
+    fn buttons_left() -> u64 = "blood_plat_buttons_left"
+    fn scale_milli() -> u64 = "blood_plat_scale_milli"
+    fn open_url(url: [u8]) -> u64 = "blood_plat_open_url"
+    fn clipboard_read(mut out: [u8]) -> u64 = "blood_plat_clipboard_read"
+    fn clipboard_write(text: [u8]) -> u64 = "blood_plat_clipboard_write"
+    fn pick_file(title: [u8], mut out: [u8]) -> u64 = "blood_plat_pick_file"
+    fn notify(title: [u8], body: [u8]) -> u64 = "blood_plat_notify"
+    fn xdg_dir(kind: u64, mut out: [u8]) -> u64 = "blood_plat_xdg_dir"
+}
+
+// ---- Window loop shims (macOS AppKit application object; a no-op on Linux) ----
+
+fn plat_app() -> Id needs { Mac } {
+    if std.os.linux() { return Id { priv raw: 0u64 } }
+    Mac.shared(Mac.app_class())
+}
+
+fn plat_pool() -> u64 needs { Mac } {
+    if std.os.linux() { return 0u64 }
+    Mac.pool()
+}
+
+fn plat_drain(pool: u64) needs { Mac } {
+    if !std.os.linux() { Mac.drain(pool) }
+}
+
+// ---- Session and appearance -------------------------------------------------
+
+fn plat_session() -> u64 { provide { LinuxPlat } { LinuxPlat.session() } }
+
+fn plat_is_wayland() -> bool { plat_session() == 1u64 }
+fn plat_is_x11() -> bool { plat_session() == 2u64 }
+
+fn plat_dark() -> bool { provide { LinuxPlat } { LinuxPlat.dark() } == 1u64 }
+
+fn plat_variants(dark: bool) -> Variants needs { std.sys.Env } {
+    let force = std.sys.Env.var("BLOODYAGENT_GLASS").unwrap_or("")
+    let solid = std.sys.Env.var("BLOODYAGENT_SOLID").unwrap_or("") == "1" || force == "solid"
+    let (contrast, reduce_t, reduce_m) = provide { LinuxPlat } {
+        (LinuxPlat.contrast() == 1u64, LinuxPlat.reduce_transparency() == 1u64, LinuxPlat.reduce_motion() == 1u64)
+    }
+    Variants {
+        dark
+        increased_contrast: contrast
+        reduce_transparency: reduce_t || solid
+        reduce_motion: reduce_m
+        // No native window backdrop in pkg/ui on Linux: tokens' solid surface.
+        glass_available: false
+        force_fallback: force == "off"
+    }
+}
+
+// Window controls side: true = left (Ubuntu GNOME layout, Unity, Pantheon).
+fn plat_controls_left() -> bool { provide { LinuxPlat } { LinuxPlat.buttons_left() } == 1u64 }
+
+// App-level UI scale in thousandths from BLOODYAGENT_UI_SCALE (fractional
+// values allowed, 0.5..4.0), or 0 when unset. Display scale comes from pkg/ui.
+fn plat_ui_scale_milli() -> u64 { provide { LinuxPlat } { LinuxPlat.scale_milli() } }
+
+// ---- XDG paths --------------------------------------------------------------
+
+fn plat_xdg_dir(kind: u64) -> str {
+    let raw: buf<u8> = std.buf.filled<u8>(4096u64, 0u8)
+    let out: [u8] = std.buf.slice_u8_mut(mut raw, 0u64, 4096u64)
+    let n = provide { LinuxPlat } { LinuxPlat.xdg_dir(kind, mut out) }
+    if n == 0u64 { return "" }
+    let len = if n < 4095u64 { n } else { 4095u64 }
+    std.text.from_utf8_lossy(out[0u64..len])
+}
+
+// `$BLOODYAGENT_HOME` wins over XDG so tests and the app can use a throwaway
+// profile; otherwise state lives under $XDG_STATE_HOME/bloodyagent.
+fn plat_prefs_path() -> str needs { std.sys.Env } {
+    let custom = std.sys.Env.var("BLOODYAGENT_HOME").unwrap_or("")
+    if !custom.is_empty() { return "${custom}/window2-prefs.txt" }
+    let state = plat_xdg_dir(PLAT_XDG_STATE)
+    if state.is_empty() { return "" }
+    "${state}/bloodyagent/window2-prefs.txt"
+}
+
+// ---- Clipboard, links, files, notifications ---------------------------------
+
+/// Reads the clipboard through wl-paste (Wayland) or xclip (X11). Empty when
+/// the helper is missing.
+fn plat_clipboard_read() -> Option<str> {
+    let cap: u64 = 65536u64
+    let raw: buf<u8> = std.buf.filled<u8>(cap, 0u8)
+    let out: [u8] = std.buf.slice_u8_mut(mut raw, 0u64, cap)
+    let n = provide { LinuxPlat } { LinuxPlat.clipboard_read(mut out) }
+    if n == 0u64 { return .None }
+    let len = if n < cap { n } else { cap - 1u64 }
+    .Some(std.text.from_utf8_lossy(out[0u64..len]))
+}
+
+fn plat_clipboard_write(text: str) -> bool {
+    let bytes = std.bytes.of_str(text)
+    provide { LinuxPlat } { LinuxPlat.clipboard_write(bytes.view_of()) == 1u64 }
+}
+
+/// Opens an http(s) or mailto link with xdg-open (gio open as fallback). Never
+/// goes through a shell; other schemes are refused here and in C.
+fn plat_open_url(url: str) -> bool {
+    if url.is_empty() { return false }
+    let bytes = std.bytes.of_str(url)
+    provide { LinuxPlat } { LinuxPlat.open_url(bytes.view_of()) == 1u64 }
+}
+
+/// Opens the desktop file chooser (zenity, then kdialog). None when cancelled
+/// or when neither is installed.
+fn plat_pick_file(title: str) -> Option<str> {
+    let cap: u64 = 4096u64
+    let raw: buf<u8> = std.buf.filled<u8>(cap, 0u8)
+    let out: [u8] = std.buf.slice_u8_mut(mut raw, 0u64, cap)
+    let tb = std.bytes.of_str(title)
+    let n = provide { LinuxPlat } { LinuxPlat.pick_file(tb.view_of(), mut out) }
+    if n == 0u64 { return .None }
+    let len = if n < cap { n } else { cap - 1u64 }
+    .Some(std.text.from_utf8_lossy(out[0u64..len]))
+}
+
+/// Sends a desktop notification with notify-send. False when unavailable.
+fn plat_notify(title: str, body: str) -> bool {
+    let tb = std.bytes.of_str(title)
+    let bb = std.bytes.of_str(body)
+    provide { LinuxPlat } { LinuxPlat.notify(tb.view_of(), bb.view_of()) == 1u64 }
+}

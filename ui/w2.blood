@@ -2460,6 +2460,10 @@ priv fn w2_on(mut s: W2State, move msg: W2Msg, move cmds: ui.Cmds<W2Msg>) -> ui.
 // ----- Preferences and window loop -----
 
 priv fn w2_prefs_path() -> str needs { std.sys.Env } {
+    if std.os.linux() {
+        let p = plat_prefs_path()
+        if !p.is_empty() { return p }
+    }
     let custom = std.sys.Env.var("BLOODYAGENT_HOME").unwrap_or("")
     if !custom.is_empty() { return "${custom}/window2-prefs.txt" }
     let home = std.sys.Env.var("HOME").unwrap_or(".")
@@ -2529,9 +2533,10 @@ priv fn w2_apply_theme(mut sh: ui.Window, s: W2State) needs { ui.WindowHost } {
 
 pub fn window_main() -> u8 needs { Mac, ui.WindowHost, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let args = std.os.args()
-    let app = Mac.shared(Mac.app_class())
-    let pool = Mac.pool()
-    defer Mac.drain(pool)
+    // Platform shims: the AppKit application object on macOS; no-ops on Linux.
+    let app = plat_app()
+    let pool = plat_pool()
+    defer plat_drain(pool)
     let exe = std.sys.Process.self_path() ?? ""
     let dir = if exe.is_empty() { ".".clone() } else { std.path.parent(exe) ?? ".".clone() }
     let sample = has_flag(args.clone(), "--sample") || std.sys.Env.var("BLOODYAGENT_SAMPLE").unwrap_or("") == "1"
@@ -2553,6 +2558,10 @@ pub fn window_main() -> u8 needs { Mac, ui.WindowHost, std.sys.Process, std.sys.
         std.sys.Stdio.eprintln("bloodyagent: could not open the window")
         return 2u8
     }
+    // Fractional app-level UI scale (BLOODYAGENT_UI_SCALE, e.g. 1.5), on top of
+    // the display scale pkg/ui reads from Xft.dpi/GDK_SCALE or the compositor.
+    let ui_scale = plat_ui_scale_milli()
+    if ui_scale > 0u64 { let _ = sh.set_ui_scale(ui_scale) }
     let .Some(doc) = ui.SharedDocument.new(ui.key("w2composer"), "", ui.doc.HistoryLimit {}, 2u64) else {
         sh.close(); return 3u8
     }
@@ -2766,9 +2775,13 @@ pub fn window_main() -> u8 needs { Mac, ui.WindowHost, std.sys.Process, std.sys.
             state.open_url_pending = false
             let url = state.open_url.clone()
             if !url.is_empty() {
-                let cmd = std.sys.command("/usr/bin/open")
-                std.sys.arg(mut cmd, url.clone())
-                try { let _ = std.sys.Process.run_status(cmd)? } catch { _ => () }
+                if std.os.linux() {
+                    let _ = plat_open_url(url)
+                } else {
+                    let cmd = std.sys.command("/usr/bin/open")
+                    std.sys.arg(mut cmd, url.clone())
+                    try { let _ = std.sys.Process.run_status(cmd)? } catch { _ => () }
+                }
             }
         }
         // Poll and step.
