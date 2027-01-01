@@ -14,6 +14,7 @@ ROOT="${ROOT:-$HOME/bloodyagent}"
 BUNDLE="${BUNDLE:-$ROOT/.build/linux/bloodyagent-linux-x86_64}"
 OUT="${OUT:-$ROOT/.build/linux/out}"
 DISPLAY="${DISPLAY:-:0}"
+export DISPLAY
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}"
 BLOODY="$BUNDLE/libexec/bloody"
@@ -258,12 +259,15 @@ else
   env -u DISPLAY XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" WAYLAND_DISPLAY="$WAYLAND_DISPLAY" BLOODYAGENT_HOME="$home" setsid "$APP" --sample --width 1280 --height 820 --theme dark > "$OUT/log-$name.txt" 2>&1 < /dev/null &
   pid=$!
   if wl_wait_window 120; then
-    sleep 4
+    sleep 4.5
+    # Warm up the keyboard focus: the very first synthetic key can race sway's
+    # focus-in; Backspace in an empty composer is harmless.
+    wtype -k BackSpace 2>/dev/null; sleep 0.5
     wtype "hello from wayland" 2>/dev/null
-    sleep 0.7
+    sleep 1.0
     grim "$OUT/wayland-typing.png" 2>/dev/null
-    wtype -M ctrl a -m ctrl 2>/dev/null; sleep 0.3
-    wtype -M ctrl c -m ctrl 2>/dev/null; sleep 0.6
+    wtype -M ctrl a -m ctrl 2>/dev/null; sleep 0.8
+    wtype -M ctrl c -m ctrl 2>/dev/null; sleep 0.8
     clip=$(timeout 2 env WAYLAND_DISPLAY="$WAYLAND_DISPLAY" wl-paste --no-newline 2>/dev/null || true)
     if [ "$clip" = "hello from wayland" ]; then ok "Wayland typing reached the composer and Ctrl+A/C copied it (wl-paste)"; else bad "Wayland clipboard after copy was '$clip'"; fi
     swaymsg '[app_id="bloodyagent"] kill' >/dev/null 2>&1
@@ -283,7 +287,8 @@ broker_log="$OUT/log-secureform-broker.txt"
 env -u WAYLAND_DISPLAY DISPLAY=$DISPLAY BLOODYAGENT_HOME="$sf_home" setsid "$BLOODY" secret form > "$broker_log" 2>&1 < /dev/null &
 broker_pid=$!
 for _ in $(seq 1 50); do [ -S "$sf_home/secret.sock" ] && break; sleep 0.1; done
-printf 'sentinel-clipboard' | DISPLAY=$DISPLAY timeout 2 xclip -selection clipboard -i 2>/dev/null
+printf 'sentinel-clipboard' | timeout 2 xclip -selection clipboard -i >/dev/null 2>&1 </dev/stdin || true
+sleep 0.3
 env -u WAYLAND_DISPLAY DISPLAY=$DISPLAY BLOODYAGENT_HOME="$sf_home" "$BLOODY" secret request --bot ivy --label "GitHub login" --reason "Sign in to push the branch" \
   --field "name=email;label=Email;dest=page_field;site=https://github.com;selector=#login_field" \
   --field "name=password;label=Password;dest=page_field;site=https://github.com;selector=#password" >/dev/null 2>&1
@@ -292,15 +297,18 @@ for _ in $(seq 1 80); do SFW=$(DISPLAY=$DISPLAY xdotool search --onlyvisible --n
 if [ -z "$SFW" ]; then
   bad "secure form window did not appear"; cat "$broker_log" >> "$OUT/results.txt"
 else
-  DISPLAY=$DISPLAY wmctrl -ia "$SFW"; sleep 0.6
+  sleep 1.0
+  xdotool windowactivate --sync "$SFW"; sleep 0.4
   DISPLAY=$DISPLAY import -window "$SFW" "$OUT/secureform-x11-request.png"
   if [ "$(png_size "$OUT/secureform-x11-request.png")" = "580x620" ]; then ok "secure form opens as its own 580x620 window"; else bad "secure form size $(png_size "$OUT/secureform-x11-request.png")"; fi
-  DISPLAY=$DISPLAY xdotool type --delay 25 "ivy@example.test"; sleep 0.3
-  DISPLAY=$DISPLAY xdotool key Tab; sleep 0.4
-  DISPLAY=$DISPLAY xdotool type --delay 25 "correct-horse-battery"; sleep 0.4
+  # Click the first field (like a person would), then keyboard only: type, Tab, type, Enter.
+  xdotool mousemove --window "$SFW" 290 240 click 1; sleep 0.5
+  xdotool type --delay 30 "ivy@example.test"; sleep 0.4
+  xdotool key Tab; sleep 0.6
+  xdotool type --delay 30 "correct-horse-battery"; sleep 0.5
   DISPLAY=$DISPLAY import -window "$SFW" "$OUT/secureform-x11-typed.png"
-  DISPLAY=$DISPLAY xdotool key ctrl+v; sleep 0.2   # paste is refused
-  DISPLAY=$DISPLAY xdotool key Return; sleep 1.4
+  xdotool key ctrl+v; sleep 0.3   # paste is refused: no shortcut reaches the fields
+  xdotool key Return; sleep 1.5
   vis=$(DISPLAY=$DISPLAY xdotool search --onlyvisible --name "secure form" 2>/dev/null | head -1)
   if [ -z "$vis" ]; then ok "secure form: Tab moved to the second field, Enter submitted, window hid"; else bad "secure form window still visible after submit"; fi
   list=$(env -u WAYLAND_DISPLAY DISPLAY=$DISPLAY BLOODYAGENT_HOME="$sf_home" "$BLOODY" secret list --all 2>&1)
