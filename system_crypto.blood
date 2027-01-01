@@ -54,6 +54,28 @@ extern service SystemCryptoOs {
     @indirect fn kc_modify(fp: u64, item: u64, data_len: u32, @ptr data: [u8]) -> i32
     @indirect fn kc_delete(fp: u64, item: u64) -> i32
     @indirect fn kc_free(fp: u64, attrs: u64, data: u64) -> i32
+    // Shared keychain and file-vault primitives added for SECRETS (same file, same interface).
+    fn malloc(n: u64) -> u64 = "malloc"
+    fn free(p: u64) = "free"
+    fn memset(p: u64, v: i32, n: u64) -> u64 = "memset"
+    fn getuid() -> u32 = "getuid"
+    @indirect fn cf_str_bytes(fp: u64, alloc: u64, @ptr bytes: [u8], len: i64, enc: u32, ext: bool) -> u64
+    @indirect fn sec_item_add(fp: u64, attrs: u64, out: u64) -> i32
+    @indirect fn sec_item_update(fp: u64, query: u64, attrs: u64) -> i32
+    @indirect fn sec_item_copy(fp: u64, query: u64, out: u64) -> i32
+    @indirect fn sec_item_delete(fp: u64, query: u64) -> i32
+    @indirect fn evp_ctx_new(fp: u64) -> u64
+    @indirect fn evp_ctx_free(fp: u64, ctx: u64) -> ()
+    @indirect fn evp_aes_256_gcm(fp: u64) -> u64
+    @indirect fn evp_enc_init(fp: u64, ctx: u64, cipher: u64, impl: u64, @ptr key: [u8], @ptr iv: [u8]) -> i32
+    @indirect fn evp_enc_update(fp: u64, ctx: u64, @ptr out: [u8], mut outl: i32, @ptr input: [u8], inl: i32) -> i32
+    @indirect fn evp_enc_final(fp: u64, ctx: u64, @ptr out: [u8], mut outl: i32) -> i32
+    @indirect fn evp_dec_init(fp: u64, ctx: u64, cipher: u64, impl: u64, @ptr key: [u8], @ptr iv: [u8]) -> i32
+    @indirect fn evp_dec_update(fp: u64, ctx: u64, @ptr out: [u8], mut outl: i32, @ptr input: [u8], inl: i32) -> i32
+    @indirect fn evp_dec_final(fp: u64, ctx: u64, @ptr out: [u8], mut outl: i32) -> i32
+    @indirect fn evp_ctrl4(fp: u64, ctx: u64, kind: i32, len: i32, @ptr buf: [u8]) -> i32
+    @indirect fn evp_ctrl_ivlen(fp: u64, ctx: u64, kind: i32, len: i32) -> i32
+    @indirect fn fv_rand(fp: u64, @ptr buf: [u8], n: i32) -> i32
 }
 
 service SystemCrypto {
@@ -481,7 +503,7 @@ layer SystemCrypto.Live: SystemCrypto needs { SystemCryptoOs, std.Unsafe } {
         crypt_linux_rand(n)?
     }
     fn key_algorithm() -> str {
-        if std.os.macos() { "ES256".clone() } else { "EdDSA".clone() }
+        if std.os.macos() { "ES256" } else { "EdDSA" }
     }
     fn alg_supported(alg: str) -> bool {
         if std.os.macos() { return alg == "ES256" }
@@ -507,14 +529,14 @@ layer SystemCrypto.Live: SystemCrypto needs { SystemCryptoOs, std.Unsafe } {
         fail crypt_fail("system cryptography does not offer ${alg}")
     }
     fn sign(private_key: str, message: [u8]) -> Vec<u8> fails { CryptFailure } {
-        let alg = crypt_key_alg_of(private_key, if std.os.macos() { "ES256".clone() } else { "EdDSA".clone() })
+        let alg = crypt_key_alg_of(private_key, if std.os.macos() { "ES256" } else { "EdDSA" })
         let body = crypt_key_body(private_key)
         if alg == "ES256" && std.os.macos() { return crypt_mac_sign_impl(body, message)? }
         if alg == "EdDSA" && !std.os.macos() { return crypt_linux_sign_impl(body, message)? }
         fail crypt_fail("system cryptography does not offer ${alg}")
     }
     fn verify(public_key: str, message: [u8], signature: [u8]) -> bool fails { CryptFailure } {
-        let alg = crypt_key_alg_of(public_key, if std.os.macos() { "ES256".clone() } else { "EdDSA".clone() })
+        let alg = crypt_key_alg_of(public_key, if std.os.macos() { "ES256" } else { "EdDSA" })
         let body = crypt_key_body(public_key)
         if alg == "ES256" && std.os.macos() { return crypt_mac_verify_impl(body, message, signature)? }
         if alg == "EdDSA" && !std.os.macos() { return crypt_linux_verify_impl(body, message, signature)? }
@@ -522,74 +544,704 @@ layer SystemCrypto.Live: SystemCrypto needs { SystemCryptoOs, std.Unsafe } {
     }
 }
 
-// ---- Secrets: Keychain on macOS, owner-only file on Linux -----------------
+// ---- Secrets: Keychain on macOS, encrypted file on Linux -------------------
+//
+// One implementation shared by MCP sign-ins and SECRETS:
+//  * macOS: generic-password items in the login Keychain through
+//    Security.framework (SecItemAdd / SecItemCopyMatching / SecItemDelete).
+//    Our own service name, kSecAttrSynchronizable = false and
+//    kSecAttrAccessibleWhenUnlockedThisDeviceOnly: this device only, never synced.
+//  * Linux: an owner-only (0600) file encrypted with libcrypto AES-256-GCM and
+//    a versioned header; the 32-byte key is a second owner-only file made from
+//    the system's random source (RAND_bytes). No hand-written cryptography.
 
 const CRYPT_KEYCHAIN_SERVICE: str = "bloodyagent-secrets"
+const CRYPT_VAULT_MAGIC: str = "BGVAULT1"
+
+// ---- macOS Keychain ----
+
+struct KcApi {
+    cf: u64,
+    sec: u64,
+    f_str: u64,
+    f_data: u64,
+    f_dict: u64,
+    f_rel: u64,
+    f_dlen: u64,
+    f_dptr: u64,
+    f_add: u64,
+    f_copy: u64,
+    f_del: u64,
+    f_upd: u64,
+    kcb: u64,
+    vcb: u64,
+    k_class: u64,
+    v_generic: u64,
+    k_service: u64,
+    k_account: u64,
+    k_data: u64,
+    k_return: u64,
+    k_limit: u64,
+    k_one: u64,
+    k_sync: u64,
+    k_acc: u64,
+    k_thisdev: u64,
+    k_label: u64,
+    k_bt: u64,
+    k_bf: u64,
+}
+
+fn kc_sym(h: u64, name: std.ffi.CStr) -> u64 needs { SystemCryptoOs } {
+    SystemCryptoOs.dlsym(h, name)
+}
+
+fn kc_ref(h: u64, name: std.ffi.CStr) -> u64 needs { std.Unsafe, SystemCryptoOs } {
+    let addr = kc_sym(h, name)
+    if addr == 0u64 {
+        return 0u64
+    }
+    std.ffi.Ptr<u64>.from_raw(addr).read()
+}
+
+fn kc_open() -> Option<KcApi> needs { std.Unsafe, SystemCryptoOs } {
+    let cf = SystemCryptoOs.dlopen(c"/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", 1i32)
+    let sec = SystemCryptoOs.dlopen(c"/System/Library/Frameworks/Security.framework/Security", 1i32)
+    if cf == 0u64 || sec == 0u64 {
+        return .None
+    }
+    let f_str = kc_sym(cf, c"CFStringCreateWithBytes")
+    let f_data = kc_sym(cf, c"CFDataCreate")
+    let f_dict = kc_sym(cf, c"CFDictionaryCreate")
+    let f_rel = kc_sym(cf, c"CFRelease")
+    let f_dlen = kc_sym(cf, c"CFDataGetLength")
+    let f_dptr = kc_sym(cf, c"CFDataGetBytePtr")
+    let kcb = kc_sym(cf, c"kCFTypeDictionaryKeyCallBacks")
+    let vcb = kc_sym(cf, c"kCFTypeDictionaryValueCallBacks")
+    let f_add = kc_sym(sec, c"SecItemAdd")
+    let f_copy = kc_sym(sec, c"SecItemCopyMatching")
+    let f_del = kc_sym(sec, c"SecItemDelete")
+    let f_upd = kc_sym(sec, c"SecItemUpdate")
+    let k_class = kc_ref(sec, c"kSecClass")
+    let v_generic = kc_ref(sec, c"kSecClassGenericPassword")
+    let k_service = kc_ref(sec, c"kSecAttrService")
+    let k_account = kc_ref(sec, c"kSecAttrAccount")
+    let k_data = kc_ref(sec, c"kSecValueData")
+    let k_return = kc_ref(sec, c"kSecReturnData")
+    let k_limit = kc_ref(sec, c"kSecMatchLimit")
+    let k_one = kc_ref(sec, c"kSecMatchLimitOne")
+    let k_sync = kc_ref(sec, c"kSecAttrSynchronizable")
+    let k_acc = kc_ref(sec, c"kSecAttrAccessible")
+    let k_thisdev = kc_ref(sec, c"kSecAttrAccessibleWhenUnlockedThisDeviceOnly")
+    let k_label = kc_ref(sec, c"kSecAttrLabel")
+    let k_bt = kc_ref(cf, c"kCFBooleanTrue")
+    let k_bf = kc_ref(cf, c"kCFBooleanFalse")
+    let missing = f_str == 0u64 || f_data == 0u64 || f_dict == 0u64 || f_rel == 0u64 || f_dlen == 0u64 || f_dptr == 0u64
+        || kcb == 0u64 || vcb == 0u64 || f_add == 0u64 || f_copy == 0u64 || f_del == 0u64 || f_upd == 0u64
+        || k_class == 0u64 || v_generic == 0u64 || k_service == 0u64 || k_account == 0u64 || k_data == 0u64
+        || k_return == 0u64 || k_limit == 0u64 || k_one == 0u64 || k_sync == 0u64 || k_acc == 0u64
+        || k_thisdev == 0u64 || k_label == 0u64 || k_bt == 0u64 || k_bf == 0u64
+    if missing {
+        return .None
+    }
+    .Some(KcApi {
+        cf, sec, f_str, f_data, f_dict, f_rel, f_dlen, f_dptr, f_add, f_copy, f_del, f_upd, kcb, vcb,
+        k_class, v_generic, k_service, k_account, k_data, k_return, k_limit, k_one, k_sync, k_acc, k_thisdev,
+        k_label, k_bt, k_bf,
+    })
+}
+
+fn kc_str(a: KcApi, text: str) -> u64 needs { std.Unsafe, SystemCryptoOs } {
+    let bytes = std.bytes.of_str(text)
+    SystemCryptoOs.cf_str_bytes(a.f_str, 0u64, bytes.view_of(), text.len().to_i64(), 0x08000100u32, false)
+}
+
+fn kc_release(a: KcApi, obj: u64) needs { std.Unsafe, SystemCryptoOs } {
+    if obj != 0u64 {
+        SystemCryptoOs.cf_release(a.f_rel, obj)
+    }
+}
+
+struct KcValue {
+    ok: bool = false,
+    found: bool = false,
+    value: str = "",
+    code: i32 = 0,
+}
+
+// sync_flag: 0 = only items that are not synchronised, 1 = only synchronised
+// items, 2 = either. Normal reads use 0 so a synced item can never stand in.
+fn kc_copy(a: KcApi, service: str, account: str, sync_flag: i64) -> KcValue needs { std.Unsafe, SystemCryptoOs } {
+    let svc = kc_str(a, service)
+    let acct = kc_str(a, account)
+    let sync_val = if sync_flag == 1i64 { a.k_bt } else if sync_flag == 0i64 { a.k_bf } else { a.k_bt }
+    let keys = [a.k_class, a.k_service, a.k_account, a.k_return, a.k_limit, a.k_sync]
+    let vals = [a.v_generic, svc, acct, a.k_bt, a.k_one, sync_val]
+    let query = SystemCryptoOs.cf_dict_create(a.f_dict, 0u64, keys, vals, 6i64, a.kcb, a.vcb)
+    let out = SystemCryptoOs.malloc(8u64)
+    let _ = SystemCryptoOs.memset(out, 0, 8u64)
+    let st = SystemCryptoOs.sec_item_copy(a.f_copy, query, out)
+    let got = std.ffi.Ptr<u64>.from_raw(out).read()
+    let _ = SystemCryptoOs.free(out)
+    kc_release(a, query)
+    kc_release(a, svc)
+    kc_release(a, acct)
+    if st == -25300i32 {
+        return KcValue { ok: true, found: false, code: st }
+    }
+    if st != 0i32 {
+        return KcValue { ok: false, found: false, code: st }
+    }
+    if got == 0u64 {
+        return KcValue { ok: true, found: false, code: 0 }
+    }
+    let len = SystemCryptoOs.cf_data_len(a.f_dlen, got)
+    let ptr = SystemCryptoOs.cf_data_ptr(a.f_dptr, got)
+    let bytes: Vec<u8> = []
+    if len > 0i64 && ptr != 0u64 {
+        let i: i64 = 0i64
+        let base = std.ffi.Ptr<u8>.from_raw(ptr)
+        while i < len {
+            bytes.push(base.add(i.to_u64()).read())
+            i += 1i64
+        }
+    }
+    kc_release(a, got)
+    let text = try { std.text.from_utf8(bytes)? } catch {
+        std.Malformed { .. } => return KcValue { ok: false, found: false, code: -1 }
+    }
+    KcValue { ok: true, found: true, value: text, code: 0 }
+}
+
+// 0 = saved, other = OSStatus.
+fn kc_put(a: KcApi, service: str, account: str, value: str) -> i32 needs { std.Unsafe, SystemCryptoOs } {
+    let svc = kc_str(a, service)
+    let acct = kc_str(a, account)
+    let bytes = std.bytes.of_str(value)
+    let dat = SystemCryptoOs.cf_data_create(a.f_data, 0u64, bytes.view_of(), value.len().to_i64())
+    let lbl = kc_str(a, "bloodyagent secret")
+    // Update first so an existing item never disappears.
+    let qkeys = [a.k_class, a.k_service, a.k_account, a.k_sync]
+    let qvals = [a.v_generic, svc, acct, a.k_bf]
+    let query = SystemCryptoOs.cf_dict_create(a.f_dict, 0u64, qkeys, qvals, 4i64, a.kcb, a.vcb)
+    let ukeys = [a.k_data]
+    let uvals = [dat]
+    let upd = SystemCryptoOs.cf_dict_create(a.f_dict, 0u64, ukeys, uvals, 1i64, a.kcb, a.vcb)
+    let ust = SystemCryptoOs.sec_item_update(a.f_upd, query, upd)
+    kc_release(a, upd)
+    kc_release(a, query)
+    if ust == 0i32 {
+        kc_release(a, svc)
+        kc_release(a, acct)
+        kc_release(a, dat)
+        kc_release(a, lbl)
+        return 0i32
+    }
+    // Not there: add a fresh item, device-only and not synced.
+    let akeys = [a.k_class, a.k_service, a.k_account, a.k_label, a.k_data, a.k_sync, a.k_acc]
+    let avals = [a.v_generic, svc, acct, lbl, dat, a.k_bf, a.k_thisdev]
+    let attrs = SystemCryptoOs.cf_dict_create(a.f_dict, 0u64, akeys, avals, 7i64, a.kcb, a.vcb)
+    let ast = SystemCryptoOs.sec_item_add(a.f_add, attrs, 0u64)
+    kc_release(a, attrs)
+    kc_release(a, svc)
+    kc_release(a, acct)
+    kc_release(a, dat)
+    kc_release(a, lbl)
+    ast
+}
+
+fn kc_delete(a: KcApi, service: str, account: str) -> i32 needs { std.Unsafe, SystemCryptoOs } {
+    let svc = kc_str(a, service)
+    let acct = kc_str(a, account)
+    // Delete only non-synchronised items under the requested service.
+    let keys = [a.k_class, a.k_service, a.k_account, a.k_sync]
+    let vals = [a.v_generic, svc, acct, a.k_bf]
+    let query = SystemCryptoOs.cf_dict_create(a.f_dict, 0u64, keys, vals, 4i64, a.kcb, a.vcb)
+    let st = SystemCryptoOs.sec_item_delete(a.f_del, query)
+    kc_release(a, query)
+    kc_release(a, svc)
+    kc_release(a, acct)
+    st
+}
+
+fn crypt_keychain_get_in(service: str, account: str) -> Option<str> needs { SystemCryptoOs, std.Unsafe } fails { CryptFailure } {
+    let a = kc_open() ?? fail crypt_fail("macOS Keychain is unavailable")
+    defer { let _ = SystemCryptoOs.dlclose(a.cf) }
+    let got = kc_copy(a, service, account, 0i64)
+    if !got.ok { fail crypt_fail("macOS Keychain lookup failed (status ${got.code})") }
+    if !got.found { return .None }
+    .Some(got.value.clone())
+}
+
+fn crypt_keychain_set_in(service: str, account: str, secret: str) -> () needs { SystemCryptoOs, std.Unsafe } fails { CryptFailure } {
+    let a = kc_open() ?? fail crypt_fail("macOS Keychain is unavailable")
+    defer { let _ = SystemCryptoOs.dlclose(a.cf) }
+    let st = kc_put(a, service, account, secret)
+    if st != 0i32 {
+        fail crypt_fail("could not save to macOS Keychain (status ${st})")
+    }
+}
+
+fn crypt_keychain_delete_in(service: str, account: str) -> () needs { SystemCryptoOs, std.Unsafe } fails { CryptFailure } {
+    let a = kc_open() ?? fail crypt_fail("macOS Keychain is unavailable")
+    defer { let _ = SystemCryptoOs.dlclose(a.cf) }
+    let st = kc_delete(a, service, account)
+    if st != 0i32 && st != -25300i32 {
+        fail crypt_fail("could not delete from macOS Keychain (status ${st})")
+    }
+}
+
+// Test helper: is an item visible to a query for synchronised items (it must
+// never be) and to one for local-only items (it must be)?
+fn crypt_keychain_visible_in(service: str, account: str) -> (bool, bool) needs { SystemCryptoOs, std.Unsafe } {
+    let a = match kc_open() {
+        .Some(x) => x
+        .None => return (false, false),
+    }
+    defer { let _ = SystemCryptoOs.dlclose(a.cf) }
+    let synced = kc_copy(a, service, account, 1i64)
+    let local = kc_copy(a, service, account, 0i64)
+    (synced.found, local.found)
+}
 
 fn crypt_keychain_get(account: str) -> Option<str> needs { SystemCryptoOs, std.Unsafe } fails { CryptFailure } {
-    let l = crypt_mac_libs()?
-    defer crypt_mac_close(l)
-    let find_fp = crypt_mac_sec(l, c"SecKeychainFindGenericPassword")?
-    let free_fp = crypt_mac_sec(l, c"SecKeychainItemFreeContent")?
-    let svc = std.bytes.of_str(CRYPT_KEYCHAIN_SERVICE)
-    let acct = std.bytes.of_str(account)
-    let pw_len: u32 = 0u32
-    let pw_ptr: u64 = 0u64
-    let item: u64 = 0u64
-    let rc = SystemCryptoOs.kc_find(find_fp, 0u64, svc.len().to_u32(), svc.view_of(), acct.len().to_u32(), acct.view_of(),
-        mut pw_len, mut pw_ptr, mut item)
-    if rc != 0i32 || pw_ptr == 0u64 { return .None }
-    let bytes = crypt_copy_ptr(pw_ptr, pw_len.to_u64())?
-    let _ = SystemCryptoOs.kc_free(free_fp, 0u64, pw_ptr)
-    .Some(std.text.from_utf8(bytes) ?? fail crypt_fail("Keychain secret is not UTF-8"))
+    crypt_keychain_get_in(CRYPT_KEYCHAIN_SERVICE, account)?
 }
 
-fn crypt_keychain_set(account: str, secret: str) needs { SystemCryptoOs, std.Unsafe } fails { CryptFailure } {
-    let l = crypt_mac_libs()?
-    defer crypt_mac_close(l)
-    let find_fp = crypt_mac_sec(l, c"SecKeychainFindGenericPassword")?
-    let add_fp = crypt_mac_sec(l, c"SecKeychainAddGenericPassword")?
-    let mod_fp = crypt_mac_sec(l, c"SecKeychainItemModifyAttributesAndData")?
-    let free_fp = crypt_mac_sec(l, c"SecKeychainItemFreeContent")?
-    let svc = std.bytes.of_str(CRYPT_KEYCHAIN_SERVICE)
-    let acct = std.bytes.of_str(account)
-    let data = std.bytes.of_str(secret)
-    let pw_len: u32 = 0u32
-    let pw_ptr: u64 = 0u64
-    let item: u64 = 0u64
-    let rc = SystemCryptoOs.kc_find(find_fp, 0u64, svc.len().to_u32(), svc.view_of(), acct.len().to_u32(), acct.view_of(),
-        mut pw_len, mut pw_ptr, mut item)
-    if rc == 0i32 && item != 0u64 {
-        if pw_ptr != 0u64 { let _ = SystemCryptoOs.kc_free(free_fp, 0u64, pw_ptr) }
-        if SystemCryptoOs.kc_modify(mod_fp, item, data.len().to_u32(), data.view_of()) != 0i32 {
-            fail crypt_fail("could not update macOS Keychain item")
+fn crypt_keychain_set(account: str, secret: str) -> () needs { SystemCryptoOs, std.Unsafe } fails { CryptFailure } {
+    crypt_keychain_set_in(CRYPT_KEYCHAIN_SERVICE, account, secret)?
+}
+
+fn crypt_keychain_delete(account: str) -> () needs { SystemCryptoOs, std.Unsafe } fails { CryptFailure } {
+    crypt_keychain_delete_in(CRYPT_KEYCHAIN_SERVICE, account)?
+}
+
+// ---- Linux (and macOS test) encrypted file vault: AES-256-GCM via libcrypto ----
+
+struct FvCrypto {
+    handle: u64,
+    ctx_new: u64,
+    ctx_free: u64,
+    aes_gcm: u64,
+    enc_init: u64,
+    enc_update: u64,
+    enc_final: u64,
+    dec_init: u64,
+    dec_update: u64,
+    dec_final: u64,
+    ctrl4: u64,
+    rand: u64,
+}
+
+fn fv_crypto_open(lib_path: str) -> Option<FvCrypto> needs { SystemCryptoOs } {
+    let candidates: Vec<str> = []
+    if !lib_path.is_empty() {
+        candidates.push(lib_path.clone())
+    } else if std.os.linux() {
+        candidates.push("libcrypto.so.3")
+        candidates.push("libcrypto.so.1.1")
+        candidates.push("libcrypto.so")
+    } else {
+        // Only tests reach the file vault on macOS; production uses the Keychain.
+        candidates.push("/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib")
+        candidates.push("/usr/local/opt/openssl@3/lib/libcrypto.3.dylib")
+        candidates.push("/opt/homebrew/lib/libcrypto.3.dylib")
+        candidates.push("/usr/local/lib/libcrypto.3.dylib")
+    }
+    for path in candidates {
+        let h = provide { std.mem.Arena } {
+            let cs = try { std.ffi.CStr.from_str(path.clone())? } catch {
+                std.Malformed { .. } => continue
+            }
+            SystemCryptoOs.dlopen(cs, 1i32)
         }
-        return
+        if h == 0u64 {
+            continue
+        }
+        let ctx_new = SystemCryptoOs.dlsym(h, c"EVP_CIPHER_CTX_new")
+        let ctx_free = SystemCryptoOs.dlsym(h, c"EVP_CIPHER_CTX_free")
+        let aes_gcm = SystemCryptoOs.dlsym(h, c"EVP_aes_256_gcm")
+        let enc_init = SystemCryptoOs.dlsym(h, c"EVP_EncryptInit_ex")
+        let enc_update = SystemCryptoOs.dlsym(h, c"EVP_EncryptUpdate")
+        let enc_final = SystemCryptoOs.dlsym(h, c"EVP_EncryptFinal_ex")
+        let dec_init = SystemCryptoOs.dlsym(h, c"EVP_DecryptInit_ex")
+        let dec_update = SystemCryptoOs.dlsym(h, c"EVP_DecryptUpdate")
+        let dec_final = SystemCryptoOs.dlsym(h, c"EVP_DecryptFinal_ex")
+        let ctrl4 = SystemCryptoOs.dlsym(h, c"EVP_CIPHER_CTX_ctrl")
+        let rand = SystemCryptoOs.dlsym(h, c"RAND_bytes")
+        if ctx_new == 0u64 || ctx_free == 0u64 || aes_gcm == 0u64 || enc_init == 0u64 || enc_update == 0u64 || enc_final == 0u64 || dec_init == 0u64 || dec_update == 0u64 || dec_final == 0u64 || ctrl4 == 0u64 || rand == 0u64 {
+            let _ = SystemCryptoOs.dlclose(h)
+            continue
+        }
+        return .Some(FvCrypto { handle: h, ctx_new, ctx_free, aes_gcm, enc_init, enc_update, enc_final, dec_init, dec_update, dec_final, ctrl4, rand })
     }
-    let item2: u64 = 0u64
-    if SystemCryptoOs.kc_add(add_fp, 0u64, svc.len().to_u32(), svc.view_of(), acct.len().to_u32(), acct.view_of(),
-        data.len().to_u32(), data.view_of(), mut item2) != 0i32 {
-        fail crypt_fail("could not save to macOS Keychain")
+    .None
+}
+
+fn fv_crypto_close(c: FvCrypto) needs { SystemCryptoOs } {
+    let _ = SystemCryptoOs.dlclose(c.handle)
+}
+
+// AES-256-GCM seal. Output: magic(8) || nonce(12) || tag(16) || ciphertext.
+fn fv_seal(c: FvCrypto, key: [u8], plain: [u8]) -> Option<Vec<u8>> needs { std.Unsafe, SystemCryptoOs } {
+    if key.len() != 32u64 {
+        return .None
+    }
+    let empty: [u8] = []
+    let nonce = std.bytes.Bytes.with_capacity(12u64)
+    let i: u64 = 0u64
+    while i < 12u64 {
+        nonce.push_byte(0u8)
+        i += 1u64
+    }
+    if SystemCryptoOs.fv_rand(c.rand, nonce.slice_mut(0u64, 12u64), 12i32) != 1i32 {
+        return .None
+    }
+    let ctx = SystemCryptoOs.evp_ctx_new(c.ctx_new)
+    if ctx == 0u64 {
+        return .None
+    }
+    defer SystemCryptoOs.evp_ctx_free(c.ctx_free, ctx)
+    let cipher = SystemCryptoOs.evp_aes_256_gcm(c.aes_gcm)
+    if cipher == 0u64 {
+        return .None
+    }
+    if SystemCryptoOs.evp_enc_init(c.enc_init, ctx, cipher, 0u64, empty, empty) != 1i32 {
+        return .None
+    }
+    if SystemCryptoOs.evp_ctrl_ivlen(c.ctrl4, ctx, 0x9i32, 12i32) != 1i32 {
+        return .None
+    }
+    let nonce_view = nonce.view_of()
+    if SystemCryptoOs.evp_enc_init(c.enc_init, ctx, cipher, 0u64, key, nonce_view[0u64..12u64]) != 1i32 {
+        return .None
+    }
+    let cbuf = std.bytes.Bytes.with_capacity(plain.len() + 32u64)
+    let z: u64 = 0u64
+    while z < plain.len() + 16u64 {
+        cbuf.push_byte(0u8)
+        z += 1u64
+    }
+    let outl: i32 = 0i32
+    if SystemCryptoOs.evp_enc_update(c.enc_update, ctx, cbuf.slice_mut(0u64, plain.len() + 16u64), mut outl, plain, plain.len().to_i32()) != 1i32 {
+        return .None
+    }
+    let finl: i32 = 0i32
+    if SystemCryptoOs.evp_enc_final(c.enc_final, ctx, cbuf.slice_mut(outl.to_u64(), outl.to_u64() + 16u64), mut finl) != 1i32 {
+        return .None
+    }
+    let clen = outl.to_u64() + finl.to_u64()
+    let tag = std.bytes.Bytes.with_capacity(16u64)
+    let t: u64 = 0u64
+    while t < 16u64 {
+        tag.push_byte(0u8)
+        t += 1u64
+    }
+    if SystemCryptoOs.evp_ctrl4(c.ctrl4, ctx, 0x10i32, 16i32, tag.slice_mut(0u64, 16u64)) != 1i32 {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(36u64 + clen)
+    out.push_str(CRYPT_VAULT_MAGIC)
+    out.push_bytes(nonce_view)
+    out.push_bytes(tag.view_of())
+    out.push_bytes(cbuf.view_of()[0u64..clen])
+    .Some(out.into_vec())
+}
+
+// Opens magic(8) || nonce(12) || tag(16) || ciphertext. None when tampered,
+// truncated or sealed under another key.
+fn fv_open_sealed(c: FvCrypto, key: [u8], sealed: [u8]) -> Option<Vec<u8>> needs { std.Unsafe, SystemCryptoOs } {
+    if key.len() != 32u64 || sealed.len() < 36u64 {
+        return .None
+    }
+    let magic = std.text.from_utf8_slice(sealed[0u64..8u64]) ?? return .None
+    if magic != CRYPT_VAULT_MAGIC {
+        return .None
+    }
+    let empty: [u8] = []
+    let nonce = sealed[8u64..20u64]
+    let tag_src = sealed[20u64..36u64]
+    let ct = sealed[36u64..]
+    let ctx = SystemCryptoOs.evp_ctx_new(c.ctx_new)
+    if ctx == 0u64 {
+        return .None
+    }
+    defer SystemCryptoOs.evp_ctx_free(c.ctx_free, ctx)
+    let cipher = SystemCryptoOs.evp_aes_256_gcm(c.aes_gcm)
+    if cipher == 0u64 {
+        return .None
+    }
+    if SystemCryptoOs.evp_dec_init(c.dec_init, ctx, cipher, 0u64, empty, empty) != 1i32 {
+        return .None
+    }
+    if SystemCryptoOs.evp_ctrl_ivlen(c.ctrl4, ctx, 0x9i32, 12i32) != 1i32 {
+        return .None
+    }
+    if SystemCryptoOs.evp_dec_init(c.dec_init, ctx, cipher, 0u64, key, nonce) != 1i32 {
+        return .None
+    }
+    let pbuf = std.bytes.Bytes.with_capacity(ct.len() + 32u64)
+    let z: u64 = 0u64
+    while z < ct.len() + 16u64 {
+        pbuf.push_byte(0u8)
+        z += 1u64
+    }
+    let outl: i32 = 0i32
+    if ct.len() > 0u64 && SystemCryptoOs.evp_dec_update(c.dec_update, ctx, pbuf.slice_mut(0u64, ct.len() + 16u64), mut outl, ct, ct.len().to_i32()) != 1i32 {
+        return .None
+    }
+    let tag = std.bytes.Bytes.with_capacity(16u64)
+    tag.push_bytes(tag_src)
+    if SystemCryptoOs.evp_ctrl4(c.ctrl4, ctx, 0x11i32, 16i32, tag.slice_mut(0u64, 16u64)) != 1i32 {
+        return .None
+    }
+    let finl: i32 = 0i32
+    if SystemCryptoOs.evp_dec_final(c.dec_final, ctx, pbuf.slice_mut(outl.to_u64(), outl.to_u64() + 16u64), mut finl) != 1i32 {
+        return .None
+    }
+    let plen = outl.to_u64() + finl.to_u64()
+    .Some(pbuf.view_of()[0u64..plen].to_vec())
+}
+
+struct FvMap {
+    ok: bool = false,
+    map: Map<str, str> = Map.new<str, str>(),
+    message: str = "",
+    key_hex: str = "",
+}
+
+struct CryptFvResult {
+    ok: bool = false,
+    found: bool = false,
+    value: str = "",
+    message: str = "",
+}
+
+fn crypt_fv_result(ok: bool, found: bool, value: str, message: str) -> CryptFvResult {
+    CryptFvResult { ok, found, value: value.clone(), message: message.clone() }
+}
+
+fn fv_path(dir: str, name: str) -> str {
+    std.path.join(dir.clone(), name.clone())
+}
+
+struct FvRaw {
+    ok: bool = false,
+    found: bool = false,
+    bytes: Vec<u8> = Vec.new<u8>(),
+    message: str = "",
+}
+
+// The vault file is binary (magic, nonce, tag, ciphertext): read raw bytes.
+fn fv_read_raw(path: str) -> FvRaw needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path.clone()) ?? false) {
+        return FvRaw { ok: true, found: false }
+    }
+    let bytes = try { std.sys.Fs.read(path.clone())? } catch {
+        std.sys.IoError { .. } => return FvRaw { ok: false, message: "could not read the local vault file" }
+    }
+    FvRaw { ok: true, found: true, bytes, message: "" }
+}
+
+fn fv_key_read(c: FvCrypto, dir: str, key_file: str, create: bool) -> CryptFvResult needs { std.sys.Fs, std.Unsafe, SystemCryptoOs } {
+    // The key is raw bytes, so existence is checked without reading it as text.
+    let path = fv_path(dir.clone(), key_file.clone())
+    if std.sys.Fs.exists(path.clone()) ?? false {
+        let raw = try { std.sys.Fs.read(path.clone())? } catch {
+            std.sys.IoError { .. } => return crypt_fv_result(false, false, "", "could not read the local vault key file")
+        }
+        if raw.len() != 32u64 {
+            return crypt_fv_result(false, false, "", "local vault key file is damaged")
+        }
+        return crypt_fv_result(true, true, std.enc.hex_str(raw.view_of()), "")
+    }
+    if !create {
+        return crypt_fv_result(true, false, "", "")
+    }
+    let kb = std.bytes.Bytes.with_capacity(32u64)
+    let i: u64 = 0u64
+    while i < 32u64 {
+        kb.push_byte(0u8)
+        i += 1u64
+    }
+    if SystemCryptoOs.fv_rand(c.rand, kb.slice_mut(0u64, 32u64), 32i32) != 1i32 {
+        return crypt_fv_result(false, false, "", "system random is unavailable")
+    }
+    let file = try { std.sys.AtomicFile.create(path.clone(), 384u32)? } catch {
+        std.sys.IoError { .. } => return crypt_fv_result(false, false, "", "could not create the local vault key file")
+    }
+    try { file.write_all(kb.view_of())? } catch {
+        std.sys.IoError { .. } => {
+            file.abort()
+            return crypt_fv_result(false, false, "", "could not write the local vault key file")
+        }
+    }
+    try { file.commit_durable(.Stable)? } catch {
+        std.sys.IoError { .. } => return crypt_fv_result(false, false, "", "could not save the local vault key file")
+    }
+    crypt_fv_result(true, true, std.enc.hex_str(kb.view_of()), "")
+}
+
+fn fv_load_map(c: FvCrypto, dir: str, vault_file: str, key_file: str) -> FvMap needs { std.sys.Fs, std.Unsafe, SystemCryptoOs } {
+    let empty_map = Map.new<str, str>()
+    let got = fv_read_raw(fv_path(dir.clone(), vault_file.clone()))
+    if !got.ok {
+        return FvMap { ok: false, map: empty_map, message: got.message }
+    }
+    let key_res = fv_key_read(c, dir.clone(), key_file.clone(), false)
+    if !key_res.ok {
+        return FvMap { ok: false, map: empty_map, message: key_res.message }
+    }
+    if !got.found {
+        return FvMap { ok: true, map: empty_map, message: "" }
+    }
+    if !key_res.found {
+        return FvMap { ok: false, map: empty_map, message: "local vault file could not be opened (wrong key)" }
+    }
+    let key = try { std.enc.hex_decode_vec(key_res.value.clone())? } catch { std.Malformed { .. } => return FvMap { ok: false, map: empty_map, message: "local vault key file is damaged" } }
+    let plain = match fv_open_sealed(c, key.view_of(), got.bytes.view_of()) {
+        .Some(p) => p
+        .None => return FvMap { ok: false, map: empty_map, message: "local vault file could not be opened (tampered or wrong key)" },
+    }
+    let text = try { std.text.from_utf8(plain)? } catch {
+        std.Malformed { .. } => return FvMap { ok: false, map: empty_map, message: "local vault file is damaged" }
+    }
+    let doc = try { std.json.Doc.parse(text.clone())? } catch {
+        std.json.Bad { .. } => return FvMap { ok: false, map: empty_map, message: "local vault file is damaged" }
+    }
+    let root = doc.root()
+    if !root.is_object() || (comp_doc_u64(root, "v") ?? 0u64) != 1u64 {
+        return FvMap { ok: false, map: empty_map, message: "local vault file has an unknown format version" }
+    }
+    let items_node = match root.get("items") {
+        .Some(x) => x
+        .None => return FvMap { ok: false, map: empty_map, message: "local vault file is damaged" },
+    }
+    let map = try { comp_json_string_map(items_node, "items")? } catch {
+        CompFailure { .. } => return FvMap { ok: false, map: empty_map, message: "local vault file is damaged" },
+    }
+    FvMap { ok: true, map, message: "", key_hex: key_res.value.clone() }
+}
+
+fn fv_save_map(c: FvCrypto, dir: str, vault_file: str, key_file: str, key_hex: str, map: Map<str, str>) -> CryptFvResult needs { std.sys.Fs, std.Unsafe, SystemCryptoOs } {
+    let key = try { std.enc.hex_decode_vec(key_hex.clone())? } catch { std.Malformed { .. } => return crypt_fv_result(false, false, "", "local vault key file is damaged") }
+    let payload = "{\"v\":1,\"items\":${comp_map_json(map, false)}}".clone()
+    let plain = std.bytes.of_str(payload)
+    let sealed = match fv_seal(c, key.view_of(), plain.view_of()) {
+        .Some(s) => s
+        .None => return crypt_fv_result(false, false, "", "could not encrypt the local vault file"),
+    }
+    let path = fv_path(dir.clone(), vault_file.clone())
+    let file = try { std.sys.AtomicFile.create(path.clone(), 384u32)? } catch {
+        std.sys.IoError { .. } => return crypt_fv_result(false, false, "", "could not create the local vault file")
+    }
+    try { file.write_all(sealed.view_of())? } catch {
+        std.sys.IoError { .. } => {
+            file.abort()
+            return crypt_fv_result(false, false, "", "could not write the local vault file")
+        }
+    }
+    try { file.commit_durable(.Stable)? } catch {
+        std.sys.IoError { .. } => return crypt_fv_result(false, false, "", "could not save the local vault file"),
+    }
+    crypt_fv_result(true, false, "", "")
+}
+
+fn fv_lock(dir: str, vault_file: str) -> Option<std.sys.Fs.Lock> needs { std.sys.Fs } {
+    let lock_path = std.path.join(dir.clone(), ".${vault_file}.lock".clone())
+    try { std.sys.Fs.lock_path(lock_path)? }
+}
+
+// Opens the encrypted file vault in dir. Empty lib_path picks the system library.
+fn crypt_fv_ready_lib(lib_path: str, dir: str, vault_file: str, key_file: str) -> bool needs { SystemCryptoOs } {
+    let c = match fv_crypto_open(lib_path) {
+        .Some(x) => x
+        .None => return false,
+    }
+    fv_crypto_close(c)
+    true
+}
+
+fn crypt_fv_get_lib(lib_path: str, dir: str, vault_file: str, key_file: str, account: str) -> CryptFvResult needs { std.sys.Fs, std.Unsafe, SystemCryptoOs } {
+    let c = match fv_crypto_open(lib_path) {
+        .Some(x) => x
+        .None => return crypt_fv_result(false, false, "", "libcrypto is not available for the local vault"),
+    }
+    defer fv_crypto_close(c)
+    let lock = match fv_lock(dir.clone(), vault_file.clone()) {
+        .Some(l) => l
+        .None => return crypt_fv_result(false, false, "", "could not lock the local vault"),
+    }
+    defer std.sys.Fs.Lock.release(move lock)
+    let loaded = fv_load_map(c, dir.clone(), vault_file.clone(), key_file.clone())
+    if !loaded.ok {
+        return crypt_fv_result(false, false, "", loaded.message)
+    }
+    match loaded.map.lookup(account.clone()) {
+        .Some(hex) => {
+            let bytes = try { std.enc.hex_decode_vec(hex)? } catch { std.Malformed { .. } => return crypt_fv_result(false, false, "", "local vault file is damaged") }
+            let text = try { std.text.from_utf8(bytes)? } catch {
+                std.Malformed { .. } => return crypt_fv_result(false, false, "", "stored value is not text")
+            }
+            crypt_fv_result(true, true, text, "")
+        }
+        .None => crypt_fv_result(true, false, "", ""),
     }
 }
 
-fn crypt_keychain_delete(account: str) needs { SystemCryptoOs, std.Unsafe } fails { CryptFailure } {
-    let l = crypt_mac_libs()?
-    defer crypt_mac_close(l)
-    let find_fp = crypt_mac_sec(l, c"SecKeychainFindGenericPassword")?
-    let del_fp = crypt_mac_sec(l, c"SecKeychainItemDelete")?
-    let free_fp = crypt_mac_sec(l, c"SecKeychainItemFreeContent")?
-    let svc = std.bytes.of_str(CRYPT_KEYCHAIN_SERVICE)
-    let acct = std.bytes.of_str(account)
-    let pw_len: u32 = 0u32
-    let pw_ptr: u64 = 0u64
-    let item: u64 = 0u64
-    let rc = SystemCryptoOs.kc_find(find_fp, 0u64, svc.len().to_u32(), svc.view_of(), acct.len().to_u32(), acct.view_of(),
-        mut pw_len, mut pw_ptr, mut item)
-    if rc == 0i32 {
-        if pw_ptr != 0u64 { let _ = SystemCryptoOs.kc_free(free_fp, 0u64, pw_ptr) }
-        if item != 0u64 { let _ = SystemCryptoOs.kc_delete(del_fp, item) }
+fn crypt_fv_set_lib(lib_path: str, dir: str, vault_file: str, key_file: str, account: str, secret: str) -> CryptFvResult needs { std.sys.Fs, std.Unsafe, SystemCryptoOs } {
+    let c = match fv_crypto_open(lib_path) {
+        .Some(x) => x
+        .None => return crypt_fv_result(false, false, "", "libcrypto is not available for the local vault"),
     }
+    defer fv_crypto_close(c)
+    if !(std.sys.Fs.exists(dir.clone()) ?? false) {
+        try { std.sys.Fs.make_dir_all(dir.clone())? } catch {
+            std.sys.IoError { .. } => return crypt_fv_result(false, false, "", "could not create the vault folder"),
+        }
+    }
+    let lock = match fv_lock(dir.clone(), vault_file.clone()) {
+        .Some(l) => l
+        .None => return crypt_fv_result(false, false, "", "could not lock the local vault"),
+    }
+    defer std.sys.Fs.Lock.release(move lock)
+    // Create the key first when the vault is brand new.
+    let vault_exists = std.sys.Fs.exists(fv_path(dir.clone(), vault_file.clone())) ?? false
+    let key_res = fv_key_read(c, dir.clone(), key_file.clone(), !vault_exists)
+    if !key_res.ok {
+        return crypt_fv_result(false, false, "", key_res.message)
+    }
+    let loaded = fv_load_map(c, dir.clone(), vault_file.clone(), key_file.clone())
+    if !loaded.ok {
+        return crypt_fv_result(false, false, "", loaded.message)
+    }
+    loaded.map.insert(account.clone(), std.enc.hex_str(std.bytes.of_str(secret.clone()).view_of()))
+    fv_save_map(c, dir.clone(), vault_file.clone(), key_file.clone(), key_res.value.clone(), loaded.map)
+}
+
+fn crypt_fv_delete_lib(lib_path: str, dir: str, vault_file: str, key_file: str, account: str) -> CryptFvResult needs { std.sys.Fs, std.Unsafe, SystemCryptoOs } {
+    let c = match fv_crypto_open(lib_path) {
+        .Some(x) => x
+        .None => return crypt_fv_result(false, false, "", "libcrypto is not available for the local vault"),
+    }
+    defer fv_crypto_close(c)
+    let lock = match fv_lock(dir.clone(), vault_file.clone()) {
+        .Some(l) => l
+        .None => return crypt_fv_result(false, false, "", "could not lock the local vault"),
+    }
+    defer std.sys.Fs.Lock.release(move lock)
+    if !(std.sys.Fs.exists(fv_path(dir.clone(), vault_file.clone())) ?? false) {
+        return crypt_fv_result(true, false, "", "")
+    }
+    let loaded = fv_load_map(c, dir.clone(), vault_file.clone(), key_file.clone())
+    if !loaded.ok {
+        return crypt_fv_result(false, false, "", loaded.message)
+    }
+    let key_hex = loaded.key_hex.clone()
+    if loaded.map.lookup(account.clone()) is .None {
+        return crypt_fv_result(true, false, "", "")
+    }
+    let _ = loaded.map.remove(account.clone())
+    fv_save_map(c, dir.clone(), vault_file.clone(), key_file.clone(), key_hex, loaded.map)
 }
 
 fn crypt_default_home() -> str needs { std.sys.Env } fails { CryptFailure } {
@@ -599,83 +1251,31 @@ fn crypt_default_home() -> str needs { std.sys.Env } fails { CryptFailure } {
     else { "${home}/.bloodyagent" }
 }
 
-fn crypt_file_read(path: str) -> str needs { std.sys.Fs } fails { CryptFailure } {
-    try { std.sys.Fs.read_text(path)? } catch {
-        std.sys.IoError { .. } => fail crypt_fail("could not read secret file")
-        std.Malformed { .. } => fail crypt_fail("secret file is not UTF-8")
-    }
-}
-
-fn crypt_file_exists(path: str) -> bool needs { std.sys.Fs } fails { CryptFailure } {
-    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => fail crypt_fail("could not inspect secret file") }
-}
-
-fn crypt_dir_make(path: str) needs { std.sys.Fs } fails { CryptFailure } {
-    if crypt_file_exists(path)? {
-        let info = try { std.sys.Fs.lstat(path)? } catch { std.sys.IoError { .. } => fail crypt_fail("could not inspect secrets directory") }
-        if info.kind != .Dir { fail crypt_fail("secrets path is not a directory") }
-        if !std.os.windows() && (info.mode & 63u16) != 0 { fail crypt_fail("Use a private secrets directory (chmod 700)") }
-        return
-    }
-    let parent = std.path.parent(path) ?? ""
-    if !parent.is_empty() {
-        try { std.sys.Fs.make_dir_all(parent)? } catch { std.sys.IoError { .. } => fail crypt_fail("could not create secrets directory") }
-    }
-    try { std.sys.Fs.create_dir_mode(path, 448u32)? } catch {
-        std.sys.IoError { kind, .. } => if kind != .Exists { fail crypt_fail("could not create secrets directory") }
-    }
-}
-
-fn crypt_file_write(path: str, text: str) needs { std.sys.Fs } fails { CryptFailure } {
-    let parent = std.path.parent(path) ?? ""
-    if !parent.is_empty() {
-        let exists = crypt_file_exists(parent)?
-        if !exists {
-            try { std.sys.Fs.make_dir_all(parent)? } catch { std.sys.IoError { .. } => fail crypt_fail("could not prepare secrets directory") }
-        }
-    }
-    let file = std.sys.AtomicFile.create(path, 384u32) ?? fail crypt_fail("could not create owner-only secret file")
-    try { file.write_all(std.bytes.of_str(text).view_of())? } catch {
-        std.sys.IoError { .. } => { file.abort(); fail crypt_fail("could not write secret file") }
-    }
-    file.commit_durable(.Stable) ?? fail crypt_fail("could not save secret file")
-}
-
-fn crypt_hex(bytes: [u8]) -> str {
-    std.enc.hex_str(bytes)
-}
-
-fn crypt_file_name(account: str) -> str needs { SystemCrypto } fails { CryptFailure } {
-    crypt_hex(SystemCrypto.sha256(std.bytes.of_str(account).view_of()))?
-}
+// ---- SystemSecrets layers: MCP sign-ins and any other secrets-typed value ----
 
 layer SystemSecrets.At(move root: str): SystemSecrets needs { SystemCrypto, SystemCryptoOs, std.Unsafe, std.sys.Fs } {
     fn get(account: str) -> Option<str> fails { CryptFailure } {
         if std.os.macos() { return crypt_keychain_get(account)? }
-        let path = "${root}/secrets/${crypt_file_name(account)?}.sec"
-        if !crypt_file_exists(path)? { return .None }
-        let info = try { std.sys.Fs.lstat(path)? } catch { std.sys.IoError { .. } => fail crypt_fail("could not inspect secret file") }
-        if !std.os.windows() && (info.mode & 63u16) != 0 { fail crypt_fail("secret file must be owner-only (chmod 600)") }
-        .Some(crypt_file_read(path)?)
+        let got = crypt_fv_get_lib("", root.clone(), "secrets.vault", "secrets.key", account)
+        if !got.ok { fail crypt_fail(got.message) }
+        if !got.found { return .None }
+        .Some(got.value)
     }
     fn set(account: str, secret: str) -> () fails { CryptFailure } {
         if std.os.macos() {
             crypt_keychain_set(account, secret)?
             return
         }
-        let dir = "${root}/secrets"
-        crypt_dir_make(dir)?
-        crypt_file_write("${dir}/${crypt_file_name(account)?}.sec", secret)?
+        let got = crypt_fv_set_lib("", root.clone(), "secrets.vault", "secrets.key", account, secret)
+        if !got.ok { fail crypt_fail(got.message) }
     }
     fn delete(account: str) -> () fails { CryptFailure } {
         if std.os.macos() {
             crypt_keychain_delete(account)?
             return
         }
-        let path = "${root}/secrets/${crypt_file_name(account)?}.sec"
-        if crypt_file_exists(path)? {
-            try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => fail crypt_fail("could not remove secret file") }
-        }
+        let got = crypt_fv_delete_lib("", root.clone(), "secrets.vault", "secrets.key", account)
+        if !got.ok { fail crypt_fail(got.message) }
     }
 }
 
@@ -683,11 +1283,10 @@ layer SystemSecrets.Live: SystemSecrets needs { SystemCrypto, SystemCryptoOs, st
     fn get(account: str) -> Option<str> fails { CryptFailure } {
         if std.os.macos() { return crypt_keychain_get(account)? }
         let root = "${crypt_default_home()?}/mcp"
-        let path = "${root}/secrets/${crypt_file_name(account)?}.sec"
-        if !crypt_file_exists(path)? { return .None }
-        let info = try { std.sys.Fs.lstat(path)? } catch { std.sys.IoError { .. } => fail crypt_fail("could not inspect secret file") }
-        if !std.os.windows() && (info.mode & 63u16) != 0 { fail crypt_fail("secret file must be owner-only (chmod 600)") }
-        .Some(crypt_file_read(path)?)
+        let got = crypt_fv_get_lib("", root, "secrets.vault", "secrets.key", account)
+        if !got.ok { fail crypt_fail(got.message) }
+        if !got.found { return .None }
+        .Some(got.value)
     }
     fn set(account: str, secret: str) -> () fails { CryptFailure } {
         if std.os.macos() {
@@ -695,9 +1294,8 @@ layer SystemSecrets.Live: SystemSecrets needs { SystemCrypto, SystemCryptoOs, st
             return
         }
         let root = "${crypt_default_home()?}/mcp"
-        let dir = "${root}/secrets"
-        crypt_dir_make(dir)?
-        crypt_file_write("${dir}/${crypt_file_name(account)?}.sec", secret)?
+        let got = crypt_fv_set_lib("", root, "secrets.vault", "secrets.key", account, secret)
+        if !got.ok { fail crypt_fail(got.message) }
     }
     fn delete(account: str) -> () fails { CryptFailure } {
         if std.os.macos() {
@@ -705,10 +1303,8 @@ layer SystemSecrets.Live: SystemSecrets needs { SystemCrypto, SystemCryptoOs, st
             return
         }
         let root = "${crypt_default_home()?}/mcp"
-        let path = "${root}/secrets/${crypt_file_name(account)?}.sec"
-        if crypt_file_exists(path)? {
-            try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => fail crypt_fail("could not remove secret file") }
-        }
+        let got = crypt_fv_delete_lib("", root, "secrets.vault", "secrets.key", account)
+        if !got.ok { fail crypt_fail(got.message) }
     }
 }
 

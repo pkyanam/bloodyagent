@@ -1,72 +1,26 @@
 namespace bloodyagent
 
-// keychain.blood — the one small secret-storage file shared by secrets and
-// MCP sign-ins. It stores opaque bytes under a service + account. It never
-// journals, prints or logs what it stores.
+// The vault view used by secrets. The low-level cryptography and storage live
+// in ONE shared file, system_crypto.blood (shared with MCP sign-ins):
+//   * macOS: Keychain through Security.framework. Our service name
+//     ("bloodyagent-secrets"), kSecAttrSynchronizable = false and
+//     kSecAttrAccessibleWhenUnlockedThisDeviceOnly: this device only, never synced.
+//   * Linux: an owner-only (0600) file encrypted with libcrypto AES-256-GCM
+//     (versioned header "BGVAULT1", 32-byte key in a second owner-only file
+//     from the system random source). No Blood std.crypto anywhere.
 //
-// macOS: the login Keychain through Security.framework (loaded with dlopen so
-// the same source links on Linux). Items are generic passwords with our own
-// service name, kSecAttrSynchronizable = false and
-// kSecAttrAccessibleWhenUnlockedThisDeviceOnly: this device only, never synced.
-//
-// Linux: an owner-only (0600) file encrypted with libcrypto (AES-256-GCM). The
-// 32-byte key is a second owner-only file beside it. No Blood cryptography is
-// used anywhere: macOS uses Security.framework, Linux uses OpenSSL's libcrypto.
-//
-// What this cannot do: protect a value from code running as the same user
-// while the vault is unlocked (on macOS, Keychain enforces the item ACL and
-// asks the person when a different program reads it). See docs/design/secrets.md.
+// This file only turns the vault's text values into byte values and picks the
+// backend: the Keychain on macOS, the encrypted file on Linux, and either one
+// in tests (a temp folder, or a Keychain item under a fresh test service name).
 
-const VAULT_SERVICE: str = "com.bloodyagent.secrets"
-const VAULT_FILE_MAGIC: str = "BGVAULT1"
+const VAULT_SERVICE: str = "bloodyagent-secrets"
 
-@repr(transparent)
-struct SecHandle { priv raw: u64 }
-
-// Dynamic symbol access plus the C entry points we call through it. dlopen,
-// dlsym, dlclose, malloc, free and memset exist on macOS and Linux, so linking
-// this service never depends on a macOS-only library at build time.
-extern service SecDyn {
-    fn dlopen(path: std.ffi.CStr, mode: i32) -> Option<SecHandle> = "dlopen"
-    fn dlsym(handle: SecHandle, name: std.ffi.CStr) -> Option<SecHandle> = "dlsym"
-    fn dlclose(handle: SecHandle) -> i32 = "dlclose"
-    fn malloc(n: u64) -> u64 = "malloc"
-    fn free(p: u64) = "free"
-    fn memset(p: u64, v: i32, n: u64) -> u64 = "memset"
-    fn getuid() -> u32 = "getuid"
-    // CoreFoundation
-    @indirect fn cf_str(fp: u64, alloc: u64, @ptr bytes: [u8], len: i64, enc: u32, ext: bool) -> u64
-    @indirect fn cf_data(fp: u64, alloc: u64, @ptr bytes: [u8], len: i64) -> u64
-    @indirect fn cf_dict(fp: u64, alloc: u64, @ptr keys: [u64], @ptr vals: [u64], n: i64, kcb: u64, vcb: u64) -> u64
-    @indirect fn cf_release(fp: u64, cf: u64) -> ()
-    @indirect fn cf_data_len(fp: u64, data: u64) -> i64
-    @indirect fn cf_data_ptr(fp: u64, data: u64) -> u64
-    // Security
-    @indirect fn item_add(fp: u64, attrs: u64, out: u64) -> i32
-    @indirect fn item_update(fp: u64, query: u64, attrs: u64) -> i32
-    @indirect fn item_copy(fp: u64, query: u64, out: u64) -> i32
-    @indirect fn item_delete(fp: u64, query: u64) -> i32
-    // libcrypto (EVP AES-256-GCM)
-    @indirect fn evp_ctx_new(fp: u64) -> u64
-    @indirect fn evp_ctx_free(fp: u64, ctx: u64) -> ()
-    @indirect fn evp_aes_256_gcm(fp: u64) -> u64
-    @indirect fn evp_enc_init(fp: u64, ctx: u64, cipher: u64, impl: u64, @ptr key: [u8], @ptr iv: [u8]) -> i32
-    @indirect fn evp_enc_update(fp: u64, ctx: u64, @ptr out: [u8], mut outl: i32, @ptr input: [u8], inl: i32) -> i32
-    @indirect fn evp_enc_final(fp: u64, ctx: u64, @ptr out: [u8], mut outl: i32) -> i32
-    @indirect fn evp_dec_init(fp: u64, ctx: u64, cipher: u64, impl: u64, @ptr key: [u8], @ptr iv: [u8]) -> i32
-    @indirect fn evp_dec_update(fp: u64, ctx: u64, @ptr out: [u8], mut outl: i32, @ptr input: [u8], inl: i32) -> i32
-    @indirect fn evp_dec_final(fp: u64, ctx: u64, @ptr out: [u8], mut outl: i32) -> i32
-    @indirect fn evp_ctrl4(fp: u64, ctx: u64, kind: i32, len: i32, @ptr buf: [u8]) -> i32
-    @indirect fn evp_ctrl_ivlen(fp: u64, ctx: u64, kind: i32, len: i32) -> i32
-    @indirect fn rand_bytes(fp: u64, @ptr buf: [u8], n: i32) -> i32
-}
-
-// Where a vault lives. The same struct is the shared interface for secrets
-// and sign-ins: point `service` at another Keychain service, or `dir`/`file`
-// at another file.
+// Where a vault lives. `service` selects the Keychain service; `dir`, `file`
+// and `key_file` select the encrypted file; `crypto_lib` overrides libcrypto
+// only in tests on macOS (where production uses the Keychain).
 struct VaultCfg {
     backend: str = "auto",
-    service: str = VAULT_SERVICE,
+    service: str = "bloodyagent-secrets",
     dir: str = "",
     file: str = "secrets.vault",
     key_file: str = "secrets.key",
@@ -110,748 +64,125 @@ fn vault_place(cfg: VaultCfg) -> str {
     if vault_backend(cfg) == "keychain" {
         "Keychain on this Mac"
     } else {
-        "owner-only file on this machine"
+        "owner-only encrypted file on this machine"
     }
 }
 
-// ---- macOS Keychain through Security.framework ----
-
-struct KcApi {
-    cf: SecHandle,
-    sec: SecHandle,
-    f_str: u64,
-    f_data: u64,
-    f_dict: u64,
-    f_rel: u64,
-    f_dlen: u64,
-    f_dptr: u64,
-    f_add: u64,
-    f_copy: u64,
-    f_del: u64,
-    f_upd: u64,
-    kcb: u64,
-    vcb: u64,
-    k_class: u64,
-    v_generic: u64,
-    k_service: u64,
-    k_account: u64,
-    k_data: u64,
-    k_return: u64,
-    k_limit: u64,
-    k_one: u64,
-    k_sync: u64,
-    k_acc: u64,
-    k_thisdev: u64,
-    k_label: u64,
-    k_bt: u64,
-    k_bf: u64,
-}
-
-fn kc_sym(h: SecHandle, name: std.ffi.CStr) -> u64 needs { SecDyn } {
-    match SecDyn.dlsym(h, name) {
-        .Some(x) => x.raw
-        .None => 0u64,
+fn vault_put(cfg: VaultCfg, account: str, value: [u8]) -> VaultOutcome needs { std.sys.Fs, std.Unsafe, SystemCryptoOs } {
+    let text = try { std.text.from_utf8(value.to_vec())? } catch {
+        std.Malformed { .. } => return vault_outcome(false, 0, "the vault only stores text values")
     }
-}
-
-fn kc_ref(h: SecHandle, name: std.ffi.CStr) -> u64 needs { std.Unsafe, SecDyn } {
-    let addr = kc_sym(h, name)
-    if addr == 0u64 {
-        return 0u64
-    }
-    std.ffi.Ptr<u64>.from_raw(addr).read()
-}
-
-fn kc_open() -> Option<KcApi> needs { std.Unsafe, SecDyn } {
-    let cf = SecDyn.dlopen(c"/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", 1) ?? return .None
-    let sec = SecDyn.dlopen(c"/System/Library/Frameworks/Security.framework/Security", 1)
-    match sec {
-        .Some(s) => {
-            let f_str = kc_sym(cf, c"CFStringCreateWithBytes")
-            let f_data = kc_sym(cf, c"CFDataCreate")
-            let f_dict = kc_sym(cf, c"CFDictionaryCreate")
-            let f_rel = kc_sym(cf, c"CFRelease")
-            let f_dlen = kc_sym(cf, c"CFDataGetLength")
-            let f_dptr = kc_sym(cf, c"CFDataGetBytePtr")
-            let kcb = kc_sym(cf, c"kCFTypeDictionaryKeyCallBacks")
-            let vcb = kc_sym(cf, c"kCFTypeDictionaryValueCallBacks")
-            let f_add = kc_sym(s, c"SecItemAdd")
-            let f_copy = kc_sym(s, c"SecItemCopyMatching")
-            let f_del = kc_sym(s, c"SecItemDelete")
-            let f_upd = kc_sym(s, c"SecItemUpdate")
-            let k_class = kc_ref(s, c"kSecClass")
-            let v_generic = kc_ref(s, c"kSecClassGenericPassword")
-            let k_service = kc_ref(s, c"kSecAttrService")
-            let k_account = kc_ref(s, c"kSecAttrAccount")
-            let k_data = kc_ref(s, c"kSecValueData")
-            let k_return = kc_ref(s, c"kSecReturnData")
-            let k_limit = kc_ref(s, c"kSecMatchLimit")
-            let k_one = kc_ref(s, c"kSecMatchLimitOne")
-            let k_sync = kc_ref(s, c"kSecAttrSynchronizable")
-            let k_acc = kc_ref(s, c"kSecAttrAccessible")
-            let k_thisdev = kc_ref(s, c"kSecAttrAccessibleWhenUnlockedThisDeviceOnly")
-            let k_label = kc_ref(s, c"kSecAttrLabel")
-            let k_bt = kc_ref(cf, c"kCFBooleanTrue")
-            let k_bf = kc_ref(cf, c"kCFBooleanFalse")
-            let missing = f_str == 0u64 || f_data == 0u64 || f_dict == 0u64 || f_rel == 0u64 || f_dlen == 0u64 || f_dptr == 0u64
-                || kcb == 0u64 || vcb == 0u64 || f_add == 0u64 || f_copy == 0u64 || f_del == 0u64 || f_upd == 0u64
-                || k_class == 0u64 || v_generic == 0u64 || k_service == 0u64 || k_account == 0u64 || k_data == 0u64
-                || k_return == 0u64 || k_limit == 0u64 || k_one == 0u64 || k_sync == 0u64 || k_acc == 0u64
-                || k_thisdev == 0u64 || k_label == 0u64 || k_bt == 0u64 || k_bf == 0u64
-            if missing {
-                return .None
-            }
-            .Some(KcApi {
-                cf, sec: s, f_str, f_data, f_dict, f_rel, f_dlen, f_dptr, f_add, f_copy, f_del, f_upd, kcb, vcb,
-                k_class, v_generic, k_service, k_account, k_data, k_return, k_limit, k_one, k_sync, k_acc, k_thisdev,
-                k_label, k_bt, k_bf,
-            })
+    if vault_backend(cfg.clone()) == "keychain" {
+        let saved = try { crypt_keychain_set_in(cfg.service.clone(), account.clone(), text.clone())? } catch {
+            CryptFailure { message } => return vault_outcome(false, 0, message)
         }
-        .None => .None,
-    }
-}
-
-fn kc_str(a: KcApi, text: str) -> u64 needs { std.Unsafe, SecDyn } {
-    let bytes = std.bytes.of_str(text)
-    SecDyn.cf_str(a.f_str, 0u64, bytes.view_of(), text.len().to_i64(), 0x08000100u32, false)
-}
-
-fn kc_data(a: KcApi, value: [u8]) -> u64 needs { std.Unsafe, SecDyn } {
-    SecDyn.cf_data(a.f_data, 0u64, value, value.len().to_i64())
-}
-
-fn kc_release(a: KcApi, obj: u64) needs { std.Unsafe, SecDyn } {
-    if obj != 0u64 {
-        SecDyn.cf_release(a.f_rel, obj)
-    }
-}
-
-// sync_flag: 0 = only items that are not synchronised, 1 = only synchronised
-// items, 2 = either. Normal reads use 0 so a synced item can never stand in.
-fn kc_copy(a: KcApi, service: str, account: str, sync_flag: i64) -> VaultValue needs { std.Unsafe, SecDyn } {
-    let svc = kc_str(a, service)
-    let acct = kc_str(a, account)
-    let sync_val = if sync_flag == 1i64 { a.k_bt } else if sync_flag == 0i64 { a.k_bf } else { a.k_bt }
-    let keys = [a.k_class, a.k_service, a.k_account, a.k_return, a.k_limit, a.k_sync]
-    let vals = [a.v_generic, svc, acct, a.k_bt, a.k_one, sync_val]
-    let query = SecDyn.cf_dict(a.f_dict, 0u64, keys, vals, 6i64, a.kcb, a.vcb)
-    let out = SecDyn.malloc(8u64)
-    let _ = SecDyn.memset(out, 0, 8u64)
-    let st = SecDyn.item_copy(a.f_copy, query, out)
-    let got = std.ffi.Ptr<u64>.from_raw(out).read()
-    let _ = SecDyn.free(out)
-    kc_release(a, query)
-    kc_release(a, svc)
-    kc_release(a, acct)
-    if st == -25300i32 {
-        return VaultValue { ok: true, found: false, code: st }
-    }
-    if st != 0i32 {
-        return VaultValue { ok: false, found: false, code: st, message: "Keychain refused the lookup (status ${st})" }
-    }
-    if got == 0u64 {
-        return VaultValue { ok: true, found: false, code: 0 }
-    }
-    let len = SecDyn.cf_data_len(a.f_dlen, got)
-    let ptr = SecDyn.cf_data_ptr(a.f_dptr, got)
-    let bytes: Vec<u8> = []
-    if len > 0i64 && ptr != 0u64 {
-        let i: i64 = 0i64
-        let base = std.ffi.Ptr<u8>.from_raw(ptr)
-        while i < len {
-            bytes.push(base.add(i.to_u64()).read())
-            i += 1i64
-        }
-    }
-    kc_release(a, got)
-    VaultValue { ok: true, found: true, value: bytes, code: 0 }
-}
-
-fn kc_put(a: KcApi, service: str, account: str, value: [u8]) -> VaultOutcome needs { std.Unsafe, SecDyn } {
-    let svc = kc_str(a, service)
-    let acct = kc_str(a, account)
-    let dat = kc_data(a, value)
-    let lbl = kc_str(a, "bloodyagent secret")
-    // Update first so an existing item never disappears.
-    let qkeys = [a.k_class, a.k_service, a.k_account, a.k_sync]
-    let qvals = [a.v_generic, svc, acct, a.k_bf]
-    let query = SecDyn.cf_dict(a.f_dict, 0u64, qkeys, qvals, 4i64, a.kcb, a.vcb)
-    let ukeys = [a.k_data]
-    let uvals = [dat]
-    let upd = SecDyn.cf_dict(a.f_dict, 0u64, ukeys, uvals, 1i64, a.kcb, a.vcb)
-    let ust = SecDyn.item_update(a.f_upd, query, upd)
-    if ust == 0i32 {
-        kc_release(a, upd)
-        kc_release(a, query)
-        kc_release(a, svc)
-        kc_release(a, acct)
-        kc_release(a, dat)
-        kc_release(a, lbl)
+        let _ = saved
         return vault_outcome(true, 0, "")
     }
-    kc_release(a, upd)
-    kc_release(a, query)
-    // Not there (or an unusable old item): add a fresh one, device-only and not synced.
-    let akeys = [a.k_class, a.k_service, a.k_account, a.k_label, a.k_data, a.k_sync, a.k_acc]
-    let avals = [a.v_generic, svc, acct, lbl, dat, a.k_bf, a.k_thisdev]
-    let attrs = SecDyn.cf_dict(a.f_dict, 0u64, akeys, avals, 7i64, a.kcb, a.vcb)
-    let ast = SecDyn.item_add(a.f_add, attrs, 0u64)
-    kc_release(a, attrs)
-    kc_release(a, svc)
-    kc_release(a, acct)
-    kc_release(a, dat)
-    kc_release(a, lbl)
-    if ast == 0i32 {
-        return vault_outcome(true, 0, "")
-    }
-    if ast == -25299i32 {
-        // Existing item with attributes we did not expect: replace it explicitly.
-        let dkeys = [a.k_class, a.k_service, a.k_account, a.k_sync]
-        let dvals = [a.v_generic, svc, acct, a.k_bf]
-        let _ = (dkeys, dvals)
-        return vault_outcome(false, ast, "Keychain already holds a different item for this account (${ast})")
-    }
-    vault_outcome(false, ast, "Keychain refused to save the secret (status ${ast})")
-}
-
-fn kc_delete(a: KcApi, service: str, account: str) -> VaultOutcome needs { std.Unsafe, SecDyn } {
-    let svc = kc_str(a, service)
-    let acct = kc_str(a, account)
-    // Delete only non-synchronised items under our service; never any synced item.
-    let keys = [a.k_class, a.k_service, a.k_account, a.k_sync]
-    let vals = [a.v_generic, svc, acct, a.k_bf]
-    let query = SecDyn.cf_dict(a.f_dict, 0u64, keys, vals, 4i64, a.kcb, a.vcb)
-    let st = SecDyn.item_delete(a.f_del, query)
-    kc_release(a, query)
-    kc_release(a, svc)
-    kc_release(a, acct)
-    if st == 0i32 || st == -25300i32 {
-        return vault_outcome(true, st, "")
-    }
-    vault_outcome(false, st, "Keychain refused to delete the secret (status ${st})")
-}
-
-// ---- Linux libcrypto file vault ----
-
-struct CryptoApi {
-    handle: SecHandle,
-    ctx_new: u64,
-    ctx_free: u64,
-    aes_gcm: u64,
-    enc_init: u64,
-    enc_update: u64,
-    enc_final: u64,
-    dec_init: u64,
-    dec_update: u64,
-    dec_final: u64,
-    ctrl4: u64,
-    ctrl_ivlen: u64,
-    rand: u64,
-}
-
-fn crypto_paths(cfg: VaultCfg) -> Vec<str> {
-    let out: Vec<str> = []
-    if !cfg.crypto_lib.is_empty() {
-        out.push(cfg.crypto_lib.clone())
-        return out
-    }
-    if std.os.linux() {
-        out.push("libcrypto.so.3")
-        out.push("libcrypto.so.1.1")
-        out.push("libcrypto.so")
-    } else {
-        // Only used by tests on macOS hosts; production macOS uses the Keychain.
-        out.push("/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib")
-        out.push("/usr/local/opt/openssl@3/lib/libcrypto.3.dylib")
-        out.push("/opt/homebrew/lib/libcrypto.3.dylib")
-        out.push("/usr/local/lib/libcrypto.3.dylib")
-    }
-    out
-}
-
-fn dyn_open(path: str) -> Option<SecHandle> needs { SecDyn } {
-    provide { std.mem.Arena } {
-        let cs = try { std.ffi.CStr.from_str(path.clone())? } catch {
-            std.Malformed { .. } => return .None
-        }
-        SecDyn.dlopen(cs, 1)
-    }
-}
-
-fn crypto_open(cfg: VaultCfg) -> Option<CryptoApi> needs { SecDyn } {
-    for path in crypto_paths(cfg.clone()) {
-        let h = dyn_open(path) ?? continue
-        let ctx_new = kc_sym(h, c"EVP_CIPHER_CTX_new")
-        let ctx_free = kc_sym(h, c"EVP_CIPHER_CTX_free")
-        let aes_gcm = kc_sym(h, c"EVP_aes_256_gcm")
-        let enc_init = kc_sym(h, c"EVP_EncryptInit_ex")
-        let enc_update = kc_sym(h, c"EVP_EncryptUpdate")
-        let enc_final = kc_sym(h, c"EVP_EncryptFinal_ex")
-        let dec_init = kc_sym(h, c"EVP_DecryptInit_ex")
-        let dec_update = kc_sym(h, c"EVP_DecryptUpdate")
-        let dec_final = kc_sym(h, c"EVP_DecryptFinal_ex")
-        let ctrl4 = kc_sym(h, c"EVP_CIPHER_CTX_ctrl")
-        let rand = kc_sym(h, c"RAND_bytes")
-        if ctx_new == 0u64 || ctx_free == 0u64 || aes_gcm == 0u64 || enc_init == 0u64 || enc_update == 0u64 || enc_final == 0u64 || dec_init == 0u64 || dec_update == 0u64 || dec_final == 0u64 || ctrl4 == 0u64 || rand == 0u64 {
-            let _ = SecDyn.dlclose(h)
-            continue
-        }
-        return .Some(CryptoApi { handle: h, ctx_new, ctx_free, aes_gcm, enc_init, enc_update, enc_final, dec_init, dec_update, dec_final, ctrl4, ctrl_ivlen: ctrl4, rand })
-    }
-    .None
-}
-
-fn crypto_close(c: CryptoApi) needs { SecDyn } {
-    let _ = SecDyn.dlclose(c.handle)
-}
-
-fn zero_bytes(mut v: Vec<u8>) {
-    let i: u64 = 0u64
-    while i < v.len() {
-        v[i] = 0u8
-        i += 1u64
-    }
-}
-
-fn bytes_all_zero(v: [u8]) -> bool {
-    for b in v {
-        if b != 0u8 {
-            return false
-        }
-    }
-    true
-}
-
-// AES-256-GCM seal. Returns magic || nonce(12) || tag(16) || ciphertext.
-fn crypto_seal(c: CryptoApi, key: [u8], plain: [u8]) -> Option<Vec<u8>> needs { std.Unsafe, SecDyn } {
-    if key.len() != 32u64 {
-        return .None
-    }
-    let empty_key: [u8] = []
-    let nonce = std.bytes.Bytes.with_capacity(12u64)
-    let i: u64 = 0u64
-    while i < 12u64 {
-        nonce.push_byte(0u8)
-        i += 1u64
-    }
-    let rand_ok = SecDyn.rand_bytes(c.rand, nonce.slice_mut(0u64, 12u64), 12i32)
-    if rand_ok != 1i32 {
-        return .None
-    }
-    let ctx = SecDyn.evp_ctx_new(c.ctx_new)
-    if ctx == 0u64 {
-        return .None
-    }
-    defer SecDyn.evp_ctx_free(c.ctx_free, ctx)
-    let cipher = SecDyn.evp_aes_256_gcm(c.aes_gcm)
-    if cipher == 0u64 {
-        return .None
-    }
-    if SecDyn.evp_enc_init(c.enc_init, ctx, cipher, 0u64, empty_key, empty_key) != 1i32 {
-        return .None
-    }
-    if SecDyn.evp_ctrl_ivlen(c.ctrl_ivlen, ctx, 0x9i32, 12i32) != 1i32 {
-        return .None
-    }
-    let nonce_view = nonce.view_of()
-    if SecDyn.evp_enc_init(c.enc_init, ctx, cipher, 0u64, key, nonce_view[0u64..12u64]) != 1i32 {
-        return .None
-    }
-    let cbuf = std.bytes.Bytes.with_capacity(plain.len() + 32u64)
-    let z: u64 = 0u64
-    while z < plain.len() + 16u64 {
-        cbuf.push_byte(0u8)
-        z += 1u64
-    }
-    let outl: i32 = 0i32
-    if SecDyn.evp_enc_update(c.enc_update, ctx, cbuf.slice_mut(0u64, plain.len() + 16u64), mut outl, plain, plain.len().to_i32()) != 1i32 {
-        return .None
-    }
-    let finl: i32 = 0i32
-    if SecDyn.evp_enc_final(c.enc_final, ctx, cbuf.slice_mut(outl.to_u64(), outl.to_u64() + 16u64), mut finl) != 1i32 {
-        return .None
-    }
-    let clen = outl.to_u64() + finl.to_u64()
-    let tag = std.bytes.Bytes.with_capacity(16u64)
-    let t: u64 = 0u64
-    while t < 16u64 {
-        tag.push_byte(0u8)
-        t += 1u64
-    }
-    if SecDyn.evp_ctrl4(c.ctrl4, ctx, 0x10i32, 16i32, tag.slice_mut(0u64, 16u64)) != 1i32 {
-        return .None
-    }
-    let out = std.bytes.Bytes.with_capacity(36u64 + clen)
-    out.push_str(VAULT_FILE_MAGIC)
-    out.push_bytes(nonce_view)
-    out.push_bytes(tag.view_of())
-    out.push_bytes(cbuf.view_of()[0u64..clen])
-    .Some(out.into_vec())
-}
-
-// Opens magic || nonce || tag || ciphertext. Returns None when the file was
-// tampered with, truncated or sealed under another key.
-fn crypto_open_sealed(c: CryptoApi, key: [u8], sealed: [u8]) -> Option<Vec<u8>> needs { std.Unsafe, SecDyn } {
-    if key.len() != 32u64 || sealed.len() < 36u64 {
-        return .None
-    }
-    let empty_key: [u8] = []
-    let magic = std.text.from_utf8_slice(sealed[0u64..8u64]) ?? return .None
-    if magic != VAULT_FILE_MAGIC {
-        return .None
-    }
-    let nonce = sealed[8u64..20u64]
-    let tag_src = sealed[20u64..36u64]
-    let ct = sealed[36u64..]
-    let ctx = SecDyn.evp_ctx_new(c.ctx_new)
-    if ctx == 0u64 {
-        return .None
-    }
-    defer SecDyn.evp_ctx_free(c.ctx_free, ctx)
-    let cipher = SecDyn.evp_aes_256_gcm(c.aes_gcm)
-    if cipher == 0u64 {
-        return .None
-    }
-    if SecDyn.evp_dec_init(c.dec_init, ctx, cipher, 0u64, empty_key, empty_key) != 1i32 {
-        return .None
-    }
-    if SecDyn.evp_ctrl_ivlen(c.ctrl_ivlen, ctx, 0x9i32, 12i32) != 1i32 {
-        return .None
-    }
-    if SecDyn.evp_dec_init(c.dec_init, ctx, cipher, 0u64, key, nonce) != 1i32 {
-        return .None
-    }
-    let pbuf = std.bytes.Bytes.with_capacity(ct.len() + 32u64)
-    let z: u64 = 0u64
-    while z < ct.len() + 16u64 {
-        pbuf.push_byte(0u8)
-        z += 1u64
-    }
-    let outl: i32 = 0i32
-    let ctl = if ct.len() == 0u64 { 0u64 } else { ct.len() }
-    if ctl > 0u64 && SecDyn.evp_dec_update(c.dec_update, ctx, pbuf.slice_mut(0u64, ct.len() + 16u64), mut outl, ct, ct.len().to_i32()) != 1i32 {
-        return .None
-    }
-    let tag = std.bytes.Bytes.with_capacity(16u64)
-    tag.push_bytes(tag_src)
-    if SecDyn.evp_ctrl4(c.ctrl4, ctx, 0x11i32, 16i32, tag.slice_mut(0u64, 16u64)) != 1i32 {
-        return .None
-    }
-    let finl: i32 = 0i32
-    if SecDyn.evp_dec_final(c.dec_final, ctx, pbuf.slice_mut(outl.to_u64(), outl.to_u64() + 16u64), mut finl) != 1i32 {
-        return .None
-    }
-    let plen = outl.to_u64() + finl.to_u64()
-    .Some(pbuf.view_of()[0u64..plen].to_vec())
-}
-
-// ---- File vault (Linux production; tests on macOS) ----
-
-fn fv_lock_path(cfg: VaultCfg) -> str {
-    std.path.join(cfg.dir.clone(), ".${cfg.file}.lock")
-}
-
-fn fv_vault_path(cfg: VaultCfg) -> str {
-    std.path.join(cfg.dir.clone(), cfg.file.clone())
-}
-
-fn fv_key_path(cfg: VaultCfg) -> str {
-    std.path.join(cfg.dir.clone(), cfg.key_file.clone())
-}
-
-fn fv_read_file(path: str) -> VaultValue needs { std.sys.Fs } {
-    if !(std.sys.Fs.exists(path.clone()) ?? false) {
-        return VaultValue { ok: true, found: false }
-    }
-    let bytes = try { std.sys.Fs.read(path.clone())? } catch {
-        std.sys.IoError { .. } => return VaultValue { ok: false, message: "could not read the local vault file" }
-    }
-    VaultValue { ok: true, found: true, value: bytes }
-}
-
-// Loads the 32-byte key, creating it owner-only when asked.
-fn fv_key(c: CryptoApi, cfg: VaultCfg, create: bool) -> VaultValue needs { std.sys.Fs, std.Unsafe, SecDyn } {
-    let path = fv_key_path(cfg.clone())
-    let got = fv_read_file(path.clone())
-    if !got.ok {
-        return got
-    }
-    if got.found {
-        if got.value.len() != 32u64 {
-            return VaultValue { ok: false, message: "local vault key file is damaged" }
-        }
-        return VaultValue { ok: true, found: true, value: got.value }
-    }
-    if !create {
-        return VaultValue { ok: true, found: false }
-    }
-    let kb = std.bytes.Bytes.with_capacity(32u64)
-    let i: u64 = 0u64
-    while i < 32u64 {
-        kb.push_byte(0u8)
-        i += 1u64
-    }
-    if SecDyn.rand_bytes(c.rand, kb.slice_mut(0u64, 32u64), 32i32) != 1i32 {
-        return VaultValue { ok: false, message: "system random is unavailable" }
-    }
-    let key = kb.into_vec()
-    let file = try { std.sys.AtomicFile.create(path.clone(), 384u32)? } catch {
-        std.sys.IoError { .. } => return VaultValue { ok: false, message: "could not create the local vault key file" }
-    }
-    try { file.write_all(key.view_of())? } catch {
-        std.sys.IoError { .. } => {
-            file.abort()
-            return VaultValue { ok: false, message: "could not write the local vault key file" }
-        }
-    }
-    try { file.commit_durable(.Stable)? } catch {
-        std.sys.IoError { .. } => return VaultValue { ok: false, message: "could not save the local vault key file" }
-    }
-    VaultValue { ok: true, found: true, value: key }
-}
-
-struct FvMap {
-    ok: bool,
-    map: Map<str, str>,
-    message: str,
-}
-
-fn fv_load_map(c: CryptoApi, cfg: VaultCfg, key: [u8]) -> FvMap needs { std.sys.Fs, std.Unsafe, SecDyn } {
-    let empty = Map.new<str, str>()
-    let got = fv_read_file(fv_vault_path(cfg.clone()))
-    if !got.ok {
-        return FvMap { ok: false, map: empty, message: got.message }
-    }
-    if !got.found {
-        return FvMap { ok: true, map: empty, message: "" }
-    }
-    let plain = match crypto_open_sealed(c, key, got.value.view_of()) {
-        .Some(p) => p
-        .None => return FvMap { ok: false, map: empty, message: "local vault file could not be opened (tampered or wrong key)" },
-    }
-    let text = try { std.text.from_utf8(plain)? } catch {
-        std.Malformed { .. } => return FvMap { ok: false, map: empty, message: "local vault file is damaged" }
-    }
-    let doc = try { std.json.Doc.parse(text.clone())? } catch {
-        std.json.Bad { .. } => return FvMap { ok: false, map: empty, message: "local vault file is damaged" }
-    }
-    let map = try { comp_json_string_map(doc.root(), "vault")? } catch {
-        CompFailure { .. } => return FvMap { ok: false, map: empty, message: "local vault file is damaged" }
-    }
-    FvMap { ok: true, map, message: "" }
-}
-
-fn fv_save_map(c: CryptoApi, cfg: VaultCfg, key: [u8], map: Map<str, str>) -> VaultOutcome needs { std.sys.Fs, std.Unsafe, SecDyn } {
-    let plain = std.bytes.of_str(comp_map_json(map, false))
-    let sealed = match crypto_seal(c, key, plain.view_of()) {
-        .Some(s) => s
-        .None => return vault_outcome(false, 0, "could not encrypt the local vault file"),
-    }
-    let path = fv_vault_path(cfg.clone())
-    let file = try { std.sys.AtomicFile.create(path.clone(), 384u32)? } catch {
-        std.sys.IoError { .. } => return vault_outcome(false, 0, "could not create the local vault file")
-    }
-    try { file.write_all(sealed.view_of())? } catch {
-        std.sys.IoError { .. } => {
-            file.abort()
-            return vault_outcome(false, 0, "could not write the local vault file")
-        }
-    }
-    try { file.commit_durable(.Stable)? } catch {
-        std.sys.IoError { .. } => return vault_outcome(false, 0, "could not save the local vault file")
+    let res = crypt_fv_set_lib(cfg.crypto_lib.clone(), cfg.dir.clone(), cfg.file.clone(), cfg.key_file.clone(), account.clone(), text.clone())
+    if !res.ok {
+        return vault_outcome(false, 0, res.message)
     }
     vault_outcome(true, 0, "")
 }
 
-// Runs body while holding the file vault's exclusive lock.
-fn fv_put(cfg: VaultCfg, account: str, value: [u8]) -> VaultOutcome needs { std.sys.Fs, std.Unsafe, SecDyn } {
-    let c = crypto_open(cfg.clone()) ?? return vault_outcome(false, 0, "libcrypto is not available for the local vault")
-    defer crypto_close(c)
-    if !(std.sys.Fs.exists(cfg.dir.clone()) ?? false) {
-        try { std.sys.Fs.make_dir_all(cfg.dir.clone())? } catch {
-            std.sys.IoError { .. } => return vault_outcome(false, 0, "could not create the vault folder")
+fn vault_get(cfg: VaultCfg, account: str) -> VaultValue needs { std.sys.Fs, std.Unsafe, SystemCryptoOs } {
+    if vault_backend(cfg.clone()) == "keychain" {
+        let got = try { crypt_keychain_get_in(cfg.service.clone(), account.clone())? } catch {
+            CryptFailure { message } => return VaultValue { ok: false, message }
+        }
+        match got {
+            .Some(text) => return VaultValue { ok: true, found: true, value: std.bytes.of_str(text.clone()) },
+            .None => return VaultValue { ok: true, found: false },
         }
     }
-    let lock = try { std.sys.Fs.lock_path(fv_lock_path(cfg.clone()))? } catch {
-        std.sys.IoError { .. } => return vault_outcome(false, 0, "could not lock the local vault")
+    let res = crypt_fv_get_lib(cfg.crypto_lib.clone(), cfg.dir.clone(), cfg.file.clone(), cfg.key_file.clone(), account.clone())
+    if !res.ok {
+        return VaultValue { ok: false, found: false, message: res.message.clone() }
     }
-    defer std.sys.Fs.Lock.release(move lock)
-    let key = fv_key(c, cfg.clone(), true)
-    if !key.ok {
-        return vault_outcome(false, 0, key.message)
-    }
-    let loaded = fv_load_map(c, cfg.clone(), key.value.view_of())
-    if !loaded.ok {
-        return vault_outcome(false, 0, loaded.message)
-    }
-    loaded.map.insert(account.clone(), std.enc.hex_str(value))
-    fv_save_map(c, cfg.clone(), key.value.view_of(), loaded.map)
-}
-
-fn fv_get(cfg: VaultCfg, account: str) -> VaultValue needs { std.sys.Fs, std.Unsafe, SecDyn } {
-    let c = crypto_open(cfg.clone()) ?? return VaultValue { ok: false, message: "libcrypto is not available for the local vault" }
-    defer crypto_close(c)
-    let lock = try { std.sys.Fs.lock_path(fv_lock_path(cfg.clone()))? } catch {
-        std.sys.IoError { .. } => return VaultValue { ok: false, message: "could not lock the local vault" }
-    }
-    defer std.sys.Fs.Lock.release(move lock)
-    let key = fv_key(c, cfg.clone(), false)
-    if !key.ok {
-        return VaultValue { ok: false, message: key.message }
-    }
-    if !key.found {
+    if !res.found {
         return VaultValue { ok: true, found: false }
     }
-    let loaded = fv_load_map(c, cfg.clone(), key.value.view_of())
-    if !loaded.ok {
-        return VaultValue { ok: false, message: loaded.message }
-    }
-    match loaded.map.lookup(account.clone()) {
-        .Some(hex) => {
-            let bytes = try { std.enc.hex_decode_vec(hex)? } catch {
-                std.Malformed { .. } => return VaultValue { ok: false, message: "local vault file is damaged" }
-            }
-            VaultValue { ok: true, found: true, value: bytes }
+    VaultValue { ok: true, found: true, value: std.bytes.of_str(res.value.clone()) }
+}
+
+fn vault_delete(cfg: VaultCfg, account: str) -> VaultOutcome needs { std.sys.Fs, std.Unsafe, SystemCryptoOs } {
+    if vault_backend(cfg.clone()) == "keychain" {
+        let gone = try { crypt_keychain_delete_in(cfg.service.clone(), account.clone())? } catch {
+            CryptFailure { message } => return vault_outcome(false, 0, message)
         }
-        .None => VaultValue { ok: true, found: false },
-    }
-}
-
-fn fv_delete(cfg: VaultCfg, account: str) -> VaultOutcome needs { std.sys.Fs, std.Unsafe, SecDyn } {
-    let c = crypto_open(cfg.clone()) ?? return vault_outcome(false, 0, "libcrypto is not available for the local vault")
-    defer crypto_close(c)
-    let lock = try { std.sys.Fs.lock_path(fv_lock_path(cfg.clone()))? } catch {
-        std.sys.IoError { .. } => return vault_outcome(false, 0, "could not lock the local vault")
-    }
-    defer std.sys.Fs.Lock.release(move lock)
-    let key = fv_key(c, cfg.clone(), false)
-    if !key.ok {
-        return vault_outcome(false, 0, key.message)
-    }
-    if !key.found {
+        let _ = gone
         return vault_outcome(true, 0, "")
     }
-    let loaded = fv_load_map(c, cfg.clone(), key.value.view_of())
-    if !loaded.ok {
-        return vault_outcome(false, 0, loaded.message)
+    let res = crypt_fv_delete_lib(cfg.crypto_lib.clone(), cfg.dir.clone(), cfg.file.clone(), cfg.key_file.clone(), account.clone())
+    if !res.ok {
+        return vault_outcome(false, 0, res.message)
     }
-    if loaded.map.lookup(account.clone()) is .None {
-        return vault_outcome(true, 0, "")
-    }
-    let _ = loaded.map.remove(account.clone())
-    fv_save_map(c, cfg.clone(), key.value.view_of(), loaded.map)
-}
-
-// ---- Shared interface ----
-
-fn vault_put(cfg: VaultCfg, account: str, value: [u8]) -> VaultOutcome needs { std.sys.Fs, std.Unsafe, SecDyn } {
-    if vault_backend(cfg.clone()) == "keychain" {
-        let a = kc_open() ?? return vault_outcome(false, 0, "Keychain is not available")
-        defer { let _ = SecDyn.dlclose(a.cf) }
-        kc_put(a, cfg.service.clone(), account, value)
-    } else {
-        fv_put(cfg, account, value)
-    }
-}
-
-fn vault_get(cfg: VaultCfg, account: str) -> VaultValue needs { std.sys.Fs, std.Unsafe, SecDyn } {
-    if vault_backend(cfg.clone()) == "keychain" {
-        let a = kc_open() ?? return VaultValue { ok: false, message: "Keychain is not available" }
-        defer { let _ = SecDyn.dlclose(a.cf) }
-        kc_copy(a, cfg.service.clone(), account, 0i64)
-    } else {
-        fv_get(cfg, account)
-    }
-}
-
-fn vault_delete(cfg: VaultCfg, account: str) -> VaultOutcome needs { std.sys.Fs, std.Unsafe, SecDyn } {
-    if vault_backend(cfg.clone()) == "keychain" {
-        let a = kc_open() ?? return vault_outcome(false, 0, "Keychain is not available")
-        defer { let _ = SecDyn.dlclose(a.cf) }
-        kc_delete(a, cfg.service.clone(), account)
-    } else {
-        fv_delete(cfg, account)
-    }
+    vault_outcome(true, 0, "")
 }
 
 // Whether the configured backend can be opened right now.
-fn vault_ready(cfg: VaultCfg) -> bool needs { std.Unsafe, SecDyn } {
+fn vault_ready(cfg: VaultCfg) -> bool needs { std.Unsafe, SystemCryptoOs } {
     if vault_backend(cfg.clone()) == "keychain" {
-        match kc_open() {
-            .Some(a) => {
-                let _ = SecDyn.dlclose(a.cf)
-                true
-            }
-            .None => false,
-        }
-    } else {
-        match crypto_open(cfg) {
-            .Some(c) => {
-                crypto_close(c)
-                true
-            }
-            .None => false,
-        }
+        return std.os.macos() && kc_open() is .Some
     }
+    crypt_fv_ready_lib(cfg.crypto_lib.clone(), cfg.dir.clone(), cfg.file.clone(), cfg.key_file.clone())
 }
 
-// Test-only: find out whether this item is visible to a query that asks only
-// for synchronised items (it must never be) and to one that asks only for
-// non-synchronised items (it must be).
-fn kc_sync_visible(cfg: VaultCfg, account: str) -> (bool, bool) needs { std.Unsafe, SecDyn } {
-    let a = kc_open() ?? return (false, false)
-    defer { let _ = SecDyn.dlclose(a.cf) }
-    let synced = kc_copy(a, cfg.service.clone(), account.clone(), 1i64)
-    let local = kc_copy(a, cfg.service.clone(), account, 0i64)
-    (synced.found, local.found)
+// Test-only: an item must be visible to a local-only query and invisible to
+// one that asks for synchronised items.
+fn kc_sync_visible(cfg: VaultCfg, account: str) -> (bool, bool) needs { std.Unsafe, SystemCryptoOs } {
+    crypt_keychain_visible_in(cfg.service.clone(), account.clone())
 }
 
 test "vault: owner-only encrypted file round trips and rejects tampering" {
-    provide { std.sys.Host, std.Unsafe, SecDyn } {
+    provide { std.sys.Host, std.Unsafe, SystemCryptoOs } {
         let tmp = std.r#test.TempDir.with_prefix("bloodyagent-vault")?
         defer comp_test_cleanup(move tmp)
         let cfg = VaultCfg { backend: "file", dir: tmp.path(), file: "v.aes", key_file: "v.key" }
         if vault_ready(cfg.clone()) {
-        let put = vault_put(cfg.clone(), "s1/item-a", std.bytes.of_str("canary-file-value-9f3a"))
-        assert put.ok
-        let got = vault_get(cfg.clone(), "s1/item-a")
-        assert got.ok && got.found && got.value.len() == 22u64
-        assert (std.text.from_utf8(got.value.clone())? == "canary-file-value-9f3a")
-        assert vault_get(cfg.clone(), "s1/missing").ok
-        let missing = vault_get(cfg.clone(), "s1/missing")
-        assert !missing.found
-        // Overwrite and delete.
-        assert vault_put(cfg.clone(), "s1/item-a", std.bytes.of_str("second-value-77")).ok
-        let got2 = vault_get(cfg.clone(), "s1/item-a")
-        assert (std.text.from_utf8(got2.value.clone())? == "second-value-77")
-        assert vault_delete(cfg.clone(), "s1/item-a").ok
-        assert !vault_get(cfg.clone(), "s1/item-a").found
-        // The vault file never holds the plaintext.
-        assert vault_put(cfg.clone(), "s1/item-b", std.bytes.of_str("canary-file-value-9f3a")).ok
-        let raw = std.sys.Fs.read(std.path.join(tmp.path(), "v.aes"))?
-        let raw_text = std.text.from_utf8(raw) ?? ""
-        assert !raw_text.contains("canary-file-value")
-        // Tampering is detected.
-        let tampered = std.sys.Fs.read(std.path.join(tmp.path(), "v.aes"))?
-        tampered[tampered.len() - 1u64] = tampered[tampered.len() - 1u64] ^ 1u8
-        std.sys.Fs.write(std.path.join(tmp.path(), "v.aes"), tampered)?
-        let bad = vault_get(cfg.clone(), "s1/item-b")
-        assert !bad.ok && !bad.found
-        // A fresh key does not open the old file: the vault refuses instead of wiping it.
-        std.sys.Fs.remove(std.path.join(tmp.path(), "v.key"))?
-        let stale = vault_put(cfg.clone(), "s1/item-c", std.bytes.of_str("fresh-key-value"))
-        assert !stale.ok && stale.message.contains("could not be opened")
-        // Removing the unreadable file lets a fresh vault start cleanly.
-        std.sys.Fs.remove(std.path.join(tmp.path(), "v.aes"))?
-        assert vault_put(cfg.clone(), "s1/item-c", std.bytes.of_str("fresh-key-value")).ok
-        let fresh = vault_get(cfg.clone(), "s1/item-c")
-        assert fresh.ok && fresh.found && (std.text.from_utf8(fresh.value.clone())? == "fresh-key-value")
+            let put = vault_put(cfg.clone(), "s1/item-a", std.bytes.of_str("canary-file-value-9f3a"))
+            std.test.assert_eq("put:${put.message}", put.ok, true)
+            let got = vault_get(cfg.clone(), "s1/item-a")
+            assert got.ok && got.found && got.value.len() == 22u64
+            assert (std.text.from_utf8(got.value.clone())? == "canary-file-value-9f3a")
+            // Missing accounts are a clean "not found".
+            let missing = vault_get(cfg.clone(), "s1/missing")
+            assert missing.ok && !missing.found
+            // Overwrite and delete.
+            assert vault_put(cfg.clone(), "s1/item-a", std.bytes.of_str("second-value-77")).ok
+            let got2 = vault_get(cfg.clone(), "s1/item-a")
+            assert (std.text.from_utf8(got2.value.clone())? == "second-value-77")
+            assert vault_delete(cfg.clone(), "s1/item-a").ok
+            assert !vault_get(cfg.clone(), "s1/item-a").found
+            // The vault file never holds the plaintext, and has the versioned header.
+            assert vault_put(cfg.clone(), "s1/item-b", std.bytes.of_str("canary-file-value-9f3a")).ok
+            let raw = std.sys.Fs.read(std.path.join(tmp.path(), "v.aes"))?
+            let magic = std.bytes.of_str("BGVAULT1")
+            assert raw.len() > 40u64 && raw[0u64..8u64] == magic.view_of()
+            // The plaintext never appears in the ciphertext bytes.
+            assert !st_bytes_contain(raw.view_of(), std.bytes.of_str("canary-file-value").view_of())
+            // Tampering is detected.
+            let tampered = std.sys.Fs.read(std.path.join(tmp.path(), "v.aes"))?
+            tampered[tampered.len() - 1u64] = tampered[tampered.len() - 1u64] ^ 1u8
+            std.sys.Fs.write(std.path.join(tmp.path(), "v.aes"), tampered)?
+            let bad = vault_get(cfg.clone(), "s1/item-b")
+            assert !bad.ok && !bad.found
+            // A fresh key does not open the old file: the vault refuses instead of wiping it.
+            std.sys.Fs.remove(std.path.join(tmp.path(), "v.key"))?
+            let stale = vault_put(cfg.clone(), "s1/item-c", std.bytes.of_str("fresh-key-value"))
+            assert !stale.ok && stale.message.contains("key")
+            // Removing the unreadable file lets a fresh vault start cleanly.
+            std.sys.Fs.remove(std.path.join(tmp.path(), "v.aes"))?
+            assert vault_put(cfg.clone(), "s1/item-c", std.bytes.of_str("fresh-key-value")).ok
+            let fresh = vault_get(cfg.clone(), "s1/item-c")
+            assert fresh.ok && fresh.found && (std.text.from_utf8(fresh.value.clone())? == "fresh-key-value")
         }
     }
 }
 
 test "vault: Keychain stores a fresh test item device-only and removes it" {
-    provide { std.sys.Host, std.Unsafe, SecDyn } {
+    provide { std.sys.Host, std.Unsafe, SystemCryptoOs } {
         if !std.os.macos() {
             return
         }
@@ -861,14 +192,10 @@ test "vault: Keychain stores a fresh test item device-only and removes it" {
         let service = "com.bloodyagent.secrets.selftest.${comp_new_key("s")}"
         let cfg = VaultCfg { backend: "keychain", service: service.clone() }
         let acct = "self-test/item-1"
-        assert vault_get(cfg.clone(), acct.clone()).ok
         let pre = vault_get(cfg.clone(), acct.clone())
         assert pre.ok && !pre.found
         let put = vault_put(cfg.clone(), acct.clone(), std.bytes.of_str("canary-keychain-value-41d2"))
         assert put.ok
-        if !put.ok {
-            return
-        }
         let got = vault_get(cfg.clone(), acct.clone())
         assert got.ok && got.found && got.value.len() == 26u64
         assert (std.text.from_utf8(got.value.clone())? == "canary-keychain-value-41d2")
