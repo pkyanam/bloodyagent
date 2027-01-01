@@ -64,7 +64,7 @@ if [ -f packaging/linux/icons/bloodyagent.png ]; then
   mkdir -p "$STAGE/share/icons/hicolor/256x256/apps"
   cp packaging/linux/icons/bloodyagent.png "$STAGE/share/icons/hicolor/256x256/apps/bloodyagent.png"
 fi
-cp packaging/linux/licenses/. "$STAGE/licenses/"
+cp -R packaging/linux/licenses/. "$STAGE/licenses/"
 cp LICENSE NOTICE "$STAGE/licenses/"
 cp packaging/linux/bloodyagent "$STAGE/bloodyagent"
 cp packaging/linux/install.sh "$STAGE/install.sh"
