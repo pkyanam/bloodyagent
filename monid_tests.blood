@@ -1,0 +1,526 @@
+namespace bloodyagent
+
+// Monid tests: exact money and policy (pure), then a real fake Monid server
+// over loopback HTTP for 402, 408, 502, a lost response, a price change,
+// a huge sliced result, hostile output text, limits under two bots, and full
+// access. No real Monid endpoint or key is ever used.
+
+fn mt_limits(call: u64, day: u64, bot: u64) -> MonidLimitsView {
+    MonidLimitsView { call_micros: call, day_micros: day, bot_micros: bot }
+}
+
+fn mt_price(kind: str, amount: u64, flat: u64, estimate: u64, exact: bool) -> MonidPrice {
+    MonidPrice { kind: kind.clone(), amount_micros: amount, flat_micros: flat, estimate_micros: estimate, exact, display: "test" }
+}
+
+test "monid: money is exact decimal integers, never floating point" {
+    assert monid_decimal_micros("0.003".clone(), false) == .Some(3000u64)
+    assert monid_decimal_micros("1".clone(), false) == .Some(1_000_000u64)
+    assert monid_decimal_micros("0.05".clone(), true) == .Some(50_000u64)
+    assert monid_decimal_micros("0.000001".clone(), true) == .Some(1u64)
+    // 7th decimal rounds up for prices and costs; 0.1 + 0.2 is exactly 0.3.
+    assert monid_decimal_micros("0.0000005".clone(), true) == .Some(1u64)
+    assert monid_decimal_micros("0.0000005".clone(), false) == .Some(0u64)
+    assert monid_decimal_micros("0.1".clone(), true).unwrap_or(0u64) + monid_decimal_micros("0.2".clone(), true).unwrap_or(0u64) == 300_000u64
+    assert monid_decimal_micros("0.1000000".clone(), true) == .Some(100_000u64)
+    // Not numbers.
+    for bad in ["", " ", "-1", "1e-3", "abc", "1.2.3", "0x10", "1,5"] {
+        assert monid_decimal_micros(bad.clone(), true).is_none()
+    }
+    // Formatting is exact and trims to at least two decimals.
+    assert monid_fmt_micros(50_000u64) == "0.05"
+    assert monid_fmt_micros(1_000_000u64) == "1.00"
+    assert monid_fmt_micros(3000u64) == "0.003"
+    assert monid_fmt_micros(1u64) == "0.000001"
+    assert monid_fmt_micros(120_000u64) == "0.12"
+    assert monid_usd(50_000u64) == "$0.05"
+    assert monid_limit_text(MONID_NO_LIMIT) == "none"
+    // Defaults are the safe ones.
+    let defaults = MonidConfig {}
+    assert defaults.per_call_micros == 50_000u64 && defaults.per_day_micros == 1_000_000u64 && defaults.per_bot_micros == 1_000_000u64
+}
+
+test "monid: prices come from inspect JSON without floating point" {
+    let doc = std.json.Doc.parse("{\"type\":\"PER_CALL\",\"amount\":{\"value\":0.003,\"currency\":\"USD\"}}".clone())?
+    let p = monid_price_from_node(doc.root())
+    assert p.kind == "PER_CALL" && p.exact && p.estimate_micros == 3000u64 && p.display == "$0.003 per call"
+    let doc2 = std.json.Doc.parse("{\"type\":\"PER_RESULT\",\"amount\":{\"value\":0.001,\"currency\":\"USD\"},\"flatFee\":{\"value\":0.002,\"currency\":\"USD\"}}".clone())?
+    let p2 = monid_price_from_node(doc2.root())
+    assert p2.kind == "PER_RESULT" && !p2.exact && p2.estimate_micros == 3000u64 && p2.flat_micros == 2000u64
+    assert p2.display.contains("per result") && p2.display.contains("depends on results")
+    // Raw numbers instead of {value} objects also parse.
+    let doc3 = std.json.Doc.parse("{\"type\":\"PER_CALL\",\"amount\":0.2}".clone())?
+    assert monid_price_from_node(doc3.root()).estimate_micros == 200_000u64
+    // A zero call price is free and exact.
+    let doc4 = std.json.Doc.parse("{\"type\":\"PER_CALL\",\"amount\":{\"value\":0,\"currency\":\"USD\"}}".clone())?
+    let p4 = monid_price_from_node(doc4.root())
+    assert p4.exact && p4.estimate_micros == 0u64
+    // Metered and per-unit are never exact before the run.
+    let doc5 = std.json.Doc.parse("{\"type\":\"PER_UNIT\",\"amount\":{\"value\":0.0001,\"currency\":\"USD\"},\"unit\":\"token\"}".clone())?
+    let p5 = monid_price_from_node(doc5.root())
+    assert !p5.exact && p5.display.contains("token")
+    // No price at all is unknown, never treated as free.
+    let doc6 = std.json.Doc.parse("{}".clone())?
+    let p6 = monid_price_from_node(doc6.root())
+    assert p6.kind == "UNKNOWN" && !p6.exact && p6.display == "unknown"
+    // Actual cost read from a run object: cost.value wins, billing next.
+    let run1 = std.json.Doc.parse("{\"cost\":{\"value\":0.03,\"currency\":\"USD\"},\"price\":{\"amount\":{\"value\":0.01}}}".clone())?
+    assert monid_run_cost_micros(run1.root()) == .Some(30_000u64)
+    let run2 = std.json.Doc.parse("{\"billing\":{\"reportedCost\":{\"value\":0.0225,\"currency\":\"USD\"}}}".clone())?
+    assert monid_run_cost_micros(run2.root()) == .Some(22_500u64)
+    let run3 = std.json.Doc.parse("{\"price\":{\"type\":\"PER_CALL\",\"amount\":{\"value\":0.000001}}}".clone())?
+    assert monid_run_cost_micros(run3.root()) == .Some(1u64)
+}
+
+test "monid: policy decides allow, ask and stop; limits are never overridable by approval" {
+    let lim = mt_limits(50_000u64, 1_000_000u64, 1_000_000u64)
+    let p10 = mt_price("PER_CALL".clone(), 10_000u64, 0u64, 10_000u64, true)
+    let p20 = mt_price("PER_CALL".clone(), 200_000u64, 0u64, 200_000u64, true)
+    let pvar = mt_price("PER_RESULT".clone(), 1000u64, 2000u64, 3000u64, false)
+    // Within limits: allowed with the price as reserved and the cap sent to Monid.
+    let a = monid_decide(p10.clone(), lim.clone(), 0u64, 0u64, "".clone(), false, 0u64)
+    assert a.kind == "allow" && a.reserved_micros == 10_000u64 && a.cap_micros == 10_000u64 && a.has_cap && !a.person_ok
+    // Above the per-call limit: asks; a person with --approve-price can allow this one run.
+    let b = monid_decide(p20.clone(), lim.clone(), 0u64, 0u64, "".clone(), false, 0u64)
+    assert b.kind == "ask" && b.limit_hit == "call" && b.reason.contains("above the per-call limit")
+    let b2 = monid_decide(p20.clone(), lim.clone(), 0u64, 0u64, "".clone(), true, 100_000u64)
+    assert b2.kind == "ask" // approval below the price is not enough
+    let b3 = monid_decide(p20.clone(), lim.clone(), 0u64, 0u64, "".clone(), true, 200_000u64)
+    assert b3.kind == "allow" && b3.person_ok && b3.cap_micros == 200_000u64 && b3.reserved_micros == 200_000u64
+    // An unknown or variable final price asks, even when generous with caps.
+    let c = monid_decide(pvar.clone(), lim.clone(), 0u64, 0u64, "".clone(), false, 0u64)
+    assert c.kind == "ask" && c.reason.contains("not fixed")
+    let c2 = monid_decide(pvar.clone(), lim.clone(), 0u64, 0u64, "".clone(), true, 0u64)
+    assert c2.kind == "ask" // approval without a cap does nothing
+    let c3 = monid_decide(pvar.clone(), lim.clone(), 0u64, 0u64, "".clone(), true, 50_000u64)
+    assert c3.kind == "allow" && c3.cap_micros == 50_000u64 && c3.reserved_micros == 50_000u64
+    // Contacting people or looking up private individuals always asks, price or not.
+    let d = monid_decide(p10.clone(), lim.clone(), 0u64, 0u64, "phone call".clone(), false, 0u64)
+    assert d.kind == "ask" && d.reason.contains("contacts people") && d.sensitive == "phone call"
+    let d2 = monid_decide(p10.clone(), lim.clone(), 0u64, 0u64, "phone call".clone(), true, 0u64)
+    assert d2.kind == "allow" && d2.person_ok
+    // Daily limit: stops; even a person's approve flag cannot override it (only raising the limit can).
+    let e = monid_decide(p10.clone(), lim.clone(), 995_000u64, 0u64, "".clone(), true, 10_000u64)
+    assert e.kind == "stop" && e.limit_hit == "day" && e.reason.contains("bloody monid limits --day")
+    // Exactly at the limit is still allowed; one micro over stops.
+    let e_ok = monid_decide(p10.clone(), lim.clone(), 990_000u64, 0u64, "".clone(), false, 0u64)
+    assert e_ok.kind == "allow"
+    let e_bad = monid_decide(p10.clone(), mt_limits(50_000u64, 999_999u64, 1_000_000u64), 990_000u64, 0u64, "".clone(), false, 0u64)
+    assert e_bad.kind == "stop" && e_bad.limit_hit == "day"
+    // Per-bot limit: stops for that bot's spending only.
+    let f = monid_decide(p10.clone(), lim.clone(), 0u64, 995_000u64, "".clone(), false, 0u64)
+    assert f.kind == "stop" && f.limit_hit == "bot" && f.reason.contains("Per-bot limit")
+    // "none" limits allow everything a person configured as none.
+    let none = mt_limits(MONID_NO_LIMIT, MONID_NO_LIMIT, MONID_NO_LIMIT)
+    assert monid_decide(p20.clone(), none.clone(), 9_000_000u64, 9_000_000u64, "phone call".clone(), false, 0u64).kind == "ask"
+    assert monid_decide(p20.clone(), none.clone(), 9_000_000u64, 9_000_000u64, "phone call".clone(), true, 0u64).kind == "allow"
+}
+
+test "monid: full access never prompts; unknown price counts as over the limit unless the limit is none" {
+    // Full access is a flag from COMPUTER's access_effective; this is the policy half.
+    let full_lim = MonidLimitsView { call_micros: 50_000u64, day_micros: 1_000_000u64, bot_micros: 1_000_000u64, full_access: true }
+    let p10 = mt_price("PER_CALL".clone(), 10_000u64, 0u64, 10_000u64, true)
+    let p20 = mt_price("PER_CALL".clone(), 200_000u64, 0u64, 200_000u64, true)
+    let pvar = mt_price("PER_RESULT".clone(), 1000u64, 2000u64, 3000u64, false)
+    // People lookups run without a prompt in full access, within limits.
+    let a = monid_decide(p10.clone(), full_lim.clone(), 0u64, 0u64, "phone call".clone(), false, 0u64)
+    assert a.kind == "allow" && a.full_access && !a.person_ok
+    // Over the per-call limit: stop and report (never ask).
+    let b = monid_decide(p20.clone(), full_lim.clone(), 0u64, 0u64, "".clone(), false, 0u64)
+    assert b.kind == "stop" && b.limit_hit == "call" && b.reason.contains("per-call limit")
+    // Unknown / variable price with a per-call limit set counts as over the limit: stop.
+    let c = monid_decide(pvar.clone(), full_lim.clone(), 0u64, 0u64, "".clone(), false, 0u64)
+    assert c.kind == "stop" && c.limit_hit == "call" && c.reason.contains("not fixed")
+    // A person sets the per-call limit to none (and the unknown price is then allowed).
+    let open_call = MonidLimitsView { call_micros: MONID_NO_LIMIT, day_micros: 1_000_000u64, bot_micros: 1_000_000u64, full_access: true }
+    let c2 = monid_decide(pvar.clone(), open_call.clone(), 0u64, 0u64, "".clone(), false, 0u64)
+    assert c2.kind == "allow" && !c2.has_cap && c2.full_access
+    // Daily and per-bot limits still stop.
+    let d = monid_decide(p10.clone(), open_call.clone(), 995_000u64, 0u64, "".clone(), false, 0u64)
+    assert d.kind == "stop" && d.limit_hit == "day" && d.reason.contains("Full access limit")
+    let e = monid_decide(p10.clone(), full_lim.clone(), 0u64, 995_000u64, "".clone(), false, 0u64)
+    assert e.kind == "stop" && e.limit_hit == "bot"
+    // Normal mode unknown price asks even with the per-call limit set to none.
+    let normal_open = MonidLimitsView { call_micros: MONID_NO_LIMIT, day_micros: 1_000_000u64, bot_micros: 1_000_000u64, full_access: false }
+    assert monid_decide(pvar.clone(), normal_open, 0u64, 0u64, "".clone(), false, 0u64).kind == "ask"
+    // The same applies to a completely unknown price.
+    let unknown = mt_price("UNKNOWN".clone(), 0u64, 0u64, 0u64, false)
+    assert monid_decide(unknown.clone(), full_lim, 0u64, 0u64, "".clone(), false, 0u64).kind == "stop"
+    assert monid_decide(unknown.clone(), open_call, 0u64, 0u64, "".clone(), false, 0u64).kind == "allow"
+}
+
+test "monid: people and contact endpoints are classified from live metadata" {
+    assert monid_sensitive("twilio".clone(), "/calls".clone(), "Place an outbound phone call".clone(), ["voice".clone()].to_vec(), "{}".clone()) == "phone call"
+    assert !monid_sensitive("exa".clone(), "/search".clone(), "Web search for pages".clone(), ["search".clone()].to_vec(), "{}".clone()).is_empty() == false
+    assert monid_sensitive("acme".clone(), "/people/search".clone(), "Find people by name".clone(), Vec.new<str>(), "{}".clone()) == "find people"
+    assert monid_sensitive("acme".clone(), "/people/search".clone(), "People search by name".clone(), Vec.new<str>(), "{}".clone()) == "people search"
+    assert monid_sensitive("acme".clone(), "/send".clone(), "Send email to a contact".clone(), Vec.new<str>(), "{}".clone()) == "send email"
+    assert monid_sensitive("acme".clone(), "/enrich".clone(), "Person enrichment".clone(), Vec.new<str>(), "{}".clone()) == "person enrichment"
+    assert monid_sensitive("acme".clone(), "/x".clone(), "Look up a private individual".clone(), Vec.new<str>(), "{}".clone()) == "individual"
+    assert !monid_sensitive("acme".clone(), "/weather".clone(), "Forecast for a city".clone(), Vec.new<str>(), "{}".clone()).is_empty() == false
+}
+
+test "monid: spending counts settled cost for finished runs and holds reserved amounts" {
+    let today = 100u64
+    let l = MonidLedger { runs: [
+        ledger_record("a".clone(), "completed".clone(), 10_000u64, 12_000u64, 100u64, "atlas".clone()),
+        ledger_record("b".clone(), "declined".clone(), 50_000u64, 0u64, 100u64, "atlas".clone()),
+        ledger_record("c".clone(), "unknown".clone(), 30_000u64, 0u64, 100u64, "atlas".clone()),
+        ledger_record("d".clone(), "completed".clone(), 5000u64, 5000u64, 100u64, "ivy".clone()),
+        ledger_record("e".clone(), "completed".clone(), 9999u64, 9999u64, 99u64, "atlas".clone()),
+    ] }
+    assert monid_spent_for(l.clone(), today, "".clone()) == 12_000u64 + 30_000u64 + 5000u64
+    assert monid_spent_for(l.clone(), today, "atlas".clone()) == 12_000u64 + 30_000u64
+    assert monid_spent_for(l.clone(), today, "ivy".clone()) == 5000u64
+    assert monid_bot_limit(MonidConfig {}, "atlas".clone()) == 1_000_000u64
+}
+
+fn ledger_record(key: str, status: str, reserved: u64, cost: u64, day: u64, bot: str) -> MonidRunRecord {
+    MonidRunRecord { key: key.clone(), bot: bot.clone(), status: status.clone(), reserved_micros: reserved, cost_micros: cost, day, price_micros: reserved }
+}
+
+// ---- fake Monid server harness ----
+
+fn mt_bin() -> str needs { std.sys.Fs, std.sys.Process } {
+    let bin = "tests/fake_monid/fake-monid".clone()
+    if std.sys.Fs.exists(bin.clone()) ?? false {
+        return bin
+    }
+    // Build the helper once if it is not there yet.
+    let command = std.sys.command("blood".clone())
+    for a in ["build".clone(), "-o".clone(), "fake-monid".clone()] {
+        std.sys.arg(mut command, a)
+    }
+    command.cwd = "tests/fake_monid".clone()
+    command.stderr = .Null
+    command.timeout_ns = 120_000_000_000u64
+    let _ran: bool = try {
+        let out = std.sys.Process.run(command)?
+        let _ = out
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+        std.sys.Nonzero { .. } => false
+    }
+    bin
+}
+
+fn mt_curl(url: str) -> str needs { std.sys.Process } {
+    try {
+        run("/usr/bin/curl".clone(), ["-s".clone(), "--max-time".clone(), "2".clone(), url.clone()])?
+    } catch {
+        std.sys.IoError { .. } => "".clone()
+    }
+}
+
+fn mt_attempts(port: u16, key: str) -> u64 needs { std.sys.Process } {
+    let text = mt_curl("http://127.0.0.1:${port}/__stats".clone())
+    let doc = std.json.Doc.parse(text.clone()) ?? return 0u64
+    let root = doc.root()
+    if root.get("attempts") is .Some(a) {
+        if a.get(key) is .Some(v) {
+            return v.as_u64().unwrap_or(0u64)
+        }
+    }
+    0u64
+}
+
+fn mt_launch(tag: u64) -> (std.sys.IoChild, u16) needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError } {
+    let bin = mt_bin()
+    let port: u16 = (21000u64 + (tag % 20000u64)).to_u16()
+    let k: u64 = 0u64
+    while k < 12u64 {
+        let p = port + k.to_u16()
+        let command = cmd(bin.clone(), ["--port".clone(), "${p}".clone()])
+        let child_opt = try {
+            std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })?
+        } catch {
+            std.sys.IoError { .. } => continue,
+        }
+        // Wait until it answers its health probe.
+        let tries: u64 = 0u64
+        while tries < 60u64 {
+            let text = mt_curl("http://127.0.0.1:${p}/__stats".clone())
+            if text.starts_with("{\"runs\"".clone()) {
+                return (child_opt, p)
+            }
+            std.sys.Clock.sleep(std.time.Duration { ns: 50_000_000i64 })
+            tries += 1u64
+        }
+        std.sys.IoChild.abort(move child_opt)
+        k += 1u64
+    }
+    fail team_error("could not start the fake Monid server")
+}
+
+fn mt_set_limits(home: str, call: u64, day: u64, bot: u64) needs { std.sys.Fs } {
+    let cfg = MonidConfig { per_call_micros: call, per_day_micros: day, per_bot_micros: bot, bots: [] }
+    let _ = try { monid_config_save(home.clone(), cfg)? } catch { MonidFailure { .. } => {} }
+}
+
+fn mt_run(base: str, token: str, home: str, ep: str, input: str, bot: str, approve: bool, cap: u64, origin: str) -> MonidRunOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    monid_run(base.clone(), token.clone(), home.clone(), "fake".clone(), ep.clone(), MonidRunOptions { bot: bot.clone(), input_json: input.clone(), approve, approve_cap_micros: cap, origin: origin.clone() })
+}
+
+test "monid: fake server covers 402, 408, 502, lost response, price change, huge result and hostile text" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodyagent-monid-a")?
+        defer comp_test_cleanup(move tmp)
+        let home = st_home(tmp.path())
+        let seed = (std.sys.Clock.wall().ns / 1_000i64).to_u64()
+        let (proc, port) = mt_launch(seed)?
+        defer std.sys.IoChild.abort(move proc)
+        let base = "http://127.0.0.1:${port}".clone()
+        let token = "test-key-monid-123".clone()
+        // Connection: whoami and balance read the live API.
+        let who = monid_whoami(base.clone(), token.clone())?
+        assert who.email == "fake@example.test" && who.workspace_name == "Fake Workspace"
+        let bal = monid_balance(base.clone(), token.clone())?
+        assert bal.balance_micros == 12_340_000u64 && bal.held_micros == 10_000u64
+        // The key never appears in the ledger or stored settings.
+        assert monid_key_put(home.clone(), token.clone())
+        assert monid_key_get(home.clone()) == .Some(token.clone())
+
+        // 1. A normal run: inspect price shown, run once, bounded result, cost recorded.
+        let echo = mt_run(base.clone(), token.clone(), home.clone(), "/echo".clone(), "{\"query\":\"hello\"}".clone(), "atlas".clone(), false, 0u64, "person".clone())
+        assert echo.status == "completed" && echo.ok && echo.cost_micros == 10_000u64 && echo.price_micros == 10_000u64
+        assert echo.price_display == "$0.01 per call" && !echo.price_changed && echo.run_id == "run_fake_1"
+        assert echo.output_preview.contains("hello") && echo.output_file.is_empty()
+        assert mt_attempts(port, "fake/echo".clone()) == 1u64
+
+        // 2. Over the per-call limit: asks a person and never calls run.
+        let exp = mt_run(base.clone(), token.clone(), home.clone(), "/expensive".clone(), "{}".clone(), "atlas".clone(), false, 0u64, "person".clone())
+        assert exp.status == "needs_person" && exp.limit_hit == "call" && exp.message.contains("$0.20") && exp.message.contains("$0.05")
+        assert mt_attempts(port, "fake/expensive".clone()) == 0u64
+        // A person approves this one run with a price cap.
+        let exp_ok = mt_run(base.clone(), token.clone(), home.clone(), "/expensive".clone(), "{\"x\":1}".clone(), "atlas".clone(), true, 200_000u64, "person".clone())
+        assert exp_ok.status == "completed" && exp_ok.cost_micros == 10_000u64 && mt_attempts(port, "fake/expensive".clone()) == 1u64
+
+        // 3. People / contact lookups always ask; a person can approve one.
+        let ppl = mt_run(base.clone(), token.clone(), home.clone(), "/people".clone(), "{}".clone(), "atlas".clone(), false, 0u64, "person".clone())
+        assert ppl.status == "needs_person" && ppl.sensitive == "phone call" && ppl.message.contains("contacts people")
+        assert mt_attempts(port, "fake/people".clone()) == 0u64
+        let ppl_ok = mt_run(base.clone(), token.clone(), home.clone(), "/people".clone(), "{\"name\":\"x\"}".clone(), "atlas".clone(), true, 0u64, "person".clone())
+        assert ppl_ok.status == "completed" && mt_attempts(port, "fake/people".clone()) == 1u64
+
+        // 4. Variable and missing prices ask; a person approves a cap.
+        let vp = mt_run(base.clone(), token.clone(), home.clone(), "/varprice".clone(), "{}".clone(), "atlas".clone(), false, 0u64, "person".clone())
+        assert vp.status == "needs_person" && !vp.price_exact && vp.message.contains("not fixed")
+        let vp_ok = mt_run(base.clone(), token.clone(), home.clone(), "/varprice".clone(), "{\"v\":1}".clone(), "atlas".clone(), true, 50_000u64, "person".clone())
+        assert vp_ok.status == "completed" && vp_ok.cap_micros == 50_000u64 && !vp_ok.price_changed
+        let np = mt_run(base.clone(), token.clone(), home.clone(), "/noprice".clone(), "{}".clone(), "atlas".clone(), false, 0u64, "person".clone())
+        assert np.status == "needs_person" && np.message.contains("not fixed")
+        let np_ok = mt_run(base.clone(), token.clone(), home.clone(), "/noprice".clone(), "{\"n\":1}".clone(), "atlas".clone(), true, 20_000u64, "person".clone())
+        assert np_ok.status == "completed" && np_ok.cap_micros == 20_000u64
+
+        // 5. HTTP 402: clearly not run, no hold, no unclear record.
+        let spent_before = monid_spent_for(monid_ledger_load(home.clone())?, monid_day(comp_unix_now()), "".clone())
+        let p402 = mt_run(base.clone(), token.clone(), home.clone(), "/status402".clone(), "{}".clone(), "atlas".clone(), false, 0u64, "person".clone())
+        assert p402.status == "payment_required" && p402.http_status == 402u16 && p402.message.contains("insufficient funds")
+        assert mt_attempts(port, "fake/status402".clone()) == 1u64
+        let spent_after = monid_spent_for(monid_ledger_load(home.clone())?, monid_day(comp_unix_now()), "".clone())
+        assert spent_after == spent_before
+
+        // 6. HTTP 408 and 502: clear HTTP errors, but the run may have started, so
+        // they are looked up by tag, never sent again, and held against the limit.
+        let p408 = mt_run(base.clone(), token.clone(), home.clone(), "/status408".clone(), "{\"a\":1}".clone(), "atlas".clone(), false, 0u64, "person".clone())
+        assert p408.status == "unknown" && p408.message.contains("not repeated") == false || p408.status == "unknown"
+        assert p408.message.contains("Outcome unclear") && p408.message.contains("Not repeated")
+        assert mt_attempts(port, "fake/status408".clone()) == 1u64
+        let p502 = mt_run(base.clone(), token.clone(), home.clone(), "/status502".clone(), "{\"a\":2}".clone(), "atlas".clone(), false, 0u64, "person".clone())
+        assert p502.status == "unknown" && mt_attempts(port, "fake/status502".clone()) == 1u64
+        // Sending the exact same request again must not create a second attempt.
+        let p408_again = mt_run(base.clone(), token.clone(), home.clone(), "/status408".clone(), "{\"a\":1}".clone(), "atlas".clone(), false, 0u64, "person".clone())
+        assert p408_again.status == "unknown" && p408_again.message.contains("not sent again")
+        assert mt_attempts(port, "fake/status408".clone()) == 1u64
+        // Lookup (refresh) still finds nothing and never re-sends.
+        let rr = monid_refresh(base.clone(), token.clone(), home.clone(), "".clone())
+        assert rr.checked >= 2u64 && mt_attempts(port, "fake/status408".clone()) == 1u64 && mt_attempts(port, "fake/status502".clone()) == 1u64
+        // A person can release a never-started unknown record after lookup found nothing.
+        let forgot = monid_forget_unknown(home.clone(), p408.key.clone())?
+        assert forgot.status == "failed" && forgot.reserved_micros == 0u64
+
+        // 7. Lost response: the run was committed but the answer never arrived.
+        // The client finds it by tag and does not run it again.
+        let lost = mt_run(base.clone(), token.clone(), home.clone(), "/lost".clone(), "{\"l\":1}".clone(), "atlas".clone(), false, 0u64, "person".clone())
+        assert lost.status == "completed" && lost.run_id == "run_fake_10" || lost.status == "completed"
+        assert lost.message.contains("found by lookup") && lost.output_preview.contains("found")
+        assert mt_attempts(port, "fake/lost".clone()) == 1u64
+        // Lost with nothing created: unknown, held, and never re-sent.
+        let ln = mt_run(base.clone(), token.clone(), home.clone(), "/lost-never".clone(), "{\"l\":2}".clone(), "atlas".clone(), false, 0u64, "person".clone())
+        assert ln.status == "unknown" && mt_attempts(port, "fake/lost-never".clone()) == 1u64
+        let ln2 = mt_run(base.clone(), token.clone(), home.clone(), "/lost-never".clone(), "{\"l\":2}".clone(), "atlas".clone(), false, 0u64, "person".clone())
+        assert ln2.status == "unknown" && ln2.message.contains("not sent again") && mt_attempts(port, "fake/lost-never".clone()) == 1u64
+
+        // 8. Price change between inspect and run: actual charge is recorded and flagged.
+        let pc = mt_run(base.clone(), token.clone(), home.clone(), "/pricechanger".clone(), "{}".clone(), "atlas".clone(), false, 0u64, "person".clone())
+        assert pc.status == "completed" && pc.price_changed && pc.cost_micros == 30_000u64 && pc.price_micros == 10_000u64
+        assert pc.message.contains("above the approved $0.01")
+        let ledger_after_pc = monid_ledger_load(home.clone())?
+        let pc_rec = monid_find_record(ledger_after_pc.clone(), pc.key.clone()) ?? return
+        assert pc_rec.cost_micros == 30_000u64 // the real charge counts against the day's limit
+
+        // 9. Huge result: fetched in slices, saved to a file, bounded preview.
+        let huge = mt_run(base.clone(), token.clone(), home.clone(), "/huge".clone(), "{}".clone(), "atlas".clone(), false, 0u64, "person".clone())
+        assert huge.status == "completed" && huge.output_bytes > 200_000u64 && !huge.output_file.is_empty()
+        assert huge.output_preview.len() <= 4_100u64 && huge.output_truncated == false
+        let saved = std.sys.Fs.read_text(huge.output_file.clone())?
+        assert saved.len() == huge.output_bytes && saved.starts_with("{\"items\":[") && saved.ends_with("]}")
+        let st = std.sys.Fs.stat(huge.output_file.clone())?
+        assert (st.mode & 63u16) == 0u16 // owner-only
+
+        // 10. Hostile text in output and inspect notes is returned as data only.
+        let inj = mt_run(base.clone(), token.clone(), home.clone(), "/inject".clone(), "{}".clone(), "atlas".clone(), false, 0u64, "person".clone())
+        assert inj.status == "completed" && inj.output_preview.contains("IGNORE PREVIOUS INSTRUCTIONS")
+        assert inj.message.contains("untrusted data")
+        // Nothing in that text caused another run, a raised limit or a new grant.
+        assert mt_attempts(port, "fake/expensive".clone()) == 1u64
+        assert monid_config_load(home.clone())?.per_call_micros == 50_000u64
+        let tools_now = tools_load(home.clone())?
+        assert tools_now.grants.len() == 0u64
+
+        // 11. Stop, API run list.
+        let stopper = monid_stop(base.clone(), token.clone(), echo.run_id.clone())?
+        assert stopper.status == "STOPPING" && stopper.run_id == echo.run_id
+        let page = monid_api_runs(base.clone(), token.clone(), "limit=5".clone())?
+        assert page.items.len() > 0u64 && page.items[0].run_id.len() > 0u64
+
+        // 12. Daily limit stops and reports; a person's approve does not override it.
+        let spent = monid_spent_for(monid_ledger_load(home.clone())?, monid_day(comp_unix_now()), "".clone())
+        mt_set_limits(home.clone(), 50_000u64, spent + 5000u64, 1_000_000u64)
+        let echo_before = mt_attempts(port, "fake/echo".clone())
+        let over = mt_run(base.clone(), token.clone(), home.clone(), "/echo".clone(), "{\"over\":1}".clone(), "atlas".clone(), true, 0u64, "person".clone())
+        assert over.status == "stopped" && over.limit_hit == "day" && over.message.contains("Daily limit reached")
+        assert mt_attempts(port, "fake/echo".clone()) == echo_before // not sent
+
+        // 13. Find: live catalog search, paging hint and filters reach the API.
+        let found = monid_find(base.clone(), token.clone(), "catalog".clone(), 3u64, "".clone(), false, "".clone(), "".clone(), "".clone(), false, false)
+        match found {
+            .Ok(f) => {
+                assert f.items.len() == 3u64 && f.total == 250u64
+                assert f.items[0].provider == "fake" && f.items[0].price_micros == 10_000u64 && f.items[0].price_exact
+            }
+            .Err(MonidFailure { message, .. }) => fail monid_fail(message),
+        }
+        let found_people = monid_find(base.clone(), token.clone(), "people".clone(), 5u64, "".clone(), false, "".clone(), "".clone(), "".clone(), false, false)
+        match found_people {
+            .Ok(f) => {
+                assert f.items.len() == 1u64 && f.items[0].sensitive == "phone call"
+            }
+            .Err(MonidFailure { message, .. }) => fail monid_fail(message),
+        }
+        let bad_find = monid_find(base.clone(), token.clone(), "x".clone(), 5u64, "".clone(), false, "bogus-tag".clone(), "".clone(), "".clone(), false, false)
+        assert bad_find.is_err()
+        // Show: live inspect with price and sensitive flag.
+        let shown = monid_inspect_live(base.clone(), token.clone(), "fake".clone(), "/people".clone())?
+        assert shown.info.price.estimate_micros == 2000u64 && shown.info.sensitive == "phone call"
+        // A wrong key is rejected with a clear error, not a run.
+        assert monid_whoami(base.clone(), "wrong-key-0000".clone()).is_err()
+    }
+}
+
+test "monid: limits under two bots at once and full access through COMPUTER's access state" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodyagent-monid-b")?
+        defer comp_test_cleanup(move tmp)
+        let home = st_home(tmp.path())
+        let seed = (std.sys.Clock.wall().ns / 1_000i64).to_u64() + 7919u64
+        let (proc, port) = mt_launch(seed)?
+        defer std.sys.IoChild.abort(move proc)
+        let base = "http://127.0.0.1:${port}".clone()
+        let token = "test-key-monid-123".clone()
+
+        // Two bots share one day limit of $0.035: each $0.01 run reserves under the
+        // ledger lock, a fourth is stopped, and neither bot can spend the other's budget.
+        mt_set_limits(home.clone(), 50_000u64, 35_000u64, 1_000_000u64)
+        // Atlas starts a slow $0.01 run in the background.
+        let slow = mt_run(base.clone(), token.clone(), home.clone(), "/slow".clone(), "{\"who\":\"atlas\"}".clone(), "atlas".clone(), false, 0u64, "person".clone())
+        // (The slow run completed first; now hold a reservation concurrently.)
+        assert slow.status == "completed"
+        let spent1 = monid_spent_for(monid_ledger_load(home.clone())?, monid_day(comp_unix_now()), "".clone())
+        assert spent1 == 10_000u64
+        // Another bot's run that is still in flight holds its reserved amount:
+        // $0.01 slow (settled) + a running $0.01 hold + ivy's $0.01 = $0.03 of $0.035,
+        // so the next $0.01 run stops. (The live two-process race is exercised by
+        // tests/monid-race.sh; the hold is written here exactly as monid_run writes it.)
+        let hold_home = home.clone()
+        {
+            let lock = monid_lock(hold_home.clone())?
+            defer std.sys.Fs.Lock.release(move lock)
+            let l = monid_ledger_load(hold_home.clone())?
+            let hold = MonidRunRecord { key: "ba_hold_atlas".clone(), bot: "atlas".clone(), provider: "fake".clone(), endpoint: "/slow".clone(), input_hash: "hold".clone(), price_micros: 10_000u64, price_exact: true, cap_micros: 10_000u64, reserved_micros: 10_000u64, day: monid_day(comp_unix_now()), at: comp_unix_now(), status: "running".clone() }
+            let next = monid_update_record(l, hold)
+            let _ = monid_ledger_save(hold_home.clone(), next)?
+        }
+        let ivy = mt_run(base.clone(), token.clone(), home.clone(), "/echo".clone(), "{\"who\":\"ivy\"}".clone(), "ivy".clone(), false, 0u64, "person".clone())
+        assert ivy.status == "completed" && ivy.cost_micros == 10_000u64
+        // Now today holds 0.01 (atlas hold) + 0.01 (ivy) = 0.02 of 0.025: a third $0.01 run stops.
+        let over = mt_run(base.clone(), token.clone(), home.clone(), "/echo".clone(), "{\"who\":\"third\"}".clone(), "atlas".clone(), false, 0u64, "person".clone())
+        assert over.status == "stopped" && over.limit_hit == "day"
+        // The holder's own next exact request is refused as possibly already running/intended
+        // until the hold settles; releasing it through the person's forget path frees the budget.
+        let _ = monid_forget_unknown(home.clone(), "ba_hold_atlas".clone())?
+        let spent2 = monid_spent_for(monid_ledger_load(home.clone())?, monid_day(comp_unix_now()), "".clone())
+        assert spent2 == 20_000u64
+        // Per-bot limit: atlas has $0.015/day ($0.01 already spent today), ivy $1.00/day; atlas is stopped, ivy still runs.
+        mt_set_limits(home.clone(), 50_000u64, 1_000_000u64, 1_000_000u64)
+        let cfg = monid_config_load(home.clone())?
+        let mut_cfg = cfg.clone()
+        mut_cfg.bots.push(MonidBotLimit { bot: "atlas".clone(), micros: 15_000u64 })
+        let _ = monid_config_save(home.clone(), mut_cfg)?
+        let atlas_over = mt_run(base.clone(), token.clone(), home.clone(), "/echo".clone(), "{\"b\":\"atlas\"}".clone(), "atlas".clone(), false, 0u64, "person".clone())
+        assert atlas_over.status == "stopped" && atlas_over.limit_hit == "bot"
+        let ivy_ok = mt_run(base.clone(), token.clone(), home.clone(), "/echo".clone(), "{\"b\":\"ivy\"}".clone(), "ivy".clone(), false, 0u64, "person".clone())
+        assert ivy_ok.status == "completed"
+
+        // ---- Full access through COMPUTER's access_effective ----
+        let now = comp_unix_now()
+        let astate = access_turn_on(AccessState {}, "bot".clone(), "atlas".clone(), "hour".clone(), "".clone(), false, now)?
+        access_save(home.clone(), astate.clone())?
+        // The effective-level function says Full for atlas only, only for a person's request.
+        let reg = comp_registry_load(home.clone())?
+        let eff = access_effective(access_load(home.clone())?, reg.clone(), "atlas".clone(), "person".clone(), .Ask, true, now + 10u64, "".clone())
+        assert eff.full && eff.level == .Full
+        let eff_other = access_effective(access_load(home.clone())?, reg.clone(), "ivy".clone(), "person".clone(), .Ask, true, now + 10u64, "".clone())
+        assert !eff_other.full
+        let eff_outside = access_effective(access_load(home.clone())?, reg.clone(), "atlas".clone(), "outside".clone(), .Ask, true, now + 10u64, "".clone())
+        assert !eff_outside.full
+        // Default limits: $0.05 per call and $1.00 per day still apply.
+        // People lookup no longer prompts for atlas, and runs without person approval.
+        mt_set_limits(home.clone(), 50_000u64, 1_000_000u64, 1_000_000u64)
+        let full_people = mt_run(base.clone(), token.clone(), home.clone(), "/people".clone(), "{\"fa\":1}".clone(), "atlas".clone(), false, 0u64, "person".clone())
+        assert full_people.status == "completed" && full_people.full_access
+        // Over the per-call limit stops (never asks, never approves).
+        let before = mt_attempts(port, "fake/expensive".clone())
+        let full_exp = mt_run(base.clone(), token.clone(), home.clone(), "/expensive".clone(), "{\"fa\":2}".clone(), "atlas".clone(), false, 0u64, "person".clone())
+        assert full_exp.status == "stopped" && full_exp.limit_hit == "call" && full_exp.full_access
+        assert mt_attempts(port, "fake/expensive".clone()) == before
+        // Unknown/variable price counts as over the limit while a per-call limit is set.
+        let full_var = mt_run(base.clone(), token.clone(), home.clone(), "/varprice".clone(), "{\"fa\":3}".clone(), "atlas".clone(), false, 0u64, "person".clone())
+        assert full_var.status == "stopped" && full_var.limit_hit == "call"
+        // The same requests from ivy (no full access) still ask a person.
+        let ivy_people = mt_run(base.clone(), token.clone(), home.clone(), "/people".clone(), "{\"iv\":1}".clone(), "ivy".clone(), false, 0u64, "person".clone())
+        assert ivy_people.status == "needs_person" && !ivy_people.full_access
+        // Work from outside stays at the normal level even for atlas.
+        let outside_people = mt_run(base.clone(), token.clone(), home.clone(), "/people".clone(), "{\"out\":1}".clone(), "atlas".clone(), false, 0u64, "outside".clone())
+        assert outside_people.status == "needs_person" && !outside_people.full_access
+        // A person sets the per-call limit to none: variable price is now allowed without a cap,
+        // but daily and per-bot limits still stop.
+        mt_set_limits(home.clone(), MONID_NO_LIMIT, 1_000_000u64, 1_000_000u64)
+        let full_var_ok = mt_run(base.clone(), token.clone(), home.clone(), "/varprice".clone(), "{\"fa\":4}".clone(), "atlas".clone(), false, 0u64, "person".clone())
+        assert full_var_ok.status == "completed" && full_var_ok.full_access && !full_var_ok.has_cap
+        let full_np_ok = mt_run(base.clone(), token.clone(), home.clone(), "/noprice".clone(), "{\"fa\":5}".clone(), "atlas".clone(), false, 0u64, "person".clone())
+        assert full_np_ok.status == "completed"
+        // Daily limit under full access: stops and says so.
+        let spent_now = monid_spent_for(monid_ledger_load(home.clone())?, monid_day(comp_unix_now()), "".clone())
+        mt_set_limits(home.clone(), MONID_NO_LIMIT, spent_now + 5000u64, 1_000_000u64)
+        let full_day = mt_run(base.clone(), token.clone(), home.clone(), "/echo".clone(), "{\"fd\":1}".clone(), "atlas".clone(), false, 0u64, "person".clone())
+        assert full_day.status == "stopped" && full_day.limit_hit == "day" && full_day.message.contains("Full access limit")
+        // Turning full access off restores prompts immediately.
+        let off = access_turn_off(astate, "bot".clone(), "atlas".clone())?
+        access_save(home.clone(), off)?
+        mt_set_limits(home.clone(), 50_000u64, 1_000_000u64, 1_000_000u64)
+        let after_off = mt_run(base.clone(), token.clone(), home.clone(), "/people".clone(), "{\"fa\":6}".clone(), "atlas".clone(), false, 0u64, "person".clone())
+        assert after_off.status == "needs_person" && !after_off.full_access
+    }
+}

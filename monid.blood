@@ -210,25 +210,24 @@ fn monid_price_from_node(node: std.json.DocNode) -> MonidPrice {
         out.kind = if kind.is_empty() { "UNKNOWN".clone() } else { kind.clone() }
         out.exact = false
         out.estimate_micros = flat + amount
-        out.display = "unknown (${kind})".clone()
+        out.display = if kind.is_empty() { "unknown".clone() } else { "unknown (${kind})".clone() }
     }
     out
 }
 
-// What the server charged for a run, if the run says. Reads `cost.value`,
-// then `billing.reportedCost.value`, then `price.amount`.
+// What the server charged for a run, if the run says. Reads `cost.value`, then
+// `billing.reportedCost.value`, then `price.amount.value` (price is the
+// endpoint's price object; cost is a plain money object).
 fn monid_run_cost_micros(root: std.json.DocNode) -> Option<u64> {
-    for field in ["cost", "price"] {
-        if root.get(field) is .Some(c) {
-            if c.is_object() {
-                if c.get("value") is .Some(v) {
-                    if monid_money_node(v.clone()) is .Some(m) {
-                        return .Some(m)
-                    }
-                } else if monid_money_node(c.clone()) is .Some(m) {
+    if root.get("cost") is .Some(c) {
+        if c.is_object() {
+            if c.get("value") is .Some(v) {
+                if monid_money_node(v.clone()) is .Some(m) {
                     return .Some(m)
                 }
             }
+        } else if monid_money_node(c.clone()) is .Some(m) {
+            return .Some(m)
         }
     }
     if root.get("billing") is .Some(b) {
@@ -238,6 +237,17 @@ fn monid_run_cost_micros(root: std.json.DocNode) -> Option<u64> {
                     return .Some(m)
                 }
             }
+        }
+    }
+    if root.get("price") is .Some(p) {
+        if p.is_object() {
+            if p.get("amount") is .Some(a) {
+                if monid_money_node(a.clone()) is .Some(m) {
+                    return .Some(m)
+                }
+            }
+        } else if monid_money_node(p.clone()) is .Some(m) {
+            return .Some(m)
         }
     }
     .None
@@ -989,12 +999,14 @@ fn monid_read_slices(home: str, base: str, token: str, run_id: str, first_text: 
         }
     }
     let all = buf.to_str() ?? ""
+    // Still more on the server? (loop stopped before the end of the output)
+    let more = truncated && offset > 0u64 && (total_size == 0u64 || all.len() < total_size)
     if all.len() > MONID_RESULT_MAX {
         let cut = std.text.floor_char_boundary(all.clone(), MONID_RESULT_MAX)
         return MonidResultText { preview: monid_preview_of(all[0..cut].clone()), file: monid_store_result(home, run_id.clone(), all[0..cut].clone()), bytes: all.len(), truncated: true }
     }
-    if all.len() > MONID_INLINE_MAX || truncated {
-        return MonidResultText { preview: monid_preview_of(all.clone()), file: monid_store_result(home, run_id.clone(), all.clone()), bytes: all.len(), truncated }
+    if all.len() > MONID_INLINE_MAX || more {
+        return MonidResultText { preview: monid_preview_of(all.clone()), file: monid_store_result(home, run_id.clone(), all.clone()), bytes: all.len(), truncated: more }
     }
     MonidResultText { preview: all.clone(), file: "".clone(), bytes: all.len(), truncated: false }
 }
