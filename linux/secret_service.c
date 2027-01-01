@@ -43,6 +43,7 @@ typedef gboolean (*password_clear_fn)(const SecretSchema *schema, void *cancella
 typedef void (*password_free_fn)(gpointer password);
 typedef SecretService *(*service_get_fn)(int flags, void *cancellable, GError **error);
 typedef int (*collection_get_locked_fn)(SecretCollection *collection);
+typedef gboolean (*load_collections_fn)(SecretService *service, void *cancellable, GError **error);
 typedef void *(*service_get_collections_fn)(SecretService *service);
 typedef const gchar *(*proxy_get_path_fn)(gpointer proxy);
 typedef unsigned int (*list_length_fn)(void *list);
@@ -61,6 +62,7 @@ static struct {
     password_free_fn password_free;
     service_get_fn service_get;
     collection_get_locked_fn collection_locked;
+    load_collections_fn load_collections;
     service_get_collections_fn get_collections;
     proxy_get_path_fn proxy_path;
     list_length_fn list_length;
@@ -93,6 +95,7 @@ static bool ss_open(void) {
     g_ss.password_free = (password_free_fn)dlsym(g_ss.lib, "secret_password_free");
     g_ss.service_get = (service_get_fn)dlsym(g_ss.lib, "secret_service_get_sync");
     g_ss.collection_locked = (collection_get_locked_fn)dlsym(g_ss.lib, "secret_collection_get_locked");
+    g_ss.load_collections = (load_collections_fn)dlsym(g_ss.lib, "secret_service_load_collections_sync");
     g_ss.get_collections = (service_get_collections_fn)dlsym(g_ss.lib, "secret_service_get_collections");
     g_ss.proxy_path = (proxy_get_path_fn)dlsym(gio, "g_dbus_proxy_get_object_path");
     g_ss.list_length = (list_length_fn)dlsym(glib, "g_list_length");
@@ -100,7 +103,7 @@ static bool ss_open(void) {
     g_ss.list_free = (list_free_fn)dlsym(glib, "g_list_free");
     g_ss.object_unref = (object_unref_fn)dlsym(gobject, "g_object_unref");
     if (!g_ss.schema_new || !g_ss.store || !g_ss.lookup || !g_ss.clear || !g_ss.password_free || !g_ss.service_get ||
-        !g_ss.collection_locked || !g_ss.get_collections || !g_ss.proxy_path ||
+        !g_ss.collection_locked || !g_ss.load_collections || !g_ss.get_collections || !g_ss.proxy_path ||
         !g_ss.list_length || !g_ss.list_nth || !g_ss.list_free || !g_ss.object_unref) {
         return false;
     }
@@ -145,6 +148,8 @@ static bool usable_collection(void *cols, bool preferred_only, char *out, size_t
 }
 
 static bool pick_collection(SecretService *svc, char *out, size_t cap) {
+    GError *err = NULL;
+    (void)g_ss.load_collections(svc, NULL, &err);
     void *cols = g_ss.get_collections(svc);
     bool found = usable_collection(cols, true, out, cap) || usable_collection(cols, false, out, cap);
     if (cols) g_ss.list_free(cols);
