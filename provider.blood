@@ -1,0 +1,248 @@
+namespace bloodyagent
+
+// The model service a workspace uses. `bloody provider` saves it; environment
+// variables still win when they are set.
+//
+// provider.json holds the address, model and API style. The key lives in the
+// Keychain (Linux: the owner-only secret files) together with the address it
+// was entered for, so editing provider.json cannot send the key anywhere else.
+
+const PROVIDER_FILE: str = "provider.json"
+// A dot is not allowed in an MCP server id, so no server can share this name.
+const PROVIDER_SECRET_ID: str = "bloody.provider"
+
+@derive(std.Json)
+struct SavedProvider {
+    version: u64 = 1u64,
+    base_url: str = "",
+    model: str = "",
+    api: str = "chat",
+    // Names this key in the Keychain; changes with every save.
+    key_id: str = "",
+}
+
+@derive(std.Json)
+struct ProviderKey {
+    url: str = "",
+    key: str = "",
+}
+
+fn provider_path(home: str) -> str {
+    std.path.join(home, PROVIDER_FILE)
+}
+
+fn provider_load(home: str) -> Option<SavedProvider> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(provider_path(home)) ?? return .None
+    let p = std.json.decode<SavedProvider>(text) ?? return .None
+    if p.base_url.is_empty() { .None } else { .Some(p) }
+}
+
+// What the model code reads instead of the real environment. A saved address
+// without its own key gives an empty key, which stops with "key is required"
+// instead of quietly using some other service.
+fn provider_vars(home: str) -> Map<str, str> needs { std.sys.Env, std.sys.Fs, McpSecrets } {
+    let vars: Map<str, str> = Map.new()
+    if std.sys.Env.var("BLOODYAGENT_BASE_URL") is .Some {
+        return vars
+    }
+    let p = provider_load(home) ?? return vars
+    vars.insert("BLOODYAGENT_BASE_URL", p.base_url.clone())
+    vars.insert("BLOODYAGENT_MODEL", p.model.clone())
+    vars.insert("BLOODYAGENT_API", p.api.clone())
+    vars.insert("BLOODYAGENT_API_KEY", provider_key(p) ?? "")
+    vars
+}
+
+fn provider_key(p: SavedProvider) -> Option<str> needs { McpSecrets } {
+    let raw = mcp_secret_get(PROVIDER_SECRET_ID, p.key_id) ?? return .None
+    let held = std.json.decode<ProviderKey>(raw ?? return .None) ?? return .None
+    if held.url == p.base_url { .Some(held.key) } else { .None }
+}
+
+// Answers the four settings above from the saved provider and everything else
+// from the process. Programs we start never see it, so they never see the key.
+layer ProviderEnv(move vars: Map<str, str>): std.sys.Env needs { std.sys.Env } {
+    fn var(name: str) -> Option<str> {
+        if vars.lookup(name) is .Some(v) { return .Some(v.clone()) }
+        std.sys.Env.var(name)
+    }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> {
+        if vars.lookup(name) is .Some(v) { return .Some(std.bytes.Bytes.from_vec(std.bytes.of_str(v.clone()))) }
+        std.sys.Env.var_bytes(name)
+    }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { std.sys.Env.vars_bytes() }
+    fn arg(i: u64) -> Option<str> { std.sys.Env.arg(i) }
+    fn arg0_bytes() -> Option<std.bytes.Bytes> { std.sys.Env.arg0_bytes() }
+    fn arg_bytes(i: u64) -> Option<std.bytes.Bytes> { std.sys.Env.arg_bytes(i) }
+    fn hostname() -> str fails { std.sys.IoError } { std.sys.Env.hostname()? }
+}
+
+fn provider_drop_key(p: SavedProvider, otherwise: str) needs { McpSecrets } fails { CompFailure } {
+    try { mcp_secret_delete(PROVIDER_SECRET_ID, p.key_id)? } catch {
+        McpFailure { message } => fail comp_fail("${otherwise} (${message})", 0, "key_kept")
+    }
+}
+
+// The key goes first: if it cannot be removed, the service stays saved and
+// the person is told, instead of a key nobody remembers.
+fn provider_forget(home: str) needs { std.sys.Fs, McpSecrets } fails { CompFailure } {
+    if provider_load(home) is .Some(old) {
+        provider_drop_key(old, "The key could not be removed, so nothing was changed.")?
+    }
+    let _ = secrets_try_remove(provider_path(home))
+}
+
+// Writes the key first, then the settings that name it, then drops the old
+// key. A crash in between leaves the previous provider working.
+fn provider_save(home: str, cfg: bagvision.Config) needs { std.sys.Fs, std.sys.Random, McpSecrets } fails { CompFailure } {
+    let id = std.sys.Random.bytes(8u64) ?? fail comp_fail("could not save the key", 0, "not_saved")
+    let p = SavedProvider { base_url: cfg.base_url.clone(), model: cfg.model.clone(), api: cfg.api.name(), key_id: std.enc.hex_str(id.view_of()) }
+    let held = std.json.encode(ProviderKey { url: cfg.base_url.clone(), key: cfg.api_key.clone() })
+    try { mcp_secret_set(PROVIDER_SECRET_ID, p.key_id, held)? } catch {
+        McpFailure { message } => fail comp_fail(message, 0, "not_saved")
+    }
+    let old = provider_load(home)
+    comp_write_private(provider_path(home), std.json.encode(p))?
+    if old is .Some(o) {
+        provider_drop_key(o, "The new service is saved, but the old key is still stored.")?
+    }
+}
+
+fn provider_go_on(home_dir: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(bagvision.go_marker_path(home_dir)) ?? false
+}
+
+// Where the settings come from: environment, saved, opencode-go or none.
+fn provider_source(home: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("BLOODYAGENT_BASE_URL") is .Some { return "environment" }
+    if provider_load(home) is .Some(_) { return "saved" }
+    if provider_go_on(std.sys.Env.var("HOME") ?? "") { return "opencode-go" }
+    "none"
+}
+
+fn provider_status_fields(home: str) -> str needs { std.sys.Env, std.sys.Fs, McpSecrets } {
+    let source = provider_source(home)
+    let user = std.sys.Env.var("HOME") ?? ""
+    let url = ""
+    let model = ""
+    let api = ""
+    let ready = false
+    if source == "environment" || source == "saved" {
+        provide { ProviderEnv(provider_vars(home)) } {
+            url = std.sys.Env.var("BLOODYAGENT_BASE_URL") ?? ""
+            model = std.sys.Env.var("BLOODYAGENT_MODEL") ?? ""
+            api = std.sys.Env.var("BLOODYAGENT_API") ?? "chat"
+            ready = try { let _ = bagvision.read_config()?; true } catch { bagvision.Failure { .. } => false }
+        }
+    } else if source == "opencode-go" {
+        ready = true
+    }
+    let can_go = std.sys.Fs.exists("${user}/.opencode/bin/opencode") ?? false
+    "\"source\":${std.json.encode(source)},\"ready\":${comp_bool_text(ready)},\"host\":${std.json.encode(bagvision.provider_host(url))},\"model\":${std.json.encode(model)},\"api\":${std.json.encode(api)},\"openCodeInstalled\":${comp_bool_text(can_go)}"
+}
+
+fn provider_status_text(home: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let source = provider_source(home)
+    if source == "environment" { return "Using the service in BLOODYAGENT_BASE_URL. It wins over anything saved here." }
+    if provider_load(home) is .Some(p) {
+        if source == "saved" { return "Using ${bagvision.provider_host(p.base_url)} with ${p.model}." }
+    }
+    if source == "opencode-go" { return "Using your OpenCode Go sign-in." }
+    "No model service yet. Add one: bloody provider set https://HOST/v1 --model NAME --key-stdin"
+}
+
+const PROVIDER_HELP: str = "bloody provider status | set URL --model NAME [--api chat|responses|anthropic] [--key-stdin] | use opencode-go | remove   [--json]\n  The key is read from standard input, never from the command line."
+
+fn provider_read_key() -> str needs { std.sys.Stdio } fails { CompFailure } {
+    let raw = std.sys.Stdio.read_all_bytes(4_200u64) ?? fail comp_fail("could not read the key from standard input", 0, "usage")
+    (raw.to_str() ?? fail comp_fail("the key is not plain text", 0, "usage")).trim().clone()
+}
+
+// The checks speak of the environment variables; here they are options.
+fn provider_plain_error(m: str) -> str {
+    m.replace("BLOODYAGENT_BASE_URL", "The address").replace("BLOODYAGENT_MODEL", "--model").replace("BLOODYAGENT_API_KEY", "The key").replace("BLOODYAGENT_API", "--api")
+}
+
+fn provider_cmd_set(home: str, args: Vec<str>, json: bool) needs { CoreApprover, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio, McpSecrets } fails { std.sys.IoError, CompFailure } {
+    let url = ""
+    let model = ""
+    let api = "chat"
+    let with_key = false
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--model" && i + 1u64 < args.len() {
+            model = args[i + 1u64].clone()
+            i += 1u64
+        } else if a == "--api" && i + 1u64 < args.len() {
+            api = args[i + 1u64].clone()
+            i += 1u64
+        } else if a == "--key-stdin" {
+            with_key = true
+        } else if !a.starts_with("-") && url.is_empty() {
+            url = a.clone()
+        } else {
+            fail comp_fail(PROVIDER_HELP, 0, "usage")
+        }
+        i += 1u64
+    }
+    // Servers on this computer often want no key, but the field must be sent.
+    let local = url.starts_with("http://")
+    if !with_key && !local {
+        fail comp_fail("give the key on standard input with --key-stdin", 0, "usage")
+    }
+    let key = if with_key { provider_read_key()? } else { "none" }
+    let cfg = try { bagvision.parse_config(url, model, key, api, "", "")? } catch {
+        bagvision.Failure { message } => fail comp_fail(provider_plain_error(message), 0, "usage")
+    }
+    let no = person_confirm("send every bot's chats and work to ${person_quote(bagvision.provider_host(cfg.base_url))}, using the model ${person_quote(cfg.model)}")
+    if !no.is_empty() { fail comp_fail(no, 0, "not_approved") }
+    provider_save(home, cfg)?
+    comp_emit(json, "provider", provider_status_fields(home), provider_status_text(home))?
+}
+
+fn provider_cmd_go(home: str, json: bool) needs { CoreApprover, std.sys.Env, std.sys.Fs, std.sys.Stdio, McpSecrets } fails { std.sys.IoError, CompFailure } {
+    let user = std.sys.Env.var("HOME") ?? ""
+    if !(std.sys.Fs.exists("${user}/.opencode/bin/opencode") ?? false) {
+        fail comp_fail("OpenCode is not installed here. Install it, sign in to OpenCode Go, then try again.", 0, "no_opencode")
+    }
+    // Moving away from another service changes where chats go, so it asks.
+    if provider_load(home) is .Some(_) {
+        let no = person_confirm("send every bot's chats and work to OpenCode Go")
+        if !no.is_empty() { fail comp_fail(no, 0, "not_approved") }
+    }
+    comp_write_private(bagvision.go_marker_path(user), "")?
+    provider_forget(home)?
+    comp_emit(json, "provider", provider_status_fields(home), provider_status_text(home))?
+}
+
+pub fn provider_cli(args: Vec<str>) needs { CoreApprover, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, McpSecrets } fails { std.sys.IoError } {
+    let json = args.contains("--json")
+    let words: Vec<str> = []
+    for a in args[1..] { if a != "--json" { words.push(a.clone()) } }
+    let sub = words.get_cloned(0u64).unwrap_or("status")
+    try {
+        let home = comp_team_home_ready()?
+        if sub == "help" || sub == "--help" || sub == "-h" {
+            std.sys.Stdio.write_out("${PROVIDER_HELP}\n")?
+        } else if sub == "status" && words.len() <= 1u64 {
+            comp_emit(json, "provider", provider_status_fields(home), provider_status_text(home))?
+        } else if sub == "set" {
+            provider_cmd_set(home, words[1..].to_vec(), json)?
+        } else if sub == "use" && words.len() == 2u64 && words[1] == "opencode-go" {
+            provider_cmd_go(home, json)?
+        } else if sub == "remove" && words.len() == 1u64 {
+            provider_forget(home)?
+            let _ = secrets_try_remove(bagvision.go_marker_path(std.sys.Env.var("HOME") ?? ""))
+            comp_emit(json, "provider", provider_status_fields(home), provider_status_text(home))?
+        } else {
+            fail comp_fail(PROVIDER_HELP, 0, "usage")
+        }
+    } catch {
+        CompFailure { message, .. } => {
+            comp_cli_error(json, "provider", message)?
+            std.sys.Process.exit(1)
+        }
+        std.sys.IoError { kind, path } => fail std.sys.IoError { kind, path }
+    }
+}

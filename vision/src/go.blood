@@ -3,6 +3,11 @@ namespace bagvision
 const GO_BASE: str = "https://opencode.ai/inference/go/openai/v1"
 const GO_MODEL: str = "deepseek-v4.1-flash"
 
+// An empty file here means: use the OpenCode Go sign-in of this user.
+pub fn go_marker_path(home: str) -> str {
+    if std.os.macos() { "${home}/Library/Application Support/bloodyagent/opencode-go" } else { "${home}/.local/share/bloodyagent/opencode-go" }
+}
+
 fn active_key(raw: str) -> str fails { Failure } {
     let doc = std.json.Doc.parse(raw) ?? fail failure("OpenCode credentials unavailable")
     let list = doc.root()
@@ -21,7 +26,7 @@ fn active_key(raw: str) -> str fails { Failure } {
 // The Go credential can only reach the fixed official endpoint.
 fn provider() -> Config needs { std.sys.Env, std.sys.Process, std.sys.Fs } fails { Failure } {
     let home = std.sys.Env.var("HOME") ?? ""
-    if std.sys.Env.var("BLOODYAGENT_BASE_URL") is .Some || !(std.sys.Fs.exists("${home}/Library/Application Support/bloodyagent/opencode-go") ?? false) {
+    if std.sys.Env.var("BLOODYAGENT_BASE_URL") is .Some || !(std.sys.Fs.exists(go_marker_path(home)) ?? false) {
         return read_config()?
     }
     go_config(GO_MODEL)?
@@ -37,7 +42,7 @@ fn go_config(model:str) -> Config needs { std.sys.Env, std.sys.Process } fails {
     parse_config(GO_BASE,model,active_key(result.stdout)?,"chat","","")?
 }
 
-fn provider_host(url:str) -> str {
+pub fn provider_host(url:str) -> str {
     let start=url.find("://") ?? return url.clone()
     let rest=url[start+3..].clone()
     let slash=rest.find("/") ?? return rest
@@ -52,7 +57,7 @@ pub fn describe_provider(base_url:str, model:str, api:str) -> str {
 
 pub fn provider_summary() -> str needs { std.sys.Env, std.sys.Process, std.sys.Fs } {
     let home = std.sys.Env.var("HOME") ?? ""
-    let marker = std.sys.Fs.exists("${home}/Library/Application Support/bloodyagent/opencode-go") ?? false
+    let marker = std.sys.Fs.exists(go_marker_path(home)) ?? false
     let base_set = std.sys.Env.var("BLOODYAGENT_BASE_URL") is .Some
     if !base_set && marker {
         let ready = try { let cfg=go_config(GO_MODEL)?; describe_provider(cfg.base_url,cfg.model,cfg.api.name()) } catch {

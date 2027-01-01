@@ -165,6 +165,41 @@ fn cmd_node_status() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std
     0u8
 }
 
+fn caps_json(mask: u32) -> str {
+    let names = cap_names(mask)
+    if names.is_empty() { "[]" } else { std.json.encode(names.split(",")) }
+}
+
+// This computer as a node: what runs, who may connect, and what waits for a
+// person. `words` are the six words to compare on both screens.
+fn cmd_node_status_json() -> u8 needs { std.Unsafe, NodeCryptoDyn, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let home = node_home_path()
+    let b = std.bytes.Bytes.new()
+    let id = if node_host_pub_file(home) is .Some(hp) { ssh_pubkey_id(hp.1) ?? "" } else { "" }
+    let st = status_load(home) ?? NodeStatusFile {}
+    let running = st.pid > 0u32 && pid_alive(st.pid)
+    let p = node_policy_load(home, user_home_dir())
+    b.push_str("{\"ok\":true,\"command\":\"node\",\"id\":${std.json.encode(id)},\"running\":${comp_bool_text(running)},\"mode\":${std.json.encode(if running { st.mode } else { "" })},\"port\":${if running { st.port } else { 0u16 }}")
+    b.push_str(",\"controlledBy\":${std.json.encode(if running && st.controlling { st.lease_bot } else { "" })},\"fullAccessAllowed\":${comp_bool_text(p.allow_full_access)}")
+    b.push_str(",\"levels\":{\"exec\":${std.json.encode(level_name(p.exec_level))},\"files\":${std.json.encode(level_name(p.files_level))},\"screen\":${std.json.encode(level_name(p.screen_level))},\"input\":${std.json.encode(level_name(p.input_level))}},\"devices\":[")
+    let first = true
+    for d in devices_load(home).devices {
+        if !first { b.push_byte(44) }
+        first = false
+        b.push_str("{\"id\":${std.json.encode(d.id)},\"shortId\":${std.json.encode(device_id_short(d.id))},\"name\":${std.json.encode(boat_sanitize_inline(d.name, 120u64))},\"status\":${std.json.encode(d.status)},\"words\":${std.json.encode(d.phrase)},\"requested\":${caps_json(d.requested)},\"granted\":${caps_json(d.granted)}}")
+    }
+    b.push_str("],\"approvals\":[")
+    first = true
+    for a in approval_pending_list(home) {
+        if !first { b.push_byte(44) }
+        first = false
+        b.push_str("{\"id\":${std.json.encode(a.id)},\"kind\":${std.json.encode(a.kind)},\"summary\":${std.json.encode(boat_sanitize_inline(a.summary, 600u64))},\"device\":${std.json.encode(a.device)},\"expiresAtMs\":${a.expires_ms}}")
+    }
+    b.push_str("]}\n")
+    cli_out(b.to_str() ?? "{}\n")
+    0u8
+}
+
 fn cmd_node_policy(args: Vec<str>) -> u8 needs { CoreApprover, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
     let home = node_home_path()
     let user_home = user_home_dir()
@@ -410,6 +445,7 @@ fn node_cli(args: Vec<str>) -> u8 needs { CoreApprover, std.sys.Env, std.sys.Pro
     let sub = cli_arg(args.clone(), 1)
     if sub == "run" { return cmd_node_run(args) }
     if sub == "pair" { return cmd_node_pair(args) }
+    if sub == "status" && cli_has(args, "--json") { return cmd_node_status_json() }
     if sub == "status" { return cmd_node_status() }
     if sub == "policy" { return cmd_node_policy(args) }
     if sub == "stop" { return cmd_node_stop() }
