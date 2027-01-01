@@ -78,6 +78,24 @@ A bot can answer with a small interface instead of a paragraph: a table to sort,
 - **Simple and advanced** are the same layout. Advanced keeps the panel open, and adds Model, handoffs inside Activity, and the terminal in the viewer.
 - **Responsive:** from 1040 points wide, three columns. From 720 to 1040, the panel slides over the chat and closes with Escape. Below 720, the sidebar is a rail. The chat column is never narrower than 420 or wider than 720.
 
+## Linux
+
+Linux gets the same app, not only the command line. One interface in `pkg/ui`, one core, one design system. What differs sits behind one platform file with a macOS and a Linux side.
+
+| | macOS | Linux |
+| --- | --- | --- |
+| Window | Metal | Vulkan through wgpu, on X11 and Wayland |
+| Glass | Liquid Glass | A calm translucent or solid surface from the same tokens, never an imitation |
+| Window buttons | System traffic lights | The desktop's own style and side |
+| Secrets | Keychain | Secret Service, or the encrypted file |
+| Proving it is you | Touch ID or password | polkit where there is a desktop, account password in a terminal |
+| Secure form | Native secure field | Its own window, kept out of capture where the compositor allows it |
+| Node screen and input | CoreGraphics | X11: XTest and shared memory capture. Wayland: portals for RemoteDesktop and ScreenCast with PipeWire |
+| Start at login | launchd, opt-in | systemd user service, opt-in |
+| Voice and the notch | yes | later |
+
+Supported first: Ubuntu 24.04 or newer and Arch, including Omarchy with Hyprland, on x86_64 and ARM64. Known limits of the UI package on Linux today: no screen reader support and no input method on Wayland. The app says so in its settings and the docs.
+
 ## Addresses
 
 | Address | Use |
