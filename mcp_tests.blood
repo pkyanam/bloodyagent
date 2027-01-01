@@ -1176,11 +1176,18 @@ test "MCP stdio integration: modern and legacy handshakes, minimal environment a
         let src = std.sys.Fs.read_text("tests/mcp_stdio_fake.blood.txt") ?? fail mcp_failure("stdio fixture tests/mcp_stdio_fake.blood.txt is missing")
         let script = "${state_root}/fake_stdio.blood"
         std.sys.Fs.write_atomic(script.clone(), std.bytes.of_str(src).view_of())?
+        // Built once: every start below would otherwise compile it again, which
+        // a busy machine does not finish in time.
+        let server = "${state_root}/fake_stdio"
+        let build = std.sys.command(blood_bin.clone())
+        build.args = ["build", script.clone(), "-o", server.clone()]
+        let _ = std.sys.Process.run_status(build)?
+        assert std.sys.Fs.exists(server)?
         let root = "${state_root}/mcp"
         let result: Result<(), McpFailure> = try {
             mcp_secret_set("stdio", "env:MCP_TEST_ENV", "stdio-env".clone())?
             mcp_secret_set("stdio-legacy", "env:MCP_TEST_ENV", "stdio-env".clone())?
-            let cfg = McpServer { id: "stdio".clone(), name: "Stdio".clone(), transport: "stdio".clone(), command: [blood_bin.clone(), "run".clone(), script.clone()], cwd: state_root.clone(), env_names: ["MCP_TEST_ENV".clone()] }
+            let cfg = McpServer { id: "stdio".clone(), name: "Stdio".clone(), transport: "stdio".clone(), command: [server.clone()], cwd: state_root.clone(), env_names: ["MCP_TEST_ENV".clone()] }
             let fp = mcp_command_fingerprint(cfg.clone(), root.clone())?
             mcp_upsert_server(root.clone(), cfg.clone())?
             mcp_approve_command(root.clone(), "stdio".clone(), mcp_command_approval_text(cfg.clone()), fp.clone())?
@@ -1193,7 +1200,7 @@ test "MCP stdio integration: modern and legacy handshakes, minimal environment a
             assert called.outcome.rpc.ok && called.outcome.version == MCP_VERSION_2026 && called.outcome.era == McpEra.Modern
             assert called.text == "stdio:hi"
             // Legacy initialize is chosen when pinned and remembered.
-            let legacy = McpServer { id: "stdio-legacy".clone(), name: "StdioLegacy".clone(), transport: "stdio".clone(), protocol: "2025-11-25".clone(), command: [blood_bin.clone(), "run".clone(), script.clone()], cwd: state_root.clone(), env_names: ["MCP_TEST_ENV".clone()] }
+            let legacy = McpServer { id: "stdio-legacy".clone(), name: "StdioLegacy".clone(), transport: "stdio".clone(), protocol: "2025-11-25".clone(), command: [server.clone()], cwd: state_root.clone(), env_names: ["MCP_TEST_ENV".clone()] }
             let lfp = mcp_command_fingerprint(legacy.clone(), root.clone())?
             mcp_upsert_server(root.clone(), legacy.clone())?
             mcp_approve_command(root.clone(), "stdio-legacy".clone(), mcp_command_approval_text(legacy.clone()), lfp)?
