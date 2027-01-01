@@ -1,0 +1,1126 @@
+namespace bloodyagent
+
+// `bloody core serve`: one long-lived process per workspace. It is the only
+// writer of the journal, runs turns, holds the screen leases, owns the secret
+// broker socket (folded in here), and is a timer for expiry and routines.
+// Clients reach it over <home>/core.sock with versioned JSON lines.
+
+struct CoreConn {
+    raw: i32
+    inbuf: std.bytes.Bytes = std.bytes.Bytes.new()
+    in_off: u64 = 0u64
+    outbuf: std.bytes.Bytes = std.bytes.Bytes.new()
+    out_off: u64 = 0u64
+    subscribed: bool = false
+    cursor: u64 = 0u64
+    closing: bool = false
+    daemon: bool = false
+    is_bot: bool = false
+    opened_ms: u64 = 0u64
+    requests: u64 = 0u64
+}
+
+struct CoreSrv {
+    home: str
+    path: str
+    sock: str
+    book: Book
+    conns: Vec<CoreConn> = Vec.new_linear<CoreConn>()
+    listener_raw: i32 = -1i32
+    started_ms: u64 = 0u64
+    running: u64 = 0u64
+    stopping: bool = false
+    stop_deadline_ms: u64 = 0u64
+    last_timer_ms: u64 = 0u64
+    last_lease_ms: u64 = 0u64
+    next_daemon_ms: u64 = 0u64
+    idle_since_ms: u64 = 0u64
+    keep_alive: bool = false
+    pid: u32 = 0u32
+    requests: u64 = 0u64
+    dropped: u64 = 0u64
+    now_ms: u64 = 0u64
+}
+
+struct CoreCliOut {
+    out: str = ""
+    code: u64 = 0u64
+    worked: bool = false
+}
+
+fn core_now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000u64
+}
+
+fn core_wall_s() -> u64 needs { std.sys.Clock } {
+    (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
+}
+
+fn core_private_write(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let file = std.sys.AtomicFile.create(path.clone(), 384u32) ?? return false
+    let wrote = try { file.write_all(text.clone())? } catch {
+        std.sys.IoError { .. } => { file.abort(); return false }
+    }
+    let _ = wrote
+    let done = try { file.commit_durable(.Stable)? } catch {
+        std.sys.IoError { .. } => return false
+    }
+    let _ = done
+    true
+}
+
+// --- Workspace lifecycle -------------------------------------------------
+
+fn core_settings_path(home: str) -> str {
+    std.path.join(home.clone(), "core-settings.json")
+}
+
+fn core_state_path(home: str) -> str {
+    std.path.join(home.clone(), "core-state.json")
+}
+
+fn core_marker_path(home: str) -> str {
+    std.path.join(home.clone(), "core-workspace.json")
+}
+
+fn core_keepalive_read(home: str) -> bool needs { std.sys.Fs } {
+    let path = core_settings_path(home)
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return false,
+        std.Malformed { .. } => return false,
+    }
+    let doc = try { std.json.Doc.parse(text)? } catch { std.json.Bad { .. } => return false }
+    comp_doc_bool(doc.root(), "keepAlive", false)
+}
+
+fn core_keepalive_write(home: str, on: bool) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let text = "{\"version\":1,\"keepAlive\":${core_bool_text(on)},\"updatedAt\":${core_wall_s()}}\n".clone()
+    core_private_write(core_settings_path(home), text)
+}
+
+// Old workspaces upgrade once: keep a copy of the journal before the core
+// takes it over, then leave a marker so this never runs twice.
+fn core_upgrade_once(home: str, path: str) -> () needs { std.sys.Fs, std.sys.Clock } {
+    let marker = core_marker_path(home)
+    if std.sys.Fs.exists(marker.clone()) ?? false {
+        return
+    }
+    if std.sys.Fs.exists(path.clone()) ?? false {
+        let copy = std.path.join(home.clone(), "events.jsonl.pre-core")
+        if !(std.sys.Fs.exists(copy.clone()) ?? false) {
+            let bytes = try { std.sys.Fs.read(path.clone())? } catch {
+                std.sys.IoError { .. } => Vec.new<u8>(),
+            }
+            let file = std.sys.AtomicFile.create(copy.clone(), 384u32) ?? return
+            let wrote = try { file.write_all(bytes.view_of())? } catch {
+                std.sys.IoError { .. } => { file.abort(); return }
+            }
+            let _ = wrote
+            let done = try { file.commit_durable(.Stable)? } catch {
+                std.sys.IoError { .. } => return
+            }
+            let _ = done
+        }
+    }
+    let _ = core_private_write(marker, "{\"core\":1,\"protocol\":${CORE_PROTO_VERSION},\"upgradedAt\":${core_wall_s()}}\n".clone())
+}
+
+// A kill at any point can leave a partial trailing record. The journal must be
+// whole on the next start: keep the complete prefix, save the torn tail beside
+// it for inspection, and replace the file atomically.
+fn core_repair_journal(home: str, path: str) -> bool needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path.clone()) ?? false) {
+        return true
+    }
+    let bytes = try { std.sys.Fs.read(path.clone())? } catch {
+        std.sys.IoError { .. } => return false
+    }
+    if bytes.is_empty() {
+        return true
+    }
+    let last_nl: i64 = -1i64
+    let i = bytes.len()
+    while i > 0u64 {
+        i -= 1u64
+        if bytes.view_of()[i] == 10u8 {
+            last_nl = i.to_i64()
+            break
+        }
+    }
+    let keep_len: u64 = if last_nl < 0i64 { 0u64 } else { last_nl.to_u64() + 1u64 }
+    if keep_len == bytes.len() {
+        return true
+    }
+    let torn = std.path.join(home.clone(), "events.jsonl.torn")
+    let torn_bytes = std.bytes.Bytes.with_capacity(bytes.len() - keep_len)
+    let ti = keep_len
+    while ti < bytes.len() {
+        torn_bytes.push_byte(bytes.view_of()[ti])
+        ti += 1u64
+    }
+    let _ = core_private_write(torn, torn_bytes.to_str() ?? "")
+    let file = std.sys.AtomicFile.create(path.clone(), 384u32) ?? return false
+    let wrote = try { file.write_all(bytes.view_of()[0u64..keep_len])? } catch {
+        std.sys.IoError { .. } => { file.abort(); return false }
+    }
+    let _ = wrote
+    let done = try { file.commit_durable(.Stable)? } catch {
+        std.sys.IoError { .. } => return false
+    }
+    let _ = done
+    true
+}
+
+// A claim is a side effect that may have started. On restart, a claim with no
+// reply/error/unknown after it is marked unknown and is never run again.
+fn core_recover_claims(mut srv: CoreSrv) -> () needs { std.sys.Fs, std.sys.Clock } {
+    let claims: Vec<Entry> = []
+    for e in srv.book.entries {
+        if e.kind == "claim" && e.parent > 0u64 {
+            claims.push(e.clone())
+        }
+    }
+    for c in claims {
+        let finished = false
+        for e in srv.book.entries {
+            if e.id > c.id && e.parent == c.parent && (e.kind == "reply" || e.kind == "error" || e.kind == "unknown") {
+                finished = true
+                break
+            }
+        }
+        if finished {
+            continue
+        }
+        let job_text = ""
+        for e in srv.book.entries {
+            if e.id == c.parent {
+                job_text = boat_sanitize_inline(e.text.clone(), 400)
+                break
+            }
+        }
+        let u = event("unknown", c.agent.clone(), "Outcome unknown · the core stopped while this work was running. It was not started again.")
+        u.parent = c.parent
+        u.status = "unknown"
+        u.key = c.key.clone()
+        u.description = job_text
+        let done = try { srv.book.append(srv.path.clone(), move u)? } catch {
+            std.sys.IoError { .. } => { let _ = 0u64 }
+        }
+    }
+}
+
+fn core_refresh(mut srv: CoreSrv) -> () needs { std.sys.Fs } {
+    let res = try { srv.book.refresh(srv.path.clone())? } catch {
+        std.sys.IoError { .. } => { let _ = 0u64 }
+    }
+}
+
+fn core_socket_live(sock: str) -> bool needs { std.sys.Fs, std.sys.Unix, std.os.Libc } {
+    if !(std.sys.Fs.exists(sock.clone()) ?? false) {
+        return false
+    }
+    match (try { std.sys.Unix.connect(sock.clone())? }) {
+        .Ok(fd) => {
+            std.os.close_quiet(move fd)
+            true
+        }
+        .Err(_) => false,
+    }
+}
+
+// --- Connections ---------------------------------------------------------
+
+fn core_conn_pending(conn: CoreConn) -> u64 {
+    conn.outbuf.len() - conn.out_off
+}
+
+fn core_conn_send(mut conn: CoreConn, text: str) -> bool {
+    if conn.closing {
+        return false
+    }
+    if core_conn_pending(conn) + text.len() > CORE_MAX_OUTBUF {
+        conn.closing = true
+        return false
+    }
+    conn.outbuf.push_str(text.clone())
+    true
+}
+
+fn core_conn_compact(mut conn: CoreConn) {
+    if conn.out_off == 0u64 {
+        return
+    }
+    if conn.out_off >= conn.outbuf.len() {
+        conn.outbuf.clear()
+        conn.out_off = 0u64
+        return
+    }
+    if conn.out_off >= 65_536u64 {
+        let left = std.bytes.Bytes.with_capacity(conn.outbuf.len() - conn.out_off)
+        left.push_bytes(conn.outbuf.view_of()[conn.out_off..])
+        conn.outbuf = left
+        conn.out_off = 0u64
+    }
+}
+
+// Returns false when the socket is gone.
+fn core_conn_flush(mut conn: CoreConn) -> bool needs { std.os.Libc } {
+    while conn.out_off < conn.outbuf.len() {
+        let w = try { std.os.Libc.write(conn.raw, conn.outbuf.view_of()[conn.out_off..])? } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EAGAIN || code == std.os.EINTR {
+                    return true
+                }
+                return false
+            }
+        }
+        if w <= 0i64 {
+            return false
+        }
+        conn.out_off += w.to_u64()
+    }
+    core_conn_compact(mut conn)
+    true
+}
+
+// --- Team commands inside the core --------------------------------------
+
+fn core_row_line(r: Row) -> str {
+    "${std.json.encode(r)}\n".clone()
+}
+
+fn core_error_row(message: str) -> CoreCliOut {
+    CoreCliOut { out: core_row_line(Row { id: 0u64, kind: "error", agent: "", text: message.clone(), at: 0u64 }), code: 1u64 }
+}
+
+fn core_team_read(srv: CoreSrv, a: Vec<str>) -> Option<CoreCliOut> {
+    let b = srv.book
+    let out = ""
+    if a == ["agent", "list"] {
+        for name in b.agents.keys_view() {
+            let e = b.agents.lookup(name) ?? continue
+            out.push("${std.json.encode(b.agent_card(name, e))}\n")
+        }
+        return .Some(CoreCliOut { out, code: 0u64 })
+    }
+    if a.len() == 2u64 && a[0] == "history" {
+        if !b.agents.contains(a[1]) {
+            return .Some(core_error_row("Unknown teammate. Use agent list."))
+        }
+        let start = b.entries.len()
+        let n = 0u64
+        while start > 0u64 && n < 100u64 {
+            start -= 1u64
+            if b.entries[start].agent == a[1] {
+                n += 1u64
+            }
+        }
+        let i = start
+        while i < b.entries.len() {
+            let e = b.entries[i]
+            if b.activity(e.clone(), a[1].clone()) is .Some(row) {
+                out.push(core_row_line(row))
+            }
+            i += 1u64
+        }
+        return .Some(CoreCliOut { out, code: 0u64 })
+    }
+    if a == ["pending"] {
+        for id in b.open.keys_view() {
+            let e = b.open.lookup(id) ?? continue
+            out.push(core_row_line(e.row()))
+        }
+        return .Some(CoreCliOut { out, code: 0u64 })
+    }
+    if a == ["replay"] {
+        for e in b.entries {
+            out.push("${std.json.encode(e)}\n")
+        }
+        return .Some(CoreCliOut { out, code: 0u64 })
+    }
+    if a.len() == 3u64 && a[0] == "memory" && a[1] == "list" {
+        if a[2] != "shared" && !b.agents.contains(a[2]) {
+            return .Some(core_error_row("Unknown teammate. Use agent list."))
+        }
+        for k in b.notes.keys_view() {
+            let note = b.notes.lookup(k) ?? continue
+            if note.agent == a[2] {
+                let mut_row = note.row()
+                mut_row.text = "${note.key} = ${note.text}".clone()
+                out.push(core_row_line(mut_row))
+            }
+        }
+        return .Some(CoreCliOut { out, code: 0u64 })
+    }
+    if a == ["routine", "list"] {
+        for k in b.schedules.keys_view() {
+            let rule = b.schedules.lookup(k) ?? continue
+            out.push("${std.json.encode(rule)}\n")
+        }
+        return .Some(CoreCliOut { out, code: 0u64 })
+    }
+    .None
+}
+
+fn core_finish(mut srv: CoreSrv, job: Turn, kind: str, reply: str, elapsed: u64) -> CoreCliOut needs { std.sys.Fs, std.sys.Clock, std.Unsafe, SystemCryptoOs } {
+    core_refresh(mut srv)
+    let vcfg = secrets_prod_vault(srv.home.clone())
+    let response = event(kind, job.agent.clone(), secrets_redact(srv.home.clone(), vcfg, reply))
+    response.parent = job.parent
+    response.elapsed_ms = elapsed
+    let done = try { srv.book.append(srv.path.clone(), move response)? } catch {
+        std.sys.IoError { .. } => return core_error_row("The workspace journal could not be written."),
+    }
+    let e = srv.book.entries[srv.book.entries.len() - 1u64]
+    CoreCliOut { out: core_row_line(e.row()), code: 0u64, worked: true }
+}
+
+fn core_run_turn(mut srv: CoreSrv, work_in: Turn, vendor: str) -> CoreCliOut needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random, std.Unsafe, SystemCryptoOs } {
+    let work = work_in.clone()
+    let start = std.sys.Clock.now()
+    if !work.skill.is_empty() {
+        let loaded: Result<SkillTurn, SkillFailure> = skill_activate(srv.home.clone(), work.agent.clone(), work.skill.clone())
+        match loaded {
+            .Ok(skill) => {
+                let joined = "${skill_render_turn(skill.clone())}\n\n${work.prompt}"
+                work.prompt = secrets_redact(srv.home.clone(), secrets_prod_vault(srv.home.clone()), joined)
+                work.allowed_tools = skill.allowed_tools.clone()
+                work.allowed_tool_ids = skill_turn_tool_ids(skill.allowed_tools.clone(), comp_agent_tool_ids())
+            }
+            .Err(SkillFailure { message }) => {
+                let out = core_finish(mut srv, work.clone(), "error", "Skill /${work.skill} is not available: ${message}", 0u64)
+                return CoreCliOut { out: out.out, code: 1u64, worked: true }
+            }
+        }
+    }
+    srv.running += 1u64
+    let result: Option<str> = try {
+        if vendor.is_empty() {
+            if computer_agent_handles(srv.home.clone(), work.agent.clone()) {
+                computer_agent_turn(srv.home.clone(), work.clone())?
+            } else {
+                bagvision.teammate(work.prompt.clone())?
+            }
+        } else {
+            vendor_reply(vendor.clone(), work.prompt.clone())?
+        }
+    }
+    srv.running -= 1u64
+    let elapsed = (std.sys.Clock.now() - start) / 1_000_000u64
+    if result is .Some(answer) {
+        let out = core_finish(mut srv, work.clone(), "reply", answer, elapsed)
+        return CoreCliOut { out: out.out, code: 0u64, worked: true }
+    }
+    let out = core_finish(mut srv, work.clone(), "error", "No reply. Check the model connection or sign-in.", elapsed)
+    CoreCliOut { out: out.out, code: 1u64, worked: true }
+}
+
+// Runs one team/journal command in the core. Returns the exact stdout rows and
+// exit code the old standalone command produced, so clients print them as-is.
+fn core_cli_dispatch(mut srv: CoreSrv, argv: Vec<str>, stdin_text: str) -> CoreCliOut needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random, std.Unsafe, SystemCryptoOs } {
+    let _ = stdin_text
+    if argv.is_empty() {
+        return core_error_row("Unknown command or wrong arguments. Use --help.")
+    }
+    let a = argv.clone()
+    let vendor = ""
+    if a[0] == "ask" {
+        vendor = arg_at(a, 1u64)
+        let _ = vendor_args(vendor.clone()) ?? return core_error_row("Use codex or grok. Claude integrations use the Anthropic API.")
+        if a.len() != 4u64 {
+            return core_error_row("Use ask codex|grok NAME MESSAGE")
+        }
+        a = ["chat".clone(), a[2].clone(), a[3].clone()]
+    }
+    if a == ["provider"] {
+        let line = core_row_line(Row { id: 0u64, kind: "provider", agent: "workspace", text: bagvision.provider_summary(), at: 0u64 })
+        return CoreCliOut { out: line, code: 0u64 }
+    }
+    core_refresh(mut srv)
+    if core_team_read(srv, a.clone()) is .Some(r) {
+        return r
+    }
+    if a[0] == "daemon" || a[0] == "emit" {
+        let worker = a[0] == "daemon"
+        let once = a == ["daemon", "--once"]
+        if worker && !once {
+            return core_error_row("Use daemon [--once]")
+        }
+        if !worker && (a.len() != 2u64 || !name_ok(a[1])) {
+            return core_error_row("Expected an event name")
+        }
+        let jobs = srv.book.due(core_wall_s(), if worker { "" } else { a[1].clone() })
+        let out = ""
+        for job in jobs {
+            let done = try { srv.book.append(srv.path.clone(), job.clone())? } catch {
+                std.sys.IoError { .. } => return core_error_row("The workspace journal could not be written."),
+            }
+            if !worker {
+                let e = srv.book.entries[srv.book.entries.len() - 1u64]
+                out.push(core_row_line(e.row()))
+            }
+        }
+        if !worker {
+            return CoreCliOut { out, code: 0u64 }
+        }
+        let target = 0u64
+        for id in srv.book.open.keys_view() {
+            if srv.book.open.lookup(id) is .Some(e) && e.kind == "queued" {
+                target = id
+                break
+            }
+        }
+        let job = match srv.book.open.lookup(target) {
+            .Some(e) => e.clone(),
+            .None => return CoreCliOut { out, code: 0u64 },
+        }
+        let claim = event("claim", job.agent.clone(), "provider")
+        claim.parent = target
+        let claimed = try { srv.book.append(srv.path.clone(), move claim)? } catch {
+            std.sys.IoError { .. } => return core_error_row("The workspace journal could not be written."),
+        }
+        let turn = srv.book.turn(job.clone(), srv.home.clone())
+        return core_run_turn(mut srv, turn, vendor)
+    }
+    if a[0] == "daemon" {
+        return core_error_row("Use daemon [--once]")
+    }
+    let next = try { srv.book.change(a.clone(), core_wall_s())? } catch {
+        std.sys.IoError { path: why, .. } => return core_error_row(why),
+    }
+    let appended = try { srv.book.append(srv.path.clone(), move next)? } catch {
+        std.sys.IoError { .. } => return CoreCliOut { out: core_error_row("The workspace journal could not be written.").out, code: 1u64 },
+    }
+    let _ = appended
+    let e = srv.book.entries[srv.book.entries.len() - 1u64]
+    if e.kind == "user" || e.kind == "skill" {
+        let turn = srv.book.turn(e.clone(), srv.home.clone())
+        return core_run_turn(mut srv, turn, vendor)
+    }
+    CoreCliOut { out: core_row_line(e.row()), code: 0u64 }
+}
+
+// --- Status -------------------------------------------------------------
+
+fn core_status_json(srv: CoreSrv) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let clients = srv.conns.len()
+    let subs = 0u64
+    let daemons = 0u64
+    for c in srv.conns {
+        if c.subscribed {
+            subs += 1u64
+        }
+        if c.daemon {
+            daemons += 1u64
+        }
+    }
+    let pending_secrets = secrets_link_status(srv.home.clone(), secrets_prod_vault(srv.home.clone()), core_wall_s(), std.sys.Clock.now()).contains("\"pending\":[{")
+    "{\"running\":true,\"pid\":${srv.pid},\"protocol\":${CORE_PROTO_VERSION},\"home\":${std.json.encode(srv.home)},\"socket\":${std.json.encode(srv.sock)},\"startedAt\":${srv.started_ms},\"uptimeMs\":${srv.now_ms - srv.started_ms},\"clients\":${clients},\"subscribers\":${subs},\"daemonClients\":${daemons},\"turnsRunning\":${srv.running},\"queuedTurns\":${srv.book.open.len()},\"routines\":${srv.book.schedules.len()},\"journalEntries\":${srv.book.entries.len()},\"requests\":${srv.requests},\"dropped\":${srv.dropped},\"keepAlive\":${core_bool_text(srv.keep_alive)},\"pendingSecrets\":${core_bool_text(pending_secrets)}}".clone()
+}
+
+// --- Legacy secret socket folded in -------------------------------------
+
+fn core_legacy_secret(mut srv: CoreSrv, conn_idx: u64, line: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Unsafe, SystemCryptoOs } {
+    let cfg = secrets_prod_vault(srv.home.clone())
+    let t = secrets_now()
+    let reply = secrets_link_handle(srv.home.clone(), cfg, line, t.wall, t.mono)
+    let _ = core_conn_send(mut srv.conns[conn_idx], "${reply.json}\n".clone())
+}
+
+// --- Dispatch ------------------------------------------------------------
+
+fn core_dispatch(mut srv: CoreSrv, idx: u64, line: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, std.Unsafe, std.sys.Unix, std.os.Libc, SystemCryptoOs } {
+    let now = core_now_ms()
+    srv.now_ms = now
+    srv.conns[idx].requests += 1u64
+    srv.requests += 1u64
+    if line.trim().is_empty() {
+        return
+    }
+    let doc = try { std.json.Doc.parse(line.clone())? } catch {
+        std.json.Bad { .. } => {
+            let _ = core_conn_send(mut srv.conns[idx], core_error_line("null", "bad_json", "Request is not valid JSON."))
+            return
+        }
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        let _ = core_conn_send(mut srv.conns[idx], core_error_line("null", "bad_request", "Request must be a JSON object."))
+        return
+    }
+    let id_raw = core_doc_id(root)
+    let op = comp_doc_str(root, "op") ?? ""
+    if op.is_empty() {
+        let _ = core_conn_send(mut srv.conns[idx], core_error_line(id_raw, "bad_request", "Missing op."))
+        return
+    }
+    let caller = comp_doc_str(root, "caller") ?? ""
+    let marked = srv.conns[idx].is_bot || core_user_marked(caller)
+    if marked {
+        srv.conns[idx].is_bot = true
+    }
+    // Folded secret.sock protocol: no version, no id, one of the old ops.
+    if root.get("v") is .None && root.get("id") is .None && core_legacy_secret_op(op) {
+        core_legacy_secret(mut srv, idx, line.clone())
+        return
+    }
+    let version: Option<u64> = match root.get("v") {
+        .Some(v) => .Some(v.as_u64() ?? 0u64),
+        .None => .None,
+    }
+    let vproblem = core_version_problem(version)
+    if !vproblem.is_empty() {
+        let _ = core_conn_send(mut srv.conns[idx], core_error_line(id_raw, "unsupported_version", core_version_message(vproblem, version), "{\"supported\":[${CORE_PROTO_VERSION}],\"min\":${CORE_PROTO_MIN},\"max\":${CORE_PROTO_VERSION}}"))
+        return
+    }
+    let args = root.get("args")
+    if op == "ping" {
+        let _ = core_conn_send(mut srv.conns[idx], core_result_line(id_raw, "{\"pong\":true,\"protocol\":${CORE_PROTO_VERSION},\"pid\":${srv.pid},\"startedAt\":${srv.started_ms},\"uptimeMs\":${now - srv.started_ms}}"))
+        return
+    }
+    if op == "hello" {
+        let _ = core_conn_send(mut srv.conns[idx], core_result_line(id_raw, "{\"core\":\"bloody core\",\"protocol\":${CORE_PROTO_VERSION},\"minProtocol\":${CORE_PROTO_MIN},\"pid\":${srv.pid},\"startedAt\":${srv.started_ms},\"ops\":[\"ping\",\"hello\",\"status\",\"subscribe\",\"unsubscribe\",\"cli\",\"daemon.start\",\"daemon.stop\",\"lease\",\"stop\"],\"raisesPower\":[\"power.access\",\"power.policy\",\"power.pair\",\"power.server\",\"power.source\",\"power.secret\"]}"))
+        return
+    }
+    if op == "status" {
+        core_refresh(mut srv)
+        let _ = core_conn_send(mut srv.conns[idx], core_result_line(id_raw, core_status_json(srv.clone())))
+        return
+    }
+    if op == "subscribe" {
+        let last = srv.book.entries.len()
+        let mut_from = last
+        let mut_clamped = false
+        if args is .Some(a) {
+            if comp_doc_u64(a, "from") is .Some(f) {
+                if f <= last {
+                    mut_from = f
+                } else {
+                    mut_clamped = true
+                }
+            }
+        }
+        let result = "{\"subscribed\":true,\"from\":${mut_from},\"latest\":${last},\"clamped\":${core_bool_text(mut_clamped)}}"
+        srv.conns[idx].subscribed = true
+        srv.conns[idx].cursor = mut_from
+        let _ = core_conn_send(mut srv.conns[idx], core_result_line(id_raw, result))
+        return
+    }
+    if op == "unsubscribe" {
+        srv.conns[idx].subscribed = false
+        let _ = core_conn_send(mut srv.conns[idx], core_result_line(id_raw, "{\"subscribed\":false}"))
+        return
+    }
+    if op == "stop" {
+        if srv.running > 0u64 {
+            let _ = core_conn_send(mut srv.conns[idx], core_error_line(id_raw, "busy", "The core is running work (${srv.running}). It will not stop in the middle of it."))
+            return
+        }
+        srv.stopping = true
+        srv.stop_deadline_ms = now + 1_000u64
+        let _ = core_conn_send(mut srv.conns[idx], core_result_line(id_raw, "{\"stopping\":true,\"pid\":${srv.pid}}"))
+        return
+    }
+    if op == "cli" {
+        let argv: Vec<str> = []
+        let stdin_text = ""
+        if args is .Some(a) {
+            if comp_doc_str(a, "stdin") is .Some(s) {
+                stdin_text = s
+            }
+            if a.get("argv") is .Some(arr) {
+                if arr.is_array() {
+                    let elems = arr.elems()
+                    loop {
+                        let next = elems.next(arr)
+                        if next is .Some(item) {
+                            if item.as_str() is .Some(s) {
+                                argv.push(s)
+                            }
+                        } else {
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        srv.running += 1u64
+        let out = core_cli_dispatch(mut srv, argv, stdin_text)
+        srv.running -= 1u64
+        let result = "{\"stdout\":${std.json.encode(out.out)},\"exit\":${out.code}}"
+        let _ = core_conn_send(mut srv.conns[idx], core_result_line(id_raw, result))
+        return
+    }
+    if op == "daemon.start" {
+        srv.conns[idx].daemon = true
+        srv.conns[idx].subscribed = true
+        srv.conns[idx].cursor = srv.book.entries.len()
+        srv.next_daemon_ms = now
+        let _ = core_conn_send(mut srv.conns[idx], core_result_line(id_raw, "{\"daemon\":true,\"from\":${srv.conns[idx].cursor}}"))
+        return
+    }
+    if op == "daemon.stop" {
+        srv.conns[idx].daemon = false
+        let _ = core_conn_send(mut srv.conns[idx], core_result_line(id_raw, "{\"daemon\":false}"))
+        return
+    }
+    if op == "leases" {
+        let ids = core_lease_ids(srv.home.clone())
+        let _ = core_conn_send(mut srv.conns[idx], core_result_line(id_raw, "{\"computers\":${core_client_json_str_list(ids)}}"))
+        return
+    }
+    if op == "lease" {
+        core_refresh(mut srv)
+        let comp = match args { .Some(a) => comp_doc_str(a, "computer") ?? "", .None => "" }
+        let kind = match args { .Some(a) => comp_doc_str(a, "event") ?? "tick", .None => "tick" }
+        let bot = match args { .Some(a) => comp_doc_str(a, "bot") ?? "", .None => "" }
+        let reason = match args { .Some(a) => comp_doc_str(a, "reason") ?? "", .None => "" }
+        let fence = match args { .Some(a) => comp_doc_u64(a, "fence") ?? 0u64, .None => 0u64 }
+        let res = core_lease_op(srv.home.clone(), comp, kind, bot, reason, fence, id_raw)
+        let _ = core_conn_send(mut srv.conns[idx], res)
+        return
+    }
+    if op == "secret.expire" {
+        let t = secrets_now()
+        let n = secrets_expire(srv.home.clone(), secrets_prod_vault(srv.home.clone()), t.wall, t.mono)
+        core_refresh(mut srv)
+        let _ = core_conn_send(mut srv.conns[idx], core_result_line(id_raw, "{\"expired\":${n}}"))
+        return
+    }
+    if op.starts_with("power.") {
+        let refused = core_power_refusal(marked)
+        if !refused.is_empty() {
+            let _ = core_conn_send(mut srv.conns[idx], core_error_line(id_raw, "forbidden", refused))
+            return
+        }
+        let action = match args { .Some(a) => comp_doc_str(a, "action") ?? "", .None => "" }
+        if !core_power_action_known(action) {
+            let _ = core_conn_send(mut srv.conns[idx], core_error_line(id_raw, "bad_request", "Unknown power action."))
+            return
+        }
+        let _ = core_conn_send(mut srv.conns[idx], core_error_line(id_raw, "approval_unavailable", "Raising power needs a person to confirm with Touch ID or the login password, and no approval interface is available in this core."))
+        return
+    }
+    if !core_op_known(op) {
+        let _ = core_conn_send(mut srv.conns[idx], core_error_line(id_raw, "unknown_op", "Unknown op \"${boat_sanitize_inline(op, 60)}\" for protocol v${CORE_PROTO_VERSION}."))
+        return
+    }
+    let _ = core_conn_send(mut srv.conns[idx], core_error_line(id_raw, "unknown_op", "Op \"${boat_sanitize_inline(op, 60)}\" is not implemented on this core."))
+}
+
+// --- Leases and timers ---------------------------------------------------
+
+fn core_lease_ids(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let ids: Vec<str> = []
+    let dir = std.path.join(home.clone(), "computers")
+    let listed = try { std.sys.Fs.list(dir.clone())? } catch {
+        std.sys.IoError { .. } => return ids,
+    }
+    for ent in listed {
+        let id = ent.name.clone()
+        if name_ok(id.clone()) && (std.sys.Fs.exists(std.path.join(dir.clone(), "${id}/lease.json")) ?? false) {
+            ids.push(id)
+        }
+    }
+    ids
+}
+
+fn core_power_refusal(marked: bool) -> str {
+    if marked {
+        return "A bot-started process cannot raise power. A person has to do this in the app or at their own terminal.".clone()
+    }
+    ""
+}
+
+// One lease call by computer id. Lease changes stay the only section that
+// touches lease.json; the core is the one calling it for bots, timers and CLI.
+fn core_lease_op(home: str, comp: str, kind: str, bot: str, reason: str, fence: u64, id_raw: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    if !name_ok(comp.clone()) {
+        return core_error_line(id_raw, "bad_request", "lease needs a valid computer id.")
+    }
+    let ev: LeaseEvent = if kind == "tick" {
+        LeaseEvent.Tick
+    } else if kind == "request" {
+        LeaseEvent.Request { bot: bot.clone(), reason: reason.clone() }
+    } else if kind == "renew" {
+        LeaseEvent.Renew { bot: bot.clone(), fence: fence }
+    } else if kind == "input" {
+        LeaseEvent.Input { bot: bot.clone(), fence: fence }
+    } else if kind == "screenshot" {
+        LeaseEvent.Screenshot { bot: bot.clone(), fence: fence }
+    } else if kind == "release" {
+        LeaseEvent.Release { bot: bot.clone(), fence: fence }
+    } else if kind == "person_take" {
+        LeaseEvent.PersonTake
+    } else if kind == "person_handback" {
+        LeaseEvent.PersonHandBack { bot: bot.clone() }
+    } else if kind == "stop_all" {
+        LeaseEvent.StopEverything
+    } else {
+        return core_error_line(id_raw, "bad_request", "Unknown lease event.")
+    }
+    let step = try { comp_lease_dispatch(home, comp, ev, core_now_ms())? } catch {
+        CompFailure { message, .. } => return core_error_line(id_raw, "lease_failed", message),
+    }
+    let result = "{\"accepted\":${core_bool_text(step.accepted)},\"code\":${std.json.encode(step.code)},\"state\":${comp_lease_json(step.state)}}"
+    core_result_line(id_raw, result)
+}
+
+// Expire leases that are past their time and hand turns to the next waiter.
+// Only computers with a live holder, person control, queue or pause are
+// touched so an idle workspace writes nothing.
+fn core_lease_sweep(mut srv: CoreSrv) needs { std.sys.Fs, std.sys.Clock } {
+    let now = core_now_ms()
+    let ids = core_lease_ids(srv.home.clone())
+    let changed = false
+    for id in ids {
+        let st = comp_lease_peek(srv.home.clone(), id.clone())
+        let live = !st.holder.is_empty() || st.person || !st.queue.is_empty() || !st.paused.is_empty() || (st.fence > 0u64 && st.needs_screenshot)
+        if !live {
+            continue
+        }
+        let res = try { comp_lease_dispatch(srv.home.clone(), id.clone(), LeaseEvent.Tick, now)? }
+        match res {
+            .Ok(step) => { if !step.notes.is_empty() { changed = true } }
+            .Err(_) => {}
+        }
+    }
+    if changed {
+        core_refresh(mut srv)
+    }
+}
+
+// --- Connection plumbing -------------------------------------------------
+
+fn core_conn_compact_in(mut conn: CoreConn) {
+    if conn.in_off == 0u64 {
+        return
+    }
+    if conn.in_off >= conn.inbuf.len() {
+        conn.inbuf.clear()
+        conn.in_off = 0u64
+        return
+    }
+    if conn.in_off >= 32_768u64 {
+        let left = std.bytes.Bytes.with_capacity(conn.inbuf.len() - conn.in_off)
+        left.push_bytes(conn.inbuf.view_of()[conn.in_off..])
+        conn.inbuf = left
+        conn.in_off = 0u64
+    }
+}
+
+fn core_conn_read(mut conn: CoreConn) needs { std.os.Libc } {
+    let buf = Vec.filled<u8>(8192u64, 0u8)
+    let reads = 0u64
+    while reads < 2u64 && !conn.closing {
+        let n = try { std.os.Libc.read(conn.raw, mut buf.slice_mut(0u64, 8192u64))? } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EAGAIN || code == std.os.EINTR {
+                    break
+                }
+                conn.closing = true
+                break
+            }
+        }
+        if n <= 0i64 {
+            conn.closing = true
+            break
+        }
+        conn.inbuf.push_bytes(buf.view_of()[0u64..n.to_u64()])
+        reads += 1u64
+    }
+}
+
+// Reads complete lines from one connection and dispatches up to a bounded
+// number per tick, so a flooding client cannot starve the others.
+fn core_conn_lines(mut srv: CoreSrv, idx: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, std.Unsafe, std.sys.Unix, std.os.Libc, SystemCryptoOs } {
+    let processed = 0u64
+    while processed < CORE_LINES_PER_TICK && !srv.conns[idx].closing {
+        let start = srv.conns[idx].in_off
+        let view = srv.conns[idx].inbuf.view_of()
+        let mut_nl: i64 = -1i64
+        let i = start
+        while i < view.len() {
+            if view[i] == 10u8 {
+                mut_nl = i.to_i64()
+                break
+            }
+            i += 1u64
+        }
+        if mut_nl < 0i64 {
+            break
+        }
+        let nl = mut_nl.to_u64()
+        if nl - start > CORE_MAX_LINE {
+            let _ = core_conn_send(mut srv.conns[idx], core_error_line("null", "too_large", "Request line is larger than ${CORE_MAX_LINE} bytes."))
+            srv.conns[idx].closing = true
+            break
+        }
+        let line_bytes = std.bytes.Bytes.with_capacity(nl - start)
+        line_bytes.push_bytes(view[start..nl])
+        let line = line_bytes.to_str() ?? ""
+        srv.conns[idx].in_off = nl + 1u64
+        core_conn_compact_in(mut srv.conns[idx])
+        core_dispatch(mut srv, idx, line)
+        processed += 1u64
+    }
+    let left = srv.conns[idx].inbuf.len() - srv.conns[idx].in_off
+    if left > CORE_MAX_LINE && !srv.conns[idx].closing {
+        let _ = core_conn_send(mut srv.conns[idx], core_error_line("null", "too_large", "Request line is larger than ${CORE_MAX_LINE} bytes."))
+        srv.conns[idx].closing = true
+    }
+}
+
+// Pushes journal events this subscriber has not seen yet, bounded by its
+// outbound buffer, so a slow reader is dropped instead of growing without end.
+fn core_conn_pump(mut srv: CoreSrv, idx: u64) {
+    let n = 0u64
+    while n < 256u64 && srv.conns[idx].subscribed && !srv.conns[idx].closing {
+        if core_conn_pending(srv.conns[idx]) >= CORE_OUT_LOW_WATER {
+            break
+        }
+        let cursor = srv.conns[idx].cursor
+        if cursor >= srv.book.entries.len() {
+            break
+        }
+        let e = srv.book.entries[cursor]
+        let line = core_event_line(e.id, "journal", e.at, std.json.encode(e.clone()))
+        if !core_conn_send(mut srv.conns[idx], line) {
+            break
+        }
+        srv.conns[idx].cursor = cursor + 1u64
+        n += 1u64
+    }
+}
+
+// --- Timers --------------------------------------------------------------
+
+fn core_daemon_clients(srv: CoreSrv) -> u64 {
+    let n = 0u64
+    for c in srv.conns {
+        if c.daemon && !c.closing {
+            n += 1u64
+        }
+    }
+    n
+}
+
+fn core_tick_timers(mut srv: CoreSrv) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random, std.Unsafe, std.sys.Unix, std.os.Libc, SystemCryptoOs } {
+    let now = srv.now_ms
+    if now < srv.last_timer_ms || now - srv.last_timer_ms < CORE_TIMER_MS {
+        return
+    }
+    srv.last_timer_ms = now
+    let vcfg = secrets_prod_vault(srv.home.clone())
+    let t = secrets_now()
+    let _ = secrets_expire(srv.home.clone(), vcfg, t.wall, t.mono)
+    core_refresh(mut srv)
+    srv.keep_alive = core_keepalive_read(srv.home.clone())
+    if now < srv.last_lease_ms || now - srv.last_lease_ms >= CORE_LEASE_TIMER_MS {
+        srv.last_lease_ms = now
+        core_lease_sweep(mut srv)
+    }
+    if core_daemon_clients(srv) > 0u64 && now >= srv.next_daemon_ms && !srv.stopping {
+        let out = core_cli_dispatch(mut srv, ["daemon".clone(), "--once".clone()], "")
+        srv.next_daemon_ms = now + if out.worked { 40u64 } else { 1_000u64 }
+    }
+}
+
+// --- Main loop -----------------------------------------------------------
+
+fn core_accept_pending(mut srv: CoreSrv, my_uid: u32) needs { std.sys.Fs, std.sys.Unix, std.sys.Clock, std.os.Libc } {
+    let accepted_count = 0u64
+    while accepted_count < 16u64 && srv.conns.len() < CORE_CONNECTIONS_MAX {
+        let lfd = std.os.from_raw(srv.listener_raw)
+        let accepted = try { std.sys.Unix.accept(lfd)? }
+        srv.listener_raw = std.os.into_raw(move lfd)
+        match accepted {
+            .Err(_) => break,
+            .Ok(conn) => {
+                let raw = std.os.into_raw(move conn)
+                let pfd = std.os.from_raw(raw)
+                let pr = try { std.sys.Unix.peer(pfd)? }
+                let _ = std.os.into_raw(move pfd)
+                let same = false
+                match pr {
+                    .Ok(p) => { same = core_peer_ok(p.uid(), my_uid) }
+                    .Err(_) => {}
+                }
+                if !same {
+                    let deny = "{\"ok\":false,\"error\":\"not the same user\"}\n"
+                    let bytes = std.bytes.of_str(deny)
+                    let _ = try { std.os.Libc.write(raw, bytes.view_of())? } catch { std.os.Errno { .. } => 0i64 }
+                    std.os.close_quiet(std.os.from_raw(raw))
+                    continue
+                }
+                let afd = std.os.from_raw(raw)
+                let nb = try { std.os.set_nonblocking(afd)? } catch { std.os.Errno { .. } => () }
+                let _ = nb
+                let rraw = std.os.into_raw(move afd)
+                srv.conns.push_linear(CoreConn { raw: rraw, opened_ms: srv.now_ms })
+                accepted_count += 1u64
+            }
+        }
+    }
+}
+
+fn core_close_conn(conn: CoreConn) needs { std.os.Libc } {
+    std.os.close_quiet(std.os.from_raw(conn.raw))
+}
+
+fn core_cleanup(home: str, sock: str, listener_raw: i32) needs { std.sys.Fs, std.os.Libc } {
+    if listener_raw >= 0i32 {
+        std.os.close_quiet(std.os.from_raw(listener_raw))
+    }
+    let _ = secrets_try_remove(sock)
+    let _ = secrets_try_remove(core_state_path(home))
+}
+
+pub fn core_serve(home: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Stdio, std.Unsafe, std.sys.Unix, std.os.Libc, SystemCryptoOs } {
+    let path = match (try { journal_path(home.clone())? }) {
+        .Ok(p) => p,
+        .Err(_) => return 1u8,
+    }
+    core_upgrade_once(home.clone(), path.clone())
+    let _ = core_repair_journal(home.clone(), path.clone())
+    if !(std.sys.Fs.exists(path.clone()) ?? false) {
+        let _ = core_private_write(path.clone(), "")
+    }
+    let data = try { std.sys.Fs.read_text(path.clone())? } catch {
+        std.sys.IoError { .. } => "".clone(),
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("bloody core: the workspace journal is not valid UTF-8. Preserve it and repair before retrying.")
+            return 1u8
+        }
+    }
+    let book = fresh_book()
+    let replayed = try { book.replay(data)? } catch {
+        std.sys.IoError { path: why, .. } => {
+            std.sys.Stdio.eprintln("bloody core: ${why}")
+            return 1u8
+        }
+    }
+    let sock = core_sock_path(home.clone())
+    let state: Option<CoreSrv> = .None
+    let mut_srv = CoreSrv {
+        home: home.clone(),
+        path: path.clone(),
+        sock: sock.clone(),
+        book
+    }
+    core_recover_claims(mut mut_srv)
+    // Start-only critical section: check for a live socket and bind under a
+    // lock so two simultaneous starts cannot both unlink and bind.
+    let lock_path = std.path.join(home.clone(), "core.lock")
+    let lock = match (try { std.sys.Fs.lock_path_within(lock_path, std.time.millis(3_000i64), .Exclusive)? }) {
+        .Ok(l) => l,
+        .Err(_) => {
+            std.sys.Stdio.eprintln("bloody core: another start is in progress")
+            return 1u8
+        }
+    }
+    if core_socket_live(sock.clone()) {
+        std.sys.Fs.Lock.release(move lock)
+        return 0u8
+    }
+    let _ = secrets_try_remove(sock.clone())
+    let listener = match (try { std.sys.Unix.listen_with_mode(sock.clone(), 64i32, 384u32)? }) {
+        .Ok(l) => l,
+        .Err(_) => {
+            std.sys.Fs.Lock.release(move lock)
+            std.sys.Stdio.eprintln("bloody core: could not listen at ${sock}")
+            return 1u8
+        }
+    }
+    mut_srv.listener_raw = std.os.into_raw(move listener)
+    let lfd = std.os.from_raw(mut_srv.listener_raw)
+    let _ = try { std.os.set_nonblocking(lfd)? } catch { std.os.Errno { .. } => () }
+    mut_srv.listener_raw = std.os.into_raw(move lfd)
+    mut_srv.pid = std.sys.Process.pid()
+    mut_srv.now_ms = core_now_ms()
+    mut_srv.started_ms = mut_srv.now_ms
+    mut_srv.keep_alive = core_keepalive_read(home.clone())
+    mut_srv.last_timer_ms = mut_srv.now_ms
+    mut_srv.last_lease_ms = mut_srv.now_ms
+    mut_srv.next_daemon_ms = mut_srv.now_ms
+    let state_text = "{\"pid\":${mut_srv.pid},\"protocol\":${CORE_PROTO_VERSION},\"startedAt\":${mut_srv.started_ms},\"socket\":${std.json.encode(sock.clone())}}\n"
+    let _ = core_private_write(core_state_path(home.clone()), state_text)
+    std.sys.Fs.Lock.release(move lock)
+    let my_uid = SystemCryptoOs.getuid()
+    // Leases past their time are gone before the first client is served.
+    core_lease_sweep(mut mut_srv)
+    let mut_sleep_ms = 2u64
+    loop {
+        let now = core_now_ms()
+        mut_srv.now_ms = now
+        core_accept_pending(mut mut_srv, my_uid)
+        // Read, dispatch, pump and flush every connection. Finished writes on
+        // a closing connection let the last reply leave before the close.
+        let count = mut_srv.conns.len()
+        let i = 0u64
+        while i < count {
+            if !mut_srv.conns[i].closing {
+                core_conn_read(mut mut_srv.conns[i])
+                core_conn_lines(mut mut_srv, i)
+                core_conn_pump(mut mut_srv, i)
+                let alive = core_conn_flush(mut mut_srv.conns[i])
+                if !alive {
+                    mut_srv.conns[i].closing = true
+                } else if core_conn_pending(mut_srv.conns[i]) > CORE_MAX_OUTBUF {
+                    // A slow reader that never drains is dropped cleanly.
+                    mut_srv.conns[i].closing = true
+                    mut_srv.dropped += 1u64
+                }
+            } else {
+                // Closing: flush what is already queued, then drop.
+                let _ = core_conn_flush(mut mut_srv.conns[i])
+            }
+            i += 1u64
+        }
+        // Drop closed connections.
+        let kept: Vec<CoreConn> = Vec.new_linear<CoreConn>()
+        let j = 0u64
+        while j < mut_srv.conns.len() {
+            if mut_srv.conns[j].closing && core_conn_pending(mut_srv.conns[j]) == 0u64 {
+                let dead = mut_srv.conns[j].clone()
+                core_close_conn(dead)
+            } else {
+                let live = mut_srv.conns[j].clone()
+                kept.push_linear(move live)
+            }
+            j += 1u64
+        }
+        mut_srv.conns = kept
+        core_tick_timers(mut mut_srv)
+        if mut_srv.stopping {
+            if mut_srv.conns.is_empty() || now >= mut_srv.stop_deadline_ms {
+                break
+            }
+        }
+        // Idle exit: nothing open, running, queued or scheduled, and keeping
+        // the core alive after clients leave is off.
+        let scheduled = mut_srv.book.schedules.len() > 0u64
+        let busy = mut_srv.conns.len() > 0u64 || mut_srv.running > 0u64 || scheduled || mut_srv.keep_alive || core_daemon_clients(mut_srv) > 0u64
+        if busy {
+            mut_srv.idle_since_ms = 0u64
+        } else if mut_srv.idle_since_ms == 0u64 {
+            mut_srv.idle_since_ms = now
+        } else if now - mut_srv.idle_since_ms >= CORE_IDLE_GRACE_MS {
+            break
+        }
+        std.sys.Clock.sleep(std.time.millis(mut_sleep_ms.to_i64()))
+        mut_sleep_ms = if mut_srv.conns.len() > 0u64 { 2u64 } else { 4u64 }
+    }
+    core_cleanup(home.clone(), sock.clone(), mut_srv.listener_raw)
+    mut_srv.listener_raw = -1i32
+    0u8
+}
+
+test "protocol line helpers produce one versioned line" {
+    let ok = core_result_line("\"a\"", "{\"pong\":true}")
+    assert ok.ends_with("\n") && ok.contains("\"v\":1") && ok.contains("\"ok\":true") && ok.contains("\"id\":\"a\"")
+    let bad = core_error_line("7", "unknown_op", "no such op")
+    assert bad.contains("\"ok\":false") && bad.contains("\"code\":\"unknown_op\"") && bad.contains("\"id\":7")
+    let ev = core_event_line(4u64, "journal", 100u64, "{\"id\":4}")
+    assert ev.contains("\"event\":\"journal\"") && ev.contains("\"seq\":4")
+}

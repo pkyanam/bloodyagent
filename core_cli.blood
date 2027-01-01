@@ -1,0 +1,203 @@
+namespace bloodyagent
+
+// `bloody core` — life cycle of the one long-lived process per workspace.
+
+const CORE_CLI_USAGE: str = "bloody core status [--json] | stop | restart | serve | keepalive on|off | protocol\n  status      is a core running, since when, who is connected, what is scheduled\n  stop        stops an idle core (never interrupts running work)\n  restart     replaces an idle core with this binary (use after an update)\n  keepalive   keep the core running after the app closes and clients leave (off by default)\n  serve       run the core in the foreground\n"
+
+fn core_task_home() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let home = try { comp_team_home_ready()? } catch {
+        CompFailure { message, .. } => fail team_error(message),
+    }
+    home
+}
+
+fn core_env_caller() -> str needs { std.sys.Env } {
+    std.sys.Env.var_non_empty(CORE_CALLER_ENV) ?? ""
+}
+
+fn core_cli_json_request(op: str, args_json: str) -> str {
+    "{\"v\":${CORE_PROTO_VERSION},\"id\":\"core-cli\",\"op\":${std.json.encode(op)},\"args\":${args_json}}\n".clone()
+}
+
+fn core_cli_say(text: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out("${text}\n".clone())? } catch { std.sys.IoError { .. } => () }
+}
+
+fn core_cli_err(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(text)
+}
+
+// Waits until the socket stops answering ping (or timeout_ms passes).
+fn core_wait_stopped(home: str, timeout_ms: u64) -> bool needs { std.sys.Fs, std.sys.Unix, std.sys.Clock, std.sys.Env, std.sys.Process, std.os.Libc } {
+    let t0 = std.sys.Clock.now()
+    while (std.sys.Clock.now() - t0) / 1_000_000u64 < timeout_ms {
+        if !core_ping(home.clone()) {
+            return true
+        }
+        comp_sleep_ms(5u64)
+    }
+    false
+}
+
+pub fn core_cli(args: Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Unix, std.sys.Random, std.Unsafe, std.os.Libc, SystemCryptoOs } fails { std.sys.IoError } {
+    let cmd = args.get_cloned(1u64).unwrap_or("status")
+    if cmd == "--help" || cmd == "help" || cmd == "-h" {
+        std.sys.Stdio.write_out(CORE_CLI_USAGE)?
+        return
+    }
+    let home = core_task_home()?
+    if cmd == "serve" {
+        let code = core_serve(home)
+        if code != 0u8 {
+            std.sys.Process.exit(code)
+        }
+        return
+    }
+    if cmd == "status" {
+        let as_json = args.contains("--json")
+        let raw = core_client_call_raw(core_sock_path(home.clone()), core_cli_json_request("status", "{}"), 1_000i32)
+        if raw is .None {
+            if as_json {
+                core_cli_say("{\"running\":false}")
+            } else {
+                core_cli_say("bloody core is not running")
+            }
+            std.sys.Process.exit(1u8)
+            return
+        }
+        let reply = raw ?? ""
+        if as_json {
+            if core_result_str(reply.clone(), "pid") is .None {
+                core_cli_say("{\"running\":false}")
+                std.sys.Process.exit(1u8)
+            }
+            core_cli_say(reply.clone())
+            return
+        }
+        let pid = core_result_u64(reply.clone(), "pid") ?? 0u64
+        let clients = core_result_u64(reply.clone(), "clients") ?? 0u64
+        let entries = core_result_u64(reply.clone(), "journalEntries") ?? 0u64
+        let uptime = (core_result_u64(reply.clone(), "uptimeMs") ?? 0u64) / 100u64
+        let keep = core_result_bool(reply.clone(), "keepAlive", false)
+        let daemons = core_result_u64(reply.clone(), "daemonClients") ?? 0u64
+        core_cli_say("bloody core is running · pid ${pid} · protocol v${CORE_PROTO_VERSION} · ${clients} client(s) · ${daemons} daemon client(s) · ${entries} journal entries · up ${uptime / 10u64}.${uptime % 10u64} s · keep-alive ${if keep { "on" } else { "off" }}")
+        return
+    }
+    if cmd == "protocol" {
+        core_cli_say("bloody core protocol v${CORE_PROTO_VERSION} (min v${CORE_PROTO_MIN}) · socket <workspace>/core.sock, mode 0600 in a 0700 folder · same user id only")
+        return
+    }
+    if cmd == "stop" {
+        let raw = core_client_call_raw(core_sock_path(home.clone()), core_cli_json_request("stop", "{}"), 1_500i32)
+        if raw is .None {
+            core_cli_say("bloody core is not running")
+            return
+        }
+        let reply = raw ?? ""
+        let parsed = core_parse_reply(reply.clone())
+        if !parsed.ok {
+            core_cli_err("bloody core was not stopped: ${parsed.message}")
+            std.sys.Process.exit(1u8)
+            return
+        }
+        if core_wait_stopped(home, 3_000u64) {
+            core_cli_say("bloody core stopped")
+        } else {
+            core_cli_say("bloody core is stopping")
+        }
+        return
+    }
+    if cmd == "restart" {
+        if core_ping(home.clone()) {
+            let raw = core_client_call_raw(core_sock_path(home.clone()), core_cli_json_request("stop", "{}"), 1_500i32)
+            let reply = raw ?? ""
+            let parsed = core_parse_reply(reply.clone())
+            if !parsed.ok {
+                core_cli_err("bloody core was not restarted: ${parsed.message}")
+                std.sys.Process.exit(1u8)
+                return
+            }
+            if !core_wait_stopped(home.clone(), 3_000u64) {
+                core_cli_err("bloody core did not stop in time; nothing was replaced")
+                std.sys.Process.exit(1u8)
+                return
+            }
+        }
+        let t0 = std.sys.Clock.now()
+        if !core_ensure_running(home.clone(), 2_000u64) {
+            core_cli_err("bloody core did not start")
+            std.sys.Process.exit(1u8)
+            return
+        }
+        let ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+        let raw = core_client_call_raw(core_sock_path(home.clone()), core_cli_json_request("status", "{}"), 1_000i32)
+        let pid = core_result_u64(raw ?? "", "pid") ?? 0u64
+        core_cli_say("bloody core restarted · pid ${pid} · ready in ${ms} ms")
+        return
+    }
+    if cmd == "keepalive" {
+        let mode = args.get_cloned(2u64).unwrap_or("")
+        if mode == "on" {
+            if !core_keepalive_write(home.clone(), true) {
+                core_cli_err("bloody core: could not save the keep-alive setting")
+                std.sys.Process.exit(1u8)
+                return
+            }
+            let _ = core_ensure_running(home.clone(), 2_000u64)
+            core_cli_say("Keep-alive is on: the core stays running after the app closes until you run `bloody core stop` or `bloody core keepalive off`.")
+            return
+        }
+        if mode == "off" {
+            let _ = core_keepalive_write(home.clone(), false)
+            core_cli_say("Keep-alive is off: the core stops by itself when nothing is open, running or scheduled.")
+            return
+        }
+        core_cli_say("Keep-alive is ${if core_keepalive_read(home.clone()) { "on" } else { "off" }}")
+        return
+    }
+    core_cli_err("bloody core: unknown command \"${boat_sanitize_inline(cmd.clone(), 40)}\". Use: bloody core status | stop | restart | serve | keepalive on|off")
+    std.sys.Process.exit(2u8)
+}
+
+// `bloody daemon`: stays attached to the core as a daemon client. The core
+// runs the routines and queued turns; this command prints their rows as they
+// are journaled (no polling, no second writer).
+fn core_daemon_client(home: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Unix, std.Unsafe, std.os.Libc } fails { std.sys.IoError } {
+    let _ = core_ensure_running(home.clone(), 2_000u64)
+    let args = "{\"rows\":true}"
+    let line = core_client_request_line("daemon-${std.sys.Process.pid()}", "daemon.start", args, "")
+    let raw = match (try { std.sys.Unix.connect(core_sock_path(home.clone()))? }) {
+        .Ok(fd) => std.os.into_raw(move fd),
+        .Err(_) => {
+            std.sys.Stdio.eprintln("The bloody core did not start. Run `bloody core status`.")
+            std.sys.Process.exit(1u8)
+            return
+        }
+    }
+    defer std.os.close_quiet(std.os.from_raw(raw))
+    if !core_client_write_raw(raw, line) {
+        std.sys.Stdio.eprintln("The bloody core did not answer. Run `bloody core status`.")
+        std.sys.Process.exit(1u8)
+        return
+    }
+    loop {
+        let text = core_client_read_raw(raw, CORE_MAX_LINE, -1i32)
+        if text.is_empty() {
+            break
+        }
+        if !text.contains("\"event\":\"journal\"") {
+            continue
+        }
+        let doc = try { std.json.Doc.parse(text.clone())? } catch { std.json.Bad { .. } => continue }
+        let root = doc.root()
+        let data = match root.get("data") { .Some(d) => d, .None => continue }
+        let kind = comp_doc_str(data, "kind") ?? ""
+        if kind == "queued" || kind == "reply" || kind == "error" || kind == "unknown" {
+            let id = comp_doc_u64(data, "id") ?? 0u64
+            let agent = comp_doc_str(data, "agent") ?? ""
+            let body = comp_doc_str(data, "text") ?? ""
+            let at = comp_doc_u64(data, "at") ?? 0u64
+            emit_row(Row { id, kind: kind.clone(), agent, text: body, at })?
+        }
+    }
+}

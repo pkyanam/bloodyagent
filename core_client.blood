@@ -1,0 +1,350 @@
+namespace bloodyagent
+
+// The client library for `bloody core`. Every window, command and the NODE and
+// MCP agents use these functions: ensure a core is running, send one versioned
+// request, read one reply, or subscribe to journal events with a resume
+// position. No client ever opens the journal for writing.
+
+struct CoreReply {
+    raw: str,
+    ok: bool = false,
+    code: str = "",
+    message: str = "",
+}
+
+struct CoreCliResult {
+    raw: str = "",
+    ok: bool = false,
+    stdout: str = "",
+    exit: u64 = 1u64,
+    error: str = "",
+}
+
+fn core_client_json_str_list(items: Vec<str>) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(91)
+    let i: u64 = 0u64
+    for item in items {
+        if i > 0u64 {
+            b.push_byte(44)
+        }
+        b.push_str(std.json.encode(item))
+        i += 1u64
+    }
+    b.push_byte(93)
+    b.to_str() ?? "[]"
+}
+
+// One request line, one reply line. Returns "" when no core answers.
+fn core_client_fd_raw(fd: std.os.Fd) -> i32 {
+    std.os.BorrowedFd.raw_fd(std.os.Fd.borrow(fd))
+}
+
+fn core_client_write_raw(raw: i32, text: str) -> bool needs { std.os.Libc } {
+    let bytes = std.bytes.of_str(text.clone())
+    let n: u64 = 0u64
+    while n < bytes.len() {
+        let w = try { std.os.Libc.write(raw, bytes.view_of()[n..])? } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                return false
+            }
+        }
+        if w <= 0i64 {
+            return false
+        }
+        n += w.to_u64()
+    }
+    true
+}
+
+// Reads one newline-terminated line (or up to EOF) from an open raw socket.
+// Does not close; the caller owns it.
+fn core_client_read_raw(raw: i32, max_bytes: u64, timeout_ms: i32) -> str needs { std.os.Libc } {
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    let one = std.bytes.Bytes.with_capacity(1u64)
+    one.push_byte(0u8)
+    loop {
+        let batch = std.os.poll_batch(raw, std.os.POLLIN)
+        let ready = try { std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1u64), timeout_ms)? } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                break
+            }
+        }
+        if ready <= 0i32 {
+            break
+        }
+        let sl = one.slice_mut(0u64, 1u64)
+        let n = try { std.os.Libc.read(raw, mut sl)? } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR || code == std.os.EAGAIN { continue }
+                break
+            }
+        }
+        if n <= 0i64 {
+            break
+        }
+        let c = one.view_of()[0u64]
+        if c == 10u8 {
+            break
+        }
+        if out.len() >= max_bytes {
+            break
+        }
+        out.push_byte(c)
+    }
+    out.to_str() ?? ""
+}
+
+fn core_client_read_line(fd: std.os.Fd, max_bytes: u64, timeout_ms: i32) -> str needs { std.os.Libc } {
+    core_client_read_raw(core_client_fd_raw(fd), max_bytes, timeout_ms)
+}
+
+fn core_client_call_raw(sock: str, line: str, timeout_ms: i32) -> Option<str> needs { std.sys.Fs, std.sys.Unix, std.os.Libc } {
+    if !(std.sys.Fs.exists(sock.clone()) ?? false) {
+        return .None
+    }
+    let fd = match (try { std.sys.Unix.connect(sock.clone())? }) {
+        .Ok(f) => f,
+        .Err(_) => return .None,
+    }
+    let raw = std.os.into_raw(move fd)
+    defer std.os.close_quiet(std.os.from_raw(raw))
+    if !core_client_write_raw(raw, "${line}\n".clone()) {
+        return .None
+    }
+    let reply = core_client_read_raw(raw, CORE_MAX_LINE + 1u64, timeout_ms)
+    if reply.is_empty() {
+        .None
+    } else {
+        .Some(reply)
+    }
+}
+
+// A ready core answers ping in well under a millisecond.
+fn core_ping(home: str) -> bool needs { std.sys.Fs, std.sys.Unix, std.os.Libc } {
+    let probe = "{\"v\":1,\"id\":\"ping\",\"op\":\"ping\"}"
+    match core_client_call_raw(core_sock_path(home), probe, 400i32) {
+        .Some(reply) => reply.contains("\"pong\":true"),
+        .None => false,
+    }
+}
+
+// The binary that runs `core serve`. Normally this executable itself; tests
+// point BLOODYAGENT_CORE_EXE at the built `bloody` so they never start the
+// test runner as a daemon.
+fn core_exe() -> str needs { std.sys.Env, std.sys.Process } {
+    if std.sys.Env.var_non_empty("BLOODYAGENT_CORE_EXE") is .Some(v) {
+        return v
+    }
+    std.sys.Process.self_path() ?? ""
+}
+
+// Starts a core if none is running. Two or more callers race on core.lock and
+// re-check ping under it, so exactly one child is spawned and the rest simply
+// wait for it. Returns true when a core answers.
+fn core_ensure_running(home: str, wait_ms: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Unix, std.os.Libc } {
+    if core_ping(home) {
+        return true
+    }
+    let jp = try { journal_path(home.clone())? } catch {
+        std.sys.IoError { .. } => return false
+    }
+    let _ = jp
+    let lock_path = std.path.join(home.clone(), "core.lock")
+    let lock_res = try { std.sys.Fs.lock_path_within(lock_path, std.time.millis(1_500i64), .Exclusive)? }
+    match lock_res {
+        .Ok(lock) => {
+            // Under the start lock: re-check, spawn, and release BEFORE waiting
+            // for the socket. The server takes this same lock for its binding
+            // step, so holding it while waiting would block the child.
+            if !core_ping(home) {
+                let exe = core_exe()
+                if !exe.is_empty() {
+                    let cmd = std.sys.command(exe)
+                    std.sys.arg(mut cmd, "core")
+                    std.sys.arg(mut cmd, "serve")
+                    let child_opt: Option<std.sys.IoChild> = try {
+                        let c = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true })?
+                        .Some(c)
+                    } catch {
+                        std.sys.IoError { kind, path } => {
+                            if std.sys.Env.var_non_empty("BLOODYAGENT_CORE_DEBUG") is .Some(_) {
+                                std.sys.Stdio.eprintln("bloody core: could not start ${path} (${std.text.show(kind)})")
+                            }
+                            .None
+                        }
+                    }
+                    match child_opt {
+                        .Some(child) => {
+                            match child.detach() {
+                                .Ok(pid) => { let _ = pid }
+                                .Err(fail_det) => {
+                                    let std.sys.IoDetachError { child: inner, error } = move fail_det
+                                    let _ = error
+                                    std.sys.IoChild.abort(move inner)
+                                }
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            std.sys.Fs.Lock.release(move lock)
+        }
+        .Err(_) => {
+            // Another caller is starting it right now; just wait for the socket.
+        }
+    }
+    let t0 = std.sys.Clock.now()
+    while (std.sys.Clock.now() - t0) / 1_000_000u64 < wait_ms {
+        if core_ping(home) {
+            return true
+        }
+        comp_sleep_ms(2u64)
+    }
+    false
+}
+
+// Builds the envelope for one request. caller is the BLOODYAGENT_CALLER mark
+// this command inherited; the core treats it as a help, never as protection.
+fn core_client_request_line(id: str, op: str, args_json: str, caller: str = "") -> str {
+    let call_part = if caller.is_empty() { "" } else { ",\"caller\":${std.json.encode(caller)}" }
+    if args_json.is_empty() {
+        "{\"v\":${CORE_PROTO_VERSION},\"id\":${std.json.encode(id)},\"op\":${std.json.encode(op)}${call_part}}\n".clone()
+    } else {
+        "{\"v\":${CORE_PROTO_VERSION},\"id\":${std.json.encode(id)},\"op\":${std.json.encode(op)},\"args\":${args_json}${call_part}}\n".clone()
+    }
+}
+
+fn core_client_call(home: str, line: str, timeout_ms: i32) -> Option<str> needs { std.sys.Fs, std.sys.Unix, std.os.Libc } {
+    core_client_call_raw(core_sock_path(home), line, timeout_ms)
+}
+
+fn core_parse_reply(raw: str) -> CoreReply needs { std.sys.Clock } {
+    let failed = CoreReply { raw: raw.clone(), ok: false, code: "bad_reply", message: "The core sent a reply that is not protocol v1 JSON." }
+    let doc = try { std.json.Doc.parse(raw.clone())? } catch {
+        std.json.Bad { .. } => return failed
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        return failed
+    }
+    let ok = comp_doc_bool(root, "ok", false)
+    if ok {
+        return CoreReply { raw: raw.clone(), ok: true }
+    }
+    if root.get("error") is .Some(e) {
+        return CoreReply {
+            raw: raw.clone(),
+            ok: false,
+            code: comp_doc_str(e, "code") ?? "error",
+            message: comp_doc_str(e, "message") ?? "The core refused the request.",
+        }
+    }
+    failed
+}
+
+// Reads a string or number field from the reply's result object.
+fn core_result_str(raw: str, key: str) -> Option<str> {
+    let doc = try { std.json.Doc.parse(raw.clone())? } catch {
+        std.json.Bad { .. } => return .None
+    }
+    let root = doc.root()
+    match root.get("result") {
+        .Some(r) => comp_doc_str(r, key.clone()),
+        .None => .None,
+    }
+}
+
+fn core_result_u64(raw: str, key: str) -> Option<u64> {
+    let doc = try { std.json.Doc.parse(raw.clone())? } catch {
+        std.json.Bad { .. } => return .None
+    }
+    let root = doc.root()
+    match root.get("result") {
+        .Some(r) => comp_doc_u64(r, key.clone()),
+        .None => .None,
+    }
+}
+
+fn core_result_bool(raw: str, key: str, fallback: bool) -> bool {
+    let doc = try { std.json.Doc.parse(raw.clone())? } catch {
+        std.json.Bad { .. } => return fallback
+    }
+    let root = doc.root()
+    match root.get("result") {
+        .Some(r) => comp_doc_bool(r, key.clone(), fallback),
+        .None => fallback,
+    }
+}
+
+// Runs one team/journal command through the core. argv is the command without
+// the program name (e.g. ["chat","ivy","Hello"]). Ensures a core is running,
+// so this is what every command and the app call instead of touching files.
+fn core_cli_call(home: str, argv: Vec<str>, stdin_text: str, caller: str, timeout_ms: i32) -> CoreCliResult needs { std.sys.Fs, std.sys.Unix, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio, std.os.Libc } {
+    let _ = core_ensure_running(home.clone(), 2_000u64)
+    let args = "{\"argv\":${core_client_json_str_list(argv.clone())},\"stdin\":${std.json.encode(stdin_text)}}"
+    let line = core_client_request_line("cli-${std.sys.Process.pid()}-${std.sys.Clock.now()}", "cli", args, caller)
+    let raw = core_client_call(home, line, timeout_ms) ?? return CoreCliResult { error: "The bloody core did not answer. Run `bloody core status`." }
+    let rep = core_parse_reply(raw.clone())
+    if !rep.ok {
+        return CoreCliResult { raw: raw.clone(), ok: false, error: rep.message, exit: 1u64 }
+    }
+    CoreCliResult {
+        raw: raw.clone(),
+        ok: true,
+        stdout: core_result_str(raw.clone(), "stdout") ?? "",
+        exit: core_result_u64(raw.clone(), "exit") ?? 0u64,
+        error: "",
+    }
+}
+
+// Versioned call that starts a core on demand. Returns the raw reply line.
+fn core_call(home: str, op: str, args_json: str, caller: str, timeout_ms: i32) -> Option<str> needs { std.sys.Fs, std.sys.Unix, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio, std.os.Libc } {
+    let _ = core_ensure_running(home.clone(), 2_000u64)
+    let line = core_client_request_line("r-${std.sys.Process.pid()}-${std.sys.Clock.now()}", op, args_json, caller)
+    core_client_call(home, line, timeout_ms)
+}
+
+// Opens a long-lived subscription on the core socket. The caller owns the raw
+// descriptor and should use core_sub_next_line in a loop. Returns -1 when no
+// core could be reached.
+fn core_subscribe_open(home: str, from: Option<u64>, timeout_ms: i32) -> i32 needs { std.sys.Fs, std.sys.Unix, std.os.Libc } {
+    let sock = core_sock_path(home)
+    if !(std.sys.Fs.exists(sock.clone()) ?? false) {
+        return -1i32
+    }
+    let fd = match (try { std.sys.Unix.connect(sock.clone())? }) {
+        .Ok(f) => f,
+        .Err(_) => return -1i32,
+    }
+    let raw = std.os.into_raw(move fd)
+    let args = match from {
+        .Some(n) => "{\"from\":${n}}",
+        .None => "{}",
+    }
+    let line = "{\"v\":${CORE_PROTO_VERSION},\"id\":\"sub\",\"op\":\"subscribe\",\"args\":${args}}\n".clone()
+    if !core_client_write_raw(raw, line) {
+        std.os.close_quiet(std.os.from_raw(raw))
+        return -1i32
+    }
+    let ack = core_client_read_raw(raw, CORE_MAX_LINE, timeout_ms)
+    if ack.is_empty() || !ack.contains("\"subscribed\":true") {
+        std.os.close_quiet(std.os.from_raw(raw))
+        return -1i32
+    }
+    raw
+}
+
+// Reads the next line from an open subscription (events and nothing else).
+fn core_sub_next_line(raw: i32, timeout_ms: i32) -> str needs { std.os.Libc } {
+    core_client_read_raw(raw, CORE_MAX_LINE, timeout_ms)
+}
+
+fn core_sub_close(raw: i32) needs { std.os.Libc } {
+    if raw >= 0i32 {
+        std.os.close_quiet(std.os.from_raw(raw))
+    }
+}

@@ -89,6 +89,7 @@ fn cli() needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std
     }
     let mode = args.get_cloned(0).unwrap_or("--help")
     if mode=="--help" || mode=="help" || mode=="-h" { std.sys.Stdio.write_out(TEAM_HELP)?; return }
+    if mode=="core" { core_cli(args)?; return }
     if mode=="mcp" { mcp_cli(args)?; return }
     if mode=="boat" { boat_cli(args)?; return }
     if mode=="computer" { computer_cli(args)?; return }
@@ -128,12 +129,22 @@ fn cli() needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std
         replay(std.sys.Fs.read_text(args[1]) ?? ""); return
     }
     if mode!="live" && mode!="practice" && mode!="doctor" && mode!="panel-live" && mode!="panel-video" && mode!="panel-practice" && mode!="probe" {
-        try { team_cli(args)? } catch {
-            std.sys.IoError {path,..} => {
-                emit_row(Row {id:0,kind:"error",agent:"",text:path.clone()})?
-                std.sys.Process.exit(1)
-            }
+        // Every journal command now goes through the one core for this
+        // workspace. The core starts on demand, owns the journal and returns
+        // the same rows and exit code the standalone command used to print.
+        let home = team_home()?
+        if args.len()==1 && args[0]=="daemon" {
+            core_daemon_client(home)?; return
         }
+        let caller = core_env_caller()
+        let timeout_ms: i32 = if mode=="chat" || mode=="ask" || mode=="post" || args.contains("--once") { -1i32 } else { 30_000i32 }
+        let res = core_cli_call(home, args.clone(), "", caller, timeout_ms)
+        if !res.error.is_empty() {
+            emit_row(Row {id:0,kind:"error",agent:"",text:res.error.clone()})?
+            std.sys.Process.exit(1)
+        }
+        std.sys.Stdio.write_out(res.stdout)?
+        if res.exit != 0u64 { std.sys.Process.exit(res.exit.to_u8()) }
         return
     }
     let cfg = setup()?
