@@ -13,10 +13,10 @@ bloodyagent-linux-x86_64/            (or bloodyagent-linux-arm64/)
   libexec/secureform                 secure form as its own pkg/ui window
   lib/libwgpu_native.so              wgpu-native v29
   etc/fonts.conf.in                  fontconfig template filled in by the launcher
-  share/fonts/                       Inter + JetBrains Mono (SIL OFL 1.1) with the system fonts as fallback
+  share/fonts/                       Inter + JetBrains Mono (SIL OFL 1.1), 20 Lucide icons (ISC) with the system fonts as fallback
   share/applications/bloodyagent.desktop
   share/icons/hicolor/scalable/apps/bloodyagent.svg
-  licenses/                          wgpu-native (MIT + Apache-2.0), Inter/JetBrains Mono (OFL), project LICENSE/NOTICE
+  licenses/                          wgpu-native (MIT + Apache-2.0), Inter/JetBrains Mono (OFL), Lucide (ISC), project LICENSE/NOTICE
   install.sh                         per-user install: ~/.local/bin/bloodyagent + desktop entry + icon (no root)
 ```
 
