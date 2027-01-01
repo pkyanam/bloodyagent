@@ -90,7 +90,7 @@ fn missing_permission(a:Permissions) -> str {
 fn read_permissions(dir:str) -> Permissions needs { Mac, std.sys.Process } {
     let c = std.sys.command("${dir}/bagdesktop")
     c.args = ["check"]
-    let mic = microphone_ready()
+    let mic = microphone_state()==3
     let r = std.sys.Process.run_status(c) ?? return Permissions { microphone:mic, input:false, accessibility:false, screen:false }
     parse_permissions(r.stdout,mic)
 }
@@ -108,11 +108,16 @@ fn check_access(dir:str) -> str needs { std.sys.Process } {
     ""
 }
 
-fn settings(key:str) needs { Mac, std.sys.Process } {
-    // Request only the category the user selected, from the signed app itself.
-    if key=="ListenEvent" { let _ = Mac.request_listen() }
-    if key=="Accessibility" { let _ = Mac.request_post() }
-    if key=="ScreenCapture" { let _ = Mac.request_capture() }
+/// Makes macOS ask for one permission. That also puts the app on macOS's list,
+/// which has no button to add one by hand. The list opens as well, except when
+/// macOS is about to show its own question.
+fn settings(dir:str, key:str) needs { Mac, std.sys.Process } {
+    let mic = key=="Microphone"
+    let first = mic && microphone_state()==0
+    let ask = std.sys.command(std.path.join(dir, if mic { "bagvoice" } else { "bagdesktop" }))
+    ask.args = if mic { ["ask"] } else { ["ask", key.clone()] }
+    start_alone(ask)
+    if first { return }
     let c = std.sys.command("/usr/bin/open")
     c.args = [pane_url(key)]
     let _ = std.sys.Process.run_status(c) ?? return
@@ -363,6 +368,10 @@ fn open_chat(dir: str) needs { std.sys.Process } {
     let packed = bundle.ends_with(".app")
     let command = std.sys.command(if packed { "/usr/bin/open" } else { std.path.join(dir, "bloodyagent") })
     if packed { std.sys.arg(mut command, bundle) }
+    start_alone(command)
+}
+
+fn start_alone(command: std.sys.Command) needs { std.sys.Process } {
     let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
         stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true
     }) ?? return

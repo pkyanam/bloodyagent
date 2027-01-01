@@ -3,6 +3,7 @@ namespace bagvoice
 @derive(Copy, Eq, Show)
 pub enum Mode {
     Help,
+    Ask,
     Live,
     Synthetic { count: u64, realtime: bool },
 }
@@ -13,7 +14,7 @@ pub enum CliError {
     BadCount,
 }
 
-const USAGE: str = "usage: bagvoice [--synthetic [N] [--realtime]] [--help]\n  no arguments   capture microphone as tagged 16 kHz mono PCM packets\n  --synthetic N  emit N deterministic 321-byte packets (default 100)\n"
+const USAGE: str = "usage: bagvoice [ask | --synthetic [N] [--realtime]] [--help]\n  ask            make macOS ask for the microphone, if it never has\n  no arguments   capture microphone as tagged 16 kHz mono PCM packets\n  --synthetic N  emit N deterministic 321-byte packets (default 100)\n"
 
 pub fn parse_args(args: [str]) -> Result<Mode, CliError> {
     if args.is_empty() {
@@ -24,6 +25,9 @@ pub fn parse_args(args: [str]) -> Result<Mode, CliError> {
             return .Err(.UnknownArgument)
         }
         return .Ok(Mode.Help)
+    }
+    if args[0] == "ask" {
+        return if args.len() == 1u64 { .Ok(Mode.Ask) } else { .Err(.UnknownArgument) }
     }
     if args[0] == "--synthetic" || args[0] == "--synth" || args[0] == "--synthetic-mode" {
         let count: u64 = 100u64
@@ -139,6 +143,24 @@ fn open_when_ready(parent: i32) -> Result<Mic, VoiceError> needs { Capture, std.
     .Err(.PermissionTimeout)
 }
 
+/// macOS lists an app under Microphone only after it has asked, and there is no
+/// button to add one by hand. Opening the microphone once makes it ask. Nothing
+/// that is heard here is kept or passed on.
+fn run_ask() -> u8 needs { Capture, std.Unsafe, std.sys.Stdio, std.sys.Clock } {
+    let now = microphone_authorization()
+    if now == 0i32 {
+        let opened = try { capture_open()? }
+        let until = std.sys.Clock.now() + 120_000_000_000u64
+        while now == 0i32 && std.sys.Clock.now() < until {
+            std.sys.Clock.sleep(std.time.millis(250i64))
+            now = microphone_authorization()
+        }
+        match opened { .Ok(m) => close_mic(m), .Err(_) => {} }
+    }
+    let _ = write_packet("microphone=${if now == 3i32 { 1i32 } else { 0i32 }}\n")
+    0u8
+}
+
 fn run_live() -> u8 needs { Capture, std.Unsafe, std.sys.Stdio, std.sys.Clock } {
     if !(std.os.target() is std.os.Os.MacOs) {
         print_error(.Unsupported)
@@ -227,6 +249,7 @@ fn run() -> u8 needs { Capture, std.Unsafe, std.sys.Env, std.sys.Stdio, std.sys.
             0u8
         }
         .Ok(Mode.Synthetic { count, realtime }) => run_synthetic(count, realtime),
+        .Ok(Mode.Ask) => run_ask(),
         .Ok(Mode.Live) => run_live(),
         .Err(CliError.BadCount) => {
             std.sys.Stdio.eprintln("bagvoice: synthetic packet count must be a non-negative integer")

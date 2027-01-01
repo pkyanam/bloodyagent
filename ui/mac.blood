@@ -16,9 +16,10 @@ extern service Mic {
     @objc("stringWithUTF8String:") fn string(c: Id, s: std.ffi.CStr) -> Id
 }
 
-fn mic_ready() -> bool needs { Mic } {
-    if std.os.linux() { return false }
-    Mic.status(Mic.device(), Mic.string(Mic.text(), c"soun")) == 3i64
+/// 0 when macOS never asked, 2 when the person said no, 3 when it may listen.
+fn mic_state() -> i64 needs { Mic } {
+    if std.os.linux() { return 2i64 }
+    Mic.status(Mic.device(), Mic.string(Mic.text(), c"soun"))
 }
 
 fn allowed_in(out: str, key: str) -> bool {
@@ -38,9 +39,12 @@ fn App.mac_page(a: App, first: bool) -> kit.Sheet {
     move s
 }
 
-/// Opens the right place in System Settings. Only the person can switch it on.
+/// Makes macOS ask, which also puts the app on its list: newer versions have no button to add
+/// one by hand. The list opens too, except when macOS is about to ask its own question.
 fn App.allow_mac(mut a: App, key: str) needs { std.sys.Process } {
-    let _ = plat_spawn_detached("/usr/bin/open", ["x-apple.systempreferences:com.apple.preference.security?Privacy_${key}"])
+    let mic = key == "Microphone"
+    let _ = plat_spawn_detached(std.path.join(a.jobs.dir, if mic { "bagvoice" } else { "bagdesktop" }), if mic { ["ask"] } else { ["ask", key.clone()] })
+    if !(mic && a.mic_new) { let _ = plat_spawn_detached("/usr/bin/open", ["x-apple.systempreferences:com.apple.preference.security?Privacy_${key}"]) }
 }
 
 fn App.voice_page(a: App) -> kit.Sheet {

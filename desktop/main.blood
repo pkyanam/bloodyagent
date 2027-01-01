@@ -1,6 +1,6 @@
 namespace desktop
 
-pub const USAGE: str = "usage: bagdesktop <command> [args]\n  bagdesktop check\n  bagdesktop watch\n  bagdesktop frames <absolute-path>\n  bagdesktop video-frames <absolute-path>\n  bagdesktop scroll <signed-int>\n  bagdesktop key <named-key>\n  bagdesktop click <x> <y>\n  bagdesktop type <text>...\n  bagdesktop open <app-name>\n  bagdesktop help | --help\n"
+pub const USAGE: str = "usage: bagdesktop <command> [args]\n  bagdesktop check\n  bagdesktop ask ListenEvent|Accessibility|ScreenCapture\n  bagdesktop watch\n  bagdesktop frames <absolute-path>\n  bagdesktop video-frames <absolute-path>\n  bagdesktop scroll <signed-int>\n  bagdesktop key <named-key>\n  bagdesktop click <x> <y>\n  bagdesktop type <text>...\n  bagdesktop open <app-name>\n  bagdesktop help | --help\n"
 
 fn write_stdout(s: str) -> bool needs { std.sys.Stdio } {
     try {
@@ -32,6 +32,17 @@ fn do_check() -> u8 needs { Cg, std.sys.Stdio } {
     } else {
         1u8
     }
+}
+
+/// Puts the app on macOS's list for one permission and lets macOS ask. Only the
+/// person can switch it on.
+fn do_ask(key: str) -> u8 needs { Cg, std.sys.Stdio } {
+    let on = if key == "ListenEvent" { Cg.request_listen_event_access() }
+        else if key == "Accessibility" { Cg.request_post_event_access() }
+        else if key == "ScreenCapture" { Cg.request_screen_capture_access() }
+        else { return fail_usage("ask takes ListenEvent, Accessibility or ScreenCapture") }
+    let _ = write_stdout("${key}=${if on { 1u64 } else { 0u64 }}\n")
+    0u8
 }
 
 fn do_scroll(raw: str) -> u8 needs { Cg, Apps, Libc, std.sys.Stdio } {
@@ -162,6 +173,10 @@ fn dispatch() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Process, Cg, App
             return fail_usage("check takes no arguments")
         }
         return do_check()
+    }
+    if cmd == "ask" {
+        if args.len() != 2u64 { return fail_usage("ask takes one permission") }
+        return do_ask(args[1])
     }
     if cmd == "watch" {
         if args.len() != 1u64 {
