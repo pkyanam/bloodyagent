@@ -122,3 +122,13 @@ Raw tool output and images are never journaled. Lease changes stay `kind:
   grants, lookup, visibility, result bounding, test helpers) are `priv fn`:
   available to every file in namespace `bloodyagent`, not exported outside
   the package.
+
+## In a chat
+
+`bot_tools.blood` gives every bot its connected tools, with or without a computer. Before a turn it reads the tool list of each MCP server the person turned on for that bot, at most once an hour. Names become `github__create_issue`, because providers accept no `:` or `/`. With more than 20 tools the bot gets `find_tool`, `describe_tool` and `use_tool`.
+
+Each call passes, in order: the limits of the skill in use, a check that no secret reference leaves, the registry with Full access and approval, the call, and redaction of the answer. Waiting for a person does not use up the turn's time, and Stop ends the wait.
+
+Monid lookups are free, so turning Monid on for a bot covers them. A paid run inside the limits runs. A higher or unknown price, or an endpoint that contacts people, asks the person for that exact call with the most it may cost. A bot sees and stops only its own runs.
+
+`bloody connect add NAME --bot BOT` sets up the MCP server, so the next steps are only `bloody mcp login NAME`, where it needs one, and `bloody mcp tools NAME --approve`.

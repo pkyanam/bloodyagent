@@ -183,6 +183,7 @@ priv fn mcp_tools_call_raw(
     let full_access = effective.level == .Full
     let action_hash = tools_action_hash(def.clone(), request.args_json.clone(), "")
     let approved = false
+    let waited_ns: u64 = 0u64
     if full_access && decision.kind == "allow" {
         approved = true
     } else if effective.level == .Full {
@@ -195,12 +196,16 @@ priv fn mcp_tools_call_raw(
         let req_id = tools_append_request(home, bot.clone(), "", def.clone(), action_hash.clone(), request.args_json.clone(), "MCP tool ${request.tool}")
         let deadline = request.deadline_ns
         let waited = false
+        let asked_at = std.sys.Clock.now()
         while !waited {
             if tools_expired(deadline, std.sys.Clock.now()) {
                 return mcp_tools_result("timeout", "approval request ${req_id} timed out")
             }
             if request.cancel_ns > 0u64 && std.sys.Clock.now() >= request.cancel_ns {
                 return mcp_tools_result("cancelled", "approval request ${req_id} was cancelled")
+            }
+            if request.stop_from_ns > 0u64 && !comp_turn_cancel_reason(home, request.stop_dir, bot, request.stop_from_ns).is_empty() {
+                return mcp_tools_result("cancelled", "stopped while waiting for approval; nothing ran")
             }
             let decision_text = tools_poll_decision(home, req_id)
             if decision_text == "approved" {
@@ -210,6 +215,7 @@ priv fn mcp_tools_call_raw(
                     return mcp_tools_result("void", "approval no longer matches the current tool fingerprint and arguments")
                 }
                 waited = true
+                waited_ns = std.sys.Clock.now() - asked_at
             } else if decision_text == "denied" {
                 return mcp_tools_result("denied", "a person denied ${request.tool}")
             } else if decision_text == "void" {
@@ -235,12 +241,12 @@ priv fn mcp_tools_call_raw(
     let result = try { mcp_call_tool(server.clone(), root, found, if request.args_json.trim().is_empty() { "{}".clone() } else { request.args_json.clone() }, ctx)? } catch {
         McpFailure { message } => {
             let elapsed = (std.sys.Clock.now() - started) / 1_000_000u64
-            let _ = tools_journal(home, bot, 0, source_id, request.tool, "denied", message.clone(), "", "", elapsed, action_hash, 0, "")
+            let _ = tools_journal(home, bot, request.parent, source_id, request.tool, "denied", message.clone(), "", "", elapsed, action_hash, 0, "")
             return mcp_tools_result("denied", message)
         }
     }
     let elapsed = (std.sys.Clock.now() - started) / 1_000_000u64
-    let out = ToolResult { ok: false, status: "error", text: "", truncated: false, bytes: 0u64, artifact_path: "", image_b64: "", duration_ms: elapsed, message: "" }
+    let out = ToolResult { ok: false, status: "error", text: "", truncated: false, bytes: 0u64, artifact_path: "", image_b64: "", duration_ms: elapsed, message: "", waited_ns }
     if result.outcome.needs_person {
         out.status = "needs_person"
         out.text = result.outcome.message.clone()
@@ -273,7 +279,7 @@ priv fn mcp_tools_call_raw(
     }
     let bounded = tools_bound_result(out.clone(), max_bytes)
     let final = bounded.0.clone()
-    let _ = tools_journal_access(home, bot, 0, source_id, request.tool, final.status.clone(), final.text.clone(), "", "MCP ${def.name}", elapsed, action_hash, 0, "", full_access)
+    let _ = tools_journal_access(home, bot, request.parent, source_id, request.tool, final.status.clone(), final.text.clone(), "", "MCP ${def.name}", elapsed, action_hash, 0, "", full_access)
     final
 }
 

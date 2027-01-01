@@ -1,0 +1,186 @@
+namespace bloodyagent
+
+fn bt_model_calls(name: str, args: str) -> str {
+    bt_http("{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":${std.json.encode(name)},\"arguments\":${std.json.encode(args)}}}]}}]}")
+}
+
+fn bt_model_says(text: str) -> str { bt_http("{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":${std.json.encode(text)}}}]}") }
+
+fn bt_http(body: str) -> str {
+    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+}
+
+fn bt_replies(heads: Vec<str>) -> Vec<ReplySpec> {
+    let out: Vec<ReplySpec> = []
+    for h in heads { out.push(ReplySpec { head: h.clone(), chunks: [] }) }
+    out
+}
+
+fn bt_listen() -> (i32, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+    let port = std.sys.Net.local_port(listener) ?? 0u16
+    (std.os.into_raw(move listener), port)
+}
+
+// A person who answers the next request: approves it, or denies nothing and waits.
+fn bt_person(home: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let until = std.sys.Clock.now() + 20_000_000_000u64
+    while std.sys.Clock.now() < until {
+        for e in tools_test_book(home).entries {
+            if e.kind == "request" && tools_test_approve(home, e.id) { return e.text.clone() }
+        }
+        std.sys.Clock.sleep(std.time.millis(20i64))
+    }
+    ""
+}
+
+fn bt_def(source: str, name: str) -> ToolDef {
+    ToolDef { id: "${source}/${name}", source: source.clone(), name: name.clone(), title: name.clone(), description: "About ${name}", input_schema: "{\"type\":\"object\"}", fingerprint: "f" }
+}
+
+fn bt_file(count: u64) -> ToolsFile {
+    let tools: Vec<ToolDef> = []
+    for i in 0u64..count { tools.push(bt_def("mcp:hub", "tool-${i}")) }
+    let file = ToolsFile { sources: [ToolSource { id: "mcp:hub", kind: "mcp", title: "Hub", enabled: true, tools }] }
+    file.grants.insert(tools_grant_key("ivy", "mcp:hub"), "ask")
+    file
+}
+
+fn bt_turn(home: str, prompt: str, allowed: Vec<str>) -> str
+    needs { NetworkNative, std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, McpSecrets, SystemCrypto, std.Unsafe, SystemCryptoOs } {
+    let turn = Turn { parent: 3u64, agent: "ivy", prompt: prompt.clone(), origin: "person", allowed_tool_ids: allowed.clone() }
+    try { bot_agent_turn(home, turn)? } catch {
+        bagvision.Failure { message } => "FAIL ${message}"
+        std.sys.IoError { path, .. } => "IO ${path}"
+    }
+}
+
+test "connected tools: only granted ones, safe names, a search when there are many, narrowed by a skill" {
+    let box = bot_toolbox(bt_file(3u64), "ivy", [], 12u64)
+    assert !box.search && box.specs.len() == 3u64 && box.specs[0].name == "hub__tool-0"
+    assert box.specs[0].description.starts_with("Hub · tool-0") && bot_toolbox_has(box, "hub__tool-2") && !bot_toolbox_has(box, "find_tool")
+    assert bot_toolbox(bt_file(3u64), "atlas", [], 0u64).specs.is_empty()
+    assert bot_toolbox(bt_file(3u64), "ivy", ["mcp:hub/tool-1"], 0u64).specs.len() == 1u64
+    assert bot_toolbox(bt_file(3u64), "ivy", [SKILL_NO_TOOLS], 0u64).specs.is_empty()
+    let many = bot_toolbox(bt_file(12u64), "ivy", [], 12u64)
+    assert many.search && many.specs.len() == 3u64 && bot_toolbox_has(many, "use_tool") && !bot_toolbox_has(many, "hub__tool-1")
+    // Two ids that look alike after cleaning, and one that looks like a computer tool.
+    let taken = Map.new<str, str>()
+    taken.insert("a_b", "x")
+    assert bot_tools_alias("mcp:a.b", taken) == "a_b_2"
+    assert bot_tools_alias("mcp:run_command", taken) == "run_command_2"
+    let long = bot_tools_alias("mcp:abcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghijabcdefghij/x", taken)
+    assert long.len() <= 64u64
+}
+
+test "connected tools: a bot without a computer calls an MCP tool after a person approves that exact call" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Random.Live, std.os.Libc, NetworkNative, McpSecrets.Memory, SystemCrypto.Live, SystemCryptoOs, std.Unsafe, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bot-tools")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let home = std.test.TempDir.path(tmp)
+        let root = "${home}/mcp"
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let base = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let (model_raw, model_port) = bt_listen()?
+        std.sys.Env.Test.set("BLOODYAGENT_HOME", home.clone())
+        std.sys.Env.Test.set("BLOODYAGENT_BASE_URL", "http://127.0.0.1:${model_port}/v1")
+        std.sys.Env.Test.set("BLOODYAGENT_MODEL", "scripted")
+        std.sys.Env.Test.set("BLOODYAGENT_API_KEY", "dummy-model-key")
+        let replies = bt_replies([
+            bt_model_calls("fake__echo", "{\"text\":\"hello\"}"),
+            bt_model_says("Done: it said hello."),
+            bt_model_calls("fake__echo", "{\"text\":\"secret:ivy/abc#token\"}"),
+            bt_model_says("It was refused."),
+            bt_model_calls("fake__echo", "{\"text\":\"x\"}"),
+            bt_model_says("Not allowed."),
+        ])
+        scope {
+            let srv = fork { fake_conn_loop(listener, "modern".clone(), "${home}/fake", base.clone()) }
+            let model = fork { serve_specs(model_raw, replies.clone()) }
+            let cfg = McpServer { id: "fake", name: "Fake", url: "${base}/mcp", allow_private: true }
+            let ready = try {
+                mcp_upsert_server(root, cfg)?
+                for t in mcp_list_tools(cfg, root, McpRequestContext {})?.tools { mcp_approve_tool(root, "fake", t.name, t.fingerprint)? }
+                mcp_set_bot_enabled(root, "ivy", "fake", true)?
+                tools_set_grant(home, "ivy", "mcp:fake", "ask")?
+                true
+            } catch { McpFailure { .. } | CompFailure { .. } => false }
+            assert ready
+            // Nothing registered the tools yet: the turn itself reads the list.
+            let person = fork { bt_person(home.clone()) }
+            assert bt_turn(home, "Say hello through the tool.", []) == "Done: it said hello."
+            assert std.tasks.Task.join_ok(move person).contains("mcp:fake/echo")
+            let seen_ok = false
+            for e in tools_test_book(home).entries {
+                if e.kind == "tool" && e.tool == "mcp:fake/echo" { seen_ok = e.status == "ok" && e.parent == 3u64 }
+            }
+            assert seen_ok
+            // A secret reference never reaches the server, and nobody is asked.
+            let before = tools_test_book(home).entries.len()
+            assert bt_turn(home, "Send it.", []) == "It was refused."
+            for e in tools_test_book(home).entries { assert e.id <= before || e.kind != "request" }
+            // A skill that allows another tool only: the call is refused.
+            assert bt_turn(home, "Try.", ["mcp:fake/elicit"]) == "Not allowed."
+            let seen = std.tasks.Task.join_ok(move model)
+            assert seen.len() == 6u64
+            assert seen[0].contains("fake__echo") && seen[1].contains("echo:hello")
+            assert seen[3].contains("secret reference cannot be sent") && seen[5].contains("no such connected tool")
+            for s in seen { assert !s.contains("dummy-model-key\\\"") }
+            std.tasks.Task.cancel(move srv)
+        }
+    }
+}
+
+test "connected tools: Monid runs inside the limits, asks with the exact cap above them, and keeps bots apart" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Random.Live, std.os.Libc, NetworkNative, McpSecrets.Memory, SystemCrypto.Live, SystemCryptoOs, std.Unsafe, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("bot-monid")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let home = std.test.TempDir.path(tmp)
+        let (raw, port) = bt_listen()?
+        std.sys.Env.Test.set("BLOODYAGENT_HOME", home.clone())
+        std.sys.Env.Test.set("BLOODYAGENT_MONID_API_BASE", "http://127.0.0.1:${port}")
+        std.sys.Env.Test.set("MONID_API_KEY", "monid_live_dummy_key_for_tests")
+        monid_register_source(home)?
+        let ctx = BotToolCtx { home: home.clone(), bot: "ivy", origin: "person", parent: 3u64, start_ns: std.sys.Clock.now() }
+        let call = bagvision.ToolCall { id: "c", name: "monid__run", arguments: "{\"provider\":\"fake\",\"endpoint\":\"/news\",\"input\":{\"q\":\"x\"}}" }
+        // Not granted: no tool at all.
+        assert bot_toolbox(tools_load(home)?, "ivy", [], 0u64).specs.is_empty()
+        tools_set_grant(home, "ivy", "monid", "ask")?
+        let box = bot_toolbox(tools_load(home)?, "ivy", [], 0u64)
+        assert box.specs.len() == 6u64
+        let cheap = bt_http("{\"provider\":\"fake\",\"endpoint\":\"/news\",\"description\":\"News\",\"price\":{\"type\":\"PER_CALL\",\"amount\":{\"value\":0.01,\"currency\":\"USD\"}}}")
+        let dear = bt_http("{\"provider\":\"fake\",\"endpoint\":\"/news\",\"description\":\"News\",\"price\":{\"type\":\"PER_CALL\",\"amount\":{\"value\":0.2,\"currency\":\"USD\"}}}")
+        let done = bt_http("{\"id\":\"run_1\",\"runId\":\"run_1\",\"status\":\"COMPLETED\",\"output\":{\"items\":[1]},\"cost\":{\"value\":0.01,\"currency\":\"USD\"}}")
+        scope {
+            let srv = fork { serve_specs(raw, bt_replies([cheap.clone(), done.clone(), dear.clone(), dear.clone(), done.clone()])) }
+            let first = bot_tool_run(ctx, box, call)
+            assert first.waited_ns == 0u64 && first.text.contains("/news")
+            for e in tools_test_book(home).entries { assert e.kind != "request" }
+            let person = fork { bt_person(home.clone()) }
+            let other = call.clone()
+            other.arguments = "{\"provider\":\"fake\",\"endpoint\":\"/news\",\"input\":{\"q\":\"y\"}}"
+            let second = bot_tool_run(ctx, box, other)
+            let asked = std.tasks.Task.join_ok(move person)
+            assert asked.contains("Pay up to $0.2") && asked.contains("/news")
+            assert second.waited_ns > 0u64
+            let seen = std.tasks.Task.join_ok(move srv)
+            assert seen.len() == 5u64 && seen[4].contains("\"maxCost\":0.2")
+        }
+        // Another bot sees none of these runs and cannot stop them.
+        tools_set_grant(home, "atlas", "monid", "ask")?
+        let theirs = ctx.clone()
+        theirs.bot = "atlas"
+        let abox = bot_toolbox(tools_load(home)?, "atlas", [], 0u64)
+        assert bot_tool_run(theirs, abox, bagvision.ToolCall { id: "c", name: "monid__runs", arguments: "{}" }).text == "You have no Monid runs."
+        assert bot_tool_run(theirs, abox, bagvision.ToolCall { id: "c", name: "monid__stop", arguments: "{\"run_id\":\"run_1\"}" }).text.contains("no run with that id")
+    }
+}
+
+test "connectors: a recipe becomes an MCP server with the right sign-in" {
+    let s = connector_mcp_server(ConnectorAdded { id: "github", recipe: "github", name: "GitHub", endpoint: "https://api.githubcopilot.com/mcp/", auth: "oauth-or-token" })
+    assert s.id == "github" && s.url == "https://api.githubcopilot.com/mcp/" && s.auth == "oauth" && s.transport == "http"
+    assert connector_mcp_server(ConnectorAdded { id: "exa", endpoint: "https://mcp.exa.ai/mcp", auth: "none-or-apikey" }).auth == "none"
+    let local = connector_mcp_server(ConnectorAdded { id: "x", endpoint: "stdio:npx -y thing", auth: "none" })
+    assert local.transport == "stdio" && local.command == ["npx", "-y", "thing"]
+}

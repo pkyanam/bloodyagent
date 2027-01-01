@@ -780,7 +780,7 @@ fn computer_agent_handles(home: str, agent: str) -> bool needs { std.sys.Fs } {
 
 // Runs the teammate turn for a bot with an assigned computer. Falls back to a
 // plain text reply when the computer is stopped, unavailable or Off.
-pub fn computer_agent_turn(home: str, turn: Turn) -> str needs { bloodyagent.NetworkNative, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.Unsafe, SystemCryptoOs, bloodyagent.NodeCryptoDyn } fails { bagvision.Failure, std.sys.IoError } {
+pub fn computer_agent_turn(home: str, turn: Turn) -> str needs { McpSecrets, std.sys.Dns, SystemCrypto, bloodyagent.NetworkNative, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.Unsafe, SystemCryptoOs, bloodyagent.NodeCryptoDyn } fails { bagvision.Failure, std.sys.IoError } {
     let agent = turn.agent.clone()
     let vcfg = secrets_prod_vault(home.clone())
     let origin = access_origin_normalize(turn.origin.clone())
@@ -789,10 +789,10 @@ pub fn computer_agent_turn(home: str, turn: Turn) -> str needs { bloodyagent.Net
     let comp_id = comp_bot_computer_id(reg, agent.clone())
     let entry = match comp_find_computer(reg, comp_id.clone()) {
         .Some(e) => e
-        .None => return bagvision.teammate(turn.prompt.clone())?,
+        .None => return bot_agent_turn(home, turn.clone())?,
     }
     if !comp_agent_available(home, reg.clone(), entry.clone(), agent.clone(), turn.clone(), direct) {
-        return bagvision.teammate(turn.prompt.clone())?
+        return bot_agent_turn(home, turn.clone())?
     }
     let ref = ProviderRef { home: home.clone(), computer: entry.clone(), api_url: "", org: "" }
     let status_res = try { comp_provider_status(ref.clone())? }
@@ -806,7 +806,9 @@ pub fn computer_agent_turn(home: str, turn: Turn) -> str needs { bloodyagent.Net
         } else {
             "note: your computer \"${comp_id}\" is not available right now (${status.state}). Answer from the conversation only and tell the user if computer work is needed."
         }
-        return bagvision.teammate("${turn.prompt}\n\n[${note}]")?
+        let plain = turn.clone()
+        plain.prompt = "${turn.prompt}\n\n[${note}]"
+        return bot_agent_turn(home, plain)?
     }
     // Full access state and effective limits (off by default). Read fresh at
     // the start of every action so turning it off is immediate.
@@ -839,6 +841,7 @@ pub fn computer_agent_turn(home: str, turn: Turn) -> str needs { bloodyagent.Net
     let ctx = comp_perm_context(reg.clone(), agent.clone(), comp_id.clone(), direct)
     let ceiling = perm_strictest(perm_strictest(ctx.workspace, ctx.grant), ctx.provider)
     let cfg = bagvision.agent_config()?
+    let silent = bot_tools_refresh(home, agent, comp_unix_now())
     let tools_loaded = try { tools_load(home.clone())? }
     let tools_file = match tools_loaded {
         .Ok(f) => f
@@ -851,6 +854,10 @@ pub fn computer_agent_turn(home: str, turn: Turn) -> str needs { bloodyagent.Net
     let system = "${COMP_AGENT_SYSTEM}\n\nComputer: \"${comp_id}\" (${entry.kind}). You are @${agent}. Your working folder: ${comp_bot_workdir(agent)} (relative paths resolve here). Permission level: ${perm_name(ceiling)}. Request origin: ${origin}. ${full_note}${narrow_note}"
     let msgs: Vec<bagvision.AgentMsg> = [bagvision.AgentMsg { role: "user", text: turn.prompt.clone() }]
     let tools = comp_agent_tools_offered(allowed_ids)
+    let box = bot_toolbox(tools_file, agent, allowed_ids, tools.len())
+    let box_ctx = BotToolCtx { home: home.clone(), bot: agent.clone(), origin: origin.clone(), parent: turn.parent, comp_dir: comp_dir.clone(), start_ns, allowed_ids: allowed_ids.clone() }
+    for t in box.specs { tools.push(t.clone()) }
+    if !box.specs.is_empty() { system = "${system}\n\n${BOT_TOOLS_SYSTEM}\n${silent}" }
     let steps: u64 = 0u64
     let budget: u64 = if limits.output_none { 67_108_864u64 } else { limits.output_bytes }
     let screenshots: u64 = 0u64
@@ -920,6 +927,15 @@ pub fn computer_agent_turn(home: str, turn: Turn) -> str needs { bloodyagent.Net
             steps += 1u64
             let call_started = std.sys.Clock.now()
             let tool_name = call.name.clone()
+            // Connected tools (MCP, Monid) have their own path with the same checks.
+            if bot_toolbox_has(box, call.name) {
+                let res = bot_tool_run(box_ctx, box, call)
+                mut_deadline_ns += res.waited_ns
+                let fit = comp_fit_text(res.text, budget)
+                budget -= fit.1
+                msgs.push(bagvision.AgentMsg { role: "tool", text: fit.0, call_id: call.id.clone(), name: tool_name })
+                continue
+            }
             // Re-check the turn's tool narrowing before anything else (before
             // leases, approvals, Full access or the provider): a hidden tool the
             // model names anyway is refused and nothing runs.
