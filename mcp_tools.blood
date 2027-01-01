@@ -53,7 +53,7 @@ fn mcp_tools_source(
     root: str,
     server: McpServer,
     ctx: McpRequestContext,
-) -> ToolSource needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, McpSecrets, SystemCrypto } fails { McpFailure } {
+) -> ToolSource needs { NetworkNative, std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, McpSecrets, SystemCrypto } fails { McpFailure } {
     let list = mcp_list_tools(server.clone(), root, ctx)?
     let source_id = mcp_tools_source_id(server.id.clone())
     let defs = Vec.new<ToolDef>()
@@ -99,7 +99,7 @@ fn mcp_tools_register_only(home: str, server: McpServer, source_tools: Vec<ToolD
     source
 }
 
-fn mcp_tools_map_name(server: McpServer, root: str, reg_name: str, ctx: McpRequestContext) -> Option<str> needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, McpSecrets, SystemCrypto } fails { McpFailure } {
+fn mcp_tools_map_name(server: McpServer, root: str, reg_name: str, ctx: McpRequestContext) -> Option<str> needs { NetworkNative, std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, McpSecrets, SystemCrypto } fails { McpFailure } {
     let list = mcp_list_tools(server, root, ctx)?
     for tool in list.tools {
         if mcp_tools_registry_name(tool.name.clone())? == reg_name {
@@ -113,14 +113,34 @@ fn mcp_tools_result(status: str, message: str) -> ToolResult {
     ToolResult { ok: false, status: status.clone(), text: message.clone(), truncated: false, bytes: message.len(), artifact_path: "", image_b64: "", duration_ms: 0u64, message: message.clone() }
 }
 
+// Everything a server returns is stranger's text on its way to a model. It may
+// echo a secret the core put into the request, so it is redacted here, once, for
+// every caller.
 fn mcp_tools_call(
- home: str,
- root: str,
- bot: str,
- origin: str,
- request: ToolCallRequest,
- ctx_in: McpRequestContext,
-) -> ToolResult needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, McpSecrets, SystemCrypto, std.Unsafe, SystemCryptoOs } {
+    home: str,
+    root: str,
+    bot: str,
+    origin: str,
+    request: ToolCallRequest,
+    ctx_in: McpRequestContext,
+) -> ToolResult needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, McpSecrets, SystemCrypto, std.Unsafe, SystemCryptoOs, NetworkNative } {
+    let vault = secrets_prod_vault(home.clone())
+    let res = try { mcp_tools_call_raw(home.clone(), root.clone(), bot.clone(), origin.clone(), request.clone(), ctx_in.clone())? } catch {
+        std.sys.IoError { .. } => mcp_tools_result("error", "the workspace could not record this call, so its result is withheld")
+    }
+    res.text = secrets_redact(home.clone(), vault, res.text)
+    res.message = secrets_redact(home.clone(), vault, res.message)
+    res
+}
+
+priv fn mcp_tools_call_raw(
+    home: str,
+    root: str,
+    bot: str,
+    origin: str,
+    request: ToolCallRequest,
+    ctx_in: McpRequestContext,
+) -> ToolResult needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, McpSecrets, SystemCrypto, std.Unsafe, SystemCryptoOs, NetworkNative } fails { std.sys.IoError } {
     let started = std.sys.Clock.now()
     let file = try { tools_load(home)? } catch { CompFailure { .. } => return mcp_tools_result("error", "could not load tools.json") }
     let source_id = if request.tool.contains("/") {
@@ -244,14 +264,21 @@ fn mcp_tools_call(
         out.message = if result.is_error { "tool returned an execution error" } else { "".clone() }
         if result.text.is_empty() && !result.structured_json.is_empty() { out.text = result.structured_json.clone(); out.bytes = out.text.len() }
     }
-    let bounded = tools_bound_result(out.clone(), TOOL_MAX_RESULT_BYTES)
+    let max_bytes = if effective.limits.output_none {
+        TOOL_MAX_RESULT_BYTES
+    } else if effective.limits.output_bytes > 0u64 && effective.limits.output_bytes < TOOL_MAX_RESULT_BYTES {
+        effective.limits.output_bytes
+    } else {
+        TOOL_MAX_RESULT_BYTES
+    }
+    let bounded = tools_bound_result(out.clone(), max_bytes)
     let final = bounded.0.clone()
     let _ = tools_journal_access(home, bot, 0, source_id, request.tool, final.status.clone(), final.text.clone(), "", "MCP ${def.name}", elapsed, action_hash, 0, "", full_access)
     final
 }
 
 test "MCP registry tool names are valid and deterministic" {
-    provide { SystemCrypto.Live, SystemCryptoOs, std.Unsafe } {
+    provide { SystemCrypto.Live, SystemCryptoOs, std.Unsafe, NetworkNative} {
         assert mcp_tools_registry_name("create_issue")? == "create_issue"
         assert mcp_tools_registry_name("Create Issue")? != "Create Issue"
         assert tools_valid_tool_name(mcp_tools_registry_name("Create Issue")?)

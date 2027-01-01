@@ -75,7 +75,24 @@ shareable extern service SystemCryptoOs {
     @indirect fn evp_dec_final(fp: u64, ctx: u64, @ptr out: [u8], mut outl: i32) -> i32
     @indirect fn evp_ctrl4(fp: u64, ctx: u64, kind: i32, len: i32, @ptr buf: [u8]) -> i32
     @indirect fn evp_ctrl_ivlen(fp: u64, ctx: u64, kind: i32, len: i32) -> i32
-    @indirect fn fv_rand(fp: u64, @ptr buf: [u8], n: i32) -> i32
+
+    // Shared algorithm surface added by transport (still one implementation
+    // per algorithm): SHA-384/512, HMAC, AES-CBC+HMAC fallback, AES-GCM on
+    // libcrypto, constant-time compare and OpenSSL version reporting.
+    @indirect fn cc_sha384(fp: u64, @ptr data: [u8], len: u32, @ptr mut out: [u8]) -> u64
+    @indirect fn cc_sha512(fp: u64, @ptr data: [u8], len: u32, @ptr mut out: [u8]) -> u64
+    @indirect fn cc_hmac(fp: u64, alg: u32, @ptr key: [u8], key_len: u64, @ptr data: [u8], data_len: u64, @ptr mut out: [u8]) -> ()
+    @indirect fn cc_crypt(fp: u64, op: u32, alg: u32, options: u32, @ptr key: [u8], key_len: u64, @ptr iv: [u8], @ptr input: [u8], in_len: u64, @ptr mut out: [u8], out_cap: u64, mut moved: u64) -> i32
+    @indirect fn sys_bcmp(fp: u64, @ptr a: [u8], @ptr b: [u8], len: u64) -> i32
+    @indirect fn openssl_sha384(fp: u64, @ptr data: [u8], len: u64, @ptr mut out: [u8]) -> u64
+    @indirect fn openssl_sha512(fp: u64, @ptr data: [u8], len: u64, @ptr mut out: [u8]) -> u64
+    @indirect fn openssl_evp_md(fp: u64) -> u64
+    @indirect fn openssl_hmac(fp: u64, md: u64, @ptr key: [u8], key_len: i32, @ptr data: [u8], data_len: u64, @ptr mut out: [u8], mut out_len: u32) -> u64
+    @indirect fn openssl_memcmp(fp: u64, @ptr a: [u8], @ptr b: [u8], len: u64) -> i32
+    @indirect fn evp_enc_aad(fp: u64, ctx: u64, out_null: u64, mut outl: i32, @ptr input: [u8], inl: i32) -> i32
+    @indirect fn evp_dec_aad(fp: u64, ctx: u64, out_null: u64, mut outl: i32, @ptr input: [u8], inl: i32) -> i32
+    @indirect fn openssl_version_str(fp: u64, kind: i32) -> u64
+    @indirect fn openssl_version_num(fp: u64) -> u64
 }
 
 service SystemCrypto {
@@ -154,15 +171,6 @@ fn crypt_mac_cf(l: MacLibs, name: std.ffi.CStr) -> u64 needs { SystemCryptoOs } 
     let fp = SystemCryptoOs.dlsym(l.cf, name)
     if fp == 0u64 { fail crypt_fail("CoreFoundation symbol is missing") }
     fp
-}
-
-fn crypt_mac_sha(l: MacLibs, data: [u8]) -> [u8; 32] needs { SystemCryptoOs, std.Unsafe } fails { CryptFailure } {
-    let fp = SystemCryptoOs.dlsym(l.cc, c"CC_SHA256")
-    if fp == 0u64 { fail crypt_fail("CommonCrypto SHA-256 is missing") }
-    if data.len() > 4_294_967_295u64 { fail crypt_fail("data too large") }
-    let out: [u8; 32] = [0u8; 32]
-    let _ = SystemCryptoOs.cc_sha256(fp, data, data.len().to_u32(), mut out)
-    out
 }
 
 fn crypt_mac_rand(l: MacLibs, n: u64) -> Vec<u8> needs { SystemCryptoOs, std.Unsafe } fails { CryptFailure } {
@@ -362,15 +370,6 @@ fn crypt_linux_sym(h: u64, name: std.ffi.CStr) -> u64 needs { SystemCryptoOs } f
 
 const CRYPT_NID_ED25519: i32 = 1087i32
 
-fn crypt_linux_sha(data: [u8]) -> [u8; 32] needs { SystemCryptoOs, std.Unsafe } fails { CryptFailure } {
-    let h = crypt_linux_open()?
-    defer { let _ = SystemCryptoOs.dlclose(h) }
-    let fp = crypt_linux_sym(h, c"SHA256")?
-    let out: [u8; 32] = [0u8; 32]
-    let _ = SystemCryptoOs.openssl_sha256(fp, data, data.len(), mut out)
-    out
-}
-
 fn crypt_linux_rand(n: u64) -> Vec<u8> needs { SystemCryptoOs, std.Unsafe } fails { CryptFailure } {
     if n > 1_048_576u64 { fail crypt_fail("random request is too large") }
     let h = crypt_linux_open()?
@@ -382,6 +381,410 @@ fn crypt_linux_rand(n: u64) -> Vec<u8> needs { SystemCryptoOs, std.Unsafe } fail
         if rc != 1i32 { fail crypt_fail("OpenSSL random generation failed") }
     }
     out
+}
+
+fn crypt_rand_any(n: u64) -> Vec<u8> needs { SystemCryptoOs, std.Unsafe } fails { CryptFailure } {
+    if std.os.macos() {
+        let l = crypt_mac_libs()?
+        defer crypt_mac_close(l)
+        return crypt_mac_rand(l, n)?
+    }
+    crypt_linux_rand(n)?
+}
+
+fn crypt_hash_bytes(which: u16, data: [u8]) -> Vec<u8> needs { SystemCryptoOs, std.Unsafe } fails { CryptFailure } {
+    let size: u64 = if which == 256u16 { 32u64 } else if which == 384u16 { 48u64 } else { 64u64 }
+    let empty: [u8; 1] = [0u8; 1]
+    let src = if data.is_empty() { empty[0..0] } else { data }
+    if std.os.macos() {
+        let l = crypt_mac_libs()?
+        defer crypt_mac_close(l)
+        let name: std.ffi.CStr = if which == 256u16 { c"CC_SHA256" } else if which == 384u16 { c"CC_SHA384" } else { c"CC_SHA512" }
+        let fp = SystemCryptoOs.dlsym(l.cc, name)
+        if fp == 0u64 { fail crypt_fail("CommonCrypto hash is missing") }
+        if data.len() > 4_294_967_295u64 { fail crypt_fail("data too large") }
+        let out = std.bytes.Bytes.zeroed(size)
+        let slice = out.slice_mut(0u64, size)
+        if which == 256u16 {
+            let _ = SystemCryptoOs.cc_sha256(fp, src, data.len().to_u32(), mut slice)
+        } else if which == 384u16 {
+            let _ = SystemCryptoOs.cc_sha384(fp, src, data.len().to_u32(), mut slice)
+        } else {
+            let _ = SystemCryptoOs.cc_sha512(fp, src, data.len().to_u32(), mut slice)
+        }
+        return out.into_vec()
+    } else if std.os.linux() {
+        let h = crypt_linux_open()?
+        defer { let _ = SystemCryptoOs.dlclose(h) }
+        let name: std.ffi.CStr = if which == 256u16 { c"SHA256" } else if which == 384u16 { c"SHA384" } else { c"SHA512" }
+        let fp = crypt_linux_sym(h, name)?
+        let out = std.bytes.Bytes.zeroed(size)
+        let slice = out.slice_mut(0u64, size)
+        if which == 256u16 {
+            let _ = SystemCryptoOs.openssl_sha256(fp, src, data.len(), mut slice)
+        } else if which == 384u16 {
+            let _ = SystemCryptoOs.openssl_sha384(fp, src, data.len(), mut slice)
+        } else {
+            let _ = SystemCryptoOs.openssl_sha512(fp, src, data.len(), mut slice)
+        }
+        return out.into_vec()
+    }
+    fail crypt_fail("cryptographic hash is unavailable on this platform")
+}
+
+pub fn sha256(data: [u8]) -> Vec<u8> needs { SystemCryptoOs, std.Unsafe } fails { CryptFailure } {
+    crypt_hash_bytes(256u16, data)?
+}
+pub fn sha384(data: [u8]) -> Vec<u8> needs { SystemCryptoOs, std.Unsafe } fails { CryptFailure } {
+    crypt_hash_bytes(384u16, data)?
+}
+pub fn sha512(data: [u8]) -> Vec<u8> needs { SystemCryptoOs, std.Unsafe } fails { CryptFailure } {
+    crypt_hash_bytes(512u16, data)?
+}
+
+fn crypt_hmac_bytes(which: u16, key: [u8], data: [u8]) -> Vec<u8> needs { SystemCryptoOs, std.Unsafe } fails { CryptFailure } {
+    let size: u64 = if which == 256u16 { 32u64 } else if which == 384u16 { 48u64 } else { 64u64 }
+    let empty: [u8; 1] = [0u8; 1]
+    let k = if key.is_empty() { empty[0..0] } else { key }
+    let d = if data.is_empty() { empty[0..0] } else { data }
+    let out = std.bytes.Bytes.zeroed(size)
+    let slice = out.slice_mut(0u64, size)
+    if std.os.macos() {
+        let l = crypt_mac_libs()?
+        defer crypt_mac_close(l)
+        let fp = SystemCryptoOs.dlsym(l.cc, c"CCHmac")
+        if fp == 0u64 { fail crypt_fail("CommonCrypto HMAC is missing") }
+        let alg: u32 = if which == 256u16 { 2u32 } else if which == 384u16 { 3u32 } else { 4u32 }
+        SystemCryptoOs.cc_hmac(fp, alg, k, key.len(), d, data.len(), mut slice)
+        return out.into_vec()
+    } else if std.os.linux() {
+        let h = crypt_linux_open()?
+        defer { let _ = SystemCryptoOs.dlclose(h) }
+        let hmac_fp = crypt_linux_sym(h, c"HMAC")?
+        let md_name: std.ffi.CStr = if which == 256u16 { c"EVP_sha256" } else if which == 384u16 { c"EVP_sha384" } else { c"EVP_sha512" }
+        let md_fn = crypt_linux_sym(h, md_name)?
+        let md = SystemCryptoOs.openssl_evp_md(md_fn)
+        if key.len() > 2_147_483_647u64 || data.len() > 2_147_483_647u64 { fail crypt_fail("HMAC input too large") }
+        let out_len: u32 = 0u32
+        let _ = SystemCryptoOs.openssl_hmac(hmac_fp, md, k, key.len().to_i32(), d, data.len(), mut slice, mut out_len)
+        return out.into_vec()
+    }
+    fail crypt_fail("HMAC is unavailable on this platform")
+}
+
+pub fn hmac_sha256(key: [u8], data: [u8]) -> Vec<u8> needs { SystemCryptoOs, std.Unsafe } fails { CryptFailure } {
+    crypt_hmac_bytes(256u16, key, data)?
+}
+pub fn hmac_sha384(key: [u8], data: [u8]) -> Vec<u8> needs { SystemCryptoOs, std.Unsafe } fails { CryptFailure } {
+    crypt_hmac_bytes(384u16, key, data)?
+}
+pub fn hmac_sha512(key: [u8], data: [u8]) -> Vec<u8> needs { SystemCryptoOs, std.Unsafe } fails { CryptFailure } {
+    crypt_hmac_bytes(512u16, key, data)?
+}
+
+fn crypt_hkdf(salt: [u8], ikm: [u8], info: [u8], out_len: u64, which: u16) -> Vec<u8> needs { SystemCryptoOs, std.Unsafe } fails { CryptFailure } {
+    let hash_len: u64 = if which == 256u16 { 32u64 } else if which == 384u16 { 48u64 } else { 64u64 }
+    if out_len > 255u64 * hash_len { fail crypt_fail("HKDF output is too large") }
+    let real_salt = if salt.is_empty() {
+        let zeros = std.bytes.Bytes.zeroed(hash_len)
+        zeros.into_vec()
+    } else {
+        salt.to_vec()
+    }
+    let prk = crypt_hmac_bytes(which, real_salt, ikm)?
+    if out_len == 0u64 { return Vec.new<u8>() }
+    let out = std.bytes.Bytes.with_capacity(out_len)
+    let block = std.bytes.Bytes.with_capacity(hash_len + info.len() + 1u64)
+    let counter: u64 = 1u64
+    let remaining = out_len
+    let last: Vec<u8> = Vec.new<u8>()
+    while remaining > 0u64 {
+        block.clear()
+        if counter > 1u64 { block.push_bytes(last) }
+        block.push_bytes(info)
+        block.push_byte(counter.to_u8())
+        let t = crypt_hmac_bytes(which, prk, block.view_of())?
+        let take = if remaining < hash_len { remaining } else { hash_len }
+        out.push_bytes(t[0..take])
+        last = t
+        remaining -= take
+        counter += 1u64
+    }
+    out.into_vec()
+}
+
+pub fn hkdf_sha256(salt: [u8], ikm: [u8], info: [u8], out_len: u64) -> Vec<u8> needs { SystemCryptoOs, std.Unsafe } fails { CryptFailure } {
+    crypt_hkdf(salt, ikm, info, out_len, 256u16)?
+}
+pub fn hkdf_sha384(salt: [u8], ikm: [u8], info: [u8], out_len: u64) -> Vec<u8> needs { SystemCryptoOs, std.Unsafe } fails { CryptFailure } {
+    crypt_hkdf(salt, ikm, info, out_len, 384u16)?
+}
+pub fn hkdf_sha512(salt: [u8], ikm: [u8], info: [u8], out_len: u64) -> Vec<u8> needs { SystemCryptoOs, std.Unsafe } fails { CryptFailure } {
+    crypt_hkdf(salt, ikm, info, out_len, 512u16)?
+}
+
+fn crypt_gcm_args(key: [u8], nonce: [u8]) fails { CryptFailure } {
+    if key.len() != 32u64 { fail crypt_fail("AES-256 key must be 32 bytes") }
+    if nonce.len() != 12u64 { fail crypt_fail("AES-GCM nonce must be 12 bytes") }
+}
+
+// AES-256-GCM is only available through documented libcrypto EVP interfaces
+// on Linux. macOS's documented CommonCrypto API has no AES-GCM; use
+// aes256_cbc_hmac_seal/open there.
+pub fn aes256_gcm_seal(key: [u8], nonce: [u8], aad: [u8], plaintext: [u8]) -> Vec<u8> needs { SystemCryptoOs, std.Unsafe } fails { CryptFailure } {
+    crypt_gcm_args(key, nonce)?
+    if std.os.macos() {
+        fail crypt_fail("AES-GCM is not a public macOS CommonCrypto interface; use AES-256-CBC + HMAC")
+    }
+    if !(std.os.linux()) {
+        fail crypt_fail("AES-GCM is unavailable on this platform")
+    }
+    let h = crypt_linux_open()?
+    defer { let _ = SystemCryptoOs.dlclose(h) }
+    let ctx_new = crypt_linux_sym(h, c"EVP_CIPHER_CTX_new")?
+    let ctx_free = crypt_linux_sym(h, c"EVP_CIPHER_CTX_free")?
+    let aes = crypt_linux_sym(h, c"EVP_aes_256_gcm")?
+    let enc_init = crypt_linux_sym(h, c"EVP_EncryptInit_ex")?
+    let enc_update = crypt_linux_sym(h, c"EVP_EncryptUpdate")?
+    let enc_final = crypt_linux_sym(h, c"EVP_EncryptFinal_ex")?
+    let ctrl = crypt_linux_sym(h, c"EVP_CIPHER_CTX_ctrl")?
+    let ctx = SystemCryptoOs.evp_ctx_new(ctx_new)
+    if ctx == 0u64 { fail crypt_fail("EVP context allocation failed") }
+    defer SystemCryptoOs.evp_ctx_free(ctx_free, ctx)
+    let cipher = SystemCryptoOs.evp_aes_256_gcm(aes)
+    let empty: [u8; 1] = [0u8; 1]
+    let e0 = empty[0..0]
+    if SystemCryptoOs.evp_enc_init(enc_init, ctx, cipher, 0u64, e0, e0) != 1i32 { fail crypt_fail("AES-GCM init failed") }
+    if SystemCryptoOs.evp_ctrl_ivlen(ctrl, ctx, 0x9i32, 12i32) != 1i32 { fail crypt_fail("AES-GCM IV length failed") }
+    if SystemCryptoOs.evp_enc_init(enc_init, ctx, cipher, 0u64, key, nonce) != 1i32 { fail crypt_fail("AES-GCM key init failed") }
+    if !aad.is_empty() {
+        if aad.len() > 2_147_483_647u64 { fail crypt_fail("AES-GCM AAD too large") }
+        let aad_len: i32 = 0i32
+        if SystemCryptoOs.evp_enc_aad(enc_update, ctx, 0u64, mut aad_len, aad, aad.len().to_i32()) != 1i32 { fail crypt_fail("AES-GCM AAD failed") }
+    }
+    if plaintext.len() > 2_147_483_647u64 { fail crypt_fail("AES-GCM plaintext too large") }
+    let cbuf = std.bytes.Bytes.zeroed(plaintext.len() + 32u64)
+    if !plaintext.is_empty() {
+        let slice = cbuf.slice_mut(0u64, plaintext.len() + 16u64)
+        let outl: i32 = 0i32
+        if SystemCryptoOs.evp_enc_update(enc_update, ctx, slice, mut outl, plaintext, plaintext.len().to_i32()) != 1i32 { fail crypt_fail("AES-GCM encrypt failed") }
+    }
+    let scratch = std.bytes.Bytes.zeroed(32u64)
+    let sslice = scratch.slice_mut(0u64, 32u64)
+    let finl: i32 = 0i32
+    if SystemCryptoOs.evp_enc_final(enc_final, ctx, sslice, mut finl) != 1i32 { fail crypt_fail("AES-GCM final failed") }
+    let tag = std.bytes.Bytes.zeroed(16u64)
+    let tslice = tag.slice_mut(0u64, 16u64)
+    if SystemCryptoOs.evp_ctrl4(ctrl, ctx, 0x10i32, 16i32, tslice) != 1i32 { fail crypt_fail("AES-GCM tag failed") }
+    let out = std.bytes.Bytes.with_capacity(plaintext.len() + 16u64)
+    out.push_bytes(cbuf.view_range(0u64, plaintext.len()))
+    out.push_bytes(tag.view_of())
+    out.into_vec()
+}
+
+pub fn aes256_gcm_open(key: [u8], nonce: [u8], aad: [u8], sealed: [u8]) -> Vec<u8> needs { SystemCryptoOs, std.Unsafe } fails { CryptFailure } {
+    crypt_gcm_args(key, nonce)?
+    if sealed.len() < 16u64 { fail crypt_fail("AES-GCM tag is missing") }
+    if std.os.macos() {
+        fail crypt_fail("AES-GCM is not a public macOS CommonCrypto interface; use AES-256-CBC + HMAC")
+    }
+    if !(std.os.linux()) {
+        fail crypt_fail("AES-GCM is unavailable on this platform")
+    }
+    let body_len = sealed.len() - 16u64
+    let ct = sealed[0..body_len]
+    let tag_in = sealed[body_len..]
+    let h = crypt_linux_open()?
+    defer { let _ = SystemCryptoOs.dlclose(h) }
+    let ctx_new = crypt_linux_sym(h, c"EVP_CIPHER_CTX_new")?
+    let ctx_free = crypt_linux_sym(h, c"EVP_CIPHER_CTX_free")?
+    let aes = crypt_linux_sym(h, c"EVP_aes_256_gcm")?
+    let dec_init = crypt_linux_sym(h, c"EVP_DecryptInit_ex")?
+    let dec_update = crypt_linux_sym(h, c"EVP_DecryptUpdate")?
+    let dec_final = crypt_linux_sym(h, c"EVP_DecryptFinal_ex")?
+    let ctrl = crypt_linux_sym(h, c"EVP_CIPHER_CTX_ctrl")?
+    let ctx = SystemCryptoOs.evp_ctx_new(ctx_new)
+    if ctx == 0u64 { fail crypt_fail("EVP context allocation failed") }
+    defer SystemCryptoOs.evp_ctx_free(ctx_free, ctx)
+    let cipher = SystemCryptoOs.evp_aes_256_gcm(aes)
+    let empty: [u8; 1] = [0u8; 1]
+    let e0 = empty[0..0]
+    if SystemCryptoOs.evp_dec_init(dec_init, ctx, cipher, 0u64, e0, e0) != 1i32 { fail crypt_fail("AES-GCM init failed") }
+    if SystemCryptoOs.evp_ctrl_ivlen(ctrl, ctx, 0x9i32, 12i32) != 1i32 { fail crypt_fail("AES-GCM IV length failed") }
+    if SystemCryptoOs.evp_dec_init(dec_init, ctx, cipher, 0u64, key, nonce) != 1i32 { fail crypt_fail("AES-GCM key init failed") }
+    if !aad.is_empty() {
+        if aad.len() > 2_147_483_647u64 { fail crypt_fail("AES-GCM AAD too large") }
+        let aad_len: i32 = 0i32
+        if SystemCryptoOs.evp_dec_aad(dec_update, ctx, 0u64, mut aad_len, aad, aad.len().to_i32()) != 1i32 { fail crypt_fail("AES-GCM AAD failed") }
+    }
+    let pbuf = std.bytes.Bytes.zeroed(body_len + 16u64)
+    if body_len > 2_147_483_647u64 { fail crypt_fail("AES-GCM ciphertext too large") }
+    if body_len > 0u64 {
+        let slice = pbuf.slice_mut(0u64, body_len + 16u64)
+        let outl: i32 = 0i32
+        if SystemCryptoOs.evp_dec_update(dec_update, ctx, slice, mut outl, ct, body_len.to_i32()) != 1i32 {
+            pbuf.zeroize()
+            fail crypt_fail("AES-GCM authentication failed")
+        }
+    }
+    let tag = std.bytes.Bytes.zeroed(16u64)
+    tag.push_bytes(tag_in)
+    let tag_slice = tag.slice_mut(0u64, 16u64)
+    if SystemCryptoOs.evp_ctrl4(ctrl, ctx, 0x11i32, 16i32, tag_slice) != 1i32 {
+        pbuf.zeroize()
+        fail crypt_fail("AES-GCM authentication failed")
+    }
+    let scratch = std.bytes.Bytes.zeroed(32u64)
+    let sslice = scratch.slice_mut(0u64, 32u64)
+    let finl: i32 = 0i32
+    if SystemCryptoOs.evp_dec_final(dec_final, ctx, sslice, mut finl) != 1i32 {
+        pbuf.zeroize()
+        fail crypt_fail("AES-GCM authentication failed")
+    }
+    pbuf.view_range(0u64, body_len).to_vec()
+}
+
+fn crypt_bcmp(a: [u8], b: [u8]) -> bool needs { SystemCryptoOs, std.Unsafe } {
+    if a.len() != b.len() { return false }
+    if a.len() == 0u64 { return true }
+    let empty: [u8; 1] = [0u8; 1]
+    let aa = if a.is_empty() { empty[0..0] } else { a }
+    let bb = if b.is_empty() { empty[0..0] } else { b }
+    if std.os.macos() {
+        let h = SystemCryptoOs.dlopen(c"/usr/lib/libSystem.B.dylib", 1i32)
+        if h == 0u64 { return false }
+        defer { let _ = SystemCryptoOs.dlclose(h) }
+        let fp = SystemCryptoOs.dlsym(h, c"timingsafe_bcmp")
+        if fp == 0u64 { return false }
+        return SystemCryptoOs.sys_bcmp(fp, aa, bb, a.len()) == 0i32
+    } else if std.os.linux() {
+        let h = crypt_linux_open() ?? return false
+        defer { let _ = SystemCryptoOs.dlclose(h) }
+        let fp = crypt_linux_sym(h, c"CRYPTO_memcmp") ?? return false
+        return SystemCryptoOs.openssl_memcmp(fp, aa, bb, a.len()) == 0i32
+    }
+    false
+}
+
+// AES-256-CBC + HMAC-SHA256 (encrypt-then-authenticate), using only documented
+// public CommonCrypto interfaces (CCCrypt + CCHmac) on macOS. Key separation:
+// HKDF-SHA256 derives independent encryption and MAC keys from the 32-byte key.
+// Output: ciphertext || 32-byte HMAC tag over iv || aad || ciphertext.
+pub fn aes256_cbc_hmac_seal(key: [u8], iv: [u8], aad: [u8], plaintext: [u8]) -> Vec<u8> needs { SystemCryptoOs, std.Unsafe } fails { CryptFailure } {
+    if key.len() != 32u64 { fail crypt_fail("AES-256 key must be 32 bytes") }
+    if iv.len() != 16u64 { fail crypt_fail("AES-CBC IV must be 16 bytes") }
+    if std.os.macos() {
+        let enc_key = hkdf_sha256(b"bloody-aes-cbc-hmac-v1", key, b"enc", 32u64)?
+        let mac_key = hkdf_sha256(b"bloody-aes-cbc-hmac-v1", key, b"mac", 32u64)?
+        let l = crypt_mac_libs()?
+        defer crypt_mac_close(l)
+        let fp = SystemCryptoOs.dlsym(l.cc, c"CCCrypt")
+        if fp == 0u64 { fail crypt_fail("CommonCrypto CCCrypt is missing") }
+        if plaintext.len() > 4_294_967_295u64 { fail crypt_fail("plaintext too large") }
+        let out = std.bytes.Bytes.zeroed(plaintext.len() + 16u64)
+        let slice = out.slice_mut(0u64, plaintext.len() + 16u64)
+        let empty: [u8; 1] = [0u8; 1]
+        let src = if plaintext.is_empty() { empty[0..0] } else { plaintext }
+        let moved: u64 = 0u64
+        let rc = SystemCryptoOs.cc_crypt(fp, 0u32, 0u32, 1u32, enc_key, 32u64, iv, src, plaintext.len(), mut slice, plaintext.len() + 16u64, mut moved)
+        if rc != 0i32 { fail crypt_fail("CommonCrypto AES-CBC encryption failed") }
+        let ct = out.view_range(0u64, moved).to_vec()
+        let mac_input = std.bytes.Bytes.with_capacity(16u64 + aad.len() + ct.len())
+        mac_input.push_bytes(iv)
+        mac_input.push_bytes(aad)
+        mac_input.push_bytes(ct)
+        let tag = hmac_sha256(mac_key, mac_input.view_of())?
+        let result = std.bytes.Bytes.with_capacity(ct.len() + 32u64)
+        result.push_bytes(ct)
+        result.push_bytes(tag)
+        return result.into_vec()
+    }
+    fail crypt_fail("AES-256-CBC + HMAC is the documented macOS fallback; use AES-GCM on Linux")
+}
+
+pub fn aes256_cbc_hmac_open(key: [u8], iv: [u8], aad: [u8], sealed: [u8]) -> Vec<u8> needs { SystemCryptoOs, std.Unsafe } fails { CryptFailure } {
+    if key.len() != 32u64 { fail crypt_fail("AES-256 key must be 32 bytes") }
+    if iv.len() != 16u64 { fail crypt_fail("AES-CBC IV must be 16 bytes") }
+    if sealed.len() < 32u64 { fail crypt_fail("AES-CBC-HMAC tag is missing") }
+    if std.os.macos() {
+        let enc_key = hkdf_sha256(b"bloody-aes-cbc-hmac-v1", key, b"enc", 32u64)?
+        let mac_key = hkdf_sha256(b"bloody-aes-cbc-hmac-v1", key, b"mac", 32u64)?
+        let body_len = sealed.len() - 32u64
+        let ct = sealed[0..body_len]
+        let tag_in = sealed[body_len..]
+        let mac_input = std.bytes.Bytes.with_capacity(16u64 + aad.len() + ct.len())
+        mac_input.push_bytes(iv)
+        mac_input.push_bytes(aad)
+        mac_input.push_bytes(ct)
+        let expected = hmac_sha256(mac_key, mac_input.view_of())?
+        if !crypt_bcmp(expected, tag_in) { fail crypt_fail("AES-CBC-HMAC authentication failed") }
+        let l = crypt_mac_libs()?
+        defer crypt_mac_close(l)
+        let fp = SystemCryptoOs.dlsym(l.cc, c"CCCrypt")
+        if fp == 0u64 { fail crypt_fail("CommonCrypto CCCrypt is missing") }
+        if body_len > 4_294_967_295u64 { fail crypt_fail("ciphertext too large") }
+        let out = std.bytes.Bytes.zeroed(body_len)
+        let slice = out.slice_mut(0u64, body_len)
+        let empty: [u8; 1] = [0u8; 1]
+        let src = if ct.is_empty() { empty[0..0] } else { ct }
+        let moved: u64 = 0u64
+        let rc = SystemCryptoOs.cc_crypt(fp, 1u32, 0u32, 1u32, enc_key, 32u64, iv, src, body_len, mut slice, body_len, mut moved)
+        if rc != 0i32 { fail crypt_fail("AES-CBC-HMAC decrypt failed") }
+        return out.view_range(0u64, moved).to_vec()
+    }
+    fail crypt_fail("AES-256-CBC + HMAC is the documented macOS fallback; use AES-GCM on Linux")
+}
+
+pub fn random_bytes(n: u64) -> Vec<u8> needs { SystemCryptoOs, std.Unsafe } fails { CryptFailure } {
+    crypt_rand_any(n)?
+}
+
+pub fn constant_time_eq(a: [u8], b: [u8]) -> bool needs { SystemCryptoOs, std.Unsafe } {
+    crypt_bcmp(a, b)
+}
+
+pub fn crypto_backend() -> str {
+    if std.os.macos() { "CommonCrypto + Security (macOS system)" } else if std.os.linux() { "OpenSSL libcrypto" } else { "unavailable" }
+}
+
+fn crypt_cstr(ptr: u64) -> str needs { std.Unsafe, SystemCryptoOs } {
+    if ptr == 0u64 { return "" }
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    let p = std.ffi.Ptr<u8>.from_raw(ptr)
+    let i: u64 = 0u64
+    while i < 256u64 {
+        let b = p.read_at(i)
+        if b == 0u8 { break }
+        out.push_byte(b)
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+pub fn crypto_backend_version() -> str needs { SystemCryptoOs, std.Unsafe } {
+    if std.os.macos() { return "macOS system libraries" }
+    if !(std.os.linux()) { return "unavailable" }
+    let h = crypt_linux_open() ?? return "OpenSSL libcrypto"
+    defer { let _ = SystemCryptoOs.dlclose(h) }
+    let fp = crypt_linux_sym(h, c"OpenSSL_version") ?? return "OpenSSL libcrypto"
+    let ptr = SystemCryptoOs.openssl_version_str(fp, 0i32)
+    crypt_cstr(ptr)
+}
+
+pub fn openssl_version_number() -> u64 needs { SystemCryptoOs, std.Unsafe } {
+    if !(std.os.linux()) { return 0u64 }
+    let h = crypt_linux_open() ?? return 0u64
+    defer { let _ = SystemCryptoOs.dlclose(h) }
+    let fp = crypt_linux_sym(h, c"OpenSSL_version_num") ?? return 0u64
+    SystemCryptoOs.openssl_version_num(fp)
+}
+
+pub fn openssl_at_least_3_5() -> bool needs { SystemCryptoOs, std.Unsafe } {
+    let n = openssl_version_number()
+    if n == 0u64 { return std.os.macos() }
+    let major = (n >> 28u64) & 0xFFu64
+    let minor = (n >> 20u64) & 0xFFu64
+    major > 3u64 || (major == 3u64 && minor >= 5u64)
 }
 
 fn crypt_linux_keygen_impl() -> (str, str) needs { SystemCryptoOs, std.Unsafe } fails { CryptFailure } {
@@ -487,20 +890,18 @@ fn crypt_key_body(blob: str) -> str {
 
 layer SystemCrypto.Live: SystemCrypto needs { SystemCryptoOs, std.Unsafe } {
     fn sha256(data: [u8]) -> [u8; 32] fails { CryptFailure } {
-        if std.os.macos() {
-            let l = crypt_mac_libs()?
-            defer crypt_mac_close(l)
-            return crypt_mac_sha(l, data)?
+        let bytes = sha256(data)?
+        if bytes.len() != 32u64 { fail crypt_fail("SHA-256 returned a wrong length") }
+        let out: [u8; 32] = [0u8; 32]
+        let i: u64 = 0u64
+        while i < 32u64 {
+            out[i] = bytes[i]
+            i += 1u64
         }
-        crypt_linux_sha(data)?
+        out
     }
     fn random(n: u64) -> Vec<u8> fails { CryptFailure } {
-        if std.os.macos() {
-            let l = crypt_mac_libs()?
-            defer crypt_mac_close(l)
-            return crypt_mac_rand(l, n)?
-        }
-        crypt_linux_rand(n)?
+        random_bytes(n)?
     }
     fn key_algorithm() -> str {
         if std.os.macos() { "ES256" } else { "EdDSA" }
@@ -815,142 +1216,37 @@ fn crypt_keychain_delete(account: str) -> () needs { SystemCryptoOs, std.Unsafe 
     crypt_keychain_delete_in(CRYPT_KEYCHAIN_SERVICE, account)?
 }
 
-// ---- Linux (and macOS test) encrypted file vault: AES-256-GCM via libcrypto ----
+// ---- Encrypted file vault: Linux AES-256-GCM (libcrypto), macOS AES-256-CBC + HMAC ----
 
-struct FvCrypto {
-    handle: u64,
-    ctx_new: u64,
-    ctx_free: u64,
-    aes_gcm: u64,
-    enc_init: u64,
-    enc_update: u64,
-    enc_final: u64,
-    dec_init: u64,
-    dec_update: u64,
-    dec_final: u64,
-    ctrl4: u64,
-    rand: u64,
-}
+// File vault format: magic(8) || nonce(12, Linux GCM) or iv(16, macOS
+// CBC+HMAC) || sealed body from the single unified AEAD function. There is no
+// second cipher implementation for the vault.
 
-fn fv_crypto_open(lib_path: str) -> Option<FvCrypto> needs { SystemCryptoOs } {
-    let candidates: Vec<str> = []
-    if !lib_path.is_empty() {
-        candidates.push(lib_path.clone())
-    } else if std.os.linux() {
-        candidates.push("libcrypto.so.3")
-        candidates.push("libcrypto.so.1.1")
-        candidates.push("libcrypto.so")
-    } else {
-        // Only tests reach the file vault on macOS; production uses the Keychain.
-        candidates.push("/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib")
-        candidates.push("/usr/local/opt/openssl@3/lib/libcrypto.3.dylib")
-        candidates.push("/opt/homebrew/lib/libcrypto.3.dylib")
-        candidates.push("/usr/local/lib/libcrypto.3.dylib")
+fn fv_seal(key: [u8], plain: [u8]) -> Option<Vec<u8>> needs { std.Unsafe, SystemCryptoOs } {
+    let empty: [u8] = []
+    if std.os.macos() {
+        let iv = try { random_bytes(16u64)? } catch { CryptFailure { .. } => return .None }
+        let body = try { aes256_cbc_hmac_seal(key, iv.view_of(), empty, plain)? } catch { CryptFailure { .. } => return .None }
+        let out = std.bytes.Bytes.with_capacity(8u64 + 16u64 + body.len())
+        out.push_str(CRYPT_VAULT_MAGIC)
+        out.push_bytes(iv.view_of())
+        out.push_bytes(body)
+        return .Some(out.into_vec())
     }
-    for path in candidates {
-        let h = provide { std.mem.Arena } {
-            let cs = try { std.ffi.CStr.from_str(path.clone())? } catch {
-                std.Malformed { .. } => continue
-            }
-            SystemCryptoOs.dlopen(cs, 1i32)
-        }
-        if h == 0u64 {
-            continue
-        }
-        let ctx_new = SystemCryptoOs.dlsym(h, c"EVP_CIPHER_CTX_new")
-        let ctx_free = SystemCryptoOs.dlsym(h, c"EVP_CIPHER_CTX_free")
-        let aes_gcm = SystemCryptoOs.dlsym(h, c"EVP_aes_256_gcm")
-        let enc_init = SystemCryptoOs.dlsym(h, c"EVP_EncryptInit_ex")
-        let enc_update = SystemCryptoOs.dlsym(h, c"EVP_EncryptUpdate")
-        let enc_final = SystemCryptoOs.dlsym(h, c"EVP_EncryptFinal_ex")
-        let dec_init = SystemCryptoOs.dlsym(h, c"EVP_DecryptInit_ex")
-        let dec_update = SystemCryptoOs.dlsym(h, c"EVP_DecryptUpdate")
-        let dec_final = SystemCryptoOs.dlsym(h, c"EVP_DecryptFinal_ex")
-        let ctrl4 = SystemCryptoOs.dlsym(h, c"EVP_CIPHER_CTX_ctrl")
-        let rand = SystemCryptoOs.dlsym(h, c"RAND_bytes")
-        if ctx_new == 0u64 || ctx_free == 0u64 || aes_gcm == 0u64 || enc_init == 0u64 || enc_update == 0u64 || enc_final == 0u64 || dec_init == 0u64 || dec_update == 0u64 || dec_final == 0u64 || ctrl4 == 0u64 || rand == 0u64 {
-            let _ = SystemCryptoOs.dlclose(h)
-            continue
-        }
-        return .Some(FvCrypto { handle: h, ctx_new, ctx_free, aes_gcm, enc_init, enc_update, enc_final, dec_init, dec_update, dec_final, ctrl4, rand })
+    if std.os.linux() {
+        let nonce = try { random_bytes(12u64)? } catch { CryptFailure { .. } => return .None }
+        let body = try { aes256_gcm_seal(key, nonce.view_of(), empty, plain)? } catch { CryptFailure { .. } => return .None }
+        let out = std.bytes.Bytes.with_capacity(8u64 + 12u64 + body.len())
+        out.push_str(CRYPT_VAULT_MAGIC)
+        out.push_bytes(nonce.view_of())
+        out.push_bytes(body)
+        return .Some(out.into_vec())
     }
     .None
 }
 
-fn fv_crypto_close(c: FvCrypto) needs { SystemCryptoOs } {
-    let _ = SystemCryptoOs.dlclose(c.handle)
-}
-
-// AES-256-GCM seal. Output: magic(8) || nonce(12) || tag(16) || ciphertext.
-fn fv_seal(c: FvCrypto, key: [u8], plain: [u8]) -> Option<Vec<u8>> needs { std.Unsafe, SystemCryptoOs } {
-    if key.len() != 32u64 {
-        return .None
-    }
-    let empty: [u8] = []
-    let nonce = std.bytes.Bytes.with_capacity(12u64)
-    let i: u64 = 0u64
-    while i < 12u64 {
-        nonce.push_byte(0u8)
-        i += 1u64
-    }
-    if SystemCryptoOs.fv_rand(c.rand, nonce.slice_mut(0u64, 12u64), 12i32) != 1i32 {
-        return .None
-    }
-    let ctx = SystemCryptoOs.evp_ctx_new(c.ctx_new)
-    if ctx == 0u64 {
-        return .None
-    }
-    defer SystemCryptoOs.evp_ctx_free(c.ctx_free, ctx)
-    let cipher = SystemCryptoOs.evp_aes_256_gcm(c.aes_gcm)
-    if cipher == 0u64 {
-        return .None
-    }
-    if SystemCryptoOs.evp_enc_init(c.enc_init, ctx, cipher, 0u64, empty, empty) != 1i32 {
-        return .None
-    }
-    if SystemCryptoOs.evp_ctrl_ivlen(c.ctrl4, ctx, 0x9i32, 12i32) != 1i32 {
-        return .None
-    }
-    let nonce_view = nonce.view_of()
-    if SystemCryptoOs.evp_enc_init(c.enc_init, ctx, cipher, 0u64, key, nonce_view[0u64..12u64]) != 1i32 {
-        return .None
-    }
-    let cbuf = std.bytes.Bytes.with_capacity(plain.len() + 32u64)
-    let z: u64 = 0u64
-    while z < plain.len() + 16u64 {
-        cbuf.push_byte(0u8)
-        z += 1u64
-    }
-    let outl: i32 = 0i32
-    if SystemCryptoOs.evp_enc_update(c.enc_update, ctx, cbuf.slice_mut(0u64, plain.len() + 16u64), mut outl, plain, plain.len().to_i32()) != 1i32 {
-        return .None
-    }
-    let finl: i32 = 0i32
-    if SystemCryptoOs.evp_enc_final(c.enc_final, ctx, cbuf.slice_mut(outl.to_u64(), outl.to_u64() + 16u64), mut finl) != 1i32 {
-        return .None
-    }
-    let clen = outl.to_u64() + finl.to_u64()
-    let tag = std.bytes.Bytes.with_capacity(16u64)
-    let t: u64 = 0u64
-    while t < 16u64 {
-        tag.push_byte(0u8)
-        t += 1u64
-    }
-    if SystemCryptoOs.evp_ctrl4(c.ctrl4, ctx, 0x10i32, 16i32, tag.slice_mut(0u64, 16u64)) != 1i32 {
-        return .None
-    }
-    let out = std.bytes.Bytes.with_capacity(36u64 + clen)
-    out.push_str(CRYPT_VAULT_MAGIC)
-    out.push_bytes(nonce_view)
-    out.push_bytes(tag.view_of())
-    out.push_bytes(cbuf.view_of()[0u64..clen])
-    .Some(out.into_vec())
-}
-
-// Opens magic(8) || nonce(12) || tag(16) || ciphertext. None when tampered,
-// truncated or sealed under another key.
-fn fv_open_sealed(c: FvCrypto, key: [u8], sealed: [u8]) -> Option<Vec<u8>> needs { std.Unsafe, SystemCryptoOs } {
-    if key.len() != 32u64 || sealed.len() < 36u64 {
+fn fv_open_sealed(key: [u8], sealed: [u8]) -> Option<Vec<u8>> needs { std.Unsafe, SystemCryptoOs } {
+    if key.len() != 32u64 || sealed.len() < 8u64 {
         return .None
     }
     let magic = std.text.from_utf8_slice(sealed[0u64..8u64]) ?? return .None
@@ -958,48 +1254,25 @@ fn fv_open_sealed(c: FvCrypto, key: [u8], sealed: [u8]) -> Option<Vec<u8>> needs
         return .None
     }
     let empty: [u8] = []
-    let nonce = sealed[8u64..20u64]
-    let tag_src = sealed[20u64..36u64]
-    let ct = sealed[36u64..]
-    let ctx = SystemCryptoOs.evp_ctx_new(c.ctx_new)
-    if ctx == 0u64 {
-        return .None
+    if std.os.macos() {
+        if sealed.len() < 56u64 {
+            return .None
+        }
+        let iv = sealed[8u64..24u64]
+        let body = sealed[24u64..]
+        let opened = try { aes256_cbc_hmac_open(key, iv, empty, body)? } catch { CryptFailure { .. } => return .None }
+        return .Some(opened)
     }
-    defer SystemCryptoOs.evp_ctx_free(c.ctx_free, ctx)
-    let cipher = SystemCryptoOs.evp_aes_256_gcm(c.aes_gcm)
-    if cipher == 0u64 {
-        return .None
+    if std.os.linux() {
+        if sealed.len() < 36u64 {
+            return .None
+        }
+        let nonce = sealed[8u64..20u64]
+        let body = sealed[20u64..]
+        let opened = try { aes256_gcm_open(key, nonce, empty, body)? } catch { CryptFailure { .. } => return .None }
+        return .Some(opened)
     }
-    if SystemCryptoOs.evp_dec_init(c.dec_init, ctx, cipher, 0u64, empty, empty) != 1i32 {
-        return .None
-    }
-    if SystemCryptoOs.evp_ctrl_ivlen(c.ctrl4, ctx, 0x9i32, 12i32) != 1i32 {
-        return .None
-    }
-    if SystemCryptoOs.evp_dec_init(c.dec_init, ctx, cipher, 0u64, key, nonce) != 1i32 {
-        return .None
-    }
-    let pbuf = std.bytes.Bytes.with_capacity(ct.len() + 32u64)
-    let z: u64 = 0u64
-    while z < ct.len() + 16u64 {
-        pbuf.push_byte(0u8)
-        z += 1u64
-    }
-    let outl: i32 = 0i32
-    if ct.len() > 0u64 && SystemCryptoOs.evp_dec_update(c.dec_update, ctx, pbuf.slice_mut(0u64, ct.len() + 16u64), mut outl, ct, ct.len().to_i32()) != 1i32 {
-        return .None
-    }
-    let tag = std.bytes.Bytes.with_capacity(16u64)
-    tag.push_bytes(tag_src)
-    if SystemCryptoOs.evp_ctrl4(c.ctrl4, ctx, 0x11i32, 16i32, tag.slice_mut(0u64, 16u64)) != 1i32 {
-        return .None
-    }
-    let finl: i32 = 0i32
-    if SystemCryptoOs.evp_dec_final(c.dec_final, ctx, pbuf.slice_mut(outl.to_u64(), outl.to_u64() + 16u64), mut finl) != 1i32 {
-        return .None
-    }
-    let plen = outl.to_u64() + finl.to_u64()
-    .Some(pbuf.view_of()[0u64..plen].to_vec())
+    .None
 }
 
 struct FvMap {
@@ -1042,7 +1315,7 @@ fn fv_read_raw(path: str) -> FvRaw needs { std.sys.Fs } {
     FvRaw { ok: true, found: true, bytes, message: "" }
 }
 
-fn fv_key_read(c: FvCrypto, dir: str, key_file: str, create: bool) -> CryptFvResult needs { std.sys.Fs, std.Unsafe, SystemCryptoOs } {
+fn fv_key_read(dir: str, key_file: str, create: bool) -> CryptFvResult needs { std.sys.Fs, std.Unsafe, SystemCryptoOs } {
     // The key is raw bytes, so existence is checked without reading it as text.
     let path = fv_path(dir.clone(), key_file.clone())
     if std.sys.Fs.exists(path.clone()) ?? false {
@@ -1057,15 +1330,7 @@ fn fv_key_read(c: FvCrypto, dir: str, key_file: str, create: bool) -> CryptFvRes
     if !create {
         return crypt_fv_result(true, false, "", "")
     }
-    let kb = std.bytes.Bytes.with_capacity(32u64)
-    let i: u64 = 0u64
-    while i < 32u64 {
-        kb.push_byte(0u8)
-        i += 1u64
-    }
-    if SystemCryptoOs.fv_rand(c.rand, kb.slice_mut(0u64, 32u64), 32i32) != 1i32 {
-        return crypt_fv_result(false, false, "", "system random is unavailable")
-    }
+    let kb = try { random_bytes(32u64)? } catch { CryptFailure { .. } => return crypt_fv_result(false, false, "", "system random is unavailable") }
     let file = try { std.sys.AtomicFile.create(path.clone(), 384u32)? } catch {
         std.sys.IoError { .. } => return crypt_fv_result(false, false, "", "could not create the local vault key file")
     }
@@ -1081,13 +1346,13 @@ fn fv_key_read(c: FvCrypto, dir: str, key_file: str, create: bool) -> CryptFvRes
     crypt_fv_result(true, true, std.enc.hex_str(kb.view_of()), "")
 }
 
-fn fv_load_map(c: FvCrypto, dir: str, vault_file: str, key_file: str) -> FvMap needs { std.sys.Fs, std.Unsafe, SystemCryptoOs } {
+fn fv_load_map(dir: str, vault_file: str, key_file: str) -> FvMap needs { std.sys.Fs, std.Unsafe, SystemCryptoOs } {
     let empty_map = Map.new<str, str>()
     let got = fv_read_raw(fv_path(dir.clone(), vault_file.clone()))
     if !got.ok {
         return FvMap { ok: false, map: empty_map, message: got.message }
     }
-    let key_res = fv_key_read(c, dir.clone(), key_file.clone(), false)
+    let key_res = fv_key_read(dir.clone(), key_file.clone(), false)
     if !key_res.ok {
         return FvMap { ok: false, map: empty_map, message: key_res.message }
     }
@@ -1098,7 +1363,7 @@ fn fv_load_map(c: FvCrypto, dir: str, vault_file: str, key_file: str) -> FvMap n
         return FvMap { ok: false, map: empty_map, message: "local vault file could not be opened (wrong key)" }
     }
     let key = try { std.enc.hex_decode_vec(key_res.value.clone())? } catch { std.Malformed { .. } => return FvMap { ok: false, map: empty_map, message: "local vault key file is damaged" } }
-    let plain = match fv_open_sealed(c, key.view_of(), got.bytes.view_of()) {
+    let plain = match fv_open_sealed(key.view_of(), got.bytes.view_of()) {
         .Some(p) => p
         .None => return FvMap { ok: false, map: empty_map, message: "local vault file could not be opened (tampered or wrong key)" },
     }
@@ -1122,11 +1387,11 @@ fn fv_load_map(c: FvCrypto, dir: str, vault_file: str, key_file: str) -> FvMap n
     FvMap { ok: true, map, message: "", key_hex: key_res.value.clone() }
 }
 
-fn fv_save_map(c: FvCrypto, dir: str, vault_file: str, key_file: str, key_hex: str, map: Map<str, str>) -> CryptFvResult needs { std.sys.Fs, std.Unsafe, SystemCryptoOs } {
+fn fv_save_map(dir: str, vault_file: str, key_file: str, key_hex: str, map: Map<str, str>) -> CryptFvResult needs { std.sys.Fs, std.Unsafe, SystemCryptoOs } {
     let key = try { std.enc.hex_decode_vec(key_hex.clone())? } catch { std.Malformed { .. } => return crypt_fv_result(false, false, "", "local vault key file is damaged") }
     let payload = "{\"v\":1,\"items\":${comp_map_json(map, false)}}".clone()
     let plain = std.bytes.of_str(payload)
-    let sealed = match fv_seal(c, key.view_of(), plain.view_of()) {
+    let sealed = match fv_seal(key.view_of(), plain.view_of()) {
         .Some(s) => s
         .None => return crypt_fv_result(false, false, "", "could not encrypt the local vault file"),
     }
@@ -1151,28 +1416,27 @@ fn fv_lock(dir: str, vault_file: str) -> Option<std.sys.Fs.Lock> needs { std.sys
     try { std.sys.Fs.lock_path(lock_path)? }
 }
 
-// Opens the encrypted file vault in dir. Empty lib_path picks the system library.
-priv fn crypt_fv_ready_lib(lib_path: str, dir: str, vault_file: str, key_file: str) -> bool needs { SystemCryptoOs } {
-    let c = match fv_crypto_open(lib_path) {
-        .Some(x) => x
-        .None => return false,
+// Whether the encrypted file vault can run here. Linux needs libcrypto for
+// AES-256-GCM; macOS uses public CommonCrypto AES-256-CBC + HMAC.
+fn crypt_fv_ready_lib(lib_path: str, dir: str, vault_file: str, key_file: str) -> bool needs { SystemCryptoOs } {
+    if std.os.macos() {
+        return true
     }
-    fv_crypto_close(c)
-    true
+    if std.os.linux() {
+        let h = crypt_linux_open() ?? return false
+        let _ = SystemCryptoOs.dlclose(h)
+        return true
+    }
+    false
 }
 
 fn crypt_fv_get_lib(lib_path: str, dir: str, vault_file: str, key_file: str, account: str) -> CryptFvResult needs { std.sys.Fs, std.Unsafe, SystemCryptoOs } {
-    let c = match fv_crypto_open(lib_path) {
-        .Some(x) => x
-        .None => return crypt_fv_result(false, false, "", "libcrypto is not available for the local vault"),
-    }
-    defer fv_crypto_close(c)
     let lock = match fv_lock(dir.clone(), vault_file.clone()) {
         .Some(l) => l
         .None => return crypt_fv_result(false, false, "", "could not lock the local vault"),
     }
     defer std.sys.Fs.Lock.release(move lock)
-    let loaded = fv_load_map(c, dir.clone(), vault_file.clone(), key_file.clone())
+    let loaded = fv_load_map(dir.clone(), vault_file.clone(), key_file.clone())
     if !loaded.ok {
         return crypt_fv_result(false, false, "", loaded.message)
     }
@@ -1189,11 +1453,6 @@ fn crypt_fv_get_lib(lib_path: str, dir: str, vault_file: str, key_file: str, acc
 }
 
 fn crypt_fv_set_lib(lib_path: str, dir: str, vault_file: str, key_file: str, account: str, secret: str) -> CryptFvResult needs { std.sys.Fs, std.Unsafe, SystemCryptoOs } {
-    let c = match fv_crypto_open(lib_path) {
-        .Some(x) => x
-        .None => return crypt_fv_result(false, false, "", "libcrypto is not available for the local vault"),
-    }
-    defer fv_crypto_close(c)
     if !(std.sys.Fs.exists(dir.clone()) ?? false) {
         try { std.sys.Fs.make_dir_all(dir.clone())? } catch {
             std.sys.IoError { .. } => return crypt_fv_result(false, false, "", "could not create the vault folder"),
@@ -1206,24 +1465,19 @@ fn crypt_fv_set_lib(lib_path: str, dir: str, vault_file: str, key_file: str, acc
     defer std.sys.Fs.Lock.release(move lock)
     // Create the key first when the vault is brand new.
     let vault_exists = std.sys.Fs.exists(fv_path(dir.clone(), vault_file.clone())) ?? false
-    let key_res = fv_key_read(c, dir.clone(), key_file.clone(), !vault_exists)
+    let key_res = fv_key_read(dir.clone(), key_file.clone(), !vault_exists)
     if !key_res.ok {
         return crypt_fv_result(false, false, "", key_res.message)
     }
-    let loaded = fv_load_map(c, dir.clone(), vault_file.clone(), key_file.clone())
+    let loaded = fv_load_map(dir.clone(), vault_file.clone(), key_file.clone())
     if !loaded.ok {
         return crypt_fv_result(false, false, "", loaded.message)
     }
     loaded.map.insert(account.clone(), std.enc.hex_str(std.bytes.of_str(secret.clone()).view_of()))
-    fv_save_map(c, dir.clone(), vault_file.clone(), key_file.clone(), key_res.value.clone(), loaded.map)
+    fv_save_map(dir.clone(), vault_file.clone(), key_file.clone(), key_res.value.clone(), loaded.map)
 }
 
 fn crypt_fv_delete_lib(lib_path: str, dir: str, vault_file: str, key_file: str, account: str) -> CryptFvResult needs { std.sys.Fs, std.Unsafe, SystemCryptoOs } {
-    let c = match fv_crypto_open(lib_path) {
-        .Some(x) => x
-        .None => return crypt_fv_result(false, false, "", "libcrypto is not available for the local vault"),
-    }
-    defer fv_crypto_close(c)
     let lock = match fv_lock(dir.clone(), vault_file.clone()) {
         .Some(l) => l
         .None => return crypt_fv_result(false, false, "", "could not lock the local vault"),
@@ -1232,7 +1486,7 @@ fn crypt_fv_delete_lib(lib_path: str, dir: str, vault_file: str, key_file: str, 
     if !(std.sys.Fs.exists(fv_path(dir.clone(), vault_file.clone())) ?? false) {
         return crypt_fv_result(true, false, "", "")
     }
-    let loaded = fv_load_map(c, dir.clone(), vault_file.clone(), key_file.clone())
+    let loaded = fv_load_map(dir.clone(), vault_file.clone(), key_file.clone())
     if !loaded.ok {
         return crypt_fv_result(false, false, "", loaded.message)
     }
@@ -1241,7 +1495,7 @@ fn crypt_fv_delete_lib(lib_path: str, dir: str, vault_file: str, key_file: str, 
         return crypt_fv_result(true, false, "", "")
     }
     let _ = loaded.map.remove(account.clone())
-    fv_save_map(c, dir.clone(), vault_file.clone(), key_file.clone(), key_hex, loaded.map)
+    fv_save_map(dir.clone(), vault_file.clone(), key_file.clone(), key_hex, loaded.map)
 }
 
 fn crypt_default_home() -> str needs { std.sys.Env } fails { CryptFailure } {
@@ -1309,7 +1563,7 @@ layer SystemSecrets.Live: SystemSecrets needs { SystemCrypto, SystemCryptoOs, st
 }
 
 test "SystemCrypto SHA-256, random and sign/verify use the OS library" {
-    provide { SystemCrypto.Live, SystemCryptoOs, std.Unsafe } {
+    provide { SystemCrypto.Live, SystemCryptoOs, std.Unsafe, NetworkNative} {
         let h = SystemCrypto.sha256(std.bytes.of_str("abc").view_of())?
         assert std.enc.hex_str(h) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         let r1 = SystemCrypto.random(32)?

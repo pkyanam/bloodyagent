@@ -192,8 +192,8 @@ fn mcp_auth_metadata_issuer_matches(meta: McpAuthMetadata, expected: str) -> boo
 fn mcp_discover_auth_server(
     issuer: str,
     timeout_ms: u64,
-    allow_private: bool,
-) -> McpAuthMetadata needs { std.sys.Process, std.sys.Clock, std.sys.Dns } fails { McpFailure } {
+    allow: McpNetPolicy,
+) -> McpAuthMetadata needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Fs, NetworkNative, SystemCrypto } fails { McpFailure } {
     if !mcp_url_issuer_ok(issuer) {
         fail mcp_failure("authorization server issuer is not a valid HTTPS issuer")
     }
@@ -214,12 +214,15 @@ fn mcp_discover_auth_server(
     headers.push(mcp_header("Accept", "application/json"))
     let last_error = ""
     for url in candidates {
-        let resp = try { mcp_http_get(url, headers, timeout_ms, allow_private)? } catch {
-            McpFailure { message } => { last_error = message; continue }
+        let resp = try { mcp_http_get(url, headers, timeout_ms, allow)? } catch {
+            McpFailure { message } => { if last_error.is_empty() { last_error = message }; continue }
         }
-        if resp.status != 200 { last_error = "authorization server metadata returned HTTP ${resp.status}"; continue }
+        if resp.status != 200 {
+            if last_error.is_empty() { last_error = "authorization server metadata returned HTTP ${resp.status}" }
+            continue
+        }
         let meta = try { mcp_auth_metadata_parse(resp.body)? } catch {
-            McpFailure { message } => { last_error = message; continue }
+            McpFailure { message } => { if last_error.is_empty() { last_error = message }; continue }
         }
         if !mcp_auth_metadata_issuer_matches(meta, issuer) {
             last_error = "authorization server metadata issuer does not match ${issuer}"
@@ -316,8 +319,8 @@ fn mcp_discover_protected_resource(
     server_url: str,
     www: McpWwwAuthenticate,
     timeout_ms: u64,
-    allow_private: bool,
-) -> McpProtectedResource needs { std.sys.Process, std.sys.Clock, std.sys.Dns } fails { McpFailure } {
+    allow: McpNetPolicy,
+) -> McpProtectedResource needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Fs, NetworkNative, SystemCrypto } fails { McpFailure } {
     let resource = mcp_canonical_resource(server_url)?
     let headers = Vec.new<McpHeader>()
     headers.push(mcp_header("Accept", "application/json"))
@@ -336,13 +339,17 @@ fn mcp_discover_protected_resource(
         }
         candidates.push("${origin}/.well-known/oauth-protected-resource")
     }
+    let last_error = ""
     for url in candidates {
-        let resp = try { mcp_http_get(url, headers, timeout_ms, allow_private)? } catch {
-            McpFailure { .. } => continue
+        let resp = try { mcp_http_get(url, headers, timeout_ms, allow.clone())? } catch {
+            McpFailure { message } => { last_error = message; continue }
         }
-        if resp.status != 200 { continue }
+        if resp.status != 200 {
+            if last_error.is_empty() { last_error = "protected resource metadata returned HTTP ${resp.status}" }
+            continue
+        }
         let prm = try { mcp_protected_resource_parse(resp.body, resource)? } catch {
-            McpFailure { .. } => continue
+            McpFailure { message } => { last_error = message; continue }
         }
         return McpProtectedResource {
             resource: prm.resource,
@@ -351,6 +358,7 @@ fn mcp_discover_protected_resource(
             resource_metadata_url: url.clone(),
         }
     }
+    if !last_error.is_empty() { fail mcp_failure(last_error) }
     fail mcp_failure("could not discover protected resource metadata")
 }
 
@@ -407,8 +415,8 @@ fn mcp_register_client(
     meta: McpAuthMetadata,
     redirect_uri: str,
     timeout_ms: u64,
-    allow_private: bool,
-) -> McpClientIdentity needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Fs, McpSecrets } fails { McpFailure } {
+    allow: McpNetPolicy,
+) -> McpClientIdentity needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Fs, McpSecrets, NetworkNative, SystemCrypto } fails { McpFailure } {
     if server.client_id.is_empty() || server.client_id == MCP_CLIENT_ID {
         if server.client_id == MCP_CLIENT_ID || meta.cimd_supported {
             return McpClientIdentity {
@@ -447,7 +455,7 @@ fn mcp_register_client(
     b.push_byte(125)
     let headers = Vec.new<McpHeader>()
     headers.push(mcp_header("Accept", "application/json"))
-    let resp = mcp_http_post(meta.registration_endpoint, headers, b.to_str() ?? "", timeout_ms, allow_private, "", 0)?
+    let resp = mcp_http_post(meta.registration_endpoint, headers, b.to_str() ?? "", timeout_ms, allow, "", 0)?
     if resp.status < 400 && resp.status >= 300 {
         fail mcp_failure("registration was redirected; refusing")
     }
@@ -565,8 +573,8 @@ fn mcp_token_request(
     client_id: str,
     identity: McpClientIdentity,
     timeout_ms: u64,
-    allow_private: bool,
-) -> McpTokenResponse needs { std.sys.Process, std.sys.Clock, std.sys.Dns, SystemCrypto } fails { McpFailure } {
+    allow: McpNetPolicy,
+) -> McpTokenResponse needs { std.sys.Process, std.sys.Clock, std.sys.Dns, SystemCrypto, std.sys.Fs, NetworkNative } fails { McpFailure } {
     let form_pairs = Vec.new<(str, str)>()
     for p in pairs { form_pairs.push((p.0.clone(), p.1.clone())) }
     let headers = Vec.new<McpHeader>()
@@ -601,7 +609,7 @@ fn mcp_token_request(
     let h2 = Vec.new<McpHeader>()
     for x in h { h2.push(x.clone()) }
     h2.push(mcp_header("Content-Type", "application/x-www-form-urlencoded"))
-    let resp = mcp_http_post(token_endpoint, h2, body, timeout_ms, allow_private, "", 0)?
+    let resp = mcp_http_post(token_endpoint, h2, body, timeout_ms, allow, "", 0)?
     if resp.status < 200 || resp.status >= 300 {
         let detail = mcp_oauth_error_from_body(resp.body)
         if !detail.is_empty() {
@@ -773,7 +781,7 @@ fn mcp_oauth_refresh_token(
     server: McpServer,
     root: str,
     failed_access: str,
-) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Fs, McpSecrets, SystemCrypto } fails { McpFailure } {
+) -> str needs { NetworkNative, std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Fs, McpSecrets, SystemCrypto } fails { McpFailure } {
     let lock_dir = mcp_locks_dir(root)
     mcp_private_dir(lock_dir)?
     let path = mcp_refresh_lock_path(root, server.id)
@@ -795,7 +803,7 @@ fn mcp_oauth_refresh_token(
     }
     let issuer = if meta.issuer.is_empty() { server.issuer.clone() } else { meta.issuer.clone() }
     if issuer.is_empty() { fail mcp_failure("${server.id} has no recorded issuer; sign in again") }
-    let as_meta = mcp_discover_auth_server(issuer, server.timeout_ms, server.allow_private)?
+    let as_meta = mcp_discover_auth_server(issuer, server.timeout_ms, mcp_net_policy_for_server(server.clone()))?
     let identity = mcp_require_identity(server, as_meta)?
     let resource = mcp_canonical_resource(server.url)?
     let pairs = Vec.new<(str, str)>()
@@ -804,12 +812,12 @@ fn mcp_oauth_refresh_token(
     pairs.push(("resource".clone(), resource.clone()))
     if !meta.scopes.is_empty() { pairs.push(("scope".clone(), meta.scopes.clone())) }
     let result = try {
-        mcp_token_request(as_meta.token_endpoint, pairs, identity.client_id.clone(), identity, server.timeout_ms, server.allow_private)?
+        mcp_token_request(as_meta.token_endpoint, pairs, identity.client_id.clone(), identity, server.timeout_ms, mcp_net_policy_for_server(server.clone()))?
     } catch {
         McpFailure { message } => {
             if message.contains("invalid_grant") {
-                let _ = try { mcp_secret_delete(server.id, "refresh_token")?; 0u64 } catch { bloodyagent.McpFailure { .. } => 0u64 }
-                let _ = try { mcp_secret_delete(server.id, "access_token")?; 0u64 } catch { bloodyagent.McpFailure { .. } => 0u64 }
+                let _ = try { mcp_secret_delete(server.id, "refresh_token")?; 0u64 } catch { McpFailure { .. } => 0u64 }
+                let _ = try { mcp_secret_delete(server.id, "access_token")?; 0u64 } catch { McpFailure { .. } => 0u64 }
                 fail mcp_failure("refresh token was rejected; sign in again for ${server.id}")
             }
             fail mcp_failure(message)
@@ -823,7 +831,7 @@ fn mcp_oauth_refresh_token(
 fn mcp_oauth_ensure_token(
     server: McpServer,
     root: str,
-) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Fs, McpSecrets, SystemCrypto } fails { McpFailure } {
+) -> str needs { NetworkNative, std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Fs, McpSecrets, SystemCrypto } fails { McpFailure } {
     if server.auth == "client_credentials" {
         let meta = mcp_load_token_meta(root, server.id)?
         let current = mcp_secret_get(server.id, "access_token")? ?? ""
@@ -847,7 +855,7 @@ fn mcp_oauth_ensure_token(
 
 // ---- Client credentials ----------------------------------------------------
 
-fn mcp_client_credentials_token(server: McpServer, root: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Fs, McpSecrets, SystemCrypto } fails { McpFailure } {
+fn mcp_client_credentials_token(server: McpServer, root: str) -> str needs { NetworkNative, std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Fs, McpSecrets, SystemCrypto } fails { McpFailure } {
     let lock_dir = mcp_locks_dir(root)
     mcp_private_dir(lock_dir)?
     let lock = try { std.sys.Fs.lock_path_within("${lock_dir}/${server.id}.refresh.lock", std.time.seconds(10))? } catch {
@@ -859,9 +867,9 @@ fn mcp_client_credentials_token(server: McpServer, root: str) -> str needs { std
     if !current.is_empty() && meta0.expires_at_ms > mcp_now_ms() + 60_000u64 {
         return current
     }
-    let prm = mcp_discover_protected_resource(server.url, McpWwwAuthenticate {}, server.timeout_ms, server.allow_private)?
+    let prm = mcp_discover_protected_resource(server.url, McpWwwAuthenticate {}, server.timeout_ms, mcp_net_policy_for_server(server.clone()))?
     let issuer = if !server.issuer.is_empty() { server.issuer.clone() } else { prm.authorization_servers[0].clone() }
-    let as_meta = mcp_discover_auth_server(issuer, server.timeout_ms, server.allow_private)?
+    let as_meta = mcp_discover_auth_server(issuer, server.timeout_ms, mcp_net_policy_for_server(server.clone()))?
     let identity = mcp_require_identity(server, as_meta)?
     let resource = mcp_canonical_resource(server.url)?
     let pairs = Vec.new<(str, str)>()
@@ -869,7 +877,7 @@ fn mcp_client_credentials_token(server: McpServer, root: str) -> str needs { std
     pairs.push(("resource".clone(), resource.clone()))
     let scopes = if !server.scopes.is_empty() { server.scopes.clone() } else if !prm.scopes_supported.is_empty() { std.text.join(prm.scopes_supported, " ") } else { "" }
     if !scopes.is_empty() { pairs.push(("scope".clone(), scopes.clone())) }
-    let result = mcp_token_request(as_meta.token_endpoint, pairs, identity.client_id.clone(), identity, server.timeout_ms, server.allow_private)?
+    let result = mcp_token_request(as_meta.token_endpoint, pairs, identity.client_id.clone(), identity, server.timeout_ms, mcp_net_policy_for_server(server.clone()))?
     let _ = mcp_save_tokens(root, server.id, issuer, resource, identity.client_id, identity.token_auth_method, result, false)?
     let updated = server.clone()
     updated.issuer = issuer
@@ -956,8 +964,8 @@ fn mcp_validate_authorization_response(
 
 fn mcp_query_param(query: str, key: str) -> Option<str> {
     let found = try { std.url.query_param(query, key)? } catch {
-        std.NotFound { .. } => return .None
-        std.Malformed { .. } => return .None
+        std.NotFound { .. } => return .None,
+        std.Malformed { .. } => return .None,
     }
     .Some(found)
 }
@@ -1030,7 +1038,7 @@ fn mcp_exchange_authorization_code(
     root: str,
     flow: McpLoginFlow,
     code: str,
-) -> McpTokenMeta needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Fs, McpSecrets, SystemCrypto } fails { McpFailure } {
+) -> McpTokenMeta needs { NetworkNative, std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Fs, McpSecrets, SystemCrypto } fails { McpFailure } {
     let meta_token = McpClientIdentity {
         client_id: flow.client_id.clone(),
         client_secret: flow.client_secret.clone(),
@@ -1046,8 +1054,8 @@ fn mcp_exchange_authorization_code(
     pairs.push(("code_verifier".clone(), flow.verifier.clone()))
     pairs.push(("resource".clone(), flow.resource.clone()))
     // Find the token endpoint from the recorded issuer.
-    let as_meta = mcp_discover_auth_server(flow.issuer, server.timeout_ms, server.allow_private)?
-    let token = mcp_token_request(as_meta.token_endpoint, pairs, flow.client_id.clone(), meta_token, server.timeout_ms, server.allow_private)?
+    let as_meta = mcp_discover_auth_server(flow.issuer, server.timeout_ms, mcp_net_policy_for_server(server.clone()))?
+    let token = mcp_token_request(as_meta.token_endpoint, pairs, flow.client_id.clone(), meta_token, server.timeout_ms, mcp_net_policy_for_server(server.clone()))?
     let saved = mcp_save_tokens(root, server.id, flow.issuer, flow.resource, flow.client_id, flow.token_auth_method, token, false)?
     let updated = server.clone()
     updated.issuer = flow.issuer.clone()
@@ -1063,14 +1071,14 @@ fn mcp_oauth_login(
     server: McpServer,
     root: str,
     timeout_ms: u64,
-) -> McpTokenMeta needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Fs, McpSecrets, std.sys.Net, std.sys.Stdio, SystemCrypto } fails { McpFailure } {
-    let prm = mcp_discover_protected_resource(server.url, McpWwwAuthenticate {}, server.timeout_ms, server.allow_private)?
+) -> McpTokenMeta needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Fs, McpSecrets, std.sys.Net, std.sys.Stdio, SystemCrypto, NetworkNative } fails { McpFailure } {
+    let prm = mcp_discover_protected_resource(server.url, McpWwwAuthenticate {}, server.timeout_ms, mcp_net_policy_for_server(server.clone()))?
     let issuer = if !server.issuer.is_empty() { server.issuer.clone() } else { prm.authorization_servers[0].clone() }
-    let as_meta = mcp_discover_auth_server(issuer, server.timeout_ms, server.allow_private)?
+    let as_meta = mcp_discover_auth_server(issuer, server.timeout_ms, mcp_net_policy_for_server(server.clone()))?
     let (listener, port) = mcp_redirect_loopback_open()?
     defer std.sys.Net.close_quiet(move listener)
     let redirect_uri = "http://127.0.0.1:${port}/callback"
-    let identity = mcp_register_client(server, root, issuer, as_meta, redirect_uri, server.timeout_ms, server.allow_private)?
+    let identity = mcp_register_client(server, root, issuer, as_meta, redirect_uri, server.timeout_ms, mcp_net_policy_for_server(server.clone()))?
     let scope = if !server.scopes.is_empty() {
         server.scopes.clone()
     } else if !prm.scopes_supported.is_empty() {
@@ -1136,14 +1144,14 @@ fn mcp_device_request_code(
     server: McpServer,
     root: str,
     timeout_ms: u64,
-) -> McpDeviceCode needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Fs, McpSecrets } fails { McpFailure } {
-    let prm = mcp_discover_protected_resource(server.url, McpWwwAuthenticate {}, server.timeout_ms, server.allow_private)?
+) -> McpDeviceCode needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Fs, McpSecrets, NetworkNative, SystemCrypto } fails { McpFailure } {
+    let prm = mcp_discover_protected_resource(server.url, McpWwwAuthenticate {}, server.timeout_ms, mcp_net_policy_for_server(server.clone()))?
     let issuer = if !server.issuer.is_empty() { server.issuer.clone() } else { prm.authorization_servers[0].clone() }
-    let as_meta = mcp_discover_auth_server(issuer, server.timeout_ms, server.allow_private)?
+    let as_meta = mcp_discover_auth_server(issuer, server.timeout_ms, mcp_net_policy_for_server(server.clone()))?
     if as_meta.device_authorization_endpoint.is_empty() {
         fail mcp_failure("authorization server does not offer device authorization")
     }
-    let identity = mcp_register_client(server, root, issuer, as_meta, "http://127.0.0.1/callback", server.timeout_ms, server.allow_private)?
+    let identity = mcp_register_client(server, root, issuer, as_meta, "http://127.0.0.1/callback", server.timeout_ms, mcp_net_policy_for_server(server.clone()))?
     let resource = mcp_canonical_resource(server.url)?
     let scopes = if !server.scopes.is_empty() { server.scopes.clone() } else if !prm.scopes_supported.is_empty() { std.text.join(prm.scopes_supported, " ") } else { "" }
     let pairs = Vec.new<(str, str)>()
@@ -1153,7 +1161,7 @@ fn mcp_device_request_code(
     let headers = Vec.new<McpHeader>()
     headers.push(mcp_header("Accept", "application/json"))
     headers.push(mcp_header("Content-Type", "application/x-www-form-urlencoded"))
-    let resp = mcp_http_post(as_meta.device_authorization_endpoint, headers, mcp_form_encode_pairs(pairs), server.timeout_ms, server.allow_private, "", 0)?
+    let resp = mcp_http_post(as_meta.device_authorization_endpoint, headers, mcp_form_encode_pairs(pairs), server.timeout_ms, mcp_net_policy_for_server(server.clone()), "", 0)?
     if resp.status < 200 || resp.status >= 300 {
         fail mcp_failure("device authorization request failed with HTTP ${resp.status}")
     }
@@ -1183,7 +1191,7 @@ fn mcp_device_poll_once(
     server: McpServer,
     root: str,
     device: McpDeviceCode,
-) -> Option<McpTokenMeta> needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Fs, McpSecrets, SystemCrypto } fails { McpFailure } {
+) -> Option<McpTokenMeta> needs { NetworkNative, std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Fs, McpSecrets, SystemCrypto } fails { McpFailure } {
     let identity = McpClientIdentity {
         client_id: device.client_id.clone(),
         client_secret: device.client_secret.clone(),
@@ -1196,7 +1204,7 @@ fn mcp_device_poll_once(
     pairs.push(("grant_type".clone(), "urn:ietf:params:oauth:grant-type:device_code".clone()))
     pairs.push(("device_code".clone(), device.device_code.clone()))
     pairs.push(("resource".clone(), device.resource.clone()))
-    let token = try { mcp_token_request(device.token_endpoint, pairs, device.client_id.clone(), identity, server.timeout_ms, server.allow_private)? } catch {
+    let token = try { mcp_token_request(device.token_endpoint, pairs, device.client_id.clone(), identity, server.timeout_ms, mcp_net_policy_for_server(server.clone()))? } catch {
         McpFailure { message } => {
             if message.contains("authorization_pending") { return .None }
             if message.contains("slow_down") { return .None }
@@ -1225,7 +1233,7 @@ fn mcp_enterprise_exchange(
     idp_identity: McpClientIdentity,
     subject_token: str,
     subject_token_type: str,
-) -> McpTokenMeta needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Fs, McpSecrets, SystemCrypto } fails { McpFailure } {
+) -> McpTokenMeta needs { NetworkNative, std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Fs, McpSecrets, SystemCrypto } fails { McpFailure } {
     let resource = mcp_canonical_resource(server.url)?
     // 1. Token exchange at the enterprise IdP for an ID-JAG.
     let exchange_pairs = Vec.new<(str, str)>()
@@ -1236,14 +1244,14 @@ fn mcp_enterprise_exchange(
     exchange_pairs.push(("audience".clone(), mas_issuer.clone()))
     exchange_pairs.push(("resource".clone(), resource.clone()))
     if !server.scopes.is_empty() { exchange_pairs.push(("scope".clone(), server.scopes.clone())) }
-    let id_jag = mcp_enterprise_token_exchange(idp_token_endpoint, exchange_pairs, idp_identity, server.timeout_ms, server.allow_private)?
+    let id_jag = mcp_enterprise_token_exchange(idp_token_endpoint, exchange_pairs, idp_identity, server.timeout_ms, mcp_net_policy_for_server(server.clone()))?
     // 2. JWT bearer grant at the MCP authorization server.
     let mas_pairs = Vec.new<(str, str)>()
     mas_pairs.push(("grant_type".clone(), "urn:ietf:params:oauth:grant-type:jwt-bearer".clone()))
     mas_pairs.push(("assertion".clone(), id_jag.clone()))
     mas_pairs.push(("resource".clone(), resource.clone()))
     if !server.scopes.is_empty() { mas_pairs.push(("scope".clone(), server.scopes.clone())) }
-    let token = mcp_token_request(mas_token_endpoint, mas_pairs, mas_identity.client_id.clone(), mas_identity, server.timeout_ms, server.allow_private)?
+    let token = mcp_token_request(mas_token_endpoint, mas_pairs, mas_identity.client_id.clone(), mas_identity, server.timeout_ms, mcp_net_policy_for_server(server.clone()))?
     let saved = mcp_save_tokens(root, server.id, mas_issuer, resource, mas_identity.client_id, mas_identity.token_auth_method, token, false)?
     let updated = server.clone()
     updated.issuer = mas_issuer.clone()
@@ -1258,15 +1266,15 @@ fn mcp_enterprise_token_exchange(
     pairs: Vec<(str, str)>,
     identity: McpClientIdentity,
     timeout_ms: u64,
-    allow_private: bool,
-) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Dns, SystemCrypto } fails { McpFailure } {
-    let result = mcp_token_request(token_endpoint, pairs, identity.client_id.clone(), identity, timeout_ms, allow_private)?
+    allow: McpNetPolicy,
+) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Dns, SystemCrypto, std.sys.Fs, NetworkNative } fails { McpFailure } {
+    let result = mcp_token_request(token_endpoint, pairs, identity.client_id.clone(), identity, timeout_ms, allow)?
     if result.access_token.is_empty() { fail mcp_failure("enterprise token exchange returned no assertion") }
     result.access_token
 }
 
 test "MCP PKCE S256 and PKCE verification" {
-    provide { SystemCrypto.Live, SystemCryptoOs, std.Unsafe } {
+    provide { SystemCrypto.Live, SystemCryptoOs, std.Unsafe, NetworkNative} {
     let p = mcp_pkce_new()?
     assert p.verifier.len() == 43
     assert mcp_pkce_challenge(p.verifier)? == p.challenge
@@ -1301,7 +1309,7 @@ test "MCP issuer callback rules follow RFC 9207" {
 }
 
 test "MCP private_key_jwt assertion uses OS signing and issuer audience" {
-    provide { SystemCrypto.Live, SystemCryptoOs, std.Unsafe, std.sys.Clock.Fixed } {
+    provide { SystemCrypto.Live, SystemCryptoOs, std.Unsafe, std.sys.Clock.Fixed, NetworkNative} {
     let (secret_key, pub_key) = SystemCrypto.keygen()?
     let jwt = mcp_jwt_assertion("client-1", "https://auth.example", secret_key, "auto")?
     let segs = jwt.split(".")
@@ -1340,14 +1348,14 @@ fn mcp_enterprise_login(
     server: McpServer,
     root: str,
     timeout_ms: u64,
-) -> McpTokenMeta needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Fs, McpSecrets, std.sys.Net, std.sys.Stdio, SystemCrypto } fails { McpFailure } {
+) -> McpTokenMeta needs { NetworkNative, std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Fs, McpSecrets, std.sys.Net, std.sys.Stdio, SystemCrypto } fails { McpFailure } {
     let idp_issuer = if !server.idp_issuer.is_empty() { server.idp_issuer.clone() } else { server.issuer.clone() }
     if idp_issuer.is_empty() { fail mcp_failure("enterprise auth needs --idp-issuer") }
-    let idp_meta = mcp_discover_auth_server(idp_issuer.clone(), server.timeout_ms, false)?
+    let idp_meta = mcp_discover_auth_server(idp_issuer.clone(), server.timeout_ms, mcp_net_policy_for_server(server.clone()))?
     if idp_meta.authorization_endpoint.is_empty() { fail mcp_failure("enterprise IdP has no authorization endpoint") }
-    let prm = mcp_discover_protected_resource(server.url.clone(), McpWwwAuthenticate {}, server.timeout_ms, server.allow_private)?
+    let prm = mcp_discover_protected_resource(server.url.clone(), McpWwwAuthenticate {}, server.timeout_ms, mcp_net_policy_for_server(server.clone()))?
     let mas_issuer = prm.authorization_servers[0].clone()
-    let mas_meta = mcp_discover_auth_server(mas_issuer.clone(), server.timeout_ms, server.allow_private)?
+    let mas_meta = mcp_discover_auth_server(mas_issuer.clone(), server.timeout_ms, mcp_net_policy_for_server(server.clone()))?
     let (listener, port) = mcp_redirect_loopback_open()?
     defer std.sys.Net.close_quiet(move listener)
     let redirect_uri = "http://127.0.0.1:${port}/callback"
@@ -1361,7 +1369,7 @@ fn mcp_enterprise_login(
         let temp = server.clone()
         temp.issuer = idp_issuer.clone()
         temp.client_id = "".clone()
-        mcp_register_client(temp, root, idp_issuer.clone(), idp_meta.clone(), redirect_uri.clone(), server.timeout_ms, server.allow_private)?
+        mcp_register_client(temp, root, idp_issuer.clone(), idp_meta.clone(), redirect_uri.clone(), server.timeout_ms, mcp_net_policy_for_server(server.clone()))?
     }
     let pkce = mcp_pkce_new()?
     let state = mcp_random_token(16)?
@@ -1379,7 +1387,7 @@ fn mcp_enterprise_login(
     std.sys.Stdio.eprintln("Open this URL to sign in to the enterprise identity provider:")
     std.sys.Stdio.eprintln("${auth_url}")
     let _ = mcp_open_browser(auth_url)
-    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000_000u64
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
     let query = mcp_redirect_loopback_accept(listener, deadline)?
     let cb_state = mcp_query_param(query, "state") ?? ""
     let iss_present = mcp_query_param(query, "iss") is .Some
@@ -1392,7 +1400,7 @@ fn mcp_enterprise_login(
     pairs.push(("code".clone(), code))
     pairs.push(("redirect_uri".clone(), redirect_uri.clone()))
     pairs.push(("code_verifier".clone(), pkce.verifier))
-    let idp_token = mcp_token_request(idp_meta.token_endpoint.clone(), pairs, idp_identity.client_id.clone(), idp_identity.clone(), server.timeout_ms, false)?
+    let idp_token = mcp_token_request(idp_meta.token_endpoint.clone(), pairs, idp_identity.client_id.clone(), idp_identity.clone(), server.timeout_ms, mcp_net_policy_for_server(server.clone()))?
     if idp_token.id_token.is_empty() { fail mcp_failure("enterprise IdP returned no id_token") }
     // MCP authorization server client identity: portable CIMD when offered,
     // otherwise the configured pre-registered client.
@@ -1415,7 +1423,7 @@ fn mcp_enterprise_login(
         let temp = server.clone()
         temp.client_id = "".clone()
         temp.pre_registered = false
-        mcp_register_client(temp, root, mas_issuer.clone(), mas_meta.clone(), redirect_uri.clone(), server.timeout_ms, server.allow_private)?
+        mcp_register_client(temp, root, mas_issuer.clone(), mas_meta.clone(), redirect_uri.clone(), server.timeout_ms, mcp_net_policy_for_server(server.clone()))?
     } else {
         McpClientIdentity { client_id: MCP_CLIENT_ID.clone(), token_auth_method: "none".clone(), registration_issuer: mas_issuer.clone(), source: "client_metadata_document".clone(), signing_algs: mas_meta.signing_algs.clone() }
     }

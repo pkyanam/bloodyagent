@@ -17,7 +17,8 @@ const SSH_KEX: str = "mlkem768x25519-sha256"
 const SSH_CIPHERS: str = "aes256-gcm@openssh.com,chacha20-poly1305@openssh.com"
 const SSH_MACS: str = "hmac-sha2-512-etm@openssh.com,hmac-sha2-256-etm@openssh.com"
 const SSH_PQ_SIG: str = "ssh-mldsa44-ed25519@openssh.com"
-const SSH_PQ_KEYTYPE: str = "ssh-mldsa44-ed25519"
+// The name `ssh-keygen -t` takes; the key file itself says SSH_PQ_SIG.
+const SSH_PQ_KEYTYPE: str = "mldsa44-ed25519"
 
 // OpenSSH program paths. Defaults are the system paths; the environment
 // overrides let a node use an OpenSSH installed elsewhere (for example a
@@ -72,7 +73,7 @@ fn ssh_algos_from(bin: str) -> SshAlgos needs { std.sys.Process } {
     let has_sig = false
     for s in sigs { if s == SSH_PQ_SIG { has_sig = true } }
     let has_key = false
-    for k in keys { if k == SSH_PQ_KEYTYPE || k == SSH_PQ_SIG { has_key = true } }
+    for k in keys { if k == SSH_PQ_SIG { has_key = true } }
     let kexes = ssh_query_from(bin.clone(), "kex".clone())
     let kex_ok = true
     if kexes.len() > 0u64 {
@@ -174,7 +175,8 @@ priv fn sshd_effective(config_path: str, key: str) -> str needs { std.sys.Proces
     cmd.timeout_ns = 5_000_000_000u64
     let res = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => return "".clone() }
     for line in res.stdout.lines() {
-        if line.starts_with("${key} ") { return line.trim()[key.len() + 1u64..line.trim().len()].clone() }
+        // Newer OpenSSH prints the names in mixed case.
+        if std.text.ascii_lower_str(line).starts_with("${key} ") { return line.trim()[key.len() + 1u64..line.trim().len()].clone() }
     }
     "".clone()
 }

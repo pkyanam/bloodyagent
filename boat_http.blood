@@ -1,8 +1,8 @@
 namespace bloodyagent
 
-// Documented Boat HTTP transport. Credentials travel only through curl's
-// stdin config file, never through argv or logs. No redirects, no curlrc,
-// and no shell are used.
+// Documented Boat HTTP transport. Credentials travel through the system
+// network stack in memory, never through argv, command-line config or logs.
+// No redirects, cookies, cache or proxy settings are used.
 
 const BOAT_DEFAULT_API: str = "https://boat.dev/api/v1"
 const BOAT_MAX_RESPONSE: u64 = 4_194_304u64
@@ -611,54 +611,56 @@ fn boat_parse_response(stdout: str) -> BoatResponse fails { BoatFailure } {
     BoatResponse { status: code.to_u16(), body }
 }
 
-fn boat_build_curl_config(req: BoatRequest) -> str {
-    let b = std.bytes.Bytes.new()
-    b.push_str("url = ")
-    b.push_str(std.json.encode(req.url))
-    b.push_byte(10)
-    b.push_str("request = ")
-    b.push_str(std.json.encode(req.method))
-    b.push_byte(10)
+fn boat_network_request(req: BoatRequest) -> NetworkRequest {
+    let headers: Vec<NetworkHeader> = []
     for h in req.headers {
-        b.push_str("header = ")
-        b.push_str(std.json.encode("${h.name}: ${h.value}"))
-        b.push_byte(10)
+        headers.push(NetworkHeader { name: h.name.clone(), value: h.value.clone() })
     }
-    if req.has_body {
-        b.push_str("data-binary = ")
-        b.push_str(std.json.encode(req.body))
-        b.push_byte(10)
+    let body = if req.has_body { std.bytes.of_str(req.body) } else { Vec.new<u8>() }
+    NetworkRequest {
+        method: req.method.clone(),
+        url: req.url.clone(),
+        headers,
+        body,
+        upload_file: "",
+        timeout_ms: 20_000u64,
+        max_bytes: BOAT_MAX_RESPONSE,
+        follow_redirects: 0u32,
+        allow_plain_http_local: req.url.starts_with("http://"),
     }
-    b.to_str() ?? ""
 }
 
-fn boat_curl_transport(req: BoatRequest) -> BoatResponse needs { std.sys.Process } fails { BoatFailure } {
-    let cfg = boat_build_curl_config(req)
-    let cmd = std.sys.command("/usr/bin/curl")
-    for arg in ["-q", "--silent", "--globoff", "--max-time", "20", "--max-filesize", "4194304",
-                "--proto", "=https,http", "--write-out", "\\n%{http_code}", "--config", "-"] {
-        std.sys.arg(mut cmd, arg)
-    }
-    let pipe = try { std.sys.spawn_stdin(cmd)? } catch {
-        std.sys.IoError { .. } => fail boat_failure("could not start /usr/bin/curl")
-    }
-    try { pipe.write_all(cfg)? } catch {
-        std.sys.IoError { .. } => {
-            pipe.abort()
-            fail boat_failure("could not send the Boat request")
+fn boat_network_transport(req: BoatRequest) -> BoatResponse needs {std.sys.Clock,  NetworkNative, std.sys.Process, std.sys.Fs } fails { BoatFailure } {
+    let nr = boat_network_request(req)
+    let resp = try { network_send(nr)? } catch {
+        NetworkFailure { kind, .. } => {
+            match kind {
+                .TooLarge => fail boat_failure("Boat response exceeded 4 MiB")
+                .Timeout => fail boat_failure("Boat request transport failed or timed out")
+                .Cancelled => fail boat_failure("Boat request transport failed or timed out")
+                .Tls => fail boat_failure("Boat request transport failed or timed out")
+                .Certificate => fail boat_failure("Boat request transport failed or timed out")
+                .Dns => fail boat_failure("Boat request transport failed or timed out")
+                .Connection => fail boat_failure("Boat request transport failed or timed out")
+                .Protocol => fail boat_failure("Boat request transport failed or timed out")
+                .Transport => fail boat_failure("Boat request transport failed or timed out")
+                .InvalidUrl => fail boat_failure("Boat request URL is not HTTP(S)")
+                .InvalidHeader => fail boat_failure("Boat request has an invalid header name")
+                .InvalidRequest => fail boat_failure("Boat request transport failed")
+                .Redirect => fail boat_failure("Boat request transport failed or timed out")
+                .Io => fail boat_failure("Boat request transport failed")
+                .Unsupported => fail boat_failure("Boat request transport failed")
+            }
         }
-    }
-    pipe.close_stdin()
-    let out = try { pipe.close()? } catch {
         std.sys.IoError { .. } => fail boat_failure("Boat request transport failed")
     }
-    if out.status != (std.sys.Exit.Code { code: 0 }) {
-        fail boat_failure("Boat request transport failed or timed out")
+    if resp.body.len() > BOAT_MAX_RESPONSE {
+        fail boat_failure("Boat response exceeded 4 MiB")
     }
-    boat_parse_response(out.stdout)?
+    BoatResponse { status: resp.status, body: resp.body.into_str_lossy() }
 }
 
-fn boat_http_send(req: BoatRequest) -> BoatResponse needs { std.sys.Process } fails { BoatFailure } {
+fn boat_http_send(req: BoatRequest) -> BoatResponse needs {std.sys.Clock,  NetworkNative, std.sys.Process, std.sys.Fs } fails { BoatFailure } {
     if req.method != "GET" && req.method != "POST" {
         fail boat_failure("unsupported Boat HTTP method")
     }
@@ -691,7 +693,7 @@ fn boat_http_send(req: BoatRequest) -> BoatResponse needs { std.sys.Process } fa
             k += 1
         }
     }
-    boat_curl_transport(req)?
+    boat_network_transport(req)?
 }
 
 fn boat_header(name: str, value: str) -> BoatHeader {
@@ -703,11 +705,11 @@ fn boat_api_get(
     path: str,
     token: str,
     org: str,
-) -> BoatResponse needs { std.sys.Process } fails { BoatFailure } {
+) -> BoatResponse needs {std.sys.Clock,  NetworkNative, std.sys.Process, std.sys.Fs } fails { BoatFailure } {
     let headers = Vec.new<BoatHeader>()
     headers.push(boat_header("Accept", "application/json"))
     headers.push(boat_header("Authorization", "Bearer ${token}"))
-    headers.push(boat_header("User-Agent", "bloodyagent/0.2.0"))
+    headers.push(boat_header("User-Agent", "bloodyagent/0.3.0"))
     let path_with_org = boat_with_org(path, org)
     let req = BoatRequest {
         method: "GET",
@@ -719,10 +721,10 @@ fn boat_api_get(
     boat_http_send(req)?
 }
 
-fn boat_public_get(url: str) -> BoatResponse needs { std.sys.Process } fails { BoatFailure } {
+fn boat_public_get(url: str) -> BoatResponse needs {std.sys.Clock,  NetworkNative, std.sys.Process, std.sys.Fs } fails { BoatFailure } {
     let headers = Vec.new<BoatHeader>()
     headers.push(boat_header("Accept", "application/json"))
-    headers.push(boat_header("User-Agent", "bloodyagent/0.2.0"))
+    headers.push(boat_header("User-Agent", "bloodyagent/0.3.0"))
     let req = BoatRequest {
         method: "GET",
         url: url.clone(),
@@ -733,11 +735,11 @@ fn boat_public_get(url: str) -> BoatResponse needs { std.sys.Process } fails { B
     boat_http_send(req)?
 }
 
-fn boat_post_json(url: str, body: str) -> BoatResponse needs { std.sys.Process } fails { BoatFailure } {
+fn boat_post_json(url: str, body: str) -> BoatResponse needs {std.sys.Clock,  NetworkNative, std.sys.Process, std.sys.Fs } fails { BoatFailure } {
     let headers = Vec.new<BoatHeader>()
     headers.push(boat_header("Accept", "application/json"))
     headers.push(boat_header("Content-Type", "application/json"))
-    headers.push(boat_header("User-Agent", "bloodyagent/0.2.0"))
+    headers.push(boat_header("User-Agent", "bloodyagent/0.3.0"))
     let req = BoatRequest {
         method: "POST",
         url: url.clone(),
@@ -748,11 +750,11 @@ fn boat_post_json(url: str, body: str) -> BoatResponse needs { std.sys.Process }
     boat_http_send(req)?
 }
 
-fn boat_post_form(url: str, body: str) -> BoatResponse needs { std.sys.Process } fails { BoatFailure } {
+fn boat_post_form(url: str, body: str) -> BoatResponse needs {std.sys.Clock,  NetworkNative, std.sys.Process, std.sys.Fs } fails { BoatFailure } {
     let headers = Vec.new<BoatHeader>()
     headers.push(boat_header("Accept", "application/json"))
     headers.push(boat_header("Content-Type", "application/x-www-form-urlencoded"))
-    headers.push(boat_header("User-Agent", "bloodyagent/0.2.0"))
+    headers.push(boat_header("User-Agent", "bloodyagent/0.3.0"))
     let req = BoatRequest {
         method: "POST",
         url: url.clone(),
@@ -805,7 +807,7 @@ test "Boat query and form encoding is strict" {
     assert boat_with_org("/me", "team_1") == "/me?org=team_1"
 }
 
-test "curl config keeps the bearer token out of argv" {
+test "Boat requests keep the bearer token out of URLs and argv" {
     let headers = Vec.new<BoatHeader>()
     headers.push(boat_header("Authorization", "Bearer boat_dummy"))
     let req = BoatRequest {
@@ -815,11 +817,13 @@ test "curl config keeps the bearer token out of argv" {
         body: "",
         has_body: false,
     }
-    let cfg = boat_build_curl_config(req)
-    assert cfg.contains("url = \"https://boat.dev/api/v1/me\"")
-    assert cfg.contains("header = \"Authorization: Bearer boat_dummy\"")
-    assert cfg.contains("request = \"GET\"")
-    assert !cfg.contains("data-binary")
+    let nr = boat_network_request(req)
+    assert nr.url == "https://boat.dev/api/v1/me"
+    assert nr.headers.len() == 1u64
+    assert nr.headers[0].name == "Authorization"
+    assert nr.headers[0].value == "Bearer boat_dummy"
+    assert nr.body.is_empty()
+    assert nr.follow_redirects == 0u32
 }
 
 test "Boat error bodies are sanitized and bounded" {

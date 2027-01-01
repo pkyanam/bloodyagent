@@ -56,6 +56,11 @@ vault view (`VaultCfg`, `vault_put/get/delete/ready`).
   vault refuses to open; it never silently wipes). No Blood `std.crypto` is
   used anywhere. On macOS the same file vault is exercised by tests through
   the system's libcrypto.
+- **Vault payload:** each stored value is `{"v":1,"exp":<unix seconds>,
+  "values":{field:value}}`. The expiry travels with the value: resolution
+  refuses and wipes a payload whose own `exp` has passed even if metadata were
+  stale or rolled back, and `keep` rewrites `exp` to 0. Flat older payloads
+  are still read.
 - **Metadata** (id, label, bot, reason, field names, tags, destinations,
   lifetime, uses, status) lives in the journal as `kind: "secret"` events; the
   value never does. `secrets.vault`/`secrets.key` on Linux and the Keychain
@@ -104,6 +109,27 @@ jumping ahead also expires it. Pending and used records expire too: a used
 record still holds its value so output redaction keeps working, and the sweep
 or `delete` wipes it at expiry.
 
+**Starts and the timer.** Every `bloody ...` command runs `secrets_expire`
+first (`secrets_startup_sweep` in `main.blood`), and the app does the same on
+start by spawning `bagcore secret expire` once (`ui/startup_sweep.blood`,
+called from `ui/chat.blood` and `ui/main.blood`). The broker's timer does not
+depend on the listener being idle: the listener and every accepted connection
+are non-blocking, reads have a 3 s deadline, and every wait tick (50 ms) runs
+the sweep when 500 ms have passed. A client that connects and stays silent is
+dropped at the deadline and cannot pause expiry (tested). Failing to make the
+listener non-blocking is fatal and reported, because serving without the
+timer could let a value outlive 24 hours.
+
+**If nothing runs.** No process means no timer. An expired value then stays
+stored — in the Keychain or the encrypted file — until the next `bloody`
+command or app start sweeps it. It is already unusable in the meantime:
+resolution checks wall and monotonic time and the payload's own `exp`, and
+the sweep removes it on the next start. On macOS Keychain items have no
+expiry attribute of their own, so a journal deleted out from under a running
+vault leaves orphaned items that the sweep can no longer find; they are
+unreachable (no metadata, no reference) but remain stored until removed by
+hand.
+
 `bloody secret keep <id>` (or the form's "Keep as a saved sign-in" checkbox)
 turns an active record into a saved sign-in: no expiry, reusable until
 deleted. Only the person's form, CLI or the app socket expose `keep`;
@@ -150,7 +176,11 @@ JSON-escaped content. Replacement is `[secret redacted]`.
   ours. JSON lines: `ping`, `status`, `next` (oldest pending request = request
   event), `submit` (values → vault, reply carries references only), `cancel`,
   `delete`, `keep`, `quit`. `bloody secret form` is the broker and also runs
-  the expiry timer.
+  the expiry timer. Before listening, the broker pings an existing socket: if a
+  live server answers it refuses to take over (reported to the caller, exit
+  1); only a socket nobody answers on is removed as stale. A missing journal
+  folder or a failed listen is reported the same way, never silent. Clients
+  bound every call with a deadline.
 - **CLI:** `bloody secret request --bot B --label L --reason R --field
   'name=...;dest=...' ... [--ttl 24h] [--name ID] [--single-use|--reuse]
   [--no-prompt]`, `list`, `status`, `fill <id>` (echo-off terminal form via
@@ -221,4 +251,7 @@ Not guaranteed:
 - Hooks: `tools.blood` (secret source, run_command env/stdin, redaction in
   journal writes), `computer_agent.blood` (secret tools, last-moment
   resolution, refusal of references in command text, redaction), `daemon.blood`
-  (redacted model context and replies), `main.blood` (`bloody secret`).
+  (redacted model context and replies), `main.blood` (`bloody secret` and the
+  start-up sweep), `ui/startup_sweep.blood` (app start sweep, called once
+  from `ui/chat.blood` and `ui/main.blood`).
+- `docs/review-notes-secrets.md` — one page for the security reviewer.

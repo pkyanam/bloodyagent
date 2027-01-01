@@ -1404,7 +1404,7 @@ test "node e2e: OpenSSH transport enforces ML-KEM-768, pins keys, refuses classi
         assert links.links[0].port == env.port && links.links[0].user == user
         assert ws_known_hosts_matches(env.ws_home.clone(), "127.0.0.1".clone(), env.port, host_pub.clone())
         assert !exists_opt("${env.home_dir}/.ssh")
-        assert exists_opt(ws_ssh_key(env.ws_home.clone())) && exists_opt("${env.node_home}/ssh/ssh_host_ed25519_key")
+        assert exists_opt(ws_ssh_key(env.ws_home.clone())) && exists_opt("${env.node_home}/ssh/ssh_host_${ssh_algos().host_key_type}_key")
         // The core workspace registry knows the computer as kind node.
         let reg2 = try { comp_registry_load(env.ws_home.clone())? } catch { CompFailure { .. } => comp_registry_default() }
         assert reg2.computers.len() >= 1u64
@@ -1458,7 +1458,8 @@ test "node e2e: OpenSSH transport enforces ML-KEM-768, pins keys, refuses classi
 
         // A workspace whose pinned host key differs is refused too.
         let bad_home = "${env.root}/wsbad".clone()
-        let bad_key = e2e_gen_key("${bad_home}/ssh".clone(), "other".clone()) ?? ("".clone(), "".clone())
+        // Another key of the type this node uses, so only the pin can refuse it.
+        let bad_key = ws_ssh_ensure_key_at(bad_home.clone(), "${bad_home}/ssh/other", "other".clone(), ssh_algos()) ?? ("".clone(), "".clone())
         let _ = ws_known_hosts_pin(bad_home.clone(), "127.0.0.1".clone(), env.port, bad_key.1.clone())
         let bad = ssh_open_session(bad_home.clone(), "127.0.0.1".clone(), env.port, user.clone(), bad_key.1.clone(), false, "".clone(), 0u64, full)
         assert !bad.ok
@@ -1906,13 +1907,13 @@ test "node: ssh -Q chooses ML-DSA when offered, Ed25519 otherwise; upgrade repla
         ensure_dir(bindir.clone())
         // Fake ssh answering only -Q sig and -Q key.
         let fake_pq = "${bindir}/ssh-pq".clone()
-        let pq_text = "#!/bin/sh\nif [ \"$$1\" = \"-Q\" ] && [ \"$$2\" = \"sig\" ]; then printf 'ssh-ed25519\\nssh-mldsa44-ed25519@openssh.com\\n'; exit 0; fi\nif [ \"$$1\" = \"-Q\" ] && [ \"$$2\" = \"key\" ]; then printf 'ssh-ed25519\\nssh-mldsa44-ed25519\\n'; exit 0; fi\nif [ \"$$1\" = \"-Q\" ] && [ \"$$2\" = \"kex\" ]; then printf 'mlkem768x25519-sha256\\ncurve25519-sha256\\n'; exit 0; fi\nexit 1\n"
+        let pq_text = "#!/bin/sh\nif [ \"$$1\" = \"-Q\" ] && [ \"$$2\" = \"sig\" ]; then printf 'ssh-ed25519\\nssh-mldsa44-ed25519@openssh.com\\n'; exit 0; fi\nif [ \"$$1\" = \"-Q\" ] && [ \"$$2\" = \"key\" ]; then printf 'ssh-ed25519\\nssh-mldsa44-ed25519@openssh.com\\n'; exit 0; fi\nif [ \"$$1\" = \"-Q\" ] && [ \"$$2\" = \"kex\" ]; then printf 'mlkem768x25519-sha256\\ncurve25519-sha256\\n'; exit 0; fi\nexit 1\n"
         assert e2e_write_exec_script(fake_pq.clone(), pq_text)
         let fake_old = "${bindir}/ssh-old".clone()
         let old_text = "#!/bin/sh\nif [ \"$$1\" = \"-Q\" ] && [ \"$$2\" = \"sig\" ]; then printf 'ssh-ed25519\\n'; exit 0; fi\nif [ \"$$1\" = \"-Q\" ] && [ \"$$2\" = \"key\" ]; then printf 'ssh-ed25519\\n'; exit 0; fi\nif [ \"$$1\" = \"-Q\" ] && [ \"$$2\" = \"kex\" ]; then printf 'curve25519-sha256\\n'; exit 0; fi\nexit 1\n"
         assert e2e_write_exec_script(fake_old.clone(), old_text)
         let a_pq = ssh_algos_from(fake_pq.clone())
-        assert a_pq.pq_signatures && a_pq.host_key_type == "ssh-mldsa44-ed25519" && a_pq.host_key_alg == "ssh-mldsa44-ed25519@openssh.com"
+        assert a_pq.pq_signatures && a_pq.host_key_type == "mldsa44-ed25519" && a_pq.host_key_alg == "ssh-mldsa44-ed25519@openssh.com"
         assert a_pq.kex == "mlkem768x25519-sha256" && a_pq.kex_ok
         let a_old = ssh_algos_from(fake_old.clone())
         assert !a_old.pq_signatures && a_old.host_key_type == "ed25519" && a_old.host_key_alg == "ssh-ed25519"
@@ -1971,7 +1972,9 @@ test "node e2e: upgrade request is refused clearly on a node whose OpenSSH has n
         e2e_write_policy(env.clone(), "off", "off", "off", "off", false, "")
         let .Some(child) = e2e_spawn(env.clone(), []) else { assert false }
         defer e2e_stop_node(move child, env.node_home.clone())
-        let ws_pub = e2e_ws_key(env.clone()).1
+        // An older device: Ed25519 even when this machine could do better.
+        let .Some(old_key) = e2e_gen_key("${env.root}/old", "old-device") else { assert false }
+        let ws_pub = old_key.1
         let ws_dev = ssh_pubkey_id(ws_pub.clone()) ?? ""
         let paired = e2e_pair(env.clone(), ws_pub.clone(), e2e_code(env.clone()))
         assert paired.ok

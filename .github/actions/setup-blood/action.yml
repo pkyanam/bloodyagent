@@ -1,0 +1,48 @@
+name: Set up Blood
+description: Install the pinned Blood compiler after checking its SHA-256.
+inputs:
+  version:
+    description: Another version to try. Its checksum comes from that release, so use it only for early warning.
+    default: ""
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        WANT: ${{ inputs.version }}
+        GH_TOKEN: ${{ github.token }}
+      # Only a folder this step created and a fixed word reach the environment files.
+      run: | # zizmor: ignore[github-env]
+        set -euo pipefail
+        case "$RUNNER_OS-$RUNNER_ARCH" in
+          Linux-X64) kind=linux-x86_64.tar.gz ;;
+          Linux-ARM64) kind=linux-arm64.tar.gz ;;
+          macOS-ARM64) kind=macos-arm64.tar.gz ;;
+          Windows-X64) kind=windows-x86_64.zip ;;
+          *) echo "::error::No Blood build for $RUNNER_OS $RUNNER_ARCH"; exit 1 ;;
+        esac
+        pins="$GITHUB_WORKSPACE/.github/ci/toolchain.json"
+        pinned=$(jq -r .blood "$pins" | tr -d '\r')
+        version="${WANT:-$pinned}"
+        base="https://github.com/anomalyco/blood/releases/download/v$version"
+        file="blood-$version-$kind"
+        dir="$(mktemp -d)"; cd "$dir"
+        curl -fsSL --retry 3 -o "$file" "$base/$file"
+        if [ "$version" = "$pinned" ]; then
+          sum=$(jq -r --arg k "$kind" '.sha256[$k]' "$pins" | tr -d '\r')
+        else
+          sum=$(curl -fsSL --retry 3 "$base/SHA256SUMS.txt" | awk -v f="$file" '$2==f{print $1}')
+        fi
+        [ "${#sum}" -eq 64 ] || { echo "::error::No checksum for $file"; exit 1; }
+        if command -v sha256sum >/dev/null; then got=$(sha256sum "$file" | cut -d' ' -f1); else got=$(shasum -a 256 "$file" | cut -d' ' -f1); fi
+        [ "$got" = "$sum" ] || { echo "::error::$file does not match its checksum"; exit 1; }
+        mkdir out
+        case "$file" in *.zip) "$(cygpath "$SYSTEMROOT")/System32/tar.exe" -xf "$file" -C out ;; *) tar -xzf "$file" -C out ;; esac
+        exe=$(find out -type f \( -name blood -o -name blood.exe \) | head -1)
+        [ -n "$exe" ] || { echo "::error::blood is not in $file"; find out -maxdepth 3; exit 1; }
+        chmod +x "$exe"
+        home="$dir/$(dirname "$exe")"
+        if [ "$RUNNER_OS" = Windows ]; then home=$(cygpath -w "$home"); fi
+        echo "$home" >> "$GITHUB_PATH"
+        echo "BLOOD_TOOLCHAIN=local" >> "$GITHUB_ENV"
+        "$exe" --version

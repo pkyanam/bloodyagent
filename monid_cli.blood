@@ -44,11 +44,11 @@ fn monid_cli_bool(b: bool) -> str {
     if b { "true".clone() } else { "false".clone() }
 }
 
-fn monid_cli_out(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+fn monid_cli_out(text: str) needs { std.sys.Stdio, std.sys.Dns, std.sys.Net, McpSecrets, SystemCrypto } fails { std.sys.IoError } {
     std.sys.Stdio.write_out(text)?
 }
 
-fn monid_cli_err(json: bool, message: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+fn monid_cli_err(json: bool, message: str) needs { std.sys.Stdio, std.sys.Dns, std.sys.Net, McpSecrets, SystemCrypto } fails { std.sys.IoError } {
     if json {
         std.sys.Stdio.write_out("{\"ok\":false,\"error\":${std.json.encode(message)}}\n")?
     } else {
@@ -56,7 +56,7 @@ fn monid_cli_err(json: bool, message: str) needs { std.sys.Stdio } fails { std.s
     }
 }
 
-fn monid_cli_home() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+fn monid_cli_home() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Dns, std.sys.Net, McpSecrets, SystemCrypto } fails { std.sys.IoError } {
     let home = team_home()?
     let _ = journal_path(home.clone())?
     home
@@ -180,7 +180,7 @@ fn monid_outcome_text(out: MonidRunOutcome) -> str {
 
 // ---- connect / disconnect / status ----
 
-fn monid_cli_connect(home: str, rest: Vec<str>, json: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Net, McpSecrets, SystemCrypto } fails { std.sys.IoError } {
+fn monid_cli_connect(home: str, rest: Vec<str>, json: bool) needs {bloodyagent.NetworkNative,  std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Net, McpSecrets, SystemCrypto } fails { std.sys.IoError } {
     let use_oauth = monid_cli_flag(rest.clone(), "--oauth")
     let use_stdin = monid_cli_flag(rest.clone(), "--key-stdin")
     if !use_oauth && !use_stdin {
@@ -240,7 +240,7 @@ fn monid_cli_connect(home: str, rest: Vec<str>, json: bool) needs { std.sys.Fs, 
     }
 }
 
-fn monid_cli_grant(home: str, pos: Vec<str>, enable: bool, json: bool) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+fn monid_cli_grant(home: str, pos: Vec<str>, enable: bool, json: bool) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Dns, std.sys.Net, McpSecrets, SystemCrypto } fails { std.sys.IoError } {
     if pos.is_empty() {
         monid_cli_out(if json { "{\"ok\":false,\"error\":\"usage: bloody monid enable|disable BOT [BOT...]\"}\n" } else { "error: usage: bloody monid enable|disable BOT [BOT...]\n" })?
         std.sys.Process.exit(2)
@@ -277,7 +277,7 @@ fn monid_cli_grant(home: str, pos: Vec<str>, enable: bool, json: bool) needs { s
     }
 }
 
-fn monid_cli_disconnect(home: str, json: bool) needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, McpSecrets } fails { std.sys.IoError } {
+fn monid_cli_disconnect(home: str, json: bool) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Dns, std.sys.Net, McpSecrets, SystemCrypto } fails { std.sys.IoError } {
     let ok = monid_key_erase(home.clone())
     if json {
         monid_cli_out("{\"command\":\"monid.disconnect\",\"ok\":${monid_cli_bool(ok)}}\n")?
@@ -289,7 +289,7 @@ fn monid_cli_disconnect(home: str, json: bool) needs { std.sys.Fs, std.sys.Stdio
     }
 }
 
-fn monid_cli_status(home: str, json: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Dns, McpSecrets, SystemCrypto } fails { std.sys.IoError } {
+fn monid_cli_status(home: str, json: bool) needs {bloodyagent.NetworkNative,  std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.Dns, std.sys.Net, McpSecrets, SystemCrypto } fails { std.sys.IoError } {
     let cfg = monid_config_load(home.clone()) ?? MonidConfig {}
     let ledger = monid_ledger_load(home.clone()) ?? MonidLedger {}
     let today = monid_day(comp_unix_now())
@@ -336,7 +336,7 @@ fn monid_cli_status(home: str, json: bool) needs { std.sys.Fs, std.sys.Env, std.
 
 // ---- find / show ----
 
-fn monid_cli_find(base: str, token: str, pos: Vec<str>, rest: Vec<str>, json: bool) needs { std.sys.Stdio, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+fn monid_cli_find(base: str, token: str, pos: Vec<str>, rest: Vec<str>, json: bool) needs {std.sys.Clock, std.sys.Fs, bloodyagent.NetworkNative,  std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Dns, std.sys.Net, McpSecrets, SystemCrypto } fails { std.sys.IoError } {
     let query = if pos.is_empty() { "".clone() } else { pos[0].clone() }
     let limit_text = monid_cli_value(rest.clone(), "--limit")
     let limit = if limit_text.is_empty() { 10u64 } else { std.num.parse_u64(limit_text.clone()) ?? 0u64 }
@@ -375,7 +375,7 @@ fn monid_cli_find(base: str, token: str, pos: Vec<str>, rest: Vec<str>, json: bo
     }
 }
 
-fn monid_cli_show(base: str, token: str, pos: Vec<str>, json: bool) needs { std.sys.Stdio, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+fn monid_cli_show(base: str, token: str, pos: Vec<str>, json: bool) needs {std.sys.Clock, bloodyagent.NetworkNative,  std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Dns, std.sys.Net, McpSecrets, SystemCrypto } fails { std.sys.IoError } {
     if pos.len() < 2u64 {
         monid_cli_err(json, "usage: bloody monid show PROVIDER ENDPOINT")?
         std.sys.Process.exit(2)
@@ -412,7 +412,7 @@ fn monid_cli_show(base: str, token: str, pos: Vec<str>, json: bool) needs { std.
 
 // ---- run ----
 
-fn monid_cli_run(home: str, base: str, token: str, pos: Vec<str>, rest: Vec<str>, json: bool) needs { std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+fn monid_cli_run(home: str, base: str, token: str, pos: Vec<str>, rest: Vec<str>, json: bool) needs {bloodyagent.NetworkNative,  std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Dns, std.sys.Net, McpSecrets, SystemCrypto } fails { std.sys.IoError } {
     if pos.len() < 2u64 {
         monid_cli_err(json, "usage: bloody monid run PROVIDER ENDPOINT [--input JSON | --input-file FILE | --input-stdin] [--approve] [--approve-price AMOUNT]")?
         std.sys.Process.exit(2)
@@ -476,7 +476,7 @@ fn monid_record_json(r: MonidRunRecord) -> str {
     "{\"key\":${monid_cli_json_str(r.key)},\"run_id\":${monid_cli_json_str(r.run_id)},\"bot\":${monid_cli_json_str(r.bot)},\"provider\":${monid_cli_json_str(r.provider)},\"endpoint\":${monid_cli_json_str(r.endpoint)},\"status\":${monid_cli_json_str(r.status)},\"price\":${monid_cli_json_str(monid_fmt_micros(r.price_micros))},\"cap\":${monid_cli_json_str(monid_fmt_micros(r.cap_micros))},\"reserved_micros\":${r.reserved_micros},\"cost\":${monid_cli_json_str(monid_fmt_micros(r.cost_micros))},\"cost_micros\":${r.cost_micros},\"day\":${r.day},\"at\":${r.at},\"price_changed\":${monid_cli_bool(r.price_changed)},\"person_ok\":${monid_cli_bool(r.person_ok)},\"detail\":${monid_cli_json_str(r.detail)}}"
 }
 
-fn monid_cli_runs(home: str, base: str, token: str, rest: Vec<str>, json: bool) needs { std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Dns, McpSecrets, SystemCrypto } fails { std.sys.IoError } {
+fn monid_cli_runs(home: str, base: str, token: str, rest: Vec<str>, json: bool) needs {bloodyagent.NetworkNative,  std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Dns, std.sys.Net, McpSecrets, SystemCrypto } fails { std.sys.IoError } {
     let want_refresh = monid_cli_flag(rest.clone(), "--refresh")
     let want_api = monid_cli_flag(rest.clone(), "--api")
     let forget_key = monid_cli_value(rest.clone(), "--forget")
@@ -565,7 +565,7 @@ fn monid_cli_runs(home: str, base: str, token: str, rest: Vec<str>, json: bool) 
     }
 }
 
-fn monid_cli_stop(base: str, token: str, pos: Vec<str>, json: bool) needs { std.sys.Stdio, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+fn monid_cli_stop(base: str, token: str, pos: Vec<str>, json: bool) needs {std.sys.Clock, std.sys.Fs, bloodyagent.NetworkNative,  std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Dns, std.sys.Net, McpSecrets, SystemCrypto } fails { std.sys.IoError } {
     if pos.is_empty() {
         monid_cli_err(json, "usage: bloody monid stop RUNID")?
         std.sys.Process.exit(2)
@@ -585,7 +585,7 @@ fn monid_cli_stop(base: str, token: str, pos: Vec<str>, json: bool) needs { std.
     }
 }
 
-fn monid_cli_balance(base: str, token: str, json: bool) needs { std.sys.Stdio, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+fn monid_cli_balance(base: str, token: str, json: bool) needs {std.sys.Clock, std.sys.Fs, bloodyagent.NetworkNative,  std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Dns, std.sys.Net, McpSecrets, SystemCrypto } fails { std.sys.IoError } {
     match monid_balance(base, token) {
         .Ok(b) => {
             if json {
@@ -601,7 +601,7 @@ fn monid_cli_balance(base: str, token: str, json: bool) needs { std.sys.Stdio, s
     }
 }
 
-fn monid_cli_activity(home: str, json: bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+fn monid_cli_activity(home: str, json: bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Dns, std.sys.Net, McpSecrets, SystemCrypto } fails { std.sys.IoError } {
     let ledger = monid_ledger_load(home.clone()) ?? MonidLedger {}
     let today = monid_day(comp_unix_now())
     let spent = monid_spent_for(ledger.clone(), today, "".clone())
@@ -618,7 +618,7 @@ fn monid_cli_activity(home: str, json: bool) needs { std.sys.Stdio, std.sys.Fs, 
     }
 }
 
-fn monid_cli_limits(home: str, rest: Vec<str>, json: bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+fn monid_cli_limits(home: str, rest: Vec<str>, json: bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Dns, std.sys.Net, McpSecrets, SystemCrypto } fails { std.sys.IoError } {
     let cfg = monid_config_load(home.clone()) ?? MonidConfig {}
     let mut_cfg = cfg.clone()
     let changed = false
@@ -729,7 +729,7 @@ fn monid_parse_limit_arg(raw: str) -> Option<u64> {
     monid_decimal_micros(text.clone(), false)
 }
 
-fn monid_cli(args: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Dns, std.sys.Net, McpSecrets, SystemCrypto } fails { std.sys.IoError } {
+fn monid_cli(args: Vec<str>) needs {bloodyagent.NetworkNative,  std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Dns, std.sys.Net, McpSecrets, SystemCrypto } fails { std.sys.IoError } {
     let sub = args.get_cloned(1).unwrap_or("".clone())
     let rest = if args.len() > 2u64 { args[2..].to_vec() } else { Vec.new<str>() }
     let json = monid_cli_flag(rest.clone(), "--json")

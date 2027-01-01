@@ -1,0 +1,387 @@
+namespace mascot
+
+// Pure, deterministic mascot generator: seed + code -> Look -> display list -> SVG.
+// No AppKit, no window and no platform services live in this package.
+
+pub const VERSION: str = "1"
+pub const NB: u64 = 8      // bodies
+pub const NC: u64 = 10     // liquid colours
+pub const NE: u64 = 6      // eye characters (five pairs + single lens)
+pub const ND: u64 = 8      // metal cap / detail
+pub const NF: u64 = 4      // metal finishes
+pub const N_LOOKS: u64 = NB * NC * NE * ND * NF
+
+@derive(Copy, Eq)
+pub struct Look {
+    pub body: u64
+    pub color: u64
+    pub eyes: u64
+    pub detail: u64
+    pub finish: u64
+}
+
+@derive(Copy, Eq)
+pub struct Pins {
+    pub body: i64
+    pub color: i64
+    pub eyes: i64
+    pub detail: i64
+    pub finish: i64
+}
+
+const ALPHA: str = "0123456789abcdefghjkmnpqrstvwxyz"
+const SALT: u64 = 0x51A7E5C0FFEE1234
+const K1: u64 = 0xA4093822299F31D0
+const K2: u64 = 0x082EFA98EC4E6C89
+const K3: u64 = 0x452821E638D01377
+const K4: u64 = 0xBE5466CF34E90C6C
+
+@overflow(wrap)
+pub fn mix(z0: u64) -> u64 {
+    let z = z0 + 0x9E3779B97F4A7C15
+    let a = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+    let b = (a ^ (a >> 27)) * 0x94D049BB133111EB
+    b ^ (b >> 31)
+}
+
+pub fn auto_pins() -> Pins {
+    Pins { body: -1, color: -1, eyes: -1, detail: -1, finish: -1 }
+}
+
+fn alpha_val(byte: u8) -> i64 {
+    let i = 0u64
+    while i < 32u64 {
+        if ALPHA.byte(i) == byte { return i.to_i64() }
+        i += 1u64
+    }
+    -2
+}
+
+fn slot_count(slot: u64) -> u64 {
+    if slot == 0u64 { return NB }
+    if slot == 1u64 { return NC }
+    if slot == 2u64 { return NE }
+    if slot == 3u64 { return ND }
+    NF
+}
+
+pub fn parse_code(code: str) -> Option<Pins> {
+    if code.is_empty() { return .Some(auto_pins()) }
+    if code.len() != 7u64 { return .None }
+    if code.byte(0u64) != 49u8 || code.byte(1u64) != 45u8 { return .None }
+    let vals: Vec<i64> = []
+    for i in 0u64..5u64 {
+        let b = code.byte(i + 2u64)
+        if b == 42u8 { vals.push(-1) } else {
+            let v = alpha_val(b)
+            if v < 0 || v.to_u64() >= slot_count(i) { return .None }
+            vals.push(v)
+        }
+    }
+    let out = auto_pins()
+    out.body = vals[0]
+    out.color = vals[1]
+    out.eyes = vals[2]
+    out.detail = vals[3]
+    out.finish = vals[4]
+    .Some(out)
+}
+
+fn alpha_char(v: i64) -> str {
+    std.text.from_scalar(ALPHA.byte(v.to_u64()).to_u32())
+}
+
+fn slot_char(slot: u64, v: i64) -> str {
+    if v < 0 || v.to_u64() >= slot_count(slot) { return "*" }
+    alpha_char(v)
+}
+
+pub fn format_code(p: Pins) -> str {
+    if p.body < 0 && p.color < 0 && p.eyes < 0 && p.detail < 0 && p.finish < 0 { return "" }
+    "1-${slot_char(0u64, p.body)}${slot_char(1u64, p.color)}${slot_char(2u64, p.eyes)}${slot_char(3u64, p.detail)}${slot_char(4u64, p.finish)}"
+}
+
+pub fn pin_get(p: Pins, part: u64) -> i64 {
+    if part == 0u64 { return p.body }
+    if part == 1u64 { return p.color }
+    if part == 2u64 { return p.eyes }
+    if part == 3u64 { return p.detail }
+    p.finish
+}
+
+fn pin_put(p: Pins, part: u64, v: i64) -> Pins {
+    let out = p
+    if part == 0u64 { out.body = v }
+    if part == 1u64 { out.color = v }
+    if part == 2u64 { out.eyes = v }
+    if part == 3u64 { out.detail = v }
+    if part == 4u64 { out.finish = v }
+    out
+}
+
+pub fn set_pin(code: str, part: u64, val: i64) -> str {
+    let p = parse_code(code) ?? auto_pins()
+    let v = if val < 0 { -1 } else { val % slot_count(part).to_i64() }
+    format_code(pin_put(p, part, v))
+}
+
+pub fn pins_of(l: Look) -> Pins {
+    Pins { body: l.body.to_i64(), color: l.color.to_i64(), eyes: l.eyes.to_i64(), detail: l.detail.to_i64(), finish: l.finish.to_i64() }
+}
+
+// Atlas (seed 0) is always the brand's red drop: Classic, Crimson, Dew eyes, Dome cap, Steel.
+pub fn base_look(seed: u64) -> Look {
+    if seed == 0u64 {
+        return Look { body: 0, color: 0, eyes: 0, detail: 0, finish: 0 }
+    }
+    let x0 = mix(seed ^ SALT)
+    let body = x0 % NB
+    let x1 = mix(x0 ^ K1)
+    let color = x1 % NC
+    let x2 = mix(x1 ^ K2)
+    let eyes = x2 % NE
+    let x3 = mix(x2 ^ K3)
+    let detail = x3 % ND
+    let x4 = mix(x3 ^ K4)
+    let finish = x4 % NF
+    Look { body, color, eyes, detail, finish }
+}
+
+pub fn resolve(seed: u64, pins: Pins) -> Look {
+    let l = base_look(seed)
+    if pins.body >= 0 { l.body = pins.body.to_u64() }
+    if pins.color >= 0 { l.color = pins.color.to_u64() }
+    if pins.eyes >= 0 { l.eyes = pins.eyes.to_u64() }
+    if pins.detail >= 0 { l.detail = pins.detail.to_u64() }
+    if pins.finish >= 0 { l.finish = pins.finish.to_u64() }
+    l
+}
+
+pub fn look_for(seed: u64, code: str) -> Look {
+    resolve(seed, parse_code(code) ?? auto_pins())
+}
+
+pub fn look_eq(a: Look, b: Look) -> bool {
+    a.body == b.body && a.color == b.color && a.eyes == b.eyes && a.detail == b.detail && a.finish == b.finish
+}
+
+fn used_look(used: [Look], l: Look) -> bool {
+    for u in used { if look_eq(u, l) { return true } }
+    false
+}
+
+fn used_body(used: [Look], body: u64) -> bool {
+    for u in used { if u.body == body { return true } }
+    false
+}
+
+// Workspace rule: avoid repeating another bot's body while fewer than NB bodies are
+// used, and never share a complete look. Returns the resolved look and the stored code.
+pub fn assign(base: Look, used: [Look]) -> (Look, str) {
+    if !used_look(used, base) && !used_body(used, base.body) { return (base, "") }
+    for k in 1u64..NB {
+        let b = (base.body + k) % NB
+        if used_body(used, b) { continue }
+        let cand = Look { body: b, ..base }
+        if used_look(used, cand) { continue }
+        return (cand, set_pin("", 0u64, b.to_i64()))
+    }
+    for k in 0u64..NB * ND {
+        let b = (base.body + k) % NB
+        let d = (base.detail + k / NB) % ND
+        let cand = Look { body: b, detail: d, ..base }
+        if !used_look(used, cand) {
+            let code = set_pin(set_pin("", 0u64, b.to_i64()), 3u64, d.to_i64())
+            return (cand, code)
+        }
+    }
+    (base, "")
+}
+
+// ----- names -----
+
+pub fn body_name(i: u64) -> str {
+    if i == 0u64 { return "Classic" }
+    if i == 1u64 { return "Slim" }
+    if i == 2u64 { return "Leaning" }
+    if i == 3u64 { return "Twin" }
+    if i == 4u64 { return "Puddle" }
+    if i == 5u64 { return "Neck" }
+    if i == 6u64 { return "Heavy" }
+    "Comma"
+}
+
+pub fn color_name(i: u64) -> str {
+    if i == 0u64 { return "Crimson" }
+    if i == 1u64 { return "Amber" }
+    if i == 2u64 { return "Moss" }
+    if i == 3u64 { return "Emerald" }
+    if i == 4u64 { return "Petrol" }
+    if i == 5u64 { return "Cobalt" }
+    if i == 6u64 { return "Violet" }
+    if i == 7u64 { return "Glacier" }
+    if i == 8u64 { return "Copper" }
+    "Slate"
+}
+
+pub fn eyes_name(i: u64) -> str {
+    if i == 0u64 { return "Dew" }
+    if i == 1u64 { return "Pools" }
+    if i == 2u64 { return "Pebbles" }
+    if i == 3u64 { return "Almonds" }
+    if i == 4u64 { return "Lids" }
+    "Lens"
+}
+
+pub fn detail_name(i: u64) -> str {
+    if i == 0u64 { return "Dome" }
+    if i == 1u64 { return "Antenna" }
+    if i == 2u64 { return "Crown" }
+    if i == 3u64 { return "Loop" }
+    if i == 4u64 { return "Valve" }
+    if i == 5u64 { return "Funnel" }
+    if i == 6u64 { return "Stack" }
+    "Halo"
+}
+
+pub fn finish_name(i: u64) -> str {
+    if i == 0u64 { return "Steel" }
+    if i == 1u64 { return "Titanium" }
+    if i == 2u64 { return "Brass" }
+    "Gunmetal"
+}
+
+pub fn part_count(part: u64) -> u64 {
+    if part == 0u64 { return NB }
+    if part == 1u64 { return NC }
+    if part == 2u64 { return NE }
+    if part == 3u64 { return ND }
+    NF
+}
+
+pub fn part_label(part: u64) -> str {
+    if part == 0u64 { return "Body" }
+    if part == 1u64 { return "Color" }
+    if part == 2u64 { return "Eyes" }
+    if part == 3u64 { return "Cap" }
+    "Finish"
+}
+
+pub fn part_name(part: u64, i: u64) -> str {
+    if part == 0u64 { return body_name(i) }
+    if part == 1u64 { return color_name(i) }
+    if part == 2u64 { return eyes_name(i) }
+    if part == 3u64 { return detail_name(i) }
+    finish_name(i)
+}
+
+pub fn part_value(l: Look, part: u64) -> u64 {
+    if part == 0u64 { return l.body }
+    if part == 1u64 { return l.color }
+    if part == 2u64 { return l.eyes }
+    if part == 3u64 { return l.detail }
+    l.finish
+}
+
+pub fn describe(l: Look) -> str {
+    "${color_name(l.color)} ${body_name(l.body)} · ${eyes_name(l.eyes)} · ${detail_name(l.detail)} · ${finish_name(l.finish)}"
+}
+
+// The look used for part-picker thumbnails: a calm Cobalt Classic with the chosen
+// part replaced by index (or the chosen liquid colour for the colour picker).
+pub fn thumbnail_look(part: u64, index: u64) -> Look {
+    let l = Look { body: 0, color: 5, eyes: 0, detail: 0, finish: 0 }
+    if part == 0u64 { l.body = index % NB }
+    if part == 1u64 { l.color = index % NC }
+    if part == 2u64 { l.eyes = index % NE }
+    if part == 3u64 { l.detail = index % ND }
+    if part == 4u64 { l.finish = index % NF }
+    l
+}
+
+// ----- states and phases -----
+
+pub const S_IDLE: u64 = 0
+pub const S_WORKING: u64 = 1
+pub const S_WAITING: u64 = 2
+pub const S_DONE: u64 = 3
+pub const S_ERROR: u64 = 4
+pub const S_ASLEEP: u64 = 5
+pub const N_STATE: u64 = 6
+
+pub fn state_index(name: str) -> Option<u64> {
+    if name == "idle" { return .Some(S_IDLE) }
+    if name == "working" { return .Some(S_WORKING) }
+    if name == "waiting" { return .Some(S_WAITING) }
+    if name == "done" { return .Some(S_DONE) }
+    if name == "error" { return .Some(S_ERROR) }
+    if name == "asleep" { return .Some(S_ASLEEP) }
+    .None
+}
+
+pub fn state_name(s: u64) -> str {
+    if s == S_WORKING { return "working" }
+    if s == S_WAITING { return "waiting" }
+    if s == S_DONE { return "done" }
+    if s == S_ERROR { return "error" }
+    if s == S_ASLEEP { return "asleep" }
+    "idle"
+}
+
+pub fn state_label(s: u64) -> str {
+    if s == S_WAITING { return "Waiting for you" }
+    if s == S_WORKING { return "Working" }
+    if s == S_DONE { return "Done" }
+    if s == S_ERROR { return "Error" }
+    if s == S_ASLEEP { return "Asleep" }
+    "Idle"
+}
+
+// Idle has 4 blink poses (0 open, 1 half, 2 closed, 3 half); hold 0 and play 1,2,3,1,0
+// during a rare blink. Every other state has 8 poses.
+pub fn phase_count(state: u64) -> u64 {
+    if state == S_IDLE { return 4u64 }
+    8u64
+}
+
+pub fn phase_ms(state: u64) -> u64 {
+    if state == S_IDLE { return 70u64 }
+    if state == S_WORKING { return 140u64 }
+    if state == S_WAITING { return 150u64 }
+    if state == S_DONE { return 110u64 }
+    if state == S_ERROR { return 420u64 }
+    380u64
+}
+
+pub fn phase_loops(state: u64) -> bool {
+    state == S_WORKING || state == S_WAITING || state == S_ERROR || state == S_ASLEEP
+}
+
+// ----- render entry points (implemented in geometry.blood and svg.blood) -----
+
+pub fn scene(look: Look, state: u64, phase: u64, points: f64, appearance: u64, style: u64) -> Scene {
+    build_scene(look, state, phase, points, appearance, style)
+}
+
+pub fn svg(look: Look, state: u64, points: f64, scale: f64, appearance: u64, phase: u64, style: u64) -> str {
+    let sc = build_scene(look, state, phase, points, appearance, style)
+    let _ = scale
+    scene_to_svg(sc, points)
+}
+
+// FNV-1a 64 over UTF-8 bytes: stable fingerprint for golden tests.
+@overflow(wrap)
+pub fn digest(text: str) -> u64 {
+    let h = 0xCBF29CE484222325u64
+    for i in 0u64..text.len() {
+        h = (h ^ text.byte(i).to_u64()) * 0x100000001B3u64
+    }
+    h
+}
+
+pub fn lod_for(points: f64) -> u64 {
+    if points <= 24.0 { return 0u64 }
+    if points <= 44.0 { return 1u64 }
+    if points <= 110.0 { return 2u64 }
+    3u64
+}

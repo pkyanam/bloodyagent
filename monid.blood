@@ -567,7 +567,7 @@ fn monid_decide(
     d
 }
 
-// ---- HTTP transport (curl, secret through stdin config only) ----
+// ---- HTTP transport (one shared network interface; secrets in headers) ----
 
 struct MonidHttp {
     ok: bool = false,      // false: no complete HTTP answer (transport/timeout/size)
@@ -576,61 +576,35 @@ struct MonidHttp {
     error: str = "",
 }
 
-fn monid_curl_config(method: str, url: str, headers: Vec<(str, str)>, body: str, has_body: bool) -> str {
-    let b = std.bytes.Bytes.new()
-    b.push_str("url = ")
-    b.push_str(std.json.encode(url))
-    b.push_byte(10)
-    b.push_str("request = ")
-    b.push_str(std.json.encode(method))
-    b.push_byte(10)
+fn monid_http(method: str, url: str, headers: Vec<(str, str)>, body: str, has_body: bool) -> MonidHttp needs {std.sys.Clock,  NetworkNative, std.sys.Process, std.sys.Fs } {
+    let net_headers: Vec<NetworkHeader> = []
     for h in headers {
-        let name = h.0.clone()
-        let value = h.1.clone()
-        b.push_str("header = ")
-        b.push_str(std.json.encode("${name}: ${value}"))
-        b.push_byte(10)
+        net_headers.push(NetworkHeader { name: h.0.clone(), value: h.1.clone() })
     }
-    if has_body {
-        b.push_str("data-binary = ")
-        b.push_str(std.json.encode(body))
-        b.push_byte(10)
+    let req = NetworkRequest {
+        method: method.clone(),
+        url: url.clone(),
+        headers: net_headers,
+        body: if has_body { std.bytes.of_str(body) } else { Vec.new<u8>() },
+        upload_file: "",
+        timeout_ms: 70_000u64,
+        max_bytes: MONID_HTTP_MAX_BYTES,
+        follow_redirects: 0u32,
+        allow_plain_http_local: url.starts_with("http://"),
     }
-    b.to_str() ?? ""
-}
-
-fn monid_http(method: str, url: str, headers: Vec<(str, str)>, body: str, has_body: bool) -> MonidHttp needs { std.sys.Process } {
-    let cfg = monid_curl_config(method.clone(), url.clone(), headers, body, has_body)
-    let command = std.sys.command("/usr/bin/curl")
-    for arg in ["-q", "--silent", "--globoff", "--max-time", "70", "--max-filesize", "4194304",
-                "--proto", "=https,http", "--write-out", "\\n%{http_code}", "--config", "-"] {
-        std.sys.arg(mut command, arg)
-    }
-    let pipe = try { std.sys.spawn_stdin(command)? } catch {
-        std.sys.IoError { .. } => return MonidHttp { ok: false, error: "could not start curl".clone() }
-    }
-    try { pipe.write_all(cfg)? } catch {
-        std.sys.IoError { .. } => {
-            pipe.abort()
-            return MonidHttp { ok: false, error: "could not send the request".clone() }
+    let response = try { network_send(req)? } catch {
+        NetworkFailure { kind, .. } => {
+            if kind == .TooLarge {
+                return MonidHttp { ok: false, error: "response exceeded 4 MiB".clone() }
+            }
+            if kind == .InvalidUrl || kind == .InvalidRequest || kind == .InvalidHeader {
+                return MonidHttp { ok: false, error: "could not send the request".clone() }
+            }
+            return MonidHttp { ok: false, error: "request timed out, failed or exceeded 4 MiB".clone() }
         }
-    }
-    pipe.close_stdin()
-    let out = try { pipe.close()? } catch {
         std.sys.IoError { .. } => return MonidHttp { ok: false, error: "request transport failed".clone() }
     }
-    if out.status != (std.sys.Exit.Code { code: 0 }) {
-        return MonidHttp { ok: false, error: "request timed out, failed or exceeded 4 MiB".clone() }
-    }
-    let stdout = out.stdout.clone()
-    let split = std.text.rfind(stdout.clone(), "\n") ?? return MonidHttp { ok: false, error: "response was not framed".clone() }
-    let body_text = stdout[0..split].clone()
-    let code_text = stdout[split + 1u64..].clone()
-    let code = std.num.parse_u64(code_text.trim()) ?? 0u64
-    if code < 100u64 || code > 599u64 {
-        return MonidHttp { ok: false, error: "response had no HTTP status".clone() }
-    }
-    MonidHttp { ok: true, status: code.to_u16(), body: body_text, error: "".clone() }
+    MonidHttp { ok: true, status: response.status, body: response.body.into_str_lossy(), error: "".clone() }
 }
 
 // ---- Connection, key, API base ----
@@ -645,7 +619,7 @@ fn monid_api_base() -> str needs { std.sys.Env } {
 
 // Key lookup goes through the bridge in monid_secrets.blood (MCP owns secret
 // storage and sign-in).
-fn monid_key_required(home: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Dns, McpSecrets, SystemCrypto } fails { MonidFailure } {
+fn monid_key_required(home: str) -> str needs {bloodyagent.NetworkNative,  std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Dns, McpSecrets, SystemCrypto } fails { MonidFailure } {
     match monid_key_get(home.clone()) {
         .Some(k) => k
         .None => fail monid_fail("Monid is not connected. Run `bloody monid connect --key-stdin` (the key is read from stdin, never from an argument)."),
@@ -716,12 +690,12 @@ fn monid_http_failure(what: str, http: MonidHttp) -> MonidFailure {
     MonidFailure { message, status: http.status, code }
 }
 
-fn monid_get_json(base: str, token: str, path: str, query: str) -> MonidHttp needs { std.sys.Process, std.sys.Env } {
+fn monid_get_json(base: str, token: str, path: str, query: str) -> MonidHttp needs {std.sys.Clock,  bloodyagent.NetworkNative, std.sys.Process, std.sys.Env, std.sys.Fs } {
     let url = if base == monid_api_base() { monid_api_url(path.clone(), query.clone()) } else if query.is_empty() { "${base}${path}" } else { "${base}${path}?${query}" }
     monid_http("GET".clone(), url, monid_api_headers(token.clone(), false, "".clone()), "".clone(), false)
 }
 
-fn monid_post_json(base: str, token: str, path: str, query: str, body: str, idempotency_key: str) -> MonidHttp needs { std.sys.Process, std.sys.Env } {
+fn monid_post_json(base: str, token: str, path: str, query: str, body: str, idempotency_key: str) -> MonidHttp needs {std.sys.Clock, std.sys.Fs,  bloodyagent.NetworkNative, std.sys.Process, std.sys.Env } {
     let url = if base == monid_api_base() { monid_api_url(path.clone(), query.clone()) } else if query.is_empty() { "${base}${path}" } else { "${base}${path}?${query}" }
     let headers = monid_api_headers(token.clone(), true, idempotency_key.clone())
     let mut_h = headers
@@ -869,7 +843,7 @@ struct MonidInspectRaw {
     raw: str = "",
 }
 
-fn monid_inspect_live(base: str, token: str, provider: str, endpoint: str) -> Result<MonidInspectRaw, MonidFailure> needs { std.sys.Process, std.sys.Env } {
+fn monid_inspect_live(base: str, token: str, provider: str, endpoint: str) -> Result<MonidInspectRaw, MonidFailure> needs {std.sys.Clock, std.sys.Fs, bloodyagent.NetworkNative,  std.sys.Process, std.sys.Env } {
     let body = "{\"provider\":${std.json.encode(provider.clone())},\"endpoint\":${std.json.encode(endpoint.clone())}}"
     let http = monid_post_json(base.clone(), token.clone(), "/v1/inspect".clone(), "".clone(), body, "".clone())
     if !http.ok || http.status != 200u16 {
@@ -963,7 +937,7 @@ struct MonidRunResult {
     output_present: bool = false,
 }
 
-fn monid_read_slices(home: str, base: str, token: str, run_id: str, first_text: str, next_offset: u64, total_size: u64) -> MonidResultText needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+fn monid_read_slices(home: str, base: str, token: str, run_id: str, first_text: str, next_offset: u64, total_size: u64) -> MonidResultText needs {std.sys.Clock, bloodyagent.NetworkNative,  std.sys.Fs, std.sys.Process, std.sys.Env } {
     let buf = std.bytes.Bytes.new()
     buf.push_str(first_text.clone())
     let more_first = next_offset > 0u64 && buf.len() < total_size
@@ -1011,7 +985,7 @@ fn monid_read_slices(home: str, base: str, token: str, run_id: str, first_text: 
     MonidResultText { preview: all.clone(), file: "".clone(), bytes: all.len(), truncated: false }
 }
 
-fn monid_result_from_run(home: str, base: str, token: str, run_id: str, root: std.json.DocNode) -> MonidRunResult needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+fn monid_result_from_run(home: str, base: str, token: str, run_id: str, root: std.json.DocNode) -> MonidRunResult needs {std.sys.Clock, bloodyagent.NetworkNative,  std.sys.Fs, std.sys.Process, std.sys.Env } {
     let res = MonidRunResult {}
     let out = match root.get("output") {
         .Some(o) => o.clone()
@@ -1125,7 +1099,7 @@ fn monid_apply_run(rec: MonidRunRecord, root: std.json.DocNode, cap_check: bool)
 
 // Looks up a run by tag (our run key) after an unclear outcome. Never sends a
 // new run. Returns the newest run object for the tag, or None when absent.
-fn monid_lookup_by_tag(base: str, token: str, tag: str) -> Result<Option<MonidRunRaw>, MonidFailure> needs { std.sys.Process, std.sys.Env } {
+fn monid_lookup_by_tag(base: str, token: str, tag: str) -> Result<Option<MonidRunRaw>, MonidFailure> needs {std.sys.Clock, std.sys.Fs, bloodyagent.NetworkNative,  std.sys.Process, std.sys.Env } {
     let http = monid_get_json(base.clone(), token.clone(), "/v1/runs".clone(), "tag=${monid_urlencode(tag.clone())}&limit=5".clone())
     if !http.ok {
         return .Err(monid_fail_code("Monid lookup: ${http.error}", 0u16, "transport".clone()))

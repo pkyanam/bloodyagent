@@ -2,6 +2,7 @@ namespace bloodyagent
 
 const TEAM_HELP:str = r#"bloody · personal teammates
   agent list | agent add NAME ROLE | agent use NAME | agent unlink
+  agent edit NAME NEW ROLE [DESC] | agent look NAME CODE | agent mascot NAME [--svg]
   chat NAME MESSAGE | post NAME MESSAGE | history NAME
   ask codex|grok NAME MESSAGE
   video FILE.mp4 QUESTION · upload a clip to MiMo V2.6 Flash via OpenCode Go
@@ -12,8 +13,10 @@ const TEAM_HELP:str = r#"bloody · personal teammates
   daemon [--once] | pending | approve ID | deny ID
 Use shared for workspace memory. Start a message with @name to redirect.
 Use /computer GOAL in chat to request control on the local Mac.
-  mcp add|list|show|login|logout|test|tools|call|resources|prompts|enable|disable|import|remove|keygen|serve
+  mcp add|list|show|login|logout|test|tools|call|resources|prompts|complete|task|skills|events|listen|enable|disable|import|remove|keygen|serve
   boat help | bench | doctor | live | practice | probe FILE | replay FILE
+  security [--json] · real transport handshakes, OpenSSH and system crypto readiness
+  verify FILE · check a signed release manifest and its SHA-256 checksums
 "#
 
 fn arg_at(a:Vec<str>,i:u64) -> str { a.get_cloned(i).unwrap_or("") }
@@ -74,6 +77,15 @@ fn Book.change(b:Book,a:Vec<str>,now:u64) -> Entry fails {std.sys.IoError} {
         e.key=name.clone()
         e.description=note
         return move e
+    }
+    if cmd=="agent" && op=="look" && n==4 {
+        require_agent(b,name)?
+        let raw=key.clone()
+        let code=if raw=="auto" || raw=="-" { "" } else {
+            let p=mascot.parse_code(raw) ?? fail team_error("Invalid look code. Use auto or a code like 1-492*1")
+            mascot.format_code(p)
+        }
+        return event("look",name,code)
     }
     if a==["agent","unlink"] { return event("unlink",b.active,"Voice disconnected") }
     if cmd=="agent" && op=="use" && n==3 {
@@ -357,4 +369,141 @@ test "approval is specific, expires and is never reusable" {
     grant.id=2
     b.apply(grant)?
     assert (try {b.change(["approve","1"],23)?}).is_err()
+}
+
+
+priv fn add_bot(mut b:Book,name:str,role:str) -> u64 fails {std.sys.IoError} {
+    let a=b.change(["agent","add",name.clone(),role.clone()],0)?
+    a.id=b.entries.len()+1u64
+    a.at=a.id
+    let id=a.id
+    b.apply(a)?
+    id
+}
+
+test "look codes validate normalize and survive renames and replay" {
+    let b=fresh_book()
+    let id=add_bot(mut b,"ivy","Designer")?
+    let before=b.agents.lookup("ivy") ?? return
+    assert before.bot==id
+    assert (try {b.change(["agent","look","ivy","1-zzzzz"],0)?}).is_err()
+    assert (try {b.change(["agent","look","nobody","1-0****"],0)?}).is_err()
+    let set=b.change(["agent","look","ivy","1-492*1"],15)?
+    assert set.kind=="look" && set.text=="1-492*1"
+    set.id=b.entries.len()+1u64
+    set.at=15
+    b.apply(set)?
+    let shown=(b.agents.lookup("ivy") ?? return).clone()
+    assert shown.look=="1-492*1"
+    let card=b.agent_card("ivy",shown)
+    assert card.bot==id && card.look=="1-492*1"
+    let edit=b.change(["agent","edit","ivy","ivy2","Lead",""],20)?
+    edit.id=b.entries.len()+1u64
+    edit.at=20
+    b.apply(edit)?
+    let moved=(b.agents.lookup("ivy2") ?? return).clone()
+    assert moved.bot==id && moved.look=="1-492*1"
+    // A model reply or memory text is never a look command.
+    let reply=event("reply","ivy2","agent look ivy2 1-9****")
+    reply.id=b.entries.len()+1u64
+    reply.at=21
+    b.apply(reply)?
+    assert (b.agents.lookup("ivy2") ?? return).look=="1-492*1"
+    // Reset to automatic is an explicit empty code.
+    let reset=b.change(["agent","look","ivy2","auto"],0)?
+    assert reset.text==""
+    reset.id=b.entries.len()+1u64
+    reset.at=22
+    b.apply(reset)?
+    assert (b.agents.lookup("ivy2") ?? return).look==""
+    // Canonical replay rebuilds the same stable id and look.
+    let data=""
+    for x in b.entries { data.push("${std.json.encode(x)}\n") }
+    let c=fresh_book()
+    c.replay(data)?
+    let again=(c.agents.lookup("ivy2") ?? return).clone()
+    assert again.bot==id && again.look==""
+    assert (c.agents.lookup("atlas") ?? return).bot==0u64
+}
+
+test "an old journal without ids or looks still loads and keeps a stable bot id" {
+    let b=fresh_book()
+    let data=""
+    data.push("{\"id\":1,\"kind\":\"agent\",\"agent\":\"ivy\",\"text\":\"Designer\"}\n")
+    data.push("{\"id\":2,\"kind\":\"agent\",\"agent\":\"ivy2\",\"text\":\"Lead\",\"key\":\"ivy\"}\n")
+    data.push("{\"id\":3,\"kind\":\"user\",\"agent\":\"ivy2\",\"text\":\"Hi\"}\n")
+    b.replay(data)?
+    let a=(b.agents.lookup("ivy2") ?? return).clone()
+    assert a.bot==1u64 && !b.agents.contains("ivy")
+    let card=b.agent_card("ivy2",a)
+    assert card.bot==1u64 && card.status=="idle"
+    let c=fresh_book()
+    c.replay(data)?
+    assert (c.agents.lookup("ivy2") ?? return).bot==1u64
+}
+
+test "first eight bots get different bodies and every look stays unique" {
+    let b=fresh_book()
+    for i in 0u64..16u64 {
+        let _=add_bot(mut b,"bot${i}","Helper")?
+    }
+    let seen:Vec<mascot.Look>=[]
+    let bodies:Vec<u64>=[]
+    for name in b.agents.keys_view() {
+        let e=(b.agents.lookup(name) ?? continue).clone()
+        let l=mascot.look_for(e.bot,e.look)
+        for s in seen { assert !mascot.look_eq(s,l) }
+        seen.push(l)
+        if e.bot < mascot.NB {
+            for body in bodies { assert body != l.body }
+            bodies.push(l.body)
+        }
+    }
+    assert seen.len()==17u64
+    assert bodies.len()==mascot.NB
+    // Replay gives each bot the same pinned look code as the live book.
+    let data=""
+    for x in b.entries { data.push("${std.json.encode(x)}\n") }
+    let c=fresh_book()
+    c.replay(data)?
+    for name in b.agents.keys_view() {
+        let x=(b.agents.lookup(name) ?? continue).clone()
+        let y=(c.agents.lookup(name) ?? continue).clone()
+        assert x.bot==y.bot && x.look==y.look
+        let lx=mascot.look_for(x.bot,x.look)
+        let ly=mascot.look_for(y.bot,y.look)
+        assert mascot.look_eq(lx,ly)
+    }
+}
+
+test "agent status follows real journal events" {
+    let b=fresh_book()
+    let id=add_bot(mut b,"ivy","Designer")?
+    let e=(b.agents.lookup("ivy") ?? return).clone()
+    assert b.agent_card("ivy",e).status=="idle"
+    let u=b.change(["chat","ivy","Hello"],10)?
+    u.id=b.entries.len()+1u64
+    u.at=10
+    b.apply(u)?
+    assert b.agent_card("ivy",(b.agents.lookup("ivy") ?? return).clone()).status=="idle"
+    let reply=event("reply","ivy","Hi")
+    reply.id=b.entries.len()+1u64
+    reply.at=12
+    b.apply(reply)?
+    assert b.agent_card("ivy",(b.agents.lookup("ivy") ?? return).clone()).status=="done"
+    let req=b.change(["chat","ivy","/computer Open notes"],20)?
+    req.id=b.entries.len()+1u64
+    req.at=20
+    b.apply(req)?
+    assert b.agent_card("ivy",(b.agents.lookup("ivy") ?? return).clone()).status=="waiting"
+    let no=b.change(["deny","${req.id}"],25)?
+    no.id=b.entries.len()+1u64
+    no.at=25
+    b.apply(no)?
+    let err=event("error","ivy","No reply")
+    err.id=b.entries.len()+1u64
+    err.at=30
+    b.apply(err)?
+    assert b.agent_card("ivy",(b.agents.lookup("ivy") ?? return).clone()).status=="error"
+    let _=id
 }
