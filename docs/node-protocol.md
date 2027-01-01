@@ -502,6 +502,9 @@ bloody node policy full-access on     # Full only when the workspace also has Fu
 bloody node policy full-access off    # node levels apply again
 ```
 
+Raising a level, adding a rule and approving a device ask for Touch ID or the
+login password on the node's own screen (Linux: a typed yes at a terminal).
+Commands a workspace runs here are marked and cannot use `bloody` to do it.
 `bloody node policy` also has `set`, `allow-exec`, `allow-write`, `reset`;
 `bloody node status`, `pending`, `approve`, `deny`, `revoke`, `stop` are local
 CLI commands. `bloody node` never modifies firewall, Remote Login, the system

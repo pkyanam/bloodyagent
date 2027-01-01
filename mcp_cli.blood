@@ -198,7 +198,7 @@ fn mcp_cli_write_secret(server_id: str, purpose: str, value: str) needs { McpSec
     mcp_secret_set(server_id, purpose, value)?
 }
 
-fn mcp_cli_add(args_in: Vec<str>, root: str, json: bool) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, McpSecrets, SystemCrypto } fails { McpFailure } {
+fn mcp_cli_add(args_in: Vec<str>, root: str, json: bool) needs { CoreApprover, std.sys.Env, std.sys.Fs, std.sys.Stdio, McpSecrets, SystemCrypto } fails { McpFailure } {
     if args_in.len() < 3u64 { fail mcp_failure("usage: bloody mcp add ID URL|--stdio CMD... [options]") }
     let id = args_in[1].clone()
     if !name_ok(id) { fail mcp_failure("MCP server id must be a lowercase slug (1-32 chars)") }
@@ -348,6 +348,10 @@ fn mcp_cli_add(args_in: Vec<str>, root: str, json: bool) needs { std.sys.Env, st
     if server.auth == "oauth" && server.pre_registered && server.registration_issuer.is_empty() {
         // Bound to the configured issuer when given; otherwise to the discovered issuer at login.
         server.registration_issuer = server.issuer.clone()
+    }
+    if server.transport == "stdio" && approve_command {
+        let no = person_confirm("let bots start a program on this computer: ${person_quote(std.text.join(server.command, " "))}")
+        if !no.is_empty() { fail mcp_failure(no) }
     }
     mcp_cli_write_server(root, server.clone())?
     if server.transport == "stdio" && approve_command {
@@ -1267,7 +1271,7 @@ fn mcp_cli_listen(root: str, args: Vec<str>, json: bool) needs { NetworkNative, 
     else { for ev in sub.events { mcp_cli_stdout("${ev.method}\n")? } }
 }
 
-fn mcp_cli_dispatch(args: Vec<str>, root: str, json: bool) needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, McpSecrets, SystemCrypto, SystemCryptoOs, std.Unsafe, NetworkNative } fails { McpFailure } {
+fn mcp_cli_dispatch(args: Vec<str>, root: str, json: bool) needs { CoreApprover, std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, McpSecrets, SystemCrypto, SystemCryptoOs, std.Unsafe, NetworkNative } fails { McpFailure } {
     if args.len() < 2u64 { fail mcp_failure("usage: bloody mcp add|list|show|login|logout|test|tools|call|resources|prompts|complete|task|skills|events|listen|enable|disable|import|remove|keygen|serve ...") }
     let cmd = args[1]
     if cmd == "add" { mcp_cli_add(args, root, json)? }
@@ -1297,7 +1301,7 @@ fn mcp_cli_dispatch(args: Vec<str>, root: str, json: bool) needs { std.sys.Proce
     else { fail mcp_failure("unknown mcp command ${cmd}") }
 }
 
-fn mcp_cli(argv: Vec<str>) needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, McpSecrets, SystemCrypto, SystemCryptoOs, std.Unsafe, NetworkNative } fails { std.sys.IoError } {
+fn mcp_cli(argv: Vec<str>) needs { CoreApprover, std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, McpSecrets, SystemCrypto, SystemCryptoOs, std.Unsafe, NetworkNative } fails { std.sys.IoError } {
     let json = mcp_cli_has(argv.clone(), "--json")
     let args = mcp_cli_strip_flag(argv, "--json")
     let root = try { mcp_state_dir()? } catch {

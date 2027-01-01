@@ -36,7 +36,7 @@ A bot that can run commands on this Mac, or move its mouse, could type `bloody a
 - Raising power needs the system: **Touch ID or the login password**, shown by macOS itself. That covers full access, limits, pairing, policy, adding a server that runs on the Mac, and showing a saved secret.
 - Everyday approvals are clicks in our window. The Mac driver **refuses to send input to bloodyagent, to System Settings privacy pages, or to any password or Touch ID panel.** Events made by software are recognised and ignored by approval buttons and secure forms.
 - Commands a bot runs carry a mark from the core and cannot call the settings above, even by starting another process. Where the system cannot guarantee that, the Touch ID step does.
-- On Linux without a screen: run bots as another user, or confirm at the terminal with the account password. The docs say which protection applies.
+- On Linux: run bots as another user. Raising commands want a typed yes at a real terminal for now; the account password (polkit) is not wired up yet. Turning power off never asks, anywhere.
 
 ## Secrets
 
@@ -88,7 +88,7 @@ Linux gets the same app, not only the command line. One interface in `pkg/ui`, o
 | Glass | Liquid Glass | A calm translucent or solid surface from the same tokens, never an imitation |
 | Window buttons | System traffic lights | The desktop's own style and side |
 | Secrets | Keychain | Secret Service, or the encrypted file |
-| Proving it is you | Touch ID or password | polkit where there is a desktop, account password in a terminal |
+| Proving it is you | Touch ID or password | typed yes in a terminal today; polkit planned |
 | Secure form | Native secure field | Its own window, kept out of capture where the compositor allows it |
 | Node screen and input | CoreGraphics | X11: XTest and shared memory capture. Wayland: portals for RemoteDesktop and ScreenCast with PipeWire |
 | Start at login | launchd, opt-in | systemd user service, opt-in |

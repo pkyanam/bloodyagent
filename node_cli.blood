@@ -165,7 +165,7 @@ fn cmd_node_status() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std
     0u8
 }
 
-fn cmd_node_policy(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+fn cmd_node_policy(args: Vec<str>) -> u8 needs { CoreApprover, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
     let home = node_home_path()
     let user_home = user_home_dir()
     let _ = node_policy_ensure(home.clone())
@@ -176,6 +176,14 @@ fn cmd_node_policy(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sy
         return 0u8
     }
     if sub == "reset" {
+        // Back to Ask. That is a raise only where a level is lower today.
+        for cap in ["exec", "files", "screen", "input"] {
+            if policy_cap_level(p, cap) < LEVEL_ASK {
+                let no = person_confirm("reset what other computers may do here to Ask, including what is off or view only now")
+                if !no.is_empty() { cli_errln("bloody node: ${no}"); return 1u8 }
+                break
+            }
+        }
         remove_quiet(node_policy_path(home.clone()))
         let _ = node_policy_ensure(home)
         cli_outln("policy reset to default Ask with full access not allowed")
@@ -186,6 +194,10 @@ fn cmd_node_policy(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sy
         if arg != "on" && arg != "off" {
             cli_errln("usage: bloody node policy full-access on|off (local to this node; default off)")
             return 2u8
+        }
+        if arg == "on" {
+            let no = person_confirm("let approved computers act on this one without asking, whenever their own Full Access is on")
+            if !no.is_empty() { cli_errln("bloody node: ${no}"); return 1u8 }
         }
         p.allow_full_access = arg == "on"
         if !node_policy_write(home, p) { cli_errln("bloody node: could not write policy"); return 1u8 }
@@ -207,6 +219,10 @@ fn cmd_node_policy(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sy
         if cap != "exec" && cap != "files" && cap != "screen" && cap != "input" {
             cli_errln("bloody node: unknown capability ${cap}")
             return 2u8
+        }
+        if level > policy_cap_level(p, cap.clone()) {
+            let no = person_confirm("raise what other computers may do here: ${cap} from ${level_name(policy_cap_level(p, cap.clone()))} to ${level_name(level)}")
+            if !no.is_empty() { cli_errln("bloody node: ${no}"); return 1u8 }
         }
         policy_set_cap_level(mut p, cap.clone(), level)
         if !node_policy_write(home, p) { cli_errln("bloody node: could not write policy"); return 1u8 }
@@ -230,6 +246,9 @@ fn cmd_node_policy(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sy
             argv_args.push(cli_arg(args.clone(), i))
             i += 1u64
         }
+        let shown = if argv_args.is_empty() { program.clone() } else { "${program} ${std.text.join(argv_args, " ")}" }
+        let no = person_confirm("let other computers run ${person_quote(shown)} here without asking")
+        if !no.is_empty() { cli_errln("bloody node: ${no}"); return 1u8 }
         p.rules.push(NodeRule { cap: "exec".clone(), program: program.clone(), args: argv_args })
         if !node_policy_write(home, p) { cli_errln("bloody node: could not write policy"); return 1u8 }
         cli_outln("rule added: exec ${program}")
@@ -253,6 +272,8 @@ fn cmd_node_policy(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sy
             cli_errln("bloody node: sha256 must be 64 hex characters")
             return 2u8
         }
+        let no = person_confirm("let other computers write ${person_quote(norm)} without asking")
+        if !no.is_empty() { cli_errln("bloody node: ${no}"); return 1u8 }
         p.rules.push(NodeRule { cap: "file_write".clone(), path: norm.clone(), sha256: hash })
         if !node_policy_write(home, p) { cli_errln("bloody node: could not write policy"); return 1u8 }
         cli_outln("rule added: write ${norm}")
@@ -282,7 +303,7 @@ fn cmd_node_stop() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sy
     1u8
 }
 
-fn cmd_node_approve(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+fn cmd_node_approve(args: Vec<str>) -> u8 needs { CoreApprover, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
     let home = node_home_path()
     let id = cli_arg(args.clone(), 2)
     if id.is_empty() {
@@ -299,6 +320,14 @@ fn cmd_node_approve(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.s
     }
     let caps_text = cli_flag(args.clone(), "--caps")
     let caps = if cli_has(args.clone(), "--caps") && caps_text.is_empty() { CAP_ALL } else { parse_cap_list(caps_text) }
+    let .Some(asking) = device_find_prefix(devices_load(home.clone()), id.clone()) else {
+        cli_errln("bloody node: no pending action or unique device matches ${id} (use at least 8 hex characters)")
+        return 1u8
+    }
+    let words = if asking.phrase.is_empty() { "" } else { " (words: ${boat_sanitize_inline(asking.phrase, 120u64)})" }
+    let may = if caps == 0u32 { "connect to this one" } else { "use this one: ${cap_names(caps)}" }
+    let no = person_confirm("let the computer ${person_quote(asking.name)}${words} ${may}")
+    if !no.is_empty() { cli_errln("bloody node: ${no}"); return 1u8 }
     let now = now_ms()
     let .Some(d) = device_approve(home, id.clone(), caps, now) else {
         cli_errln("bloody node: no pending action or unique device matches ${id} (use at least 8 hex characters)")
@@ -377,7 +406,7 @@ fn cmd_node_bridge(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sy
     node_bridge(home, mode)
 }
 
-fn node_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Unix, std.sys.Signals, std.os.Libc, NodeOs, NodeCryptoDyn, std.Unsafe } {
+fn node_cli(args: Vec<str>) -> u8 needs { CoreApprover, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Unix, std.sys.Signals, std.os.Libc, NodeOs, NodeCryptoDyn, std.Unsafe } {
     let sub = cli_arg(args.clone(), 1)
     if sub == "run" { return cmd_node_run(args) }
     if sub == "pair" { return cmd_node_pair(args) }

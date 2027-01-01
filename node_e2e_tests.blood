@@ -800,7 +800,8 @@ test "node e2e: policy strictest-wins, approvals and full access switch both way
         assert approval_pending_list(env.node_home.clone()).is_empty()
 
         // C) Switch ON (local CLI only) + workspace Full access: no prompts.
-        assert e2e_cli_ok(env.clone(), ["node".clone(), "policy".clone(), "full-access".clone(), "on".clone()])
+        // (Turning it on asks the person; node_cli tests cover that question.)
+        e2e_write_policy(env.clone(), "ask", "ask", "ask", "ask", true, "")
         let (fd2, c2, ready2) = e2e_must_open(env.clone(), ws_dev.clone(), full, "".clone(), 0u64)?
         assert ready2.effective == e2e_eff(offered, [LEVEL_FULL, LEVEL_FULL, LEVEL_FULL, LEVEL_FULL])
         let rf = e2e_exec(fd2, mut c2, env.clone(), rand16() ?? [0u8; 16], ["/bin/sh".clone(), "-c".clone(), "echo free; echo err >&2".clone()], "".clone(), 0u32, 0u32, 0u8, 8000u64)
@@ -827,7 +828,7 @@ test "node e2e: policy strictest-wins, approvals and full access switch both way
         // F) Raising the local level to Full lets workspace Full run without
         // prompts; workspace Ask is then the stricter side. Policy edits apply
         // without restarting the node.
-        let _ = e2e_cli_output(env.clone(), ["node".clone(), "policy".clone(), "set".clone(), "exec".clone(), "full".clone()])
+        e2e_write_policy(env.clone(), "full", "ask", "ask", "ask", false, "")
         let (fd5, c5, ready5) = e2e_must_open(env.clone(), ws_dev.clone(), full, "".clone(), 0u64)?
         assert ready5.effective[0] == LEVEL_FULL && ready5.effective[1] == LEVEL_ASK
         let rfull = e2e_exec(fd5, mut c5, env.clone(), rand16() ?? [0u8; 16], ["/bin/echo".clone(), "local-full".clone()], "".clone(), 0u32, 0u32, 0u8, 8000u64)
@@ -1505,8 +1506,9 @@ test "node e2e: OpenSSH transport enforces ML-KEM-768, pins keys, refuses classi
         let before = e2e_cli_output(env.clone(), ["computer".clone(), "ping".clone(), "studio".clone()])
         assert before.status == (std.sys.Exit.Code { code: 0u8 }) && before.stdout.contains("pending_device")
         // Device approval + capability approval, then ping over SSH works.
-        let app = e2e_cli_output(env.clone(), ["node".clone(), "approve".clone(), device_id_short(ws_dev.clone()), "--caps".clone(), "exec,files,screen,input".clone()])
-        assert app.status == (std.sys.Exit.Code { code: 0u8 })
+        // (`bloody node approve` asks the person first; node_cli tests cover that.)
+        assert device_approve(env.node_home.clone(), device_id_short(ws_dev.clone()), CAP_ALL, now_ms()) is .Some(_)
+        let _ = ssh_sync_authorized_keys(env.node_home.clone())
         let after = e2e_cli_output(env.clone(), ["computer".clone(), "ping".clone(), "studio".clone()])
         assert after.status == (std.sys.Exit.Code { code: 0u8 })
         assert after.stdout.contains("ready") && after.stdout.contains("ping       ok")

@@ -123,7 +123,7 @@ stays attached as a daemon client; `bloody core watch` prints journal events.
 bloody core status          # is a core running, since when, connected clients
 bloody core stop | restart  # restart replaces an idle core, never running work
 bloody core keepalive on|off  # keep it after clients leave (off by default)
-bloody access full --confirm  # raising power asks Touch ID or the login password
+bloody access full --confirm  # asks for Touch ID or the login password; off never asks
 ```
 
 Calls that raise power (full access on, limits up, keeping a secret) are asked
