@@ -1,0 +1,378 @@
+namespace notch
+
+fn spawn(dir:str, name:str, mode:str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let c = std.sys.command("${dir}/${name}")
+    c.args = [mode.clone()]
+    std.sys.spawn_io(c, std.sys.SpawnOptions { stdin:.Pipe,stdout:.Capture,stderr:.MergeStdout,own_group:true,reset_sigpipe:true })?
+}
+
+struct Stream {
+    pending: std.bytes.Bytes = std.bytes.Bytes.new()
+    bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    eof: bool = false
+}
+
+fn Stream.read(mut s:Stream,mut proc:std.sys.IoChild) -> Vec<str> {
+    let lines:Vec<str> = []
+    if s.eof { return lines }
+    s.bytes.clear()
+    let count = try { proc.read_stdout_within(mut s.bytes,0)? } catch {
+        std.sys.IoError {kind,..} => { if kind != .TimedOut { s.eof=true }; return lines }
+    }
+    if count==0 { s.eof=true }
+    for b in s.bytes.view_of() {
+        if b==10 {
+            lines.push(s.pending.to_str() ?? "")
+            s.pending.clear()
+        } else if s.pending.len()<16384 { s.pending.push_byte(b) }
+    }
+    lines
+}
+
+@derive(Copy, Eq)
+struct Permissions {
+    microphone: bool
+    input: bool
+    accessibility: bool
+    screen: bool
+}
+
+fn permission_key(i:u64) -> str {
+    if i==0u64 { return "Microphone" }
+    if i==1u64 { return "ListenEvent" }
+    if i==2u64 { return "Accessibility" }
+    "ScreenCapture"
+}
+fn permission_title(i:u64) -> str {
+    if i==0u64 { return "Microphone" }
+    if i==1u64 { return "Input Monitoring" }
+    if i==2u64 { return "Accessibility" }
+    "Screen Recording"
+}
+fn permission_icon(i:u64) -> str {
+    if i==0u64 { return "mic.fill" }
+    if i==1u64 { return "keyboard" }
+    if i==2u64 { return "accessibility" }
+    "display"
+}
+fn permission_ready(a:Permissions, i:u64) -> bool {
+    if i==0u64 { return a.microphone }
+    if i==1u64 { return a.input }
+    if i==2u64 { return a.accessibility }
+    a.screen
+}
+fn check_flag(output:str, name:str) -> bool {
+    for line in output.lines() {
+        if line.trim() == "${name}=1" { return true }
+    }
+    false
+}
+fn parse_permissions(output:str, microphone:bool) -> Permissions {
+    let mic = microphone
+    for line in output.lines() {
+        let report = line.trim()
+        if report=="microphone=1" { mic = true }
+        if report=="microphone=0" { mic = false }
+    }
+    Permissions {
+        microphone: mic
+        input: check_flag(output,"listen_events")
+        accessibility: check_flag(output,"accessibility") || check_flag(output,"post_events")
+        screen: check_flag(output,"screen_capture")
+    }
+}
+fn missing_permission(a:Permissions) -> str {
+    if !a.input { return "ListenEvent" }
+    if !a.accessibility { return "Accessibility" }
+    if !a.screen { return "ScreenCapture" }
+    ""
+}
+fn read_permissions(dir:str) -> Permissions needs { Mac, std.sys.Process } {
+    let c = std.sys.command("${dir}/bagdesktop")
+    c.args = ["check"]
+    let mic = microphone_ready()
+    let r = std.sys.Process.run_status(c) ?? return Permissions { microphone:mic, input:false, accessibility:false, screen:false }
+    parse_permissions(r.stdout,mic)
+}
+fn pane_url(key:str) -> str {
+    "x-apple.systempreferences:com.apple.preference.security?Privacy_${key}"
+}
+
+fn check_access(dir:str) -> str needs { std.sys.Process } {
+    let c = std.sys.command("${dir}/bagdesktop")
+    c.args = ["check"]
+    let r = std.sys.Process.run_status(c) ?? return "Missing helper"
+    if !r.stdout.contains("listen_events=1") { return "ListenEvent" }
+    if !r.stdout.contains("accessibility=1") && !r.stdout.contains("post_events=1") { return "Accessibility" }
+    if !r.stdout.contains("screen_capture=1") { return "ScreenCapture" }
+    ""
+}
+
+fn settings(key:str) needs { Mac, std.sys.Process } {
+    // Request only the category the user selected, from the signed app itself.
+    if key=="ListenEvent" { let _ = Mac.request_listen() }
+    if key=="Accessibility" { let _ = Mac.request_post() }
+    if key=="ScreenCapture" { let _ = Mac.request_capture() }
+    let c = std.sys.command("/usr/bin/open")
+    c.args = [pane_url(key)]
+    let _ = std.sys.Process.run_status(c) ?? return
+}
+
+fn set_permissions(p:Panel, open:bool) needs { Mac } {
+    Mac.hidden(p.permissions,!open)
+    Mac.hidden(p.body,open)
+}
+fn update_permissions(p:Panel, a:Permissions) needs { Mac } {
+    let n = p.tokens.notch
+    for i in 0u64..4u64 {
+        let ready = permission_ready(a,i)
+        let optional = i==3u64
+        let title = permission_title(i)
+        Mac.set_icon(p.row_icons[i],symbol(permission_icon(i),title))
+        if ready {
+            ui_glyph_color(p.row_icons[i],n.text)
+            Mac.set_icon(p.row_marks[i],symbol("checkmark.circle.fill","Ready"))
+            ui_glyph_color(p.row_marks[i],n.text_secondary)
+            Mac.value(p.row_status[i],ns("Ready"))
+            ui_text_color(p.row_status[i],n.text_tertiary)
+        } else if optional {
+            ui_glyph_color(p.row_icons[i],n.text_tertiary)
+            Mac.set_icon(p.row_marks[i],symbol("minus.circle","Optional"))
+            ui_glyph_color(p.row_marks[i],n.text_muted)
+            Mac.value(p.row_status[i],ns("Optional"))
+            ui_text_color(p.row_status[i],n.text_tertiary)
+        } else {
+            ui_glyph_color(p.row_icons[i],n.error)
+            Mac.set_icon(p.row_marks[i],symbol("exclamationmark.circle.fill","Needs access"))
+            ui_glyph_color(p.row_marks[i],n.error)
+            Mac.value(p.row_status[i],ns("Needs access"))
+            ui_text_color(p.row_status[i],n.error)
+        }
+    }
+}
+
+test "permissions parse each readiness flag without substring confusion" {
+    let out = "accessibility=0\npost_events=1\nlisten_events=1\nscreen_capture=0\ncontrol_ready=0\n"
+    let a = parse_permissions(out,false)
+    assert !a.microphone && a.input && a.accessibility && !a.screen
+    assert missing_permission(a)=="ScreenCapture"
+    let none = parse_permissions("not_listen_events=1\naccessibility=0\npost_events=0\nlisten_events=0\nscreen_capture=0\n",true)
+    assert none.microphone && !none.input && !none.accessibility && !none.screen
+    assert missing_permission(none)=="ListenEvent"
+    let ready = Permissions { microphone:false, input:true, accessibility:true, screen:true }
+    assert missing_permission(ready)==""
+    let access = parse_permissions("accessibility=1\npost_events=0\nlisten_events=1\nscreen_capture=1\n",true)
+    assert access.accessibility && access.input && access.screen && access.microphone
+    let mocks = parse_permissions("microphone=1\naccessibility=0\npost_events=0\nlisten_events=0\nscreen_capture=0\n",false)
+    assert mocks.microphone && !mocks.input && !mocks.accessibility && !mocks.screen
+}
+test "permission rows map to their own privacy panes" {
+    assert permission_title(0)=="Microphone" && pane_url(permission_key(0))=="x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
+    assert permission_title(1)=="Input Monitoring" && pane_url(permission_key(1))=="x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"
+    assert permission_title(2)=="Accessibility" && pane_url(permission_key(2))=="x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+    assert permission_title(3)=="Screen Recording" && pane_url(permission_key(3))=="x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+    assert permission_icon(0)=="mic.fill" && permission_icon(1)=="keyboard"
+    assert permission_icon(2)=="accessibility" && permission_icon(3)=="display"
+    let a = Permissions { microphone:true, input:false, accessibility:true, screen:false }
+    assert permission_ready(a,0) && !permission_ready(a,1) && permission_ready(a,2) && !permission_ready(a,3)
+}
+
+fn status(p:Panel, heading:str, detail:str) needs { Mac } {
+    Mac.value(p.heading,ns(heading))
+    Mac.value(p.detail,ns(detail))
+    Mac.tip(p.detail,ns(detail))
+}
+
+fn primary(p:Panel, title:str, icon:str) needs { Mac } {
+    Mac.value(p.start_label,ns(title))
+    Mac.set_icon(p.start_icon,symbol(icon,title))
+}
+
+fn idle(p:Panel, control:bool, ready:bool, paused:bool, video:bool) needs { Mac } {
+    Mac.value(p.mode_label,ns(if control { "Try practice" } else { "Use control" }))
+    Mac.set_icon(p.mode_icon,symbol(if control { "shield" } else { "cursorarrow" },"Change mode"))
+    Mac.value(p.shortcut,ns(if ready { "⌃ ⌥ Space" } else { "Click to start" }))
+    primary(p,if control { if paused { "Resume control" } else { "Start control" } } else { "Start practice" },"mic.fill")
+    let video_on = control && video
+    if paused && !Mac.is_hidden(p.card) {
+        Mac.value(p.heading,ns(if video_on { "Paused · MiMo video" } else { "Paused" }))
+        wave(p.bars,0.0,false)
+        return
+    }
+    let heading = if paused { if video_on { "Paused · MiMo video" } else { "Paused" } } else if control { if video { "Voice control · MiMo video" } else { "Voice control" } } else { "Practice only" }
+    let detail = if control { if video { if paused { "MiMo video is on. MiMo describes recent main-display clips and DeepSeek chooses actions from the latest frame via OpenCode Go." } else { "On. MiMo describes a short recent main-display clip and DeepSeek chooses actions from the latest frame via OpenCode Go." } } else { "Try “Find the total on this page.” Your AI provider can receive your words and main display." } } else { "See what I’d do without opening apps, controlling your Mac or sharing your screen." }
+    status(p,heading,detail)
+    wave(p.bars,0.0,false)
+}
+
+fn hint(p:Panel,access:str) needs { Mac } {
+    if access=="ListenEvent" {
+        status(p,"Set up voice control","Enable Input Monitoring so you can pause control with the mouse or keyboard. Then reopen bloodyagent.")
+        primary(p,"Open Settings","gearshape")
+        Mac.value(p.shortcut,ns("Setup required"))
+    } else if access=="Accessibility" {
+        status(p,"App control","Open apps by voice. For scrolling, clicks and typing, enable Accessibility in the gear menu. AI may see your screen.")
+    } else if access=="ScreenCapture" {
+        status(p,"Voice control","Ask a question or open an app. To work from the screen, enable Screen Recording in the gear menu.")
+    }
+}
+
+fn after(line:str, prefix:str) -> str { line[prefix.len()..] }
+
+fn report(p:Panel, line:str, control:bool, mut review:bool) needs { Mac } {
+    if line=="Cancelled" || line=="Review expired" || line.starts_with("Thinking") || line.starts_with("Watching") || line.starts_with("Deciding") || line.starts_with("Review · ") || line.starts_with("executed · ") { clear_reply(p) }
+    if line.starts_with("Review · ") {
+        review=true
+        let raw = after(line,"Review · ")
+        let doc = std.json.Doc.parse(raw) ?? return
+        let o = doc.root()
+        let kind = o.get("kind") ?? return
+        let value = o.get("value") ?? return
+        let reason = o.get("reason") ?? return
+        let x = o.get("x") ?? return
+        let y = o.get("y") ?? return
+        let pos = if kind.as_str() == .Some("click") { " (${x.as_u64() ?? 0}, ${y.as_u64() ?? 0})" } else { "" }
+        status(p,"Say “confirm” to approve","${kind.as_str() ?? ""}${pos} ${value.as_str() ?? ""}  ·  ${reason.as_str() ?? ""}")
+        Mac.value(p.shortcut,ns("Esc to cancel"))
+    } else if line.starts_with("Listening") || line=="Cancelled" || line=="Review expired" {
+        review=false
+        status(p,"Listening…",if control { "Tell me what you want to do. Move the mouse to pause." } else { "Practice is on. Your Mac stays untouched." })
+    } else if line.starts_with("Caption · ") && !review {
+        status(p,"Listening…",after(line,"Caption · "))
+    } else if line.starts_with("Heard · ") && !review {
+        let words = std.json.decode<str>(after(line,"Heard · ")) ?? ""
+        if !words.is_empty() { Mac.value(p.detail,ns(words)); Mac.tip(p.detail,ns(words)) }
+    } else if line.starts_with("executed · ") || line.starts_with("preview · ") {
+        review=false
+        let label = if control { "Action sent · listening" } else { "Preview only" }
+        status(p,label,after(line,if control { "executed · " } else { "preview · " }))
+    } else if line.starts_with("Answer · ") {
+        show_reply(p,"AI reply",std.json.decode<str>(after(line,"Answer · ")) ?? after(line,"Answer · ").clone())
+        Mac.value(p.heading,ns("Listening…"))
+    } else if line.starts_with("Question · ") {
+        show_reply(p,"Quick question",after(line,"Question · "))
+        status(p,"Tell me more","Say your answer or say “cancel”.")
+    } else if line.starts_with("Done · ") {
+        show_reply(p,"Task completed",after(line,"Done · "))
+        Mac.value(p.heading,ns("Done · listening"))
+    } else if line.starts_with("Blocked · ") {
+        show_reply(p,"Action blocked",after(line,"Blocked · "))
+        Mac.value(p.heading,ns("Action blocked"))
+    } else if line.starts_with("Watching · MiMo") {
+        status(p,"Watching · MiMo","Describing the recent clip and its last frame via OpenCode Go.")
+    } else if line.starts_with("MiMo saw · ") || line.starts_with("MiMo observation unavailable") {
+        status(p,"Deciding · DeepSeek","Choosing the next action from the latest frame via OpenCode Go.")
+    } else if line.starts_with("Deciding · DeepSeek") {
+        status(p,"Deciding · DeepSeek","Choosing the next action from the latest frame via OpenCode Go.")
+    } else if line.starts_with("Video unavailable · ") {
+        let reason = after(line,"Video unavailable · ")
+        status(p,"Video unavailable",if reason.is_empty() { "MiMo video could not capture the screen. Try again or turn it off in settings." } else { reason })
+    } else if line.starts_with("Video mode · ") {
+        let mode = after(line,"Video mode · ")
+        status(p,"Video mode",if mode.is_empty() { "MiMo video" } else { mode })
+    } else if line.starts_with("Thinking without") {
+        Mac.value(p.heading,ns("Thinking…"))
+    } else if line.starts_with("Thinking") {
+        Mac.value(p.heading,ns("Looking at your screen…"))
+    } else if line.starts_with("Rejected invalid") {
+        status(p,"Couldn’t read the reply","Try asking again or change the model.")
+    } else if line.starts_with("Vision · ") {
+        Mac.value(p.heading,ns("Checking the reply…"))
+    } else if line.starts_with("Visual request skipped") {
+        status(p,"Local commands only",if control { "Configure a vision provider to use the screen." } else { "Switch to Control for visual tasks." })
+    } else if line.starts_with("Visual step failed") || line.starts_with("Vision timeout") {
+        show_reply(p,"No response","Check your model connection or try again. Screen access is optional for questions.")
+        Mac.value(p.heading,ns("No response"))
+    }
+}
+
+priv fn core_mode(control:bool, video:bool) -> str {
+    if !control { return "panel-practice" }
+    if video { return "panel-video" }
+    "panel-live"
+}
+test "MiMo video is opt-in only for control" {
+    assert core_mode(false,true)=="panel-practice"
+    assert core_mode(true,false)=="panel-live"
+    assert core_mode(true,true)=="panel-video"
+}
+
+// The UI owns the hardware monitor. It always drains physical input first.
+fn active(p:Panel, app:Id, dir:str, control:bool, video:bool, mut watch:std.sys.IoChild, mut keys:Stream)
+    -> bool needs { Mac, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let core = spawn(dir,"bagcore",core_mode(control,video))?
+    defer std.sys.IoChild.abort(move core)
+    let marker=target_ring()
+    Mac.released_when_closed(marker,true)
+    defer Mac.close_window(marker)
+    let output = Stream {}
+    let review = false
+    let start = std.sys.Clock.now()
+    let frame: u64 = 0
+    let done = false
+    let quit = false
+    let failed = false
+    clear_reply(p)
+    primary(p,if control { "Pause control" } else { "Pause practice" },"pause.fill")
+    status(p,"Starting Hex…","Waiting for local speech recognition")
+    core.write_all(b"toggle\n")?
+    while !done {
+        let pool = Mac.pool()
+        defer Mac.drain(pool)
+        events(app,0.012)
+        for key in keys.read(mut watch) {
+            if key=="stop" { quit=true; done=true }
+            if key=="toggle" || key=="pause" { done=true }
+            if key=="confirm" && review { Mac.hide(marker,.None); core.write_all(b"confirm\n")? }
+            if key=="cancel" { core.write_all(b"cancel\n")? }
+        }
+        if control && keys.eof { done=true }
+        if pressed(p.chat) { done=true; open_chat(std.sys.Process.self_path()?) }
+        if pressed(p.dismiss) { clear_reply(p) }
+        if pressed(p.close) { quit=true; done=true }
+        if pressed(p.start) || Mac.state(p.mode)!=0 || Mac.state(p.help)!=0 { done=true }
+        if done { break }
+        for line in output.read(mut core) {
+            if line.starts_with("Paused") { done=true }
+            if line.starts_with("bagvoice:") || line.starts_with("bloodyagent could not") || line.starts_with("error:") || line.starts_with("Hex 4 missing") { failed=true }
+            let was_review=review
+            report(p,line,control,mut review)
+            if control && line.starts_with("Review · ") { show_target(marker,line) }
+            if was_review && !review { Mac.hide(marker,.None) }
+        }
+        if output.eof { failed=true; break }
+        let now = std.sys.Clock.now()
+        if now-frame > 40_000_000 {
+            wave(p.bars,(now-start).to_f64()/620_000_000.0,true)
+            frame=now
+        }
+    }
+    if !output.eof {
+        let _ = core.write_all(b"stop\n") ?? ()
+        let _ = core.wait_within(100_000_000) ?? .None
+    }
+    idle(p,control,!keys.eof,true,video)
+    if failed { status(p,"Speech unavailable","Check microphone access in System Settings and verify your Hex model.") }
+    quit
+}
+
+/// Brings the window up, or opens it. Inside the app macOS does that and keeps
+/// it to one window; a build without a bundle starts the program itself.
+fn open_chat(dir: str) needs { std.sys.Process } {
+    let bundle = std.path.parent(std.path.parent(dir) ?? "") ?? ""
+    let packed = bundle.ends_with(".app")
+    let command = std.sys.command(if packed { "/usr/bin/open" } else { std.path.join(dir, "bloodyagent") })
+    if packed { std.sys.arg(mut command, bundle) }
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true
+    }) ?? return
+    let detached = child.detach()
+    match move detached {
+        .Ok(pid) => { let _ = pid }
+        .Err(failure) => {
+            let std.sys.IoDetachError { child, error } = move failure
+            let _ = error
+            std.sys.IoChild.abort(move child)
+        }
+    }
+}

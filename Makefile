@@ -5,6 +5,7 @@ SHELL := /bin/bash
 export BLOOD_JOBS ?= 2
 APP := .build/release/bloodyagent.app
 BIN := $(APP)/Contents/MacOS
+NOTCH := $(APP)/Contents/Helpers/Notch.app
 SUPPORT := $(HOME)/Library/Application Support/bloodyagent
 HEX_APP ?= $(if $(wildcard /Applications/Hex.app/Contents/MacOS/blood-hex),/Applications/Hex.app,$(SUPPORT)/Hex.app)
 HEX_HASH := 4b2f10ec1889980efdcc751d1ce757d49f6ae8c78fc1b8d95b8c6e267f242ad7
@@ -36,15 +37,19 @@ build: .build/bloodyagent.icns
 	cd ui && blood build --release -o ../$(BIN)/bloodyagent
 	for part in voice desktop; do (cd "$$part" && blood build --release -o "../$(BIN)/bag$$part") || exit 1; done
 	cd secureform && blood build --release -o "../$(BIN)/secureform"
+	mkdir -p $(NOTCH)/Contents/MacOS
+	cp notch/Info.plist $(NOTCH)/Contents/
+	cd notch && blood build --release -o "../$(NOTCH)/Contents/MacOS/bagnotch"
 	$(MAKE) sign
 
 sign:
 	for exe in $(BIN)/bag*; do codesign --force $(SIGN_FLAGS) --sign "$(IDENTITY)" "$$exe" || exit 1; done
+	codesign --force $(SIGN_FLAGS) --sign "$(IDENTITY)" $(NOTCH)
 	codesign --force $(SIGN_FLAGS) --sign "$(IDENTITY)" $(APP)
 	codesign --verify --deep --strict $(APP)
 
 check:
-	for part in . voice desktop ui benchmarks secureform secureform/linux mascot mascot_cg mascot_draw design/tone design/kit design/studio tests/fake_monid; do (cd "$$part" && blood check && blood lint) || exit 1; done
+	for part in . voice desktop ui benchmarks secureform secureform/linux mascot mascot_cg mascot_draw design/tone notch design/kit design/studio tests/fake_monid; do (cd "$$part" && blood check && blood lint) || exit 1; done
 
 test:
 	(cd tests/fake_monid && blood build -o fake-monid)

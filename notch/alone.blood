@@ -1,0 +1,46 @@
+namespace notch
+
+/// The word after `--name`, or nothing.
+fn option(args: Vec<str>, name: str) -> str {
+    for i in 0u64..args.len() {
+        if args[i] == name && i + 1u64 < args.len() { return args[i + 1u64].clone() }
+    }
+    ""
+}
+
+fn mark_path(home: str) -> str { std.path.join(home, "notch.pid") }
+
+/// True when another notch already serves this workspace. A number left by a
+/// crash may belong to any program by now, so its name is checked too.
+fn someone_else(home: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let pid = (std.sys.Fs.read_text(mark_path(home)) ?? "").trim().clone()
+    if pid.is_empty() || (std.num.parse_u64(pid) ?? 0u64) == 0u64 { return false }
+    let c = std.sys.command("/bin/ps")
+    c.args = ["-p", pid, "-o", "comm="]
+    let out = std.sys.Process.run_status(c) ?? return false
+    out.stdout.trim().ends_with("bagnotch")
+}
+
+fn leave_mark(home: str) needs { std.sys.Fs, std.sys.Process } {
+    let _ = std.sys.write_text(mark_path(home), "${std.sys.Process.pid()}\n") ?? ()
+}
+
+/// The app takes the mark away to ask this one to leave.
+fn still_wanted(home: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if home.is_empty() { return true }
+    (std.sys.Fs.read_text(mark_path(home)) ?? "").trim() == "${std.sys.Process.pid()}"
+}
+
+test "only a living notch keeps another from starting, and taking its mark away ends it" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("notch")?
+        defer tmp.close()?
+        let home = tmp.path().clone()
+        assert !someone_else(home)
+        leave_mark(home)
+        // This test is alive but it is no notch.
+        assert still_wanted(home) && !someone_else(home)
+        std.sys.Fs.remove(mark_path(home))?
+        assert !still_wanted(home) && still_wanted("")
+    }
+}

@@ -1,0 +1,452 @@
+namespace notch
+
+// Native AppKit component library. Every visual value comes from tokens.blood.
+// Components expose default, hover, pressed, focused, disabled and (where it
+// applies) loading or invalid states. The currently applied state for hover and
+// keyboard focus is managed by apply_hover/apply_focus.
+
+// ----- Basic geometry, views and text -----
+
+fn ns(s: str) -> Id needs { Mac } {
+    provide { std.mem.Arena } {
+        Mac.nsstr(Mac.string(), std.ffi.CStr.from_str(s) ?? c"")
+    }
+}
+
+fn color(r: f64, g: f64, b: f64, a: f64) -> Id needs { Mac } {
+    Mac.rgb(Mac.color(), r, g, b, a)
+}
+
+fn ink_id(i: Ink) -> Id needs { Mac } {
+    color(i.r, i.g, i.b, i.a)
+}
+
+fn symbol(name: str, desc: str) -> Id needs { Mac } {
+    Mac.icon(Mac.images(), ns(name), ns(desc))
+}
+
+fn view(c: Id, r: Rect) -> Id needs { Mac } {
+    Mac.init(Mac.alloc(c), r)
+}
+
+fn rect(x: f64, y: f64, w: f64, h: f64) -> Rect {
+    Rect { x, y, w, h }
+}
+
+@derive(Copy, Eq)
+enum TextAlign { left, center, right }
+
+fn align_code(a: TextAlign) -> i64 {
+    match a { .left => 0i64, .center => 1i64, .right => 2i64 }
+}
+
+@derive(Copy, Eq)
+enum TextFlow { single, wrap, select }
+
+fn style_font(role: TextRole) -> Id needs { Mac } {
+    let st = type_style(role)
+    if st.mono { Mac.mono_font(Mac.fonts(), st.size, st.weight) } else { Mac.font(Mac.fonts(), st.size, st.weight) }
+}
+
+fn ui_text_view(text: str, role: TextRole, ink: Ink, align: TextAlign, flow: TextFlow) -> Id needs { Mac } {
+    let v = Mac.init(Mac.alloc(Mac.text()), rect(0.0, 0.0, 10.0, 10.0))
+    Mac.bezeled(v, false)
+    Mac.bordered(v, false)
+    Mac.draws(v, false)
+    Mac.editable(v, false)
+    Mac.selectable(v, false)
+    Mac.focus_ring(v, 0u64)
+    Mac.set_font(v, style_font(role))
+    Mac.value(v, ns(text))
+    Mac.ink(v, ink_id(ink))
+    Mac.align(v, align_code(align))
+    match flow {
+        .single => { Mac.wrap(v, 4i64); Mac.lines(v, 1i64) },
+        .wrap => { Mac.wrap(v, 0i64); Mac.lines(v, 0i64) },
+        .select => { Mac.wrap(v, 0i64); Mac.lines(v, 0i64); Mac.selectable(v, true) }
+    }
+    v
+}
+
+fn ui_text_ink(parent: Id, r: Rect, text: str, role: TextRole, ink: Ink, align: TextAlign, flow: TextFlow) -> Id needs { Mac } {
+    let v = ui_text_view(text, role, ink, align, flow)
+    Mac.frame(v, r)
+    Mac.add(parent, v)
+    v
+}
+
+fn ui_glyph(parent: Id, r: Rect, name: str, desc: str, ink: Ink) -> Id needs { Mac } {
+    let v = view(Mac.picture(), r)
+    Mac.set_icon(v, symbol(name, desc))
+    Mac.icon_color(v, ink_id(ink))
+    Mac.scaling(v, 3)
+    Mac.add(parent, v)
+    v
+}
+
+fn ui_layer(v: Id, radius: f64, bg: Ink, border: Ink, width: f64) needs { Mac } {
+    Mac.wants_layer(v, true)
+    let layer = Mac.layer(v)
+    Mac.radius(layer, radius)
+    Mac.masks(layer, true)
+    Mac.background(layer, Mac.cg(ink_id(bg)))
+    Mac.border_width(layer, width)
+    Mac.border_color(layer, Mac.cg(ink_id(border)))
+}
+
+fn ui_box(parent: Id, r: Rect, radius: f64, bg: Ink, border: Ink, width: f64) -> Id needs { Mac } {
+    let v = view(Mac.view(), r)
+    ui_layer(v, radius, bg, border, width)
+    Mac.add(parent, v)
+    v
+}
+
+fn ui_rect(parent: Id, r: Rect, radius: f64, bg: Ink) -> Id needs { Mac } {
+    let v = view(Mac.view(), r)
+    ui_layer(v, radius, bg, ink(0.0, 0.0, 0.0, 0.0), 0.0)
+    Mac.add(parent, v)
+    v
+}
+
+fn ui_hit(parent: Id, r: Rect, label: str, radius: f64) -> Id needs { Mac } {
+    let v = view(Mac.button(), r)
+    Mac.button_type(v, 1u64)
+    Mac.bezel(v, 2i64)
+    Mac.bordered(v, false)
+    Mac.enable(v, true)
+    Mac.title(v, ns(""))
+    Mac.tip(v, ns(label))
+    Mac.a11y(v, ns(label))
+    if radius > 0.0 {
+        ui_layer(v, radius, ink(0.0, 0.0, 0.0, 0.0), ink(0.0, 0.0, 0.0, 0.0), 0.0)
+    }
+    Mac.add(parent, v)
+    v
+}
+
+fn pressed(v: Id) -> bool needs { Mac } {
+    if Mac.state(v) == 0i64 { return false }
+    Mac.set_state(v, 0i64)
+    true
+}
+
+fn ui_spinner(parent: Id, r: Rect, light_on_dark: bool) -> Id needs { Mac } {
+    let spinner = view(Mac.progress_class(), r)
+    Mac.progress_style(spinner, 1u64)
+    Mac.size(spinner, 1i64)
+    Mac.displayed_when_stopped(spinner, false)
+    if light_on_dark {
+        Mac.set_appearance(spinner, Mac.named(Mac.appearance(), ns("NSAppearanceNameDarkAqua")))
+    }
+    Mac.add(parent, spinner)
+    Mac.spin_start(spinner, Option.None)
+    spinner
+}
+
+fn read_variants(dark: bool) -> Variants needs { Mac, std.sys.Env, std.sys.Process } {
+    let force = std.sys.Env.var("BLOODYAGENT_GLASS").unwrap_or("")
+    let solid = std.sys.Env.var("BLOODYAGENT_SOLID").unwrap_or("") == "1" || force == "solid"
+    let ws = Mac.shared_workspace(Mac.workspace_class())
+    let contrast = Mac.display_increase_contrast(ws)
+    let reduce_t = Mac.display_reduce_transparency(ws) || solid
+    let reduce_m = Mac.display_reduce_motion(ws)
+    let glass = Mac.class_named(c"NSGlassEffectView").is_some()
+    Variants {
+        dark
+        increased_contrast: contrast
+        reduce_transparency: reduce_t
+        reduce_motion: reduce_m
+        glass_available: glass
+        force_fallback: force == "off"
+    }
+}
+
+@derive(Copy)
+struct GlassSurface {
+    outer: Id
+    content: Id
+    backing: Id
+    kind: MaterialKind
+}
+
+// Shared surface for all floating chrome. The backing view inside the content
+// layer guarantees text contrast over any content passing beneath the glass.
+fn ui_glass_surface(parent: Id, r: Rect, radius: f64, solid: Ink, backing: Ink, border: Ink, tint: Option<Ink>, effect_mat: i64, t: Tokens) -> GlassSurface needs { Mac } {
+    let kind = t.material.kind
+    if kind == MaterialKind.glass {
+        if Mac.class_named(c"NSGlassEffectView") is .Some(cls) {
+            let g = view(cls, r)
+            Mac.radius(g, radius)
+            Mac.glass_style(g, t.material.glass_style)
+            if tint is .Some(tint_ink) { Mac.tint(g, ink_id(tint_ink)) }
+            let c = view(Mac.view(), rect(0.0, 0.0, r.w, r.h))
+            let back = ui_rect(c, rect(0.0, 0.0, r.w, r.h), radius, backing)
+            Mac.content(g, c)
+            Mac.add(parent, g)
+            return GlassSurface { outer: g, content: c, backing: back, kind }
+        }
+    }
+    if kind == MaterialKind.effect {
+        let wrap = view(Mac.view(), r)
+        ui_layer(wrap, radius, ink(0.0, 0.0, 0.0, 0.0), border, t.stroke.glass)
+        let effect = view(Mac.material(), rect(0.0, 0.0, r.w, r.h))
+        Mac.set_material(effect, effect_mat)
+        Mac.blending_mode(effect, t.material.blending_within)
+        Mac.set_state(effect, t.material.effect_active)
+        Mac.add(wrap, effect)
+        let c = view(Mac.view(), rect(0.0, 0.0, r.w, r.h))
+        let back = ui_rect(c, rect(0.0, 0.0, r.w, r.h), radius, backing)
+        Mac.add(wrap, c)
+        Mac.add(parent, wrap)
+        return GlassSurface { outer: wrap, content: c, backing: back, kind }
+    }
+    let box = ui_box(parent, r, radius, solid, border, t.stroke.control)
+    GlassSurface { outer: box, content: box, backing: box, kind: MaterialKind.solid }
+}
+
+@derive(Copy, Eq)
+enum ButtonKind { primary, secondary, quiet, destructive, icon, icon_primary }
+
+@derive(Copy, Eq)
+enum ControlState { normal, hover, pressed, focused, disabled, loading, invalid }
+
+@derive(Copy, Eq)
+enum Layer { content, glass }
+
+@derive(Copy)
+struct Paint {
+    bg: Ink
+    border: Ink
+    bw: f64
+    fg: Ink
+    icon: Ink
+}
+
+
+fn button_paint(kind: ButtonKind, state: ControlState, layer: Layer, t: Tokens) -> Paint {
+    let p = t.palette
+    let clear = clear_ink()
+    let is_primary = kind == ButtonKind.primary || kind == ButtonKind.icon_primary
+    let is_destructive = kind == ButtonKind.destructive
+    let is_secondary = kind == ButtonKind.secondary
+    let on_glass = layer == Layer.glass
+    if is_primary {
+        let bg = if state == ControlState.hover || state == ControlState.loading { p.action.primary_hover }
+            else if state == ControlState.pressed { p.action.primary_pressed }
+            else if state == ControlState.disabled { p.action.primary_disabled }
+            else { p.action.primary }
+        let border = if state == ControlState.focused { p.border.focus } else { bg }
+        let bw = if state == ControlState.focused { t.stroke.focus } else { t.stroke.control }
+        let fg = if state == ControlState.disabled { with_alpha(p.action.primary_text, 0.78) } else { p.action.primary_text }
+        return Paint { bg, border, bw, fg, icon: fg }
+    }
+    if is_destructive {
+        let bg = if state == ControlState.hover || state == ControlState.loading { p.action.destructive_hover }
+            else if state == ControlState.pressed { p.action.destructive_pressed }
+            else if state == ControlState.disabled { p.action.primary_disabled }
+            else { p.action.destructive }
+        let border = if state == ControlState.focused { p.border.focus } else { bg }
+        let bw = if state == ControlState.focused { t.stroke.focus } else { t.stroke.control }
+        let fg = if state == ControlState.disabled { with_alpha(p.action.destructive_text, 0.78) } else { p.action.destructive_text }
+        return Paint { bg, border, bw, fg, icon: fg }
+    }
+    if is_secondary {
+        let bg = if state == ControlState.hover || state == ControlState.loading { p.action.secondary_hover }
+            else if state == ControlState.pressed { p.action.secondary_pressed }
+            else if state == ControlState.disabled { p.surface.sunken }
+            else if on_glass { p.action.secondary }
+            else { p.action.secondary }
+        let fg = if state == ControlState.disabled { p.content.disabled }
+            else if on_glass { p.content.on_glass }
+            else { p.action.secondary_text }
+        let border = if state == ControlState.focused { p.border.focus }
+            else if state == ControlState.disabled { p.border.subtle }
+            else { p.border.control }
+        let bw = if state == ControlState.focused { t.stroke.focus } else { t.stroke.control }
+        return Paint { bg, border, bw, fg, icon: fg }
+    }
+    // quiet and icon
+    let bg = if state == ControlState.hover { p.action.quiet_hover }
+        else if state == ControlState.pressed { p.action.quiet_pressed }
+        else if state == ControlState.loading { p.action.quiet_hover }
+        else { clear }
+    let fg = if state == ControlState.disabled { p.content.disabled }
+        else if on_glass { p.content.on_glass }
+        else { p.content.primary }
+    let border = if state == ControlState.focused { p.border.focus } else { clear }
+    let bw = if state == ControlState.focused { t.stroke.focus } else { 0.0 }
+    Paint { bg, border, bw, fg, icon: fg }
+}
+
+fn ui_button_draw(parent: Id, r: Rect, kind: ButtonKind, title: str, icon: str, label: str, state: ControlState, layer: Layer, t: Tokens) -> Id needs { Mac } {
+    let paint = button_paint(kind, state, layer, t)
+    let radius = r.h * 0.5
+    let surface = ui_box(parent, r, radius, paint.bg, paint.border, paint.bw)
+    let is_icon_only = kind == ButtonKind.icon || kind == ButtonKind.icon_primary || title.is_empty()
+    let light_on_dark = kind == ButtonKind.primary || kind == ButtonKind.icon_primary || kind == ButtonKind.destructive
+    let role = if r.h < 32.0 { TextRole.button_small } else { TextRole.button }
+    let glyph = if r.h < 30.0 { 13.0 } else if r.w < 40.0 { 15.0 } else { 16.0 }
+    if state == ControlState.loading {
+        if is_icon_only {
+            let spinner = ui_spinner(surface, rect((r.w - 16.0) * 0.5, (r.h - 16.0) * 0.5, 16.0, 16.0), light_on_dark)
+            let _ = spinner
+        } else {
+            let _ = ui_spinner(surface, rect(12.0, (r.h - 16.0) * 0.5, 16.0, 16.0), light_on_dark)
+            let _ = ui_text_ink(surface, rect(32.0, (r.h - 18.0) * 0.5, r.w - 42.0, 18.0), title, role, paint.fg, TextAlign.left, TextFlow.single)
+        }
+    } else if is_icon_only {
+        if !icon.is_empty() {
+            let _ = ui_glyph(surface, rect((r.w - glyph) * 0.5, (r.h - glyph) * 0.5, glyph, glyph), icon, label, paint.icon)
+        }
+    } else if icon.is_empty() {
+        let _ = ui_text_ink(surface, rect(10.0, (r.h - 18.0) * 0.5, r.w - 20.0, 18.0), title, role, paint.fg, TextAlign.center, TextFlow.single)
+    } else {
+        let _ = ui_glyph(surface, rect(12.0, (r.h - glyph) * 0.5, glyph, glyph), icon, label, paint.icon)
+        let _ = ui_text_ink(surface, rect(30.0, (r.h - 18.0) * 0.5, r.w - 38.0, 18.0), title, role, paint.fg, TextAlign.left, TextFlow.single)
+    }
+    let hit = ui_hit(parent, r, label, radius)
+    if state == ControlState.disabled { Mac.enable(hit, false) }
+    hit
+}
+
+fn ui_button(parent: Id, r: Rect, kind: ButtonKind, title: str, icon: str, label: str, state: ControlState, t: Tokens) -> Id needs { Mac } {
+    ui_button_draw(parent, r, kind, title, icon, label, state, Layer.content, t)
+}
+
+// A floating glass button. Non-primary kinds stay neutral glass; only the
+// primary kind receives the accent tint.
+fn ui_glass_button_custom(parent: Id, r: Rect, kind: ButtonKind, title: str, icon: str, label: str, state: ControlState, solid: Ink, backing: Ink, border: Ink, effect_mat: i64, t: Tokens) -> Id needs { Mac } {
+    let is_primary = kind == ButtonKind.primary || kind == ButtonKind.icon_primary
+    let radius = r.h * 0.5
+    let surface = if is_primary {
+        ui_glass_surface(parent, r, radius, t.palette.action.primary, t.palette.glass.primary_backing, t.palette.action.primary, Option.Some(t.palette.action.primary), effect_mat, t)
+    } else {
+        ui_glass_surface(parent, r, radius, solid, backing, border, Option<Ink>.None, effect_mat, t)
+    }
+    let fg = if is_primary {
+        if state == ControlState.disabled { with_alpha(t.palette.action.primary_text, 0.78) } else { t.palette.action.primary_text }
+    } else if state == ControlState.disabled {
+        with_alpha(t.palette.content.on_glass, 0.42)
+    } else {
+        t.palette.content.on_glass
+    }
+    let is_icon_only = title.is_empty() || kind == ButtonKind.icon || kind == ButtonKind.icon_primary
+    let role = if r.h < 32.0 { TextRole.button_small } else { TextRole.button }
+    let glyph = if r.h < 30.0 { 13.0 } else if r.w < 40.0 { 15.0 } else { 16.0 }
+    if state == ControlState.loading {
+        if is_icon_only {
+            let _ = ui_spinner(surface.content, rect((r.w - 16.0) * 0.5, (r.h - 16.0) * 0.5, 16.0, 16.0), true)
+        } else {
+            let _ = ui_spinner(surface.content, rect(12.0, (r.h - 16.0) * 0.5, 16.0, 16.0), is_primary)
+            let _ = ui_text_ink(surface.content, rect(30.0, (r.h - 18.0) * 0.5, r.w - 38.0, 18.0), title, role, fg, TextAlign.left, TextFlow.single)
+        }
+    } else if is_icon_only {
+        if !icon.is_empty() {
+            let _ = ui_glyph(surface.content, rect((r.w - glyph) * 0.5, (r.h - glyph) * 0.5, glyph, glyph), icon, label, fg)
+        }
+    } else if icon.is_empty() {
+        let _ = ui_text_ink(surface.content, rect(10.0, (r.h - 18.0) * 0.5, r.w - 20.0, 18.0), title, role, fg, TextAlign.center, TextFlow.single)
+    } else {
+        let _ = ui_glyph(surface.content, rect(11.0, (r.h - glyph) * 0.5, glyph, glyph), icon, label, fg)
+        let _ = ui_text_ink(surface.content, rect(29.0, (r.h - 18.0) * 0.5, r.w - 36.0, 18.0), title, role, fg, TextAlign.left, TextFlow.single)
+    }
+    let hit = ui_hit(surface.content, rect(0.0, 0.0, r.w, r.h), label, radius)
+    if state == ControlState.focused {
+        Mac.wants_layer(hit, true)
+        let layer = Mac.layer(hit)
+        Mac.border_width(layer, t.stroke.focus)
+        Mac.border_color(layer, Mac.cg(ink_id(if is_primary { t.palette.border.focus } else { t.palette.border.focus })))
+    }
+    if state == ControlState.disabled { Mac.enable(hit, false) }
+    hit
+}
+
+fn ui_panel_glass_button(parent: Id, r: Rect, kind: ButtonKind, title: str, icon: str, label: str, state: ControlState, t: Tokens) -> Id needs { Mac } {
+    ui_glass_button_custom(parent, r, kind, title, icon, label, state, t.notch.card, t.notch.glass_backing, t.notch.glass_border, t.material.effect_notch, t)
+}
+
+// ----- Text fields -----
+
+fn ui_text_color(view: Id, ink: Ink) needs { Mac } {
+    Mac.ink(view, ink_id(ink))
+}
+
+fn ui_glyph_color(view: Id, ink: Ink) needs { Mac } {
+    Mac.icon_color(view, ink_id(ink))
+}
+
+fn ui_layer_colors(view: Id, bg: Ink, border: Ink) needs { Mac } {
+    let layer = Mac.layer(view)
+    Mac.background(layer, Mac.cg(ink_id(bg)))
+    Mac.border_color(layer, Mac.cg(ink_id(border)))
+}
+
+fn ui_set_layer_bg(view: Id, bg: Ink) needs { Mac } {
+    Mac.background(Mac.layer(view), Mac.cg(ink_id(bg)))
+}
+
+fn ui_clear_window_background(win: Id) needs { Mac } {
+    Mac.background(win, ink_id(ink(0.0, 0.0, 0.0, 0.0)))
+}
+
+@derive(Copy)
+struct PanelButton {
+    hit: Id
+    label: Id
+    icon: Id
+}
+
+fn panel_glass_button(parent: Id, r: Rect, primary: bool, title: str, icon: str, label: str, t: Tokens) -> PanelButton needs { Mac } {
+    let p = t.palette
+    let radius = r.h * 0.5
+    let surface = if primary {
+        ui_glass_surface(parent, r, radius, p.action.primary, p.glass.primary_backing, p.action.primary, Option.Some(p.action.primary), t.material.effect_notch, t)
+    } else {
+        ui_glass_surface(parent, r, radius, t.notch.card, t.notch.glass_backing, t.notch.glass_border, Option<Ink>.None, t.material.effect_notch, t)
+    }
+    let fg = if primary { p.action.primary_text } else { p.content.on_glass }
+    let role = if r.h < 32.0 { TextRole.button_small } else { TextRole.button }
+    let glyph_size = if r.h < 32.0 { 13.0 } else { 15.0 }
+    let icon_id = ui_glyph(surface.content, rect(11.0, (r.h - glyph_size) * 0.5, glyph_size, glyph_size), icon, label, fg)
+    let label_id = ui_text_ink(surface.content, rect(29.0, (r.h - 18.0) * 0.5, r.w - 36.0, 18.0), title, role, fg, TextAlign.left, TextFlow.single)
+    let hit = ui_hit(surface.content, rect(0.0, 0.0, r.w, r.h), label, radius)
+    PanelButton { hit, label: label_id, icon: icon_id }
+}
+
+
+fn ui_set_layer_radius(view: Id, radius: f64) needs { Mac } {
+    Mac.radius(Mac.layer(view), radius)
+}
+
+// The click target marker shown while a model proposes a mouse click.
+fn ui_target_window() -> Id needs { Mac } {
+    let t = tokens_for(Variants { dark: true })
+    let r = rect(0.0, 0.0, 48.0, 48.0)
+    let win = Mac.make_panel(Mac.alloc(Mac.panel()), r, 128, 2, false)
+    Mac.opaque(win, false)
+    Mac.background(win, ink_id(clear_ink()))
+    Mac.shadow(win, false)
+    Mac.pass_through(win, true)
+    Mac.level(win, 25)
+    Mac.behavior(win, 257)
+    Mac.hides(win, false)
+    let root = view(Mac.view(), r)
+    Mac.content(win, root)
+    for i in 0u64..3u64 {
+        let inset = i.to_f64() * 2.0
+        let size = 48.0 - 2.0 * inset
+        let ring = view(Mac.view(), rect(inset, inset, size, size))
+        Mac.wants_layer(ring, true)
+        let layer = Mac.layer(ring)
+        Mac.radius(layer, size * 0.5)
+        Mac.border_width(layer, if i == 1u64 { t.stroke.focus } else { t.stroke.hair })
+        let tone = if i == 1u64 { t.palette.action.primary } else { t.palette.content.on_accent }
+        Mac.border_color(layer, Mac.cg(ink_id(tone)))
+        Mac.add(root, ring)
+    }
+    win
+}
+
+
+// ----- Checkbox -----
+

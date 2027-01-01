@@ -1,0 +1,22 @@
+/// The voice control at the top of the screen. It is its own small program, so it stays when
+/// this window closes, and there is never more than one of it.
+namespace panel
+
+fn notch_path(dir: str) -> str { std.path.join(std.path.parent(dir) ?? "", "Helpers/Notch.app/Contents/MacOS/bagnotch") }
+
+fn start_notch(dir: str, home: str) needs { std.sys.Process, std.sys.Fs } {
+    if !std.os.macos() { return }
+    let packed = notch_path(dir)
+    let exe = if std.sys.Fs.exists(packed) ?? false { packed } else { std.path.join(dir, "bagnotch") }
+    if !(std.sys.Fs.exists(exe) ?? false) { return }
+    let _ = plat_spawn_detached(exe, ["--bin", dir.clone(), "--home", home.clone()])
+}
+
+/// It sees the request within a tenth of a second and leaves by itself.
+fn stop_notch(home: str) needs { std.sys.Fs } {
+    let _ = std.sys.Fs.remove(std.path.join(home, "notch.pid")) ?? ()
+}
+
+test "the notch sits in its own app inside ours" {
+    assert notch_path("/Applications/bloodyagent.app/Contents/MacOS") == "/Applications/bloodyagent.app/Contents/Helpers/Notch.app/Contents/MacOS/bagnotch"
+}
