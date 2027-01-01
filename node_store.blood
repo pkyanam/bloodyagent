@@ -41,6 +41,10 @@ struct PairingFile {
     expires_ms: u64 = 0u64
     attempts: u32 = 0u32
     created_ms: u64 = 0u64
+    // True when the owner explicitly opened an older-device pairing window
+    // (`bloody node pair --older`): a post-quantum node then accepts an
+    // Ed25519 device key, which is not post-quantum, until it is upgraded.
+    allow_older: bool = false
 }
 
 @derive(std.Json)
@@ -389,7 +393,7 @@ fn device_approve(home: str, prefix: str, caps: u32, now: u64) -> Option<DeviceJ
 // True while any device that is not revoked still uses an Ed25519 key. The
 // node keeps accepting Ed25519 device and host keys during the upgrade window
 // and drops them once every remaining device is post-quantum.
-fn devices_use_ed25519(home: str) -> bool needs { std.sys.Fs } {
+priv fn devices_use_ed25519(home: str) -> bool needs { std.sys.Fs } {
     for d in devices_load(home).devices {
         if d.status != "revoked" && ssh_pubkey_type(d.client_pub) == "ssh-ed25519" { return true }
     }
@@ -416,18 +420,45 @@ fn device_is_revoked(home: str, id: str) -> bool needs { std.sys.Fs } {
 // ---------- pairing codes ----------
 
 fn pairing_create(home: str, now: u64) -> Option<(str, u64)> needs { std.sys.Fs, std.sys.Random, std.Unsafe, bloodyagent.NodeCryptoDyn } {
+    pairing_create_older(home, now, false)
+}
+
+fn pairing_create_older(home: str, now: u64, allow_older: bool) -> Option<(str, u64)> needs { std.sys.Fs, std.sys.Random, std.Unsafe, bloodyagent.NodeCryptoDyn } {
     ensure_dir(home)
     let code = pairing_code_generate() ?? return .None
     let norm = pairing_code_normalize(code) ?? return .None
     let hash = pairing_code_hash(norm)
     let expires = now + NODE_PAIRING_TTL_MS
     let f = PairingFile {
-        version: 1u32, code_hash: std.enc.hex_str(hash), expires_ms: expires, attempts: 0u32, created_ms: now,
+        version: 1u32, code_hash: std.enc.hex_str(hash), expires_ms: expires, attempts: 0u32, created_ms: now, allow_older,
     }
     if !write_private_text(node_pairing_path(home), "${std.json.encode(f)}\n") { return .None }
     ensure_dir(node_ssh_dir(home))
     let _ = write_private_text(pairing_open_path(home), "1\n")
     .Some((code, expires))
+}
+
+// Whether the current pairing window explicitly allows an older (Ed25519)
+// device key on a post-quantum node.
+fn pairing_older_allowed(home: str) -> bool needs { std.sys.Fs } {
+    let .Some(f) = pairing_load(home) else { return false }
+    f.allow_older
+}
+
+// Can this node accept a pairing request from a device of `client_type`?
+// Returns PAIR_KEY_OK, PAIR_KEY_NEEDS_OLDER or PAIR_KEY_UNSUPPORTED. Pure so
+// both pairing directions can be tested without real ML-DSA OpenSSH.
+const PAIR_KEY_OK: u8 = 0u8
+const PAIR_KEY_NEEDS_OLDER: u8 = 1u8
+const PAIR_KEY_UNSUPPORTED: u8 = 2u8
+
+fn pair_key_verdict(client_type: str, node_pq: bool, older_ok: bool) -> u8 {
+    let is_ed = client_type == SSH_PUB_ED25519
+    let is_pq = client_type == SSH_PUB_MLDSA || client_type == SSH_PUB_MLDSA_KEY
+    if !is_ed && !is_pq { return PAIR_KEY_UNSUPPORTED }
+    if is_pq && !node_pq { return PAIR_KEY_UNSUPPORTED }
+    if is_ed && node_pq && !older_ok { return PAIR_KEY_NEEDS_OLDER }
+    PAIR_KEY_OK
 }
 
 fn pairing_load(home: str) -> Option<PairingFile> needs { std.sys.Fs } {

@@ -92,41 +92,33 @@ struct NodeHostKeys {
     pair_pat: str = "ssh-ed25519"
     primary_path: str = ""
     primary_pub: str = ""
+    legacy_pub: str = ""
 }
 
 // Chooses the node's host keys and accepted signature algorithms. On an
-// OpenSSH with ssh-mldsa44-ed25519 the ML-DSA+Ed25519 host key is primary.
-// The old Ed25519 host key stays available only while an Ed25519 device (or
-// an in-flight upgrade) still needs it; once every remaining device is
-// post-quantum it is removed and sshd offers ML-DSA only.
+// OpenSSH with ssh-mldsa44-ed25519 the ML-DSA+Ed25519 host key is primary for
+// new workspaces. The Ed25519 host key is kept as well so an older workspace
+// (one whose OpenSSH has no ML-DSA) can pair when the owner opens the older
+// device window (`bloody node pair --older`); that window, not the host key
+// choice, is what limits Ed25519 devices.
 fn prepare_node_host_keys(home: str, algos: SshAlgos) -> Option<NodeHostKeys> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
     let .Some(primary) = ensure_host_key_file(home.clone(), algos.host_key_type.clone(), "bloody-node".clone()) else { return .None }
-    let dir = node_ssh_dir(home.clone())
-    let ed_path = "${dir}/ssh_host_ed25519_key"
-    let legacy_devices = devices_use_ed25519(home.clone())
     if !algos.pq_signatures {
         return .Some(NodeHostKeys {
             host_keys: [primary.0.clone()], host_key_algs: "ssh-ed25519".clone(), pubkey_algs: "ssh-ed25519".clone(),
-            pair_pat: "ssh-ed25519".clone(), primary_path: primary.0, primary_pub: primary.1,
+            pair_pat: "ssh-ed25519".clone(), primary_path: primary.0, primary_pub: primary.1, legacy_pub: "",
         })
     }
-    if !legacy_devices {
-        remove_quiet(ed_path.clone())
-        remove_quiet("${ed_path}.pub".clone())
-    }
+    let dir = node_ssh_dir(home.clone())
+    let ed_path = "${dir}/ssh_host_ed25519_key"
+    let .Some(legacy) = ensure_host_key_file(home, "ed25519".clone(), "bloody-node-ed25519".clone()) else { return .None }
     let pq_alg = SSH_PQ_SIG.clone()
-    if exists_opt(ed_path.clone()) {
-        return .Some(NodeHostKeys {
-            host_keys: [primary.0.clone(), ed_path],
-            host_key_algs: "${pq_alg},ssh-ed25519".clone(),
-            pubkey_algs: if legacy_devices { "${pq_alg},ssh-ed25519".clone() } else { pq_alg.clone() },
-            pair_pat: if legacy_devices { "ssh-ed25519|ssh-mldsa44-ed25519*".clone() } else { "ssh-mldsa44-ed25519*".clone() },
-            primary_path: primary.0, primary_pub: primary.1,
-        })
-    }
     .Some(NodeHostKeys {
-        host_keys: [primary.0.clone()], host_key_algs: pq_alg.clone(), pubkey_algs: pq_alg.clone(),
-        pair_pat: "ssh-mldsa44-ed25519*".clone(), primary_path: primary.0, primary_pub: primary.1,
+        host_keys: [primary.0.clone(), ed_path],
+        host_key_algs: "${pq_alg},ssh-ed25519".clone(),
+        pubkey_algs: "${pq_alg},ssh-ed25519".clone(),
+        pair_pat: "ssh-ed25519|ssh-mldsa44-ed25519*".clone(),
+        primary_path: primary.0, primary_pub: primary.1, legacy_pub: legacy.1,
     })
 }
 
@@ -166,7 +158,61 @@ fn handle_bridge_connection(fd: std.os.Fd, mut rt: NodeRuntime) needs { std.sys.
     let _ = serve_connection(fd, mut rt, peer.peer_id.clone(), inbox)
 }
 
-fn node_run(opts: RunOptions) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Unix, std.os.Libc, NodeOs, NodeCryptoDyn, std.Unsafe } {
+fn sshd_pid_path(home: str) -> str { "${home}/ssh/sshd.pid" }
+
+fn process_command_line(pid: u32) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/ps".clone())
+    for a in ["-p".clone(), "${pid}".clone(), "-o".clone(), "command=".clone()] { std.sys.arg(mut cmd, a) }
+    cmd.timeout_ns = 3_000_000_000u64
+    let res = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => return "".clone() }
+    res.stdout.trim().clone()
+}
+
+// Stops an sshd left behind by a node that was killed hard (SIGKILL or a
+// crash). The pid comes from our own sshd.pid AND must be alive AND its
+// command line must contain this node folder's exact sshd_config path. Never
+// by process name alone, so a recycled pid that happens to be sshd is left
+// alone.
+fn process_state(pid: u32) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/ps".clone())
+    for a in ["-p".clone(), "${pid}".clone(), "-o".clone(), "stat=".clone()] { std.sys.arg(mut cmd, a) }
+    cmd.timeout_ns = 3_000_000_000u64
+    let res = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => return "".clone() }
+    res.stdout.trim().clone()
+}
+
+// Alive and not an unreaped zombie (a direct child that already exited still
+// answers kill(pid, 0) until it is waited for).
+fn pid_running(pid: u32) -> bool needs { std.sys.Process } {
+    if !pid_alive(pid) { return false }
+    let st = process_state(pid)
+    if st.is_empty() { return false }
+    !st.starts_with("Z")
+}
+
+fn stop_orphan_sshd(home: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let pid_path = sshd_pid_path(home.clone())
+    let .Some(text) = read_opt(pid_path.clone()) else { return }
+    let pid_u64 = std.num.parse_u64(text.trim()) ?? 0u64
+    if pid_u64 == 0u64 || pid_u64 > 4_294_967_295u64 { remove_quiet(pid_path); return }
+    let pid = pid_u64.to_u32()
+    if !pid_running(pid) { remove_quiet(pid_path); return }
+    let cfg_path = "${home}/ssh/sshd_config"
+    if !process_command_line(pid).contains(cfg_path) { remove_quiet(pid_path); return }
+    rt_log("stopping orphaned sshd (pid ${pid}) from a previous node run")
+    let _ = try { std.sys.Process.kill(pid.to_u64(), std.os.SIGTERM)?; true } catch { std.os.Errno { .. } => false }
+    let n: u64 = 0u64
+    while n < 50u64 && pid_running(pid) {
+        std.sys.Clock.sleep(std.time.millis(20i64))
+        n += 1u64
+    }
+    if pid_running(pid) {
+        let _ = try { std.sys.Process.kill(pid.to_u64(), std.sys.SIGKILL)?; true } catch { std.os.Errno { .. } => false }
+    }
+    remove_quiet(pid_path)
+}
+
+fn node_run(opts: RunOptions) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Unix, std.sys.Signals, std.os.Libc, NodeOs, NodeCryptoDyn, std.Unsafe } {
     if running_as_root() {
         rt_log("refusing to run as root; run as the logged-in user")
         return 1u8
@@ -187,6 +233,16 @@ fn node_run(opts: RunOptions) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Pro
         rt_log("the node folder and CLI path must not contain spaces or quotes")
         return 1u8
     }
+    if status_load(home.clone()) is .Some(st) {
+        if pid_running(st.pid) {
+            rt_log("a node is already running for this folder (pid ${st.pid}); stop it with `bloody node stop` first")
+            return 1u8
+        }
+        status_clear(home.clone())
+    }
+    // A previous run may have been killed with SIGKILL or crashed before it
+    // could stop its sshd. Stop that orphan now (pid + our config path).
+    stop_orphan_sshd(home.clone())
     if !node_policy_ensure(home) {
         rt_log("cannot write the default policy in ${home}")
         return 1u8
@@ -326,14 +382,32 @@ fn node_run(opts: RunOptions) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Pro
         sessions: [], lease: Lease {}, watcher, live_idx: .None, last_notified_lease_state: LEASE_NONE,
         stop_now: false, watch_events_file: env_or_empty("BLOODYAGENT_NODE_TEST_WATCH"), started_ms: now_ms(),
         port: opts.port, status_state: 255u8, status_fencing: 0u64, status_bot: "", status_device: "",
-        pq_signatures: algos.pq_signatures,
+        pq_signatures: algos.pq_signatures, legacy_host_pub: hk.legacy_pub.clone(),
     }
     stop_clear(home)
     let caps_text = cap_names(offered)
     let signin = if algos.pq_signatures { "post-quantum (ssh-mldsa44-ed25519@openssh.com)" } else { "classical only (Ed25519) - sign-in not yet ready for post-quantum policy" }
     rt_say("bloody node listening\n  ssh      127.0.0.1:${opts.port}${if bind_addrs.len() > 1u64 { " and ${bind_addrs[1]}" } else { "" }}\n  mode     ${mode}\n  device   ${node_id}\n  host key ${ssh_pubkey_type(host_pub.clone())}\n  kex      ${algos.kex} (only)\n  ciphers  ${algos.ciphers} (only)\n  sign-in  ${signin}\n  caps     ${caps_text}\n  policy   exec=${level_name(policy.exec_level)} files=${level_name(policy.files_level)} screen=${level_name(policy.screen_level)} input=${level_name(policy.input_level)}\n")
     let _ = status_save(home, NodeStatusFile { pid: std.sys.Process.pid(), port: opts.port, mode: mode.clone(), addr: "127.0.0.1:${opts.port}", started_ms: rt.started_ms })
+    let sig_open: Option<std.sys.SignalWatcher> = try { let w = std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int].to_vec())?; .Some(w) } catch { std.sys.IoError { .. } => .None }
+    let .Some(sigs) = sig_open else {
+        rt_log("cannot watch termination signals; stopping")
+        std.sys.IoChild.abort(move sshd_child)
+        runtime_close(rt)
+        std.sys.Net.close_quiet(move listener)
+        remove_quiet(sock_path.clone())
+        if exists_opt(frames_tmp.clone()) { remove_quiet(frames_tmp.clone()) }
+        status_clear(home.clone())
+        stop_clear(home.clone())
+        return 1u8
+    }
     while true {
+        let sig: Option<std.sys.Signal> = try { std.sys.Signals.try_recv(sigs)? } catch { std.sys.IoError { .. } => .None }
+        if sig is .Some(sigv) {
+            rt_log("received termination signal; stopping our sshd and exiting")
+            let _ = sigv
+            rt.stop_now = true
+        }
         let now = now_ms()
         periodic_local(mut rt, now)
         if rt.stop_now { break }
@@ -357,6 +431,7 @@ fn node_run(opts: RunOptions) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Pro
             }
         }
     }
+    let _closed = try { std.sys.Signals.close(move sigs)?; true } catch { std.sys.IoError { .. } => false }
     std.sys.IoChild.abort(move sshd_child)
     runtime_close(rt)
     std.sys.Net.close_quiet(move listener)

@@ -54,7 +54,7 @@ fn node_help() needs { std.sys.Stdio } {
     cli_outln("  stop                      stop the running node at once (also stops its sshd)")
 }
 
-fn cmd_node_run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Unix, std.os.Libc, NodeOs, NodeCryptoDyn, std.Unsafe } {
+fn cmd_node_run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Unix, std.sys.Signals, std.os.Libc, NodeOs, NodeCryptoDyn, std.Unsafe } {
     let mode = cli_flag(args.clone(), "--mode")
     let bind = cli_flag(args.clone(), "--bind")
     let port_raw = cli_flag(args.clone(), "--port")
@@ -70,17 +70,28 @@ fn cmd_node_run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Process, std.
     })
 }
 
-fn cmd_node_pair() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.Unsafe, bloodyagent.NodeCryptoDyn } {
+fn cmd_node_pair(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.Unsafe, bloodyagent.NodeCryptoDyn } {
     let home = node_home_path()
     let _ = ensure_ready_dir(home)
+    let older = cli_has(args, "--older")
     let now = now_ms()
-    let .Some(res) = pairing_create(home, now) else {
-        cli_errln("bloody node: cannot create a pairing code in ${home}")
+    let res_opt = if older { pairing_create_older(home, now, true) } else { pairing_create(home, now) }
+    let .Some(res) = res_opt else {
+        cli_errln("bloody node: cannot create a pairing code in the node folder")
         return 1u8
     }
     let (code, expires) = res
+    let algos = ssh_algos()
     cli_outln("Pairing code: ${code}")
     cli_outln("Valid for 10 minutes (until ${expires / 1000u64} epoch seconds), one use only.")
+    if older {
+        cli_outln("OLDER-DEVICE WINDOW OPEN: this also accepts an Ed25519 device key from a machine whose OpenSSH has no ML-DSA yet.")
+        cli_outln("WARNING: that Ed25519 sign-in is NOT post-quantum (sign-in not yet ready); it will be replaced by an ML-DSA key once the other machine is updated and approved here.")
+    } else if algos.pq_signatures {
+        cli_outln("ML-DSA device keys only (post-quantum). An older machine without ML-DSA needs the explicit window: bloody node pair --older")
+    } else {
+        cli_outln("This machine's OpenSSH has no ML-DSA, so this pairing uses Ed25519 (sign-in not yet ready for post-quantum policy) and mlkem768x25519 key exchange.")
+    }
     cli_outln("On the workspace: bloody computer add-node --name <name> --addr <host> --port <port> --code ${code}")
     cli_outln("The code authenticates only the first SSH key exchange; compare the six-word phrase shown here and on the workspace.")
     cli_outln("Then approve the device here: bloody node approve <device> --caps exec,files,screen,input")
@@ -368,10 +379,10 @@ fn cmd_node_bridge(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sy
     node_bridge(home, mode)
 }
 
-fn node_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Unix, std.os.Libc, NodeOs, NodeCryptoDyn, std.Unsafe } {
+fn node_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Unix, std.sys.Signals, std.os.Libc, NodeOs, NodeCryptoDyn, std.Unsafe } {
     let sub = cli_arg(args.clone(), 1)
     if sub == "run" { return cmd_node_run(args) }
-    if sub == "pair" { return cmd_node_pair() }
+    if sub == "pair" { return cmd_node_pair(args) }
     if sub == "status" { return cmd_node_status() }
     if sub == "policy" { return cmd_node_policy(args) }
     if sub == "stop" { return cmd_node_stop() }
@@ -471,18 +482,15 @@ fn cmd_computer_add(args: Vec<str>, ws_home: str) -> u8 needs { std.sys.Env, std
         cli_errln("ssh log: ${ws_ssh_log(ws_home)}")
         return 1u8
     }
-    // The workspace device key (its public key line) identifies this device.
-    let .Some((_key_path, pub_line)) = ws_ssh_ensure_key(ws_home.clone(), algos.clone()) else {
-        cli_errln("bloody computer: paired, but the workspace key disappeared")
-        return 1u8
-    }
-    let ws_dev = ssh_pubkey_id(pub_line) ?? ""
+    // The workspace device key the node registered (Ed25519 or ML-DSA)
+    // identifies this device.
+    let ws_dev = ssh_pubkey_id(outcome.workspace_pub.clone()) ?? ""
     let wp = if full_access { workspace_policy_full() } else if policy_text.is_empty() { [LEVEL_ASK, LEVEL_ASK, LEVEL_ASK, LEVEL_ASK] } else { parse_workspace_policy(policy_text) }
     let entry = NodeLinkEntry {
         name: name.clone(), node_host_pub: outcome.node_host_pub.clone(), node_id: outcome.node_id.clone(),
         addr: addr.clone(), port, user: user.clone(), created_ms: now_ms(),
         policy: [wp[0].to_u32(), wp[1].to_u32(), wp[2].to_u32(), wp[3].to_u32()].to_vec(),
-        full_access, pq_signin: algos.pq_signatures,
+        full_access, pq_signin: outcome.pq,
     }
     if !node_links_upsert(ws_home.clone(), entry) {
         cli_errln("bloody computer: paired, but could not save the node link")
@@ -497,10 +505,15 @@ fn cmd_computer_add(args: Vec<str>, ws_home: str) -> u8 needs { std.sys.Env, std
     cli_outln("PAIRING PHRASE: ${outcome.phrase}")
     cli_outln("  Compare these six words with the ones printed by the node (its log / `bloody node pending`). They must match exactly.")
     cli_outln("saved computer '${name}' · ${user}@${addr}:${port} · workspace policy exec=${level_name(wp[0])} files=${level_name(wp[1])} screen=${level_name(wp[2])} input=${level_name(wp[3])}")
-    if algos.pq_signatures {
+    if outcome.pq {
         cli_outln("device key  ssh-mldsa44-ed25519 + Ed25519 (post-quantum sign-in ready)")
+    } else if algos.pq_signatures {
+        cli_outln("device key  Ed25519 (sign-in is NOT YET READY for post-quantum policy: this node's OpenSSH accepted only Ed25519; it will be upgraded once that node gets ML-DSA)")
     } else {
-        cli_outln("device key  Ed25519 (sign-in is NOT YET READY for post-quantum policy: this OpenSSH has no ssh-mldsa44-ed25519@openssh.com)")
+        cli_outln("device key  Ed25519 (sign-in is NOT YET READY for post-quantum policy: this OpenSSH has no ssh-mldsa44-ed25519@openssh.com; it will be replaced once both machines are updated)")
+    }
+    if !outcome.detail.is_empty() && outcome.detail.contains("older-device window") {
+        cli_outln("note        ${outcome.detail}")
     }
     cli_outln("The workspace device ${device_id_short(ws_dev)} is still pending on the node. On the node run:")
     cli_outln("  bloody node pending    (check the phrase matches)")
@@ -530,9 +543,14 @@ fn cmd_computer_list(ws_home: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
 fn cmd_computer_remove(args: Vec<str>, ws_home: str) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } {
     let name = cli_arg(args, 2)
     if name.is_empty() { cli_errln("bloody computer: remove NAME"); return 2u8 }
+    let .Some(entry) = find_node_link(node_links_load(ws_home.clone()), name.clone()) else {
+        cli_errln("bloody computer: no computer named ${name}")
+        return 1u8
+    }
     if node_links_remove(ws_home.clone(), name.clone()) {
-        let _ = remove_quiet(ws_known_hosts(ws_home));
-        cli_outln("removed computer '${name}' from this workspace; revoke the SSH key on the node with `bloody node revoke <device>`")
+        // Remove only this node's pinned host-key line; other nodes keep their pins.
+        let _ = ws_known_hosts_remove(ws_home, entry.addr.clone(), entry.port);
+        cli_outln("removed computer '${name}' from this workspace (its host-key pin was removed; other nodes keep theirs); revoke the SSH key on the node with `bloody node revoke <device>`")
         0u8
     } else {
         cli_errln("bloody computer: no computer named ${name}")
@@ -566,7 +584,7 @@ fn cmd_computer_ping(args: Vec<str>, ws_home: str) -> u8 needs { std.sys.Fs, std
         entry0.clone()
     }
     let ws_policy = workspace_policy_from_entry(entry.clone())
-    let opened = ssh_open_session(ws_home.clone(), entry.addr.clone(), entry.port, entry.user.clone(), entry.node_host_pub.clone(), false, "".clone(), 0u64, ws_policy)
+    let opened = ssh_open_link(ws_home.clone(), entry.clone(), "".clone(), 0u64, ws_policy)
     if !opened.ok {
         cli_errln("bloody computer: ${opened.detail}")
         opened.ssh.close()
@@ -584,8 +602,7 @@ fn cmd_computer_ping(args: Vec<str>, ws_home: str) -> u8 needs { std.sys.Fs, std
     if ready.state != SESSION_READY {
         s.close()
         if ready.state == SESSION_PENDING_DEVICE || ready.state == SESSION_PENDING_CAPS {
-            let algos = ssh_algos()
-            if ws_ssh_ensure_key(ws_home, algos) is .Some(kp) {
+            if ws_ssh_key_for_link(ws_home, entry.pq_signin) is .Some(kp) {
                 let dev = ssh_pubkey_id(kp.1) ?? ""
                 cli_outln("Approve locally on the node: bloody node approve ${device_id_short(dev)} --caps exec,files,screen,input")
             }
