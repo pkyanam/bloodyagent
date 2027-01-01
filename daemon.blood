@@ -19,10 +19,53 @@ fn Book.agent_card(b:Book,name:str,e:Entry) -> AgentCard {
             break
         }
     }
-    AgentCard { kind:"agent", agent:name.clone(), text:e.text.clone(), id:e.id, description:e.description.clone(), preview, at }
+    let (status,status_at)=b.agent_status(name)
+    AgentCard { kind:"agent", agent:name.clone(), text:e.text.clone(), id:e.id, description:e.description.clone(), preview, at, bot:e.bot, look:e.look.clone(), status, status_at }
+}
+
+fn mascot_command(b:Book,a:Vec<str>) -> bool needs {std.sys.Stdio} fails {std.sys.IoError} {
+    if a.len()<3 || a[0]!="agent" || a[1]!="mascot" { return false }
+    require_agent(b,a[2])?
+    let e=b.agents.lookup(a[2]) ?? return true
+    let card=b.agent_card(a[2],e)
+    let svg=false
+    let size=256u64
+    let state_name="idle"
+    let override=""
+    let style_name="a"
+    let theme_name="light"
+    let phase=0u64
+    let i=3u64
+    while i<a.len() {
+        let flag=a[i]
+        if flag=="--svg" { svg=true }
+        else if flag=="--size" && i+1u64<a.len() { i+=1u64; size=std.num.parse_u64(a[i]) ?? fail team_error("Size must be a number") }
+        else if flag=="--state" && i+1u64<a.len() { i+=1u64; state_name=a[i].clone() }
+        else if flag=="--look" && i+1u64<a.len() { i+=1u64; override=a[i].clone() }
+        else if flag=="--style" && i+1u64<a.len() { i+=1u64; style_name=a[i].clone() }
+        else if flag=="--theme" && i+1u64<a.len() { i+=1u64; theme_name=a[i].clone() }
+        else if flag=="--phase" && i+1u64<a.len() { i+=1u64; phase=std.num.parse_u64(a[i]) ?? 0u64 }
+        else { fail team_error("Use agent mascot NAME [--svg] [--size N] [--state STATE] [--phase N] [--theme light|dark] [--style a|b|c] [--look CODE]") }
+        i+=1u64
+    }
+    let state=mascot.state_index(state_name) ?? fail team_error("Unknown mascot state")
+    let style=mascot.style_index(style_name) ?? fail team_error("Unknown mascot style")
+    let appearance=if theme_name=="dark" { 1u64 } else if theme_name=="light" { 0u64 } else { fail team_error("Theme must be light or dark") }
+    if !override.is_empty() && mascot.parse_code(override) is .None { fail team_error("Invalid look code") }
+    let code=if override.is_empty() { card.look.clone() } else { override.clone() }
+    let look=mascot.look_for(card.bot,code)
+    if svg {
+        let ph=phase % mascot.phase_count(state)
+        std.sys.Stdio.write_out("${mascot.svg(look,state,size.to_f64(),1.0,appearance,ph,style)}\n")?
+    } else {
+        let shown=if code.is_empty() { "auto" } else { code.clone() }
+        std.sys.Stdio.write_out("${mascot.describe(look)}\nseed ${card.bot} · look ${shown} · state ${mascot.state_name(state)} · style ${mascot.style_name(style)}\n")?
+    }
+    true
 }
 
 fn Book.read_command(b:Book,a:Vec<str>) -> bool needs {std.sys.Stdio} fails {std.sys.IoError} {
+    if a.len()>=3 && a[0]=="agent" && a[1]=="mascot" { return mascot_command(b,a)? }
     if a==["agent","list"] {
         for name in b.agents.keys_view() {
             let e=b.agents.lookup(name) ?? continue

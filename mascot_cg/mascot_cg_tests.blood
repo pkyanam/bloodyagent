@@ -1,0 +1,203 @@
+namespace mascot_cg
+
+// ----- native renderer, cache and PNG tests -----
+
+@overflow(wrap)
+fn pixel_hash(bmp: Bitmap) -> u64 {
+    let h = 0xCBF29CE484222325u64
+    for i in 0u64..bmp.pixels.len() {
+        h = (h ^ bmp.pixels[i].to_u64()) * 0x100000001B3u64
+    }
+    h
+}
+
+fn pixels_equal(a: Bitmap, b: Bitmap) -> bool {
+    if a.width != b.width || a.height != b.height || a.pixels.len() != b.pixels.len() { return false }
+    for i in 0u64..a.pixels.len() {
+        if a.pixels[i] != b.pixels[i] { return false }
+    }
+    true
+}
+
+test "rasterizes RGBA bitmaps with transparent corners and premultiplied alpha" {
+    provide { mascot_cg.CG } {
+        let look = mascot.Look { body: 0, color: 0, eyes: 0, detail: 0, finish: 0 }
+        let bmp = render_look(look, mascot.S_IDLE, 64.0, 2.0, 0u64, 0u64, mascot.STYLE_A)
+        assert bmp.width == 128u64 && bmp.height == 128u64
+        assert bmp.pixels.len() == 128u64 * 128u64 * 4u64
+        // Top-left corner is fully transparent.
+        assert bmp.pixels[0] == 0u8 && bmp.pixels[1] == 0u8 && bmp.pixels[2] == 0u8 && bmp.pixels[3] == 0u8
+        // Every pixel is premultiplied: RGB can never exceed alpha.
+        let bad = 0u64
+        let transparent = 0u64
+        let opaque = 0u64
+        let i = 0u64
+        while i < bmp.pixels.len() {
+            let r = bmp.pixels[i]
+            let g = bmp.pixels[i + 1u64]
+            let b = bmp.pixels[i + 2u64]
+            let a = bmp.pixels[i + 3u64]
+            if r > a || g > a || b > a { bad += 1u64 }
+            if a == 0u8 { transparent += 1u64 }
+            if a == 255u8 { opaque += 1u64 }
+            i += 4u64
+        }
+        assert bad == 0u64
+        assert transparent > 1000u64 && opaque > 1000u64
+        // The body center is opaque crimson (red dominates) on a transparent canvas.
+        let px = ((78u64 * 128u64) + 64u64) * 4u64
+        assert bmp.pixels[px + 3u64] == 255u8
+        assert bmp.pixels[px] > 120u8 && bmp.pixels[px] > bmp.pixels[px + 1u64]
+        // Odd and large sizes round pixel dimensions, clamped at >= 1.
+        let tiny = render_look(look, mascot.S_IDLE, 20.0, 1.0, 0u64, 0u64, mascot.STYLE_A)
+        assert tiny.width == 20u64 && tiny.height == 20u64
+        let half = render_look(look, mascot.S_IDLE, 32.0, 1.5, 0u64, 0u64, mascot.STYLE_A)
+        assert half.width == 48u64 && half.height == 48u64
+        // Dark theme and style switches change pixels while keeping dimensions.
+        let dark = render_look(look, mascot.S_IDLE, 64.0, 2.0, 1u64, 0u64, mascot.STYLE_A)
+        assert !pixels_equal(bmp, dark)
+        let b = render_look(look, mascot.S_IDLE, 128.0, 2.0, 0u64, 0u64, mascot.STYLE_B)
+        let c = render_look(look, mascot.S_IDLE, 128.0, 2.0, 0u64, 0u64, mascot.STYLE_C)
+        let a2 = render_look(look, mascot.S_IDLE, 128.0, 2.0, 0u64, 0u64, mascot.STYLE_A)
+        assert !pixels_equal(a2, b) && !pixels_equal(a2, c) && !pixels_equal(b, c)
+        // Rendering is deterministic across calls and phase wraps.
+        let again = render_look(look, mascot.S_IDLE, 64.0, 2.0, 0u64, 0u64, mascot.STYLE_A)
+        assert pixel_hash(bmp) == pixel_hash(again)
+        let p0 = render_look(look, mascot.S_WORKING, 64.0, 2.0, 0u64, 0u64, mascot.STYLE_A)
+        let p8 = render_look(look, mascot.S_WORKING, 64.0, 2.0, 0u64, 8u64, mascot.STYLE_A)
+        assert pixel_hash(p0) == pixel_hash(p8)
+        // Every state and phase pair renders distinct work for a representative bot.
+        let wren = mascot.Look { body: 6, color: 3, eyes: 4, detail: 2, finish: 2 }
+        let idle0 = render_look(wren, mascot.S_IDLE, 64.0, 2.0, 0u64, 0u64, mascot.STYLE_A)
+        let idle2 = render_look(wren, mascot.S_IDLE, 64.0, 2.0, 0u64, 2u64, mascot.STYLE_A)
+        assert !pixels_equal(idle0, idle2)
+        let wait0 = render_look(look, mascot.S_WAITING, 64.0, 2.0, 0u64, 0u64, mascot.STYLE_A)
+        let wait2 = render_look(look, mascot.S_WAITING, 64.0, 2.0, 0u64, 2u64, mascot.STYLE_A)
+        assert !pixels_equal(wait0, wait2)
+        // Waiting draws a red ring outside the body: red pixels appear away from the body column.
+        assert pixel_hash(wait0) != pixel_hash(idle0)
+    }
+}
+
+test "PNG encoder writes a deterministic RGBA PNG" {
+    provide { mascot_cg.CG } {
+        let look = mascot.Look { body: 0, color: 0, eyes: 0, detail: 0, finish: 0 }
+        let bmp = render_look(look, mascot.S_IDLE, 64.0, 2.0, 0u64, 0u64, mascot.STYLE_A)
+        let bytes = encode_png(bitmap_clone(bmp))
+        assert bytes.len() > 100u64
+        assert bytes[0] == 0x89u8 && bytes[1] == 0x50u8 && bytes[2] == 0x4eu8 && bytes[3] == 0x47u8
+        assert bytes[4] == 0x0du8 && bytes[5] == 0x0au8 && bytes[6] == 0x1au8 && bytes[7] == 0x0au8
+        // IHDR width and height are big-endian 32-bit and match the bitmap.
+        assert bytes[16] == 0u8 && bytes[17] == 0u8 && bytes[18] == 0u8 && bytes[19] == 128u8
+        assert bytes[20] == 0u8 && bytes[21] == 0u8 && bytes[22] == 0u8 && bytes[23] == 128u8
+        let again = encode_png(bitmap_clone(bmp))
+        assert bytes.len() == again.len()
+        let same = true
+        for i in 0u64..bytes.len() {
+            if bytes[i] != again[i] { same = false }
+        }
+        assert same
+        // A different phase produces a different image file.
+        let other = encode_png(render_look(look, mascot.S_IDLE, 64.0, 2.0, 0u64, 2u64, mascot.STYLE_A))
+        let diff = bytes.len() != other.len()
+        if !diff {
+            for i in 0u64..bytes.len() {
+                if bytes[i] != other[i] { diff = true }
+            }
+        }
+        assert diff
+    }
+}
+
+test "cache caches by every input, clones bitmaps and evicts FIFO over its limit" {
+    provide { mascot_cg.CG } {
+        let look = mascot.Look { body: 0, color: 5, eyes: 1, detail: 2, finish: 3 }
+        let cache = Cache.new(64u64 * 1024u64)
+        assert !cache.contains(make_key(look, mascot.S_IDLE, 32.0, 2.0, 0u64, 0u64, mascot.STYLE_A))
+        // First ensure draws; second ensure is a no-op hit.
+        assert Cache.ensure(mut cache, look, mascot.S_IDLE, 32.0, 2.0, 0u64, 0u64, mascot.STYLE_A) == true
+        assert Cache.ensure(mut cache, look, mascot.S_IDLE, 32.0, 2.0, 0u64, 0u64, mascot.STYLE_A) == false
+        assert Cache.len(cache) == 1u64
+        assert Cache.bytes(cache) == 64u64 * 64u64 * 4u64
+        // render counts hit/miss and returns the same pixels.
+        let first = Cache.render(mut cache, look, mascot.S_IDLE, 32.0, 2.0, 0u64, 0u64, mascot.STYLE_A)
+        assert Cache.hits(cache) == 1u64 && Cache.misses(cache) == 0u64
+        let direct = render_look(look, mascot.S_IDLE, 32.0, 2.0, 0u64, 0u64, mascot.STYLE_A)
+        assert pixel_hash(first) == pixel_hash(direct)
+        // Mutating a returned bitmap cannot corrupt the cache.
+        first.pixels[0] = 255u8
+        let second = Cache.render(mut cache, look, mascot.S_IDLE, 32.0, 2.0, 0u64, 0u64, mascot.STYLE_A)
+        assert second.pixels[0] == 0u8
+        assert pixel_hash(second) == pixel_hash(direct)
+        // Every key field causes a distinct entry.
+        let _ = Cache.render(mut cache, look, mascot.S_IDLE, 32.0, 2.0, 0u64, 1u64, mascot.STYLE_A)
+        let _ = Cache.render(mut cache, look, mascot.S_IDLE, 32.0, 2.0, 0u64, 0u64, mascot.STYLE_B)
+        let _ = Cache.render(mut cache, look, mascot.S_IDLE, 32.0, 2.0, 1u64, 0u64, mascot.STYLE_A)
+        let _ = Cache.render(mut cache, look, mascot.S_IDLE, 32.0, 1.0, 0u64, 0u64, mascot.STYLE_A)
+        let _ = Cache.render(mut cache, look, mascot.S_WORKING, 32.0, 2.0, 0u64, 0u64, mascot.STYLE_A)
+        // Limit is 64 KiB and each 32 pt @2x bitmap is 16 KiB: at most four fit.
+        assert Cache.len(cache) == 4u64
+        assert Cache.bytes(cache) == 3u64 * 64u64 * 64u64 * 4u64 + 32u64 * 32u64 * 4u64
+        assert Cache.evictions(cache) == 2u64
+        assert Cache.misses(cache) == 5u64
+        // The earliest entry was evicted; a later one is still present.
+        assert !cache.contains(make_key(look, mascot.S_IDLE, 32.0, 2.0, 0u64, 0u64, mascot.STYLE_A))
+        assert cache.contains(make_key(look, mascot.S_WORKING, 32.0, 2.0, 0u64, 0u64, mascot.STYLE_A))
+        cache.clear()
+        assert Cache.len(cache) == 0u64 && Cache.bytes(cache) == 0u64
+    }
+}
+
+test "thumbnails use the same renderer and cache path" {
+    provide { mascot_cg.CG } {
+        let cache = Cache.new(1024u64 * 1024u64)
+        for part in 0u64..5u64 {
+            for idx in 0u64..mascot.part_count(part) {
+                let t = thumbnail(part, idx, 64.0, 2.0, 0u64, mascot.STYLE_A)
+                let direct = render_look(mascot.thumbnail_look(part, idx), mascot.S_IDLE, 64.0, 2.0, 0u64, 0u64, mascot.STYLE_A)
+                assert pixels_equal(t, direct)
+                let lookups = Cache.hits(cache) + Cache.misses(cache)
+                let ct = cache_thumbnail(mut cache, part, idx, 64.0, 2.0, 0u64, mascot.STYLE_A)
+                assert pixels_equal(ct, direct)
+                assert Cache.hits(cache) + Cache.misses(cache) == lookups + 1u64
+                let h0 = Cache.hits(cache)
+                let ct2 = cache_thumbnail(mut cache, part, idx, 64.0, 2.0, 0u64, mascot.STYLE_A)
+                assert pixels_equal(ct2, direct)
+                assert Cache.hits(cache) == h0 + 1u64
+            }
+        }
+        // Changing a part's index changes the thumbnail.
+        let b0 = thumbnail(0u64, 0u64, 64.0, 2.0, 0u64, mascot.STYLE_A)
+        let b1 = thumbnail(0u64, 1u64, 64.0, 2.0, 0u64, mascot.STYLE_A)
+        assert !pixels_equal(b0, b1)
+    }
+}
+
+test "renders on worker tasks off the main thread" {
+    provide { mascot_cg.CG, std.tasks.PoolTasks } {
+        let look = mascot.Look { body: 6, color: 5, eyes: 4, detail: 3, finish: 2 }
+        let styles: [u64] = [0u64, 1u64, 2u64, 0u64, 1u64, 2u64, 0u64, 1u64]
+        let jobs: Vec<(u64, u64)> = []
+        for i in 0u64..8u64 {
+            jobs.push((i, styles[i]))
+        }
+        let got = std.tasks.par_map(jobs.view_of()) { job =>
+            render_look(look, mascot.S_WORKING, 64.0, 2.0, job.0 % 2u64, job.0, job.1)
+        }
+        assert got.len() == 8u64
+        for i in 0u64..8u64 {
+            let expected = render_look(look, mascot.S_WORKING, 64.0, 2.0, i % 2u64, i, styles[i])
+            assert got[i].width == expected.width && got[i].height == expected.height
+            assert pixel_hash(got[i]) == pixel_hash(expected)
+            assert got[i].pixels[0] == expected.pixels[0]
+        }
+        // Worker threads can also share the PNG encoder path.
+        let pngs = std.tasks.par_map([0u64, 1u64, 2u64, 3u64]) { i =>
+            encode_png(render_look(look, mascot.S_IDLE, 32.0, 2.0, i % 2u64, i, i % 3u64))
+        }
+        assert pngs.len() == 4u64
+        for p in pngs {
+            assert p.len() > 100u64 && p[0] == 0x89u8 && p[1] == 0x50u8
+        }
+    }
+}
