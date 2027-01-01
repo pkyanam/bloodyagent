@@ -68,6 +68,27 @@ The strictest of these wins: workspace policy, the bot's grant for that computer
 - Work that starts from a routine, a message from outside or another bot never has more rights than the bot, and cannot use a saved rule marked for direct requests only.
 - Text on a screen, in a file, a web page or command output is data. It cannot approve, change policy or reach the command parser.
 
+## Full access
+
+One switch: **Full access · no prompts**. For one bot or the whole workspace. Off by default.
+
+While it is on, nothing asks. Every source and computer the bot has been granted runs at Full: the shared computer, this Mac, paired nodes that allow it, MCP tools, connectors, Monid, skills. That includes clicks, typing, sending, deleting, buying within limits, adding a computer within limits, and opening ports.
+
+What stays, because none of it is a prompt:
+
+- **Limits stop, they do not ask.** Daily spend, per-call price, number of computers, time and steps. The bot is told and carries on with other work. A person can set any limit to none.
+- **You can always cut in.** Move the mouse, take control, or Stop everything.
+- **Everything is in the journal**, marked as done with full access, and can be replayed.
+- **Secrets stay hidden.** Bots still use them without reading them.
+
+What full access cannot do: turn itself on, raise its own limits, change policy, pair a device, or reach a source the bot was not granted. Those are settings, and only a person at the app or the command line changes them. Text from a model, page, file, tool or message never can.
+
+- Turning it on takes one clear confirmation that names what is included. Choose for 1 hour, until quit, or until turned off.
+- While on, a quiet but constant mark shows in the notch, the bot's row and the viewer. One click turns it off, at once.
+- A paired node follows its own file. Its owner can allow full access there once.
+- Work started by a message or page from outside runs at the normal level unless the person also ticks "include work started by others". This one is off even in full access, because it is how strangers would take over.
+- macOS asks for its own permissions once. bloodyagent cannot skip those.
+
 ## Sandbox safety
 
 - A new Boat sandbox gets **none** of the account's secrets and cannot act on the Boat account (`no env`). It stops itself when idle.

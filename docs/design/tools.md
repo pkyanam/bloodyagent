@@ -10,6 +10,7 @@ Everything a bot can use is a tool in one registry: shared computer, MCP servers
 - **Names and descriptions come from strangers.** They are shown and sent to the model as data. They cannot grant rights. Claims such as "read only" are hints for display, never a reason to skip a check.
 - If a tool's fingerprint changes after approval, its approval is void until a person looks at the difference.
 - Bots see few tools at a time. Each bot has a list of what it may use. Beyond about 20, the model gets `find_tool` and `describe_tool` instead of every schema. Results are bounded and large ones go to a file on the shared computer.
+- [Full access](computers.md#full-access) removes every prompt here too. Granting a source, and changed fingerprints of things that run as code, stay a person's decision made in settings.
 - Each bot is granted sources one by one. Nothing is on for every bot by accident.
 
 ## MCP
