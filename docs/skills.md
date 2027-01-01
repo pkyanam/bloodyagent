@@ -56,7 +56,7 @@ Strict messages for: symlinks (file, folder, resource or skill root), hidden/con
 
 ## CLI (`bloody skill`)
 
-`list [--bot B] [--json]` · `show NAME [--body] [--json]` · `add PATH|URL#COMMIT [--folder|--source bot --bot B|--git] [--path DIR] [--json]` · `diff NAME [--json]` · `review NAME [--accept]` · `enable NAME BOT… [--accept]` · `disable NAME [BOT…]` · `remove NAME` · `new NAME [--dir D]` · `check PATH|NAME [--installed] [--json]` · `activate NAME BOT [--json]` · `read NAME BOT PATH [--json]` · `catalog BOT [--json]`.
+`list [--bot B] [--json]` · `show NAME [--body] [--json]` · `add PATH|URL#COMMIT [--folder|--source bot --bot B|--git] [--path DIR] [--json]` · `diff NAME [--json]` · `review NAME [--accept] [--json]` · `sync-mcp SERVER [--json]` · `enable NAME BOT… [--accept]` · `disable NAME [BOT…]` · `remove NAME` · `new NAME [--dir D]` · `check PATH|NAME [--installed] [--json]` · `activate NAME BOT [--json]` · `read NAME BOT PATH [--json]` · `catalog BOT [--json]`. `review --accept` shows the difference and approves it; `sync-mcp` pulls the skills an MCP server offers through MCP's Skills extension into the pending area, unapproved and disabled until a person reviews them.
 
 ## What leaves the Mac
 

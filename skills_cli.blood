@@ -12,6 +12,8 @@ const SKILL_CLI_HELP: str = r#"bloody skill · Agent Skills
   add PATH --folder                      read an existing folder in place (never copied)
   add https://host/repo#COMMIT [--path D] fetch one pinned commit (skill at root, sole top folder, or D), validate, approve
   diff NAME [--json]                      changes since the approved version
+  review NAME [--accept] [--json]         show the diff and, with --accept, approve the current content
+  sync-mcp SERVER [--json]                pull skills offered by an MCP server (Skills extension) for review
   enable NAME BOT [BOT...] [--accept]     enable for named bots (--accept approves changed content)
   disable NAME [BOT...]                   disable for bots (all bots when none are named)
   remove NAME                             uninstall, revoke grants and delete managed copies
@@ -208,7 +210,7 @@ fn skill_cli_cmd_add(home: str, pos: Vec<str>, flags: Vec<str>, args: Vec<str>, 
     let git_flag = skill_cli_has(flags.clone(), "--git")
     let mode = if folder { "folder".clone() } else if !bot.is_empty() { "bot".clone() } else if git_flag { "git".clone() } else { "workspace".clone() }
     let subpath = skill_cli_value(args.clone(), "--path")
-    let res = skills_add_path(home.clone(), input.clone(), mode.clone(), bot.clone(), true, subpath)?
+    let res = skills_add(home.clone(), input.clone(), mode.clone(), bot.clone(), true, subpath)?
     let e = res.entry.clone()
     let cur = res.scanned.clone()
     let out = ""
@@ -380,7 +382,68 @@ fn skill_cli_cmd_catalog(home: str, pos: Vec<str>, json: bool) needs { std.sys.F
     }
 }
 
-fn skill_cli(args: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+fn skill_cli_cmd_review(home: str, name: str, accept: bool, json: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, SkillFailure } {
+    let d = skills_review(home.clone(), name.clone(), accept)?
+    let fp = ""
+    if accept {
+        let file = skills_load(home.clone())?
+        if skills_find_name(file, name.clone()) is .Some(e) {
+            fp = e.approved.clone()
+        }
+    }
+    if json {
+        skill_cli_out("{\"command\":\"skill.review\",\"name\":${std.json.encode(name)},\"changed\":${if d.changed { "true" } else { "false" }},\"accepted\":${if accept && d.changed { "true" } else { "false" }},\"approved\":${std.json.encode(fp)},\"diff\":${std.json.encode(d.text)}}\n")?
+    } else {
+        skill_cli_out(d.text)?
+        if accept && d.changed {
+            skill_cli_out("\nAccepted. Approved fingerprint: ${fp}\n")?
+        }
+    }
+}
+
+// Pulls the skills an MCP server offers (Skills extension) into the pending
+// area. Nothing is approved or enabled here: a person reviews each one.
+fn skill_cli_cmd_sync_mcp(home: str, server_id: str, json: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Dns, std.sys.Net, McpSecrets, SystemCrypto } fails { std.sys.IoError } {
+    if server_id.is_empty() {
+        skill_cli_err(json, "usage: bloody skill sync-mcp SERVER (an MCP server id from `bloody mcp list`)")?
+        std.sys.Process.exit(2)
+    }
+    let root = try { mcp_state_dir()? } catch {
+        McpFailure { message } => {
+            skill_cli_err(json, message)?
+            std.sys.Process.exit(2)
+            return
+        }
+    }
+    let server = try { mcp_cli_load_server(root.clone(), server_id.clone())? } catch {
+        McpFailure { message } => {
+            skill_cli_err(json, "unknown MCP server \"${skill_clean_line(server_id.clone(), 40)}\": ${message}")?
+            std.sys.Process.exit(2)
+            return
+        }
+    }
+    let ctx = mcp_cli_default_ctx(server.clone())
+    match skills_sync_mcp(home.clone(), server.clone(), root, ctx) {
+        .Ok(names) => {
+            if json {
+                for n in names {
+                    skill_cli_out("{\"command\":\"skill.sync\",\"server\":${std.json.encode(server.id)},\"name\":${std.json.encode(n)},\"state\":\"offered\"}\n")?
+                }
+                skill_cli_out("{\"command\":\"skill.sync.summary\",\"server\":${std.json.encode(server.id)},\"offered\":${names.len()}}\n")?
+            } else if names.is_empty() {
+                skill_cli_out("${server.id} offers no skills.\n")?
+            } else {
+                skill_cli_out("${server.id} offered ${names.len()} skill(s): ${std.text.join(names, ", ")}.\nNothing is enabled. Review one with `bloody skill show NAME`, then `bloody skill enable NAME BOT --accept`.\n")?
+            }
+        }
+        .Err(SkillFailure { message }) => {
+            skill_cli_err(json, message)?
+            std.sys.Process.exit(2)
+        }
+    }
+}
+
+fn skill_cli(args: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Dns, std.sys.Net, McpSecrets, SystemCrypto } fails { std.sys.IoError } {
     let sub = args.get_cloned(1).unwrap_or("".clone())
     let rest = if args.len() > 2u64 { args[2..].to_vec() } else { Vec.new<str>() }
     let (pos, flags) = skill_cli_options(rest.clone())
@@ -411,6 +474,13 @@ fn skill_cli(args: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std
                 fail skill_fail("usage: bloody skill diff NAME")
             }
             skill_cli_cmd_diff(home, pos[0].clone(), json)?
+        } else if sub == "review" {
+            if pos.is_empty() {
+                fail skill_fail("usage: bloody skill review NAME [--accept] [--json]")
+            }
+            skill_cli_cmd_review(home, pos[0].clone(), skill_cli_has(flags.clone(), "--accept"), json)?
+        } else if sub == "sync-mcp" {
+            skill_cli_cmd_sync_mcp(home, if pos.is_empty() { "".clone() } else { pos[0].clone() }, json)?
         } else if sub == "enable" {
             skill_cli_cmd_enable(home, pos, flags, json)?
         } else if sub == "disable" {

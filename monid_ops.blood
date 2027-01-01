@@ -273,13 +273,16 @@ fn monid_outcome_for_run(out_in: MonidRunOutcome, rec: MonidRunRecord, run_json:
     }
 }
 
-fn monid_save_record(home: str, rec: MonidRunRecord) needs { std.sys.Fs, std.sys.Clock } {
-    let lock = try { monid_lock(home.clone())? } catch { MonidFailure { .. } => return }
+// Persists one run record under the ledger lock. false means the ledger could
+// not be read or written: the caller must say so, because held or spent
+// amounts may then be stale. It is never dropped silently.
+fn monid_save_record(home: str, rec: MonidRunRecord) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let lock = try { monid_lock(home.clone())? } catch { MonidFailure { .. } => return false }
     defer std.sys.Fs.Lock.release(move lock)
-    let ledger = try { monid_ledger_load(home.clone())? } catch { MonidFailure { .. } => return }
-    let pruned = monid_ledger_prune(ledger.clone(), monid_day(rec.at))
+    let ledger = try { monid_ledger_load(home.clone())? } catch { MonidFailure { .. } => return false }
+    let pruned = monid_ledger_prune(ledger, monid_day(rec.at))
     let updated = monid_update_record(pruned, rec)
-    try { monid_ledger_save(home.clone(), updated)? } catch { MonidFailure { .. } => {} }
+    try { monid_ledger_save(home.clone(), updated)?; true } catch { MonidFailure { .. } => false }
 }
 
 // After an unclear POST /v1/run outcome: look the run up by tag. Never sends
@@ -291,7 +294,9 @@ fn monid_recover_by_tag(home: str, base: str, token: str, rec_in: MonidRunRecord
             let rec = rec_in.clone()
             rec.status = "unknown".clone()
             rec.detail = "outcome unclear (${message}); looked up by tag but the lookup failed. Not repeated; counted against today's limit until resolved."
-            monid_save_record(home.clone(), rec)
+            if !monid_save_record(home.clone(), rec) {
+                return .Err(monid_fail("${message}; and the unknown-run record could not be saved to the ledger, so today's limit may not count its held amount"))
+            }
             return .Err(monid_fail(message))
         }
     }
@@ -315,14 +320,18 @@ fn monid_recover_by_tag(home: str, base: str, token: str, rec_in: MonidRunRecord
                     if rec2.status == "unknown" {
                         rec2.status = "running".clone()
                     }
-                    monid_save_record(home.clone(), rec2.clone())
+                    if !monid_save_record(home.clone(), rec2.clone()) {
+                        return .Err(monid_fail("run ${rec2.run_id} was found by lookup but its ledger record could not be saved"))
+                    }
                     return .Ok(.Some(rec2))
                 }
             }
             if rec.status == "unknown" {
                 rec.status = "running".clone()
             }
-            monid_save_record(home.clone(), rec.clone())
+            if !monid_save_record(home.clone(), rec.clone()) {
+                return .Err(monid_fail("run ${rec.key} was found by lookup but its ledger record could not be saved"))
+            }
             .Ok(.Some(rec))
         }
     }
@@ -467,7 +476,7 @@ fn monid_run(base: str, token: str, home: str, provider: str, endpoint: str, opt
             rec.status = "declined".clone()
             rec.detail = boat_sanitize_inline("HTTP ${http.status} ${code} ${detail}", 240u64)
             rec.reserved_micros = 0u64
-            monid_save_record(home.clone(), rec)
+            let declared_saved = monid_save_record(home.clone(), rec)
             out.http_status = http.status
             out.status = if http.status == 402u16 { "payment_required".clone() } else { "declined".clone() }
             if http.status == 402u16 {
@@ -481,6 +490,9 @@ fn monid_run(base: str, token: str, home: str, provider: str, endpoint: str, opt
             } else {
                 out.message = "Monid did not run this endpoint (HTTP ${http.status} ${code}): ${detail}"
             }
+            if !declared_saved {
+                out.message = "${out.message} Warning: this declined attempt could not be written to the ledger, so its reserved amount may stay held until the day ends."
+            }
             return out
         }
     }
@@ -488,8 +500,12 @@ fn monid_run(base: str, token: str, home: str, provider: str, endpoint: str, opt
         let parsed = try { std.json.Doc.parse(http.body.clone())? } catch { std.json.Bad { .. } => return monid_unclear(base, token, home, out, rec_reserved, "the run answered with an unreadable body".clone()) }
         let root = parsed.root()
         let rec = monid_apply_run(rec_reserved.clone(), root.clone(), true)
-        monid_save_record(home.clone(), rec.clone())
-        return monid_outcome_for_run(out.clone(), rec.clone(), http.body.clone(), home.clone(), base.clone(), token.clone())
+        let saved = monid_save_record(home.clone(), rec.clone())
+        let result = monid_outcome_for_run(out.clone(), rec.clone(), http.body.clone(), home.clone(), base.clone(), token.clone())
+        if !saved {
+            result.message = "${result.message} Warning: the ledger record could not be saved, so today's budget may not reflect this run."
+        }
+        return result
     }
     let why = if http.ok { "HTTP ${http.status} from Monid".clone() } else { http.error.clone() }
     monid_unclear(base, token, home, out, rec_reserved, why)
@@ -512,10 +528,13 @@ fn monid_unclear(base: str, token: str, home: str, out_in: MonidRunOutcome, rec_
                 if detail_http.ok && detail_http.status == 200u16 {
                     let d2 = try { std.json.Doc.parse(detail_http.body.clone())? } catch { std.json.Bad { .. } => return monid_outcome_for_run(out, r, "".clone(), home, base, token) }
                     let r2 = monid_apply_run(r.clone(), d2.root(), true)
-                    monid_save_record(home.clone(), r2.clone())
+                    let saved = monid_save_record(home.clone(), r2.clone())
                     let res = monid_outcome_for_run(out.clone(), r2.clone(), detail_http.body.clone(), home.clone(), base.clone(), token.clone())
                     if res.status == "completed" || res.status == "running" {
                         res.message = "The run's first answer was lost (${why}); it was found by lookup and not sent again. ${res.message}"
+                    }
+                    if !saved {
+                        res.message = "${res.message} Warning: the ledger record could not be saved, so today's budget may not reflect this run."
                     }
                     return res
                 }
@@ -528,16 +547,22 @@ fn monid_unclear(base: str, token: str, home: str, out_in: MonidRunOutcome, rec_
         }
         .Ok(.None) => {
             rec_open.detail = "${why}; outcome unclear; lookup by tag found no run yet. Not repeated; counted against today's limit until resolved. Check later with `bloody monid runs --refresh`.".clone()
-            monid_save_record(home.clone(), rec_open.clone())
+            let held_saved = monid_save_record(home.clone(), rec_open.clone())
             out.status = "unknown".clone()
             out.message = "Outcome unclear: ${rec_open.detail}"
+            if !held_saved {
+                out.message = "${out.message} Warning: the unknown-run hold could not be saved to the ledger, so today's limit may not count it. Do not run this request again until the ledger is fixed."
+            }
             out
         }
         .Err(MonidFailure { message, .. }) => {
             rec_open.detail = "${why}; outcome unclear; lookup failed (${message}). Not repeated; counted against today's limit. Check later with `bloody monid runs --refresh`.".clone()
-            monid_save_record(home.clone(), rec_open.clone())
+            let held_saved = monid_save_record(home.clone(), rec_open.clone())
             out.status = "unknown".clone()
             out.message = "Outcome unclear: ${rec_open.detail}"
+            if !held_saved {
+                out.message = "${out.message} Warning: the unknown-run hold could not be saved to the ledger, so today's limit may not count it. Do not run this request again until the ledger is fixed."
+            }
             out
         }
     }
@@ -612,9 +637,14 @@ fn monid_refresh(base: str, token: str, home: str, only_key: str) -> MonidRefres
             }
         }
         if mut_resolved {
-            out.updated += 1u64
-            monid_save_record(home.clone(), mut_rec.clone())
-            out.records.push(mut_rec)
+            if monid_save_record(home.clone(), mut_rec.clone()) {
+                out.updated += 1u64
+                out.records.push(mut_rec)
+            } else {
+                // Found on Monid but not saved here: report it and keep it open.
+                out.still_open += 1u64
+                out.message = "${out.message} ${mut_rec.key}: the looked-up result could not be saved to the ledger.".clone()
+            }
         } else {
             out.still_open += 1u64
         }

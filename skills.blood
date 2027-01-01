@@ -95,21 +95,6 @@ fn skill_validate_name(name: str) fails { SkillFailure } {
     }
 }
 
-// Lenient check for skills written by other clients: spec problems are warnings.
-fn skill_name_warning(name: str, dir_name: str) -> str {
-    let reason = skill_name_reason(name.clone())
-    if !reason.is_empty() {
-        return "name \"${boat_sanitize_inline(name, 80)}\": ${reason}"
-    }
-    if !dir_name.is_empty() && name != dir_name {
-        return "name \"${name}\" does not match folder \"${boat_sanitize_inline(dir_name, 80)}\""
-    }
-    if skill_name_reserved(name.clone()) {
-        return "name \"${name}\" is reserved and cannot be enabled"
-    }
-    "".clone()
-}
-
 // ---- Hidden characters, UTF-8 length ----
 
 fn skill_cp_len(b: u8) -> u64 {
@@ -328,7 +313,7 @@ fn skill_allowed_tokens(raw: str) -> Vec<str> {
 
 // Does one allowed-tools token allow this tool id (`source/name`) or bare name?
 // `run_command` (Bash) tokens may carry a command prefix: Bash(git:*).
-fn skill_token_matches(token: str, tool_id: str, command: str) -> bool {
+priv fn skill_token_matches(token: str, tool_id: str, command: str) -> bool {
     let p = token.find("(") ?? token.len()
     let has_open = p < token.len()
     let base = if has_open { token[0..p].clone() } else { token.clone() }
@@ -386,7 +371,7 @@ fn skill_token_matches(token: str, tool_id: str, command: str) -> bool {
 // Narrows the bot's tools to those the skill's allowed-tools lists. The result
 // is always a subset of `bot_tools`: allowed-tools can never widen rights, and
 // an empty allowed-tools changes nothing.
-fn skill_narrow_tools(allowed_tools: str, bot_tools: Vec<str>, command: str) -> Vec<str> {
+priv fn skill_narrow_tools(allowed_tools: str, bot_tools: Vec<str>, command: str) -> Vec<str> {
     let tokens = skill_allowed_tokens(allowed_tools.clone())
     if tokens.is_empty() {
         return bot_tools.clone()
@@ -404,15 +389,6 @@ fn skill_narrow_tools(allowed_tools: str, bot_tools: Vec<str>, command: str) -> 
         }
     }
     out
-}
-
-fn skill_tool_narrowed(allowed_tools: str, tool_id: str) -> bool {
-    let tokens = skill_allowed_tokens(allowed_tools.clone())
-    if tokens.is_empty() {
-        return true
-    }
-    let narrowed = skill_narrow_tools(allowed_tools.clone(), [tool_id.clone()], "".clone())
-    narrowed.len() > 0u64
 }
 
 // ---- Frontmatter (strict YAML subset) ----
@@ -1260,9 +1236,12 @@ fn skill_register(home: str, entry: SkillEntry) needs { std.sys.Fs, std.sys.Env,
     }
 }
 
-fn skill_unregister(home: str, name: str) needs { std.sys.Fs, std.sys.Clock } {
+// Removes the skill's registry source and its bot grants. Fails loudly: a
+// skill left registered after removal would stay visible to bots.
+priv fn skill_unregister(home: str, name: str) needs { std.sys.Fs, std.sys.Clock } fails { SkillFailure } {
     let id = skill_source_id(name.clone())
-    try { tools_remove_source(home.clone(), id)? } catch {
-        CompFailure { .. } => {}
+    let ok = try { tools_remove_source(home.clone(), id)?; true } catch {
+        CompFailure { message } => fail skill_fail("could not remove the skill's registry entry and grants: ${message}"),
     }
+    let _ = ok
 }

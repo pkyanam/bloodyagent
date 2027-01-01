@@ -295,7 +295,7 @@ fn connector_source_id(instance: str) -> str {
 
 // Called by MCP after it connects a server for added connector `instance`:
 // registers the connector's tools in the registry, always at level "ask".
-fn connectors_register_source(home: str, instance: str, title: str, version: str, tools: Vec<ToolDef>) needs { std.sys.Fs, std.sys.Clock } fails { CompFailure } {
+priv fn connectors_register_source(home: str, instance: str, title: str, version: str, tools: Vec<ToolDef>) needs { std.sys.Fs, std.sys.Clock } fails { CompFailure } {
     let id = connector_source_id(instance.clone())
     let fixed: Vec<ToolDef> = []
     for t in tools {
@@ -635,8 +635,13 @@ fn connect_cli_remove(home: str, pos: Vec<str>, json: bool) needs { std.sys.Stdi
             return
         }
     }
-    // Revoke its grants and drop any registered tools for it.
-    try { tools_remove_source(home.clone(), connector_source_id(id.clone()))? } catch { CompFailure { .. } => {} }
+    // Revoke its grants and drop any registered tools for it. A failure here
+    // would leave the connector's grants behind, so it is reported, not ignored.
+    let unregistered = try { tools_remove_source(home.clone(), connector_source_id(id.clone()))?; true } catch { CompFailure { .. } => false }
+    if !unregistered {
+        connect_cli_err(json, "removed ${id} from your list, but its tool grants could not be revoked; check the registry file")?
+        std.sys.Process.exit(2)
+    }
     if json {
         connect_cli_out("{\"command\":\"connect.remove\",\"ok\":true,\"id\":${std.json.encode(id)}}\n")?
     } else {
