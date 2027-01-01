@@ -148,7 +148,7 @@ fn lease_grant(mut state: LeaseState, bot: str, reason: str, now_ms: u64, needs_
     state.renewed_ms = now_ms
     state.expires_ms = now_ms + LEASE_MS
     state.needs_screenshot = needs_screenshot
-    let shot = if needs_screenshot { " · fresh screenshot required before input".clone() } else { "".clone() }
+    let shot = if needs_screenshot { " · fresh screenshot required before input" } else { "" }
     lease_note(mut notes, "granted", bot.clone(), "screen lease granted to ${bot} (${reason}) · fence ${state.fence} · 5 min${shot}", state.fence)
 }
 
@@ -237,23 +237,23 @@ fn lease_advance(mut state: LeaseState, now_ms: u64, mut notes: Vec<LeaseNote>) 
 
 fn lease_stale_code(state: LeaseState, bot: str, fence: u64, now_ms: u64) -> str {
     if state.person {
-        return "person".clone()
+        return "person"
     }
     if state.holder == bot && state.fence == fence && now_ms >= state.expires_ms {
-        return "expired".clone()
+        return "expired"
     }
     if state.holder != bot {
-        return "not_holder".clone()
+        return "not_holder"
     }
     if state.fence != fence {
-        return "stale_fence".clone()
+        return "stale_fence"
     }
-    "stale".clone()
+    "stale"
 }
 
 // True when `fence` is the newest number and `bot` holds an active lease with
 // no person in control. Screenshot freshness is checked separately.
-fn lease_can_input(state: LeaseState, bot: str, fence: u64, now_ms: u64) -> bool {
+priv fn lease_can_input(state: LeaseState, bot: str, fence: u64, now_ms: u64) -> bool {
     !state.person && state.holder == bot && state.fence == fence && now_ms < state.expires_ms && !state.needs_screenshot
 }
 
@@ -267,7 +267,7 @@ fn lease_apply(state: LeaseState, event: LeaseEvent, now_ms: u64) -> LeaseStep {
     lease_advance(mut cur, now_ms, mut notes)
     match event {
         LeaseEvent.Tick => {
-            let code = if cur.holder.is_empty() { "idle".clone() } else { "tick".clone() }
+            let code = if cur.holder.is_empty() { "idle" } else { "tick" }
             lease_step(cur, true, code, notes)
         }
         LeaseEvent.Request { bot, reason } => {
@@ -398,11 +398,11 @@ fn lease_apply(state: LeaseState, event: LeaseEvent, now_ms: u64) -> LeaseStep {
                             j -= 1u64
                             let b = resumed[j].clone()
                             if lease_queue_index(cur, b) is .None {
-                                lease_queue_push_front(mut cur, LeaseWaiter { bot: b.clone(), reason: "handed back by person".clone(), since_ms: now_ms })
+                                lease_queue_push_front(mut cur, LeaseWaiter { bot: b.clone(), reason: "handed back by person", since_ms: now_ms })
                             }
                         }
                     }
-                    lease_grant(mut cur, first.clone(), "handed back by person".clone(), now_ms, true, mut notes)
+                    lease_grant(mut cur, first.clone(), "handed back by person", now_ms, true, mut notes)
                     lease_note(mut notes, "handed_back", first.clone(), "control handed back to ${first}; a fresh screenshot is required before its next input", cur.fence)
                 } else {
                     let k = resumed.len()
@@ -411,7 +411,7 @@ fn lease_apply(state: LeaseState, event: LeaseEvent, now_ms: u64) -> LeaseStep {
                         j -= 1u64
                         let b = resumed[j].clone()
                         if lease_queue_index(cur, b) is .None && cur.holder != b {
-                            lease_queue_push_front(mut cur, LeaseWaiter { bot: b.clone(), reason: "handed back by person".clone(), since_ms: now_ms })
+                            lease_queue_push_front(mut cur, LeaseWaiter { bot: b.clone(), reason: "handed back by person", since_ms: now_ms })
                         }
                         lease_note(mut notes, "handed_back", b.clone(), "control handed back to ${b}; it waits behind ${cur.holder}", cur.fence)
                     }
@@ -485,8 +485,8 @@ fn lease_invariants(state: LeaseState) -> bool {
 
 // ---- Tests ----
 
-fn test_lease_request(state: LeaseState, bot: str, now_ms: u64) -> LeaseStep {
-    lease_apply(state, LeaseEvent.Request { bot: bot.clone(), reason: "test".clone() }, now_ms)
+priv fn test_lease_request(state: LeaseState, bot: str, now_ms: u64) -> LeaseStep {
+    lease_apply(state, LeaseEvent.Request { bot: bot.clone(), reason: "test" }, now_ms)
 }
 
 test "lease: one holder, FIFO queue, release hands the screen to the next bot" {
@@ -501,7 +501,7 @@ test "lease: one holder, FIFO queue, release hands the screen to the next bot" {
     let r3 = test_lease_request(s2, "scout", 3_000u64)
     assert r3.state.queue.len() == 2u64 && r3.state.queue[0].bot == "atlas" && r3.state.queue[1].bot == "scout"
     let s3 = r3.state.clone()
-    let rel = lease_apply(s3, LeaseEvent.Release { bot: "ivy".clone(), fence: 1u64 }, 4_000u64)
+    let rel = lease_apply(s3, LeaseEvent.Release { bot: "ivy", fence: 1u64 }, 4_000u64)
     assert rel.accepted && rel.state.holder == "atlas" && rel.state.fence == 2u64
     assert rel.state.queue.len() == 1u64 && rel.state.queue[0].bot == "scout"
     assert lease_invariants(rel.state)
@@ -509,21 +509,21 @@ test "lease: one holder, FIFO queue, release hands the screen to the next bot" {
 
 test "lease: stale fence numbers are always rejected" {
     let a = test_lease_request(LeaseState {}, "ivy", 1_000u64)
-    let b = lease_apply(a.state, LeaseEvent.Release { bot: "ivy".clone(), fence: 1u64 }, 2_000u64)
+    let b = lease_apply(a.state, LeaseEvent.Release { bot: "ivy", fence: 1u64 }, 2_000u64)
     let c = test_lease_request(b.state, "atlas", 3_000u64)
     assert c.state.holder == "atlas" && c.state.fence == 2u64
     // Ivy's old number cannot click, renew, take a screenshot or release.
-    let old_input = lease_apply(c.state, LeaseEvent.Input { bot: "ivy".clone(), fence: 1u64 }, 4_000u64)
+    let old_input = lease_apply(c.state, LeaseEvent.Input { bot: "ivy", fence: 1u64 }, 4_000u64)
     assert !old_input.accepted && old_input.code == "not_holder"
-    let old_shot = lease_apply(c.state, LeaseEvent.Screenshot { bot: "atlas".clone(), fence: 1u64 }, 4_000u64)
+    let old_shot = lease_apply(c.state, LeaseEvent.Screenshot { bot: "atlas", fence: 1u64 }, 4_000u64)
     assert !old_shot.accepted && old_shot.code == "stale_fence"
-    let old_release = lease_apply(c.state, LeaseEvent.Release { bot: "atlas".clone(), fence: 1u64 }, 4_000u64)
+    let old_release = lease_apply(c.state, LeaseEvent.Release { bot: "atlas", fence: 1u64 }, 4_000u64)
     assert !old_release.accepted && old_release.state.holder == "atlas"
     // Atlas's own click with the newest number lands.
-    let ok = lease_apply(c.state.clone(), LeaseEvent.Input { bot: "atlas".clone(), fence: 2u64 }, 5_000u64)
+    let ok = lease_apply(c.state.clone(), LeaseEvent.Input { bot: "atlas", fence: 2u64 }, 5_000u64)
     assert ok.accepted && ok.code == "ok"
     // A future number is not accepted either.
-    let future = lease_apply(c.state, LeaseEvent.Input { bot: "atlas".clone(), fence: 3u64 }, 5_000u64)
+    let future = lease_apply(c.state, LeaseEvent.Input { bot: "atlas", fence: 3u64 }, 5_000u64)
     assert !future.accepted
 }
 
@@ -542,7 +542,7 @@ test "lease: expiry, renewal and the 30 minute cap while others wait" {
     let solo = test_lease_request(exp.state, "ivy", 400_000u64)
     let renew_at = 400_000u64 + 240_000u64
     while renew_at < 2_600_000u64 {
-        let renewed = lease_apply(solo.state, LeaseEvent.Renew { bot: "ivy".clone(), fence: solo.state.fence }, renew_at)
+        let renewed = lease_apply(solo.state, LeaseEvent.Renew { bot: "ivy", fence: solo.state.fence }, renew_at)
         assert renewed.accepted && renewed.state.holder == "ivy" && renewed.state.fence == solo.state.fence
         solo = renewed
         renew_at += 240_000u64
@@ -559,12 +559,12 @@ test "lease: expiry, renewal and the 30 minute cap while others wait" {
     let held = ivy_waits.state.clone()
     let act_at = 2_630_000u64
     while act_at < 2_600_000u64 + LEASE_MAX_HOLD_WAITING_MS {
-        let acted = lease_apply(held, LeaseEvent.Renew { bot: "atlas".clone(), fence: held.fence }, act_at)
+        let acted = lease_apply(held, LeaseEvent.Renew { bot: "atlas", fence: held.fence }, act_at)
         assert acted.accepted && acted.state.holder == "atlas"
         held = acted.state
         act_at += 30_000u64
     }
-    let near_cap = lease_apply(held, LeaseEvent.Renew { bot: "atlas".clone(), fence: held.fence }, 2_600_000u64 + LEASE_MAX_HOLD_WAITING_MS - 1_000u64)
+    let near_cap = lease_apply(held, LeaseEvent.Renew { bot: "atlas", fence: held.fence }, 2_600_000u64 + LEASE_MAX_HOLD_WAITING_MS - 1_000u64)
     assert near_cap.accepted && near_cap.state.holder == "atlas"
     assert near_cap.state.expires_ms == 2_600_000u64 + LEASE_MAX_HOLD_WAITING_MS
     let capped = lease_apply(near_cap.state, LeaseEvent.Tick, 2_600_000u64 + LEASE_MAX_HOLD_WAITING_MS)
@@ -579,8 +579,8 @@ test "lease: a person always wins and the bot stays paused until hand-back" {
     assert taken.state.fence == 2u64 && taken.state.paused == ["ivy"]
     assert !lease_is_paused(taken.state, "atlas")
     // Ivy's input and release are refused; ivy cannot re-request while paused.
-    assert !lease_apply(taken.state, LeaseEvent.Input { bot: "ivy".clone(), fence: 2u64 }, 2_100u64).accepted
-    assert lease_apply(taken.state, LeaseEvent.Release { bot: "ivy".clone(), fence: 2u64 }, 2_100u64).accepted == false
+    assert !lease_apply(taken.state, LeaseEvent.Input { bot: "ivy", fence: 2u64 }, 2_100u64).accepted
+    assert lease_apply(taken.state, LeaseEvent.Release { bot: "ivy", fence: 2u64 }, 2_100u64).accepted == false
     let retry = test_lease_request(taken.state, "ivy", 2_200u64)
     assert !retry.accepted && retry.code == "paused"
     // Atlas waits behind the person.
@@ -590,15 +590,15 @@ test "lease: a person always wins and the bot stays paused until hand-back" {
     let walked = lease_apply(queued.state, LeaseEvent.Tick, 3_000_000u64)
     assert walked.state.person && walked.state.holder.is_empty() && lease_is_paused(walked.state, "ivy")
     // Hand-back grants ivy a fresh fence and requires a fresh screenshot first.
-    let back = lease_apply(walked.state, LeaseEvent.PersonHandBack { bot: "".clone() }, 3_000_100u64)
+    let back = lease_apply(walked.state, LeaseEvent.PersonHandBack { bot: "" }, 3_000_100u64)
     assert back.accepted && !back.state.person && back.state.holder == "ivy"
     assert back.state.fence == 3u64 && back.state.needs_screenshot && !lease_is_paused(back.state, "ivy")
     assert back.state.queue.len() == 1u64 && back.state.queue[0].bot == "atlas"
-    let blocked = lease_apply(back.state, LeaseEvent.Input { bot: "ivy".clone(), fence: 3u64 }, 3_000_200u64)
+    let blocked = lease_apply(back.state, LeaseEvent.Input { bot: "ivy", fence: 3u64 }, 3_000_200u64)
     assert !blocked.accepted && blocked.code == "needs_screenshot"
-    let shot = lease_apply(back.state, LeaseEvent.Screenshot { bot: "ivy".clone(), fence: 3u64 }, 3_000_300u64)
+    let shot = lease_apply(back.state, LeaseEvent.Screenshot { bot: "ivy", fence: 3u64 }, 3_000_300u64)
     assert shot.accepted && !shot.state.needs_screenshot
-    let click = lease_apply(shot.state, LeaseEvent.Input { bot: "ivy".clone(), fence: 3u64 }, 3_000_400u64)
+    let click = lease_apply(shot.state, LeaseEvent.Input { bot: "ivy", fence: 3u64 }, 3_000_400u64)
     assert click.accepted && click.code == "ok"
     assert lease_can_input(click.state, "ivy", 3u64, 3_000_500u64)
     assert !lease_can_input(click.state, "ivy", 2u64, 3_000_500u64)
@@ -611,27 +611,27 @@ test "lease: hand-back with another holder queues the paused bot first" {
     assert next.code == "queued_person"
     // A second bot asks while the person is in control.
     let c = test_lease_request(next.state, "scout", 3_500u64)
-    let back = lease_apply(c.state, LeaseEvent.PersonHandBack { bot: "".clone() }, 4_000u64)
+    let back = lease_apply(c.state, LeaseEvent.PersonHandBack { bot: "" }, 4_000u64)
     assert back.state.holder == "ivy" && back.state.needs_screenshot
     assert back.state.queue.len() == 2u64 && back.state.queue[0].bot == "atlas" && back.state.queue[1].bot == "scout"
     // Hand back a specific paused bot while another bot holds: it goes first in the queue.
     let t2 = lease_apply(back.state, LeaseEvent.PersonTake, 5_000u64)
     assert t2.state.paused == ["ivy"]
-    let rel = lease_apply(test_lease_request(LeaseState {}, "scout", 6_000u64).state, LeaseEvent.Release { bot: "scout".clone(), fence: 1u64 }, 6_100u64)
+    let rel = lease_apply(test_lease_request(LeaseState {}, "scout", 6_000u64).state, LeaseEvent.Release { bot: "scout", fence: 1u64 }, 6_100u64)
     let held = test_lease_request(rel.state, "atlas", 6_200u64)
     assert held.state.holder == "atlas"
     let t3 = lease_apply(held.state, LeaseEvent.PersonTake, 6_300u64)
     assert t3.state.paused == ["atlas"]
-    let back3 = lease_apply(t3.state, LeaseEvent.PersonHandBack { bot: "".clone() }, 6_400u64)
+    let back3 = lease_apply(t3.state, LeaseEvent.PersonHandBack { bot: "" }, 6_400u64)
     assert back3.state.holder == "atlas" && back3.state.needs_screenshot
     assert lease_invariants(back3.state)
 }
 
 test "lease: screenshot and renew reject stale numbers and people hold without expiry" {
     let a = test_lease_request(LeaseState {}, "ivy", 10u64)
-    let shot = lease_apply(a.state, LeaseEvent.Screenshot { bot: "ivy".clone(), fence: 1u64 }, 20u64)
+    let shot = lease_apply(a.state, LeaseEvent.Screenshot { bot: "ivy", fence: 1u64 }, 20u64)
     assert shot.accepted && shot.state.last_active_ms == 20u64
-    let bad = lease_apply(a.state, LeaseEvent.Renew { bot: "ivy".clone(), fence: 9u64 }, 20u64)
+    let bad = lease_apply(a.state, LeaseEvent.Renew { bot: "ivy", fence: 9u64 }, 20u64)
     assert !bad.accepted && bad.code == "stale_fence"
     let taken = lease_apply(a.state, LeaseEvent.PersonTake, 30u64)
     let late = lease_apply(taken.state, LeaseEvent.Tick, 10_000_000u64)
@@ -715,7 +715,7 @@ test "lease: random event orders keep every invariant (property style)" {
                 assert step.state.fence > before.fence
                 state = step.state
             } else if pick < 96u64 {
-                let step = lease_apply(state, LeaseEvent.PersonHandBack { bot: "".clone() }, now)
+                let step = lease_apply(state, LeaseEvent.PersonHandBack { bot: "" }, now)
                 if !before.paused.is_empty() && before.holder.is_empty() && before.person {
                     assert step.state.holder == before.paused[0] && step.state.needs_screenshot
                     assert step.state.fence == before.fence + 1u64
@@ -726,7 +726,7 @@ test "lease: random event orders keep every invariant (property style)" {
                 assert step.state.holder.is_empty() && step.state.queue.is_empty() && step.state.paused.is_empty()
                 state = step.state
             } else {
-                let step = lease_apply(state, LeaseEvent.Request { bot: bot.clone(), reason: "retry".clone() }, now)
+                let step = lease_apply(state, LeaseEvent.Request { bot: bot.clone(), reason: "retry" }, now)
                 state = step.state
             }
             assert lease_invariants(state)

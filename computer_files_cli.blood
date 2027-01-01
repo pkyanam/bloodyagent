@@ -12,7 +12,7 @@ fn comp_files_ctx(g: CompGlobals) -> CompCtx needs { std.sys.Env, std.sys.Fs } f
 fn comp_flag_value(items: Vec<str>, flag: str) -> str {
     let prefix = "${flag}="
     for w in items {
-        if w.starts_with(prefix.clone()) {
+        if w.starts_with(prefix) {
             return w[prefix.len()..].clone()
         }
     }
@@ -20,7 +20,7 @@ fn comp_flag_value(items: Vec<str>, flag: str) -> str {
 }
 
 fn comp_files_ls(g: CompGlobals, rest: Vec<str>) needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, CompFailure } {
-    let path = "/home/user".clone()
+    let path = "/home/user"
     let i: u64 = 0u64
     while i < rest.len() {
         let a = rest[i]
@@ -89,7 +89,7 @@ fn comp_files_get(g: CompGlobals, rest: Vec<str>) needs { std.sys.Process, std.s
     let ctx = comp_files_ctx(g.clone())?
     let id = comp_ctx_sbx(ctx.clone())?
     let c = comp_ctx_client(ctx.clone())?
-    let read = comp_file_read(c, id.clone(), path.clone(), "base64".clone())?
+    let read = comp_file_read(c, id.clone(), path.clone(), "base64")?
     let bytes = comp_b64_decode(read.content.clone())
     if !local.is_empty() {
         std.sys.Fs.write(local.clone(), bytes.clone())?
@@ -148,8 +148,8 @@ fn comp_files_put(g: CompGlobals, rest: Vec<str>) needs { std.sys.Process, std.s
     let id = comp_ctx_sbx(ctx.clone())?
     let c = comp_ctx_client(ctx.clone())?
     let encoded = std.enc.base64_str(bytes.view_of(), std.enc.Base64.Standard)
-    let written = comp_file_write(c, id.clone(), remote.clone(), encoded, "base64".clone())?
-    let source = if local == "-" { "stdin".clone() } else { local.clone() }
+    let written = comp_file_write(c, id.clone(), remote, encoded, "base64")?
+    let source = if local == "-" { "stdin" } else { local.clone() }
     let fields = "\"computerId\":${std.json.encode(ctx.id)},\"sandboxId\":${std.json.encode(id)},\"path\":${std.json.encode(written.path)},\"size\":${bytes.len()},\"source\":${std.json.encode(source.clone())}"
     comp_emit(g.json, "files", fields, "Wrote ${boat_sanitize_inline(written.path, 200)} (${bytes.len()} bytes)")?
 }
@@ -176,9 +176,9 @@ fn comp_files_mutate(g: CompGlobals, op: str, rest: Vec<str>) needs { std.sys.Pr
             i += 1u64
         }
     }
-    let recursive = flags.contains("--recursive".clone())
-    let overwrite = flags.contains("--overwrite".clone())
-    let regex = flags.contains("--regex".clone())
+    let recursive = flags.contains("--recursive")
+    let overwrite = flags.contains("--overwrite")
+    let regex = flags.contains("--regex")
     let ctx = comp_files_ctx(g.clone())?
     let id = comp_ctx_sbx(ctx.clone())?
     let c = comp_ctx_client(ctx.clone())?
@@ -324,7 +324,7 @@ fn comp_cmd_ports(g: CompGlobals, args: Vec<str>) needs { std.sys.Process, std.s
     let ports = comp_list_ports(c, id.clone())?
     let b = std.bytes.Bytes.new()
     for p in ports.clone() {
-        b.push_str("${p.port}  ${p.url}  ${if p.is_protected { "token" } else { "public" }}${if p.localhost { " localhost" } else { "" }}${if p.title.is_empty() { "".clone() } else { " · ${p.title}".clone() }}\n")
+        b.push_str("${p.port}  ${p.url}  ${if p.is_protected { "token" } else { "public" }}${if p.localhost { " localhost" } else { "" }}${if p.title.is_empty() { "" } else { " · ${p.title}".clone() }}\n")
     }
     if ports.is_empty() {
         b.push_str("No hosted ports.\n")
@@ -373,7 +373,7 @@ fn comp_cmd_port(g: CompGlobals, args: Vec<str>) needs { std.sys.Process, std.sy
         if link.url.is_empty() {
             fail comp_fail("Boat did not return a URL for port ${port}", 0, "bad_response")
         }
-        let note = if is_public { "Public: anyone with the URL can open it.".clone() } else { "Token-gated: anyone with the full URL can open it.".clone() }
+        let note = if is_public { "Public: anyone with the URL can open it." } else { "Token-gated: anyone with the full URL can open it." }
         let fields = "\"computerId\":${std.json.encode(ctx.id)},\"sandboxId\":${std.json.encode(id)},\"port\":${link.port},\"url\":${std.json.encode(link.url)},\"isProtected\":${comp_bool_text(link.is_protected)},\"access\":${std.json.encode(link.access)},\"localhost\":${comp_bool_text(link.localhost)},\"public\":${comp_bool_text(is_public)}"
         comp_emit(g.json, "port", fields, "Hosted port ${link.port}:\n${link.url}\n${note} Close it with: bloody computer port close ${link.port}")?
         return
@@ -407,12 +407,12 @@ fn comp_cmd_link(g: CompGlobals, args: Vec<str>) needs { std.sys.Process, std.sy
         let mut_tries: u64 = 1u64
         while desktop.url.is_empty() && desktop.provisioning && mut_tries < 10u64 {
             comp_sleep_ms(1000u64)
-            let desktop2 = comp_desktop(c.clone(), id.clone(), true)?
+            let desktop2 = comp_desktop(c, id, true)?
             desktop = desktop2
             mut_tries += 1u64
         }
         if desktop.url.is_empty() {
-            let why = if desktop.message.is_empty() { "the desktop is not ready yet; try again shortly".clone() } else { boat_sanitize_inline(desktop.message, 200) }
+            let why = if desktop.message.is_empty() { "the desktop is not ready yet; try again shortly" } else { boat_sanitize_inline(desktop.message, 200) }
             fail comp_fail("desktop URL unavailable: ${why}", 0, "not_ready")
         }
         let fields = "\"computerId\":${std.json.encode(ctx.id)},\"sandboxId\":${std.json.encode(id)},\"kind\":\"desktop\",\"url\":${std.json.encode(desktop.url)},\"mode\":${std.json.encode(desktop.mode)}"
@@ -447,7 +447,7 @@ fn comp_cmd_snapshot(g: CompGlobals, args: Vec<str>) needs { std.sys.Process, st
         let list = comp_list_saved(c)?
         let b = std.bytes.Bytes.new()
         for s in list.snapshots.clone() {
-            b.push_str("${s.name}  ${s.status}  ${s.type_name}  ${s.snapshot_id}  ${s.created_at}${if s.error.is_empty() { "".clone() } else { "  error=${boat_sanitize_inline(s.error, 120)}".clone() }}\n")
+            b.push_str("${s.name}  ${s.status}  ${s.type_name}  ${s.snapshot_id}  ${s.created_at}${if s.error.is_empty() { "" } else { "  error=${boat_sanitize_inline(s.error, 120)}".clone() }}\n")
         }
         if list.snapshots.is_empty() {
             b.push_str("No saved snapshots.\n")
@@ -469,7 +469,7 @@ fn comp_cmd_snapshot(g: CompGlobals, args: Vec<str>) needs { std.sys.Process, st
         }
         if op == "show" {
             let snap = comp_get_saved(c, name.clone())?
-            let text = "${snap.name}  ${snap.status}  ${snap.type_name}  ${snap.snapshot_id}  ${snap.created_at}${if snap.error.is_empty() { "".clone() } else { "  error=${boat_sanitize_inline(snap.error, 120)}".clone() }}"
+            let text = "${snap.name}  ${snap.status}  ${snap.type_name}  ${snap.snapshot_id}  ${snap.created_at}${if snap.error.is_empty() { "" } else { "  error=${boat_sanitize_inline(snap.error, 120)}".clone() }}"
             comp_emit(g.json, "snapshot", "\"snapshot\":${comp_saved_json(snap)}", text)?
             return
         }
@@ -508,7 +508,7 @@ fn comp_cmd_snapshot(g: CompGlobals, args: Vec<str>) needs { std.sys.Process, st
         let mut_tries: u64 = 0u64
         while !no_wait && mut_final.status == "saving" && mut_tries < 90u64 {
             comp_sleep_ms(2000u64)
-            let again = comp_get_saved(c.clone(), name.clone())?
+            let again = comp_get_saved(c, name.clone())?
             mut_final = again
             mut_tries += 1u64
         }
@@ -517,7 +517,7 @@ fn comp_cmd_snapshot(g: CompGlobals, args: Vec<str>) needs { std.sys.Process, st
         }
         let note = "Saved snapshots beyond the included count cost $0.0448/day each. ${COMP_SNAPSHOT_NOTE}"
         let fields = "\"computerId\":${std.json.encode(ctx.id)},\"sandboxId\":${std.json.encode(id)},\"snapshot\":${comp_saved_json(mut_final.clone())},\"pricing\":${std.json.encode(note.clone())}"
-        comp_emit(g.json, "snapshot", fields, "Saved snapshot ${mut_final.name} · ${mut_final.status}${if mut_final.snapshot_id.is_empty() { "".clone() } else { " · ${mut_final.snapshot_id}".clone() }}\n${note}")?
+        comp_emit(g.json, "snapshot", fields, "Saved snapshot ${mut_final.name} · ${mut_final.status}${if mut_final.snapshot_id.is_empty() { "" } else { " · ${mut_final.snapshot_id}".clone() }}\n${note}")?
         return
     }
     fail comp_fail("unknown snapshot command: ${boat_sanitize_inline(op, 40)} (run bloody computer snapshot help)", 0, "usage")
@@ -535,7 +535,7 @@ fn comp_cmd_network(g: CompGlobals, args: Vec<str>) needs { std.sys.Process, std
     let c = comp_ctx_client(ctx.clone())?
     if op == "get" {
         let policy = comp_get_network(c, id.clone())?
-        let text = "mode ${policy.mode} (${policy.status}) · inbound ${policy.inbound}${if policy.allow.is_empty() { "".clone() } else { " · allow ${std.text.join(policy.allow.clone(), ", ")}".clone() }}${if policy.inbound_allow.is_empty() { "".clone() } else { " · inboundAllow ${std.text.join(policy.inbound_allow.clone(), ", ")}".clone() }}${if policy.https_allow.is_empty() { "".clone() } else { " · httpsAllow ${std.text.join(policy.https_allow.clone(), ", ")}".clone() }}"
+        let text = "mode ${policy.mode} (${policy.status}) · inbound ${policy.inbound}${if policy.allow.is_empty() { "" } else { " · allow ${std.text.join(policy.allow.clone(), ", ")}".clone() }}${if policy.inbound_allow.is_empty() { "" } else { " · inboundAllow ${std.text.join(policy.inbound_allow.clone(), ", ")}".clone() }}${if policy.https_allow.is_empty() { "" } else { " · httpsAllow ${std.text.join(policy.https_allow.clone(), ", ")}".clone() }}"
         comp_emit(g.json, "network", "\"computerId\":${std.json.encode(ctx.id)},\"sandboxId\":${std.json.encode(id)},\"network\":${comp_network_policy_json(policy)}", text)?
         return
     }
@@ -608,7 +608,7 @@ fn comp_cmd_network(g: CompGlobals, args: Vec<str>) needs { std.sys.Process, std
             if inbound == "open" {
                 fail comp_fail("--allow-from needs inbound boat-only", 0, "usage")
             }
-            inbound = "boat-only".clone()
+            inbound = "boat-only"
         }
         if !inbound.is_empty() {
             if !first {
@@ -617,10 +617,10 @@ fn comp_cmd_network(g: CompGlobals, args: Vec<str>) needs { std.sys.Process, std
             b.push_str("\"inbound\":${std.json.encode(inbound.clone())}")
             first = false
             if !allow_from.is_empty() {
-                comp_check_cidr_list(allow_from.clone(), "--allow-from".clone(), 50u64)?
+                comp_check_cidr_list(allow_from.clone(), "--allow-from", 50u64)?
                 b.push_str(",\"inboundAllow\":${comp_string_array_json(allow_from.clone())}")
             } else if !add_allow_from.is_empty() {
-                comp_check_cidr_list(add_allow_from.clone(), "--add-allow-from".clone(), 50u64)?
+                comp_check_cidr_list(add_allow_from.clone(), "--add-allow-from", 50u64)?
                 b.push_str(",\"inboundAllowAdd\":${comp_string_array_json(add_allow_from.clone())}")
             } else {
                 b.push_str(",\"inboundAllow\":[]")
@@ -630,7 +630,7 @@ fn comp_cmd_network(g: CompGlobals, args: Vec<str>) needs { std.sys.Process, std
             fail comp_fail("use either --https-allow or --clear-https-allow, not both", 0, "usage")
         }
         if !https_allow.is_empty() {
-            comp_check_cidr_list(https_allow.clone(), "--https-allow".clone(), 50u64)?
+            comp_check_cidr_list(https_allow.clone(), "--https-allow", 50u64)?
             b.push_str(",\"httpsAllow\":${comp_string_array_json(https_allow.clone())}")
         } else if clear_https {
             b.push_str(",\"httpsAllow\":[]")
