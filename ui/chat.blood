@@ -208,18 +208,22 @@ fn pump_events(app: Id, chat: Chat, ui: UiState, wait_s: f64, mut actions: Vec<s
         let delay = if first { wait_s } else { 0.0 }
         first = false
         if Mac.next_event(app, std.u64.MAX, Mac.until(Mac.date(), delay), ns("kCFRunLoopDefaultMode"), true) is .Some(ev) {
-            let act = handle_key(chat, ui, ev)
-            if act.is_empty() {
-                Mac.send(app, ev)
-            } else if act != "noop" {
-                actions.push(act)
+            // Approval buttons and every other control in the window ignore
+            // events made by software; only hardware input reaches them.
+            if !software_event(ev) {
+                let act = handle_key(chat, ui, ev)
+                if act.is_empty() {
+                    Mac.send(app, ev)
+                } else if act != "noop" {
+                    actions.push(act)
+                }
             }
         } else { break }
     }
     Mac.update(app)
 }
 
-pub fn chat_main() -> u8 needs { Mac, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+pub fn chat_main() -> u8 needs { Mac, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Unix, std.os.Libc } {
     let args = std.os.args()
     if (std.sys.Env.var("BLOODYAGENT_DEV").unwrap_or("") == "1") {
         if has_flag(args.clone(), "--dev-selftest") { return dev_selftest(args) }
@@ -250,6 +254,10 @@ pub fn chat_main() -> u8 needs { Mac, std.sys.Process, std.sys.Env, std.sys.Fs, 
     let last_h = 720.0
     let tick = 0u64
     let resize_due = 0u64
+    // One subscription to the workspace core: the window refreshes when the
+    // journal says something relevant changed, not on a timer.
+    let feed = CoreFeed {}
+    let feed_home = core_feed_home()
     while true {
         let pool = Mac.pool()
         defer Mac.drain(pool)
@@ -259,6 +267,16 @@ pub fn chat_main() -> u8 needs { Mac, std.sys.Process, std.sys.Env, std.sys.Fs, 
         let actions: Vec<str> = []
         pump_events(app, chat, ui, if ui.busy { 0.012 } else { 0.016 }, mut actions)
         if !Mac.is_visible(chat.window) && !Mac.is_minimized(chat.window) { break }
+        // Events from the core (from this window, another client or a daemon)
+        // replace polling: a relevant journal event schedules one refresh.
+        if !feed_home.is_empty() {
+            let (ev_lines, ev_relevant) = core_feed_drain(mut feed, feed_home, now_ns / 1_000_000u64)
+            let ev_count = ev_lines.len()
+            let _ = ev_count
+            if ev_relevant && jobs.active.is_empty() {
+                spawn_refresh(mut jobs, dir, ui, ui.advanced, ui.advanced && ui.tab == 5u64)
+            }
+        }
         apply_hover(mut ui, chat)
         let bounds = Mac.bounds(chat.root)
         let w = if bounds.w > 100.0 { bounds.w } else { last_w }
@@ -353,6 +371,7 @@ pub fn chat_main() -> u8 needs { Mac, std.sys.Process, std.sys.Env, std.sys.Fs, 
             if find_focus_index(ui, ui.focus_key.clone()) is .None { clear_focus_ring(mut ui) }
         }
     }
+    core_feed_close(mut feed)
     close_jobs(move jobs)
     0u8
 }

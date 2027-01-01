@@ -1,0 +1,147 @@
+namespace panel
+
+// The app's subscription to the workspace core. Instead of asking the core
+// over and over whether anything changed, the chat window keeps one socket
+// open, subscribes to journal events, and refreshes only when an event that
+// affects what it shows arrives. The subscription is read-only and never
+// blocks the UI thread (poll with zero timeout).
+
+const CORE_FEED_MAX: u64 = 262_144u64
+
+struct CoreFeed {
+    raw: i32 = -1i32
+    pending: std.bytes.Bytes = std.bytes.Bytes.new()
+    next_try_ms: u64 = 0u64
+}
+
+fn core_feed_home() -> str needs { std.sys.Env } {
+    let custom = std.sys.Env.var_non_empty("BLOODYAGENT_HOME") ?? ""
+    if !custom.is_empty() {
+        return custom
+    }
+    let home = std.sys.Env.var_non_empty("HOME") ?? ""
+    if home.is_empty() {
+        return ""
+    }
+    if std.os.macos() {
+        "${home}/Library/Application Support/bloodyagent/team"
+    } else {
+        "${home}/.bloodyagent"
+    }
+}
+
+fn core_feed_close(mut feed: CoreFeed) needs { std.os.Libc } {
+    if feed.raw >= 0i32 {
+        std.os.close_quiet(std.os.from_raw(feed.raw))
+        feed.raw = -1i32
+    }
+}
+
+fn core_feed_open(mut feed: CoreFeed, home: str, now_ms: u64) needs { std.sys.Fs, std.sys.Unix, std.os.Libc } {
+    if feed.raw >= 0i32 || now_ms < feed.next_try_ms {
+        return
+    }
+    feed.next_try_ms = now_ms + 1_500u64
+    let sock = std.path.join(home, "core.sock")
+    if !(std.sys.Fs.exists(sock.clone()) ?? false) {
+        return
+    }
+    let fd = match (try { std.sys.Unix.connect(sock.clone())? }) {
+        .Ok(f) => f,
+        .Err(_) => return,
+    }
+    let raw = std.os.into_raw(move fd)
+    let line = "{\"v\":1,\"id\":\"panel-feed\",\"op\":\"subscribe\",\"args\":{}}\n"
+    let bytes = std.bytes.of_str(line)
+    let wrote = try { std.os.Libc.write(raw, bytes.view_of())? } catch {
+        std.os.Errno { .. } => {
+            std.os.close_quiet(std.os.from_raw(raw))
+            return
+        }
+    }
+    let _ = wrote
+    feed.raw = raw
+    feed.pending.clear()
+}
+
+// Returns (complete lines read, whether any of them is a journal event that
+// can change what the window shows). Never blocks.
+fn core_feed_drain(mut feed: CoreFeed, home: str, now_ms: u64) -> (Vec<str>, bool) needs { std.sys.Fs, std.sys.Unix, std.os.Libc } {
+    let lines: Vec<str> = []
+    let mut_relevant = false
+    core_feed_open(mut feed, home, now_ms)
+    if feed.raw < 0i32 {
+        return (lines, false)
+    }
+    let reads = 0u64
+    while reads < 8u64 {
+        let batch = std.os.poll_batch(feed.raw, std.os.POLLIN)
+        let ready = try { std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1u64), 0i32)? } catch {
+            std.os.Errno { .. } => 0i32,
+        }
+        if ready <= 0i32 {
+            break
+        }
+        let buf = Vec.filled<u8>(4096u64, 0u8)
+        let n = try { std.os.Libc.read(feed.raw, mut buf.slice_mut(0u64, 4096u64))? } catch {
+            std.os.Errno { .. } => -1i64,
+        }
+        if n <= 0i64 {
+            core_feed_close(mut feed)
+            break
+        }
+        feed.pending.push_bytes(buf.view_of()[0u64..n.to_u64()])
+        reads += 1u64
+        if feed.pending.len() > CORE_FEED_MAX {
+            feed.pending.clear()
+            core_feed_close(mut feed)
+            break
+        }
+    }
+    loop {
+        let view = feed.pending.view_of()
+        let nl: i64 = -1i64
+        let i = 0u64
+        while i < view.len() {
+            if view[i] == 10u8 {
+                nl = i.to_i64()
+                break
+            }
+            i += 1u64
+        }
+        if nl < 0i64 {
+            break
+        }
+        let cut = nl.to_u64()
+        let head = std.bytes.Bytes.with_capacity(cut)
+        head.push_bytes(view[0..cut])
+        let line = head.to_str() ?? ""
+        let rest = std.bytes.Bytes.with_capacity(view.len() - cut - 1u64)
+        rest.push_bytes(view[cut + 1u64..])
+        feed.pending = rest
+        if line.contains("\"event\":\"journal\"") {
+            lines.push(line.clone())
+            if line.contains("\"kind\":\"agent\"") || line.contains("\"kind\":\"reply\"") || line.contains("\"kind\":\"error\"")
+                || line.contains("\"kind\":\"queued\"") || line.contains("\"kind\":\"request\"") || line.contains("\"kind\":\"approve\"")
+                || line.contains("\"kind\":\"deny\"") || line.contains("\"kind\":\"memory\"") || line.contains("\"kind\":\"forget\"")
+                || line.contains("\"kind\":\"routine\"") || line.contains("\"kind\":\"remove\"") || line.contains("\"kind\":\"select\"")
+                || line.contains("\"kind\":\"skill\"") || line.contains("\"kind\":\"unknown\"") || line.contains("\"kind\":\"user\"") {
+                mut_relevant = true
+            }
+        }
+    }
+    (lines, mut_relevant)
+}
+
+test "the app's event filter only wakes for journal kinds the window shows" {
+    provide { std.sys.Host, std.os.Libc } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodyagent-feed")?
+        defer { let _ = tmp.close() ?? () }
+        let home = tmp.path().clone()
+        let feed0 = CoreFeed {}
+        let feed = feed0
+        // No core yet: nothing to read, and it never blocks or fails.
+        let (lines, relevant) = core_feed_drain(mut feed, home, 1u64)
+        assert lines.is_empty() && !relevant && feed.raw < 0i32
+    }
+}

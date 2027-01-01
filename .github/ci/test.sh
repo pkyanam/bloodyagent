@@ -20,10 +20,18 @@ for p in "$@"; do
   if [ "$p" = . ]; then
     # Tests that start the real program share one build instead of making their own.
     shared="${RUNNER_TEMP:-/tmp}/bloody-test"
-    if blood build --release -o "$shared" > "$logs/core-build.txt" 2>&1; then export BLOODYAGENT_CLI="$shared"; fi
+    if blood build --release -o "$shared" > "$logs/core-build.txt" 2>&1; then export BLOODYAGENT_CLI="$shared" BLOODYAGENT_TEST_BIN="$shared"; fi
   fi
   [ "$p" = tests/fake_monid ] && blood build -o fake-monid > "$logs/$name-build.txt" 2>&1
   # Testing the root also tests every package listed in workspace.blood.
+  # The core's binary tests drive a built `bloody`; build it once for the root.
+  if [ "$p" = . ] && [ -z "${RUNNER_OS:-}" -o "${RUNNER_OS:-}" != Windows ]; then
+    if blood build -o "$root/.build/bloody-test" > "$logs/$name-build-test.txt" 2>&1; then
+      export BLOODYAGENT_TEST_BIN="$root/.build/bloody-test"
+    else
+      unset BLOODYAGENT_TEST_BIN
+    fi
+  fi
   steps="check lint test"
   if [ "$p" != . ] && grep -q "\"$p\"" "$root/workspace.blood" 2>/dev/null; then steps="check lint"; tests="with core"; fi
   for step in $steps; do

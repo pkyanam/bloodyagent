@@ -50,7 +50,7 @@ test:
 	(cd tests/fake_monid && blood build -o fake-monid)
 	blood build --release -o .build/bloody-test
 	@# The root run also tests every package listed in workspace.blood.
-	for part in . secureform tests/fake_monid; do (cd "$$part" && BLOODYAGENT_CLI="$(CURDIR)/.build/bloody-test" blood test) || exit 1; done
+	for part in . secureform tests/fake_monid; do (cd "$$part" && BLOODYAGENT_CLI="$(CURDIR)/.build/bloody-test" BLOODYAGENT_TEST_BIN="$(CURDIR)/.build/bloody-test" blood test) || exit 1; done
 	bash tests/monid-race.sh
 
 bench:

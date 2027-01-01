@@ -1,0 +1,196 @@
+namespace bloodyagent
+
+// One long-lived core per workspace: the wire format, limits and the
+// classification of calls that raise power. Pure helpers only (no I/O), so
+// clients, the server and tests share one definition. See docs/core-protocol.md.
+
+const CORE_PROTO_VERSION: u64 = 1u64
+const CORE_PROTO_MIN: u64 = 1u64
+const CORE_SOCKET_NAME: str = "core.sock"
+const CORE_MAX_LINE: u64 = 1_048_576u64
+const CORE_MAX_OUTBUF: u64 = 1_048_576u64
+const CORE_OUT_LOW_WATER: u64 = 131_072u64
+const CORE_READ_CHUNK: u64 = 65_536u64
+const CORE_LINES_PER_TICK: u64 = 16u64
+const CORE_CONNECTIONS_MAX: u64 = 128u64
+const CORE_IDLE_GRACE_MS: u64 = 600u64
+const CORE_KEEPALIVE_GRACE_MS: u64 = 2_000u64
+const CORE_APPROVAL_TTL_MS: u64 = 15_000u64
+const CORE_DAEMON_STEP_MS: u64 = 250u64
+const CORE_TIMER_MS: u64 = 200u64
+const CORE_LEASE_TIMER_MS: u64 = 1_000u64
+const CORE_MAX_TURNS: u64 = 4u64
+const CORE_TURN_WATCH_MS: u64 = 100u64
+
+fn core_sock_path(home: str) -> str {
+    std.path.join(home.clone(), CORE_SOCKET_NAME)
+}
+
+fn core_err_json(code: str, message: str) -> str {
+    "{\"code\":${std.json.encode(code)},\"message\":${std.json.encode(message)}}"
+}
+
+// The raw JSON of a request id (string or number), or null.
+fn core_doc_id(root: std.json.DocNode) -> str {
+    if root.get("id") is .Some(v) {
+        if v.as_str() is .Some(s) {
+            return std.json.encode(s)
+        }
+        if v.as_u64() is .Some(n) {
+            return "${n}"
+        }
+    }
+    "null"
+}
+
+fn core_result_line(id_raw: str, result_json: str) -> str {
+    "{\"v\":${CORE_PROTO_VERSION},\"id\":${id_raw},\"ok\":true,\"result\":${result_json}}\n".clone()
+}
+
+fn core_error_line(id_raw: str, code: str, message: str, extra_json: str = "") -> str {
+    let extra = if extra_json.is_empty() { "" } else { ",\"detail\":${extra_json}" }
+    "{\"v\":${CORE_PROTO_VERSION},\"id\":${id_raw},\"ok\":false,\"error\":${core_err_json(code, message)}${extra}}\n".clone()
+}
+
+fn core_event_line(seq: u64, event: str, at: u64, data_json: str) -> str {
+    "{\"v\":${CORE_PROTO_VERSION},\"event\":${std.json.encode(event)},\"seq\":${seq},\"at\":${at},\"data\":${data_json}}\n".clone()
+}
+
+fn core_sub_dropped_line(reason: str) -> str {
+    "{\"v\":${CORE_PROTO_VERSION},\"event\":\"dropped\",\"seq\":0,\"at\":0,\"data\":{\"reason\":${std.json.encode(reason)}}}\n".clone()
+}
+
+// Caller identity. The OS peer check on accept is the real gate for the local
+// socket; this mark is the help the design asks for so commands a bot starts
+// cannot even ask for raising calls. It is never the protection: the system
+// prompt (Touch ID / login password) and the config seal are.
+const CORE_CALLER_ENV: str = "BLOODYAGENT_CALLER"
+
+fn core_mark_is_bot(mark: str) -> bool {
+    mark.starts_with("bot:")
+}
+
+fn core_user_marked(arg: str) -> bool {
+    core_mark_is_bot(arg.trim())
+}
+
+// Calls split into ordinary and raising power. Anything starting with
+// "power." is raising, and so is the legacy op name that asks for it.
+fn core_op_is_raising(op: str) -> bool {
+    op == "power" || op.starts_with("power.")
+}
+
+fn core_power_action_known(action: str) -> bool {
+    if action == "access.full" || action == "access.off" || action == "access.limits" || action == "access.policy" {
+        return true
+    }
+    if action == "pair.device" || action == "server.local" || action == "source.grant" || action == "source.reenable" {
+        return true
+    }
+    if action == "secret.keep" || action == "secret.reveal" || action == "secret.read" {
+        return true
+    }
+    false
+}
+
+// Legacy secret.sock operations folded into the core socket. A request with
+// no "v" and one of these ops is answered in the old reply shape so existing
+// forms keep working; all new clients use the versioned envelope.
+fn core_legacy_secret_op(op: str) -> bool {
+    op == "ping" || op == "status" || op == "next" || op == "submit" || op == "cancel" || op == "delete" || op == "keep"
+}
+
+fn core_op_known(op: str) -> bool {
+    if op == "ping" || op == "status" || op == "hello" || op == "subscribe" || op == "unsubscribe" {
+        return true
+    }
+    if op == "stop" || op == "cli" || op == "daemon.start" || op == "daemon.stop" || op == "daemon.once" || op == "hold" || op == "turn.finish" {
+        return true
+    }
+    if op == "lease" || op == "leases" || op == "secret.expire" {
+        return true
+    }
+    op == "power" || op.starts_with("power.")
+}
+
+// The core accepts only the same user id on its socket. Simulated in tests
+// through this pure function; on the real socket the uid comes from the OS.
+fn core_peer_ok(peer_uid: u32, own_uid: u32) -> bool {
+    peer_uid == own_uid
+}
+
+fn core_bool_text(v: bool) -> str {
+    if v { "true" } else { "false" }
+}
+
+// Version gate: returns "" when fine, else the error code. The message is
+// separate so a newer and an older client each get a clear answer.
+fn core_version_problem(v: Option<u64>) -> str {
+    match v {
+        .None => "missing_version",
+        .Some(n) => {
+            if n > CORE_PROTO_VERSION { return "client_too_new" }
+            if n < CORE_PROTO_MIN { return "client_too_old" }
+            ""
+        }
+    }
+}
+
+fn core_version_message(code: str, v: Option<u64>) -> str {
+    let seen = match v { .Some(n) => "${n}", .None => "none" }
+    if code == "missing_version" {
+        return "Missing protocol version: send \"v\":${CORE_PROTO_VERSION} with every request. This core speaks v${CORE_PROTO_VERSION} (${CORE_PROTO_MIN}..${CORE_PROTO_VERSION}).".clone()
+    }
+    if code == "client_too_new" {
+        return "This client speaks protocol v${seen}, newer than this core (v${CORE_PROTO_VERSION}). Update the core: bloody core restart.".clone()
+    }
+    if code == "client_too_old" {
+        return "This client speaks protocol v${seen}, older than this core (v${CORE_PROTO_VERSION}). Update the bloody command or app.".clone()
+    }
+    ""
+}
+
+// A stable, human-readable rendering of argv for approval text and seals.
+fn core_join_argv(argv: Vec<str>) -> str {
+    std.text.join(argv.clone(), " ")
+}
+
+// --- tests -------------------------------------------------------------
+
+test "protocol versions answer old and new clients clearly" {
+    assert core_version_problem(.None) == "missing_version"
+    assert core_version_problem(.Some(0u64)) == "client_too_old"
+    assert core_version_problem(.Some(1u64)) == ""
+    assert core_version_problem(.Some(2u64)) == "client_too_new"
+    assert core_version_message("client_too_new", .Some(9u64)).contains("Update the core")
+    assert core_version_message("client_too_old", .Some(0u64)).contains("Update the bloody command")
+    assert core_version_message("missing_version", .None).contains("\"v\":1")
+}
+
+test "raising power calls are classified and known" {
+    assert core_op_is_raising("power.access")
+    assert core_op_is_raising("power.secret")
+    assert !core_op_is_raising("cli")
+    assert !core_op_is_raising("subscribe")
+    for action in ["access.full", "access.off", "access.limits", "access.policy", "pair.device", "server.local", "source.grant", "source.reenable", "secret.keep", "secret.reveal"] {
+        assert core_power_action_known(action)
+    }
+    assert !core_power_action_known("access.quiet")
+}
+
+test "peer uid check and bot mark" {
+    assert core_peer_ok(501u32, 501u32)
+    assert !core_peer_ok(502u32, 501u32)
+    assert !core_peer_ok(0u32, 501u32)
+    assert core_mark_is_bot("bot:ivy")
+    assert !core_mark_is_bot("")
+    assert !core_mark_is_bot("person")
+    assert core_user_marked("  bot:ivy ")
+    assert !core_user_marked("human")
+}
+
+test "legacy secret operations are limited to the folded set" {
+    assert core_legacy_secret_op("next") && core_legacy_secret_op("submit") && core_legacy_secret_op("status")
+    assert !core_legacy_secret_op("quit")
+    assert !core_legacy_secret_op("access")
+}
