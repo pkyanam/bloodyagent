@@ -44,8 +44,11 @@ if [ ! -f "$ARCHIVE/lib/libwgpu_native.so" ]; then
   rm -rf "$tmp"
 fi
 
-# The wrapper keeps every header under $T/include so Blood's external-package
-# header check accepts the cross libc (same idea as wgpu-clang for wgpu-native).
+# The wrapper keeps the cross libc headers under $T/include so Blood's
+# external-package header check accepts them (same idea as wgpu-clang for
+# wgpu-native). Arch-independent desktop headers (Wayland, XCB, xkbcommon,
+# FreeType, HarfBuzz, Fontconfig) come from /usr/include, which the wrapper
+# lists as a system directory after $T/include.
 rm -rf "$T"
 mkdir -p "$T/bin" "$T/include"
 cp -rL /usr/aarch64-linux-gnu/include/. "$T/include/"
@@ -55,7 +58,7 @@ cat > "$T/bin/wgpu-clang" <<WRAP
 #!/bin/sh
 prefix="$T"
 res="\$(clang-20 -print-resource-dir)/include"
-exec clang-20 --target=aarch64-linux-gnu --gcc-toolchain=/usr -nostdinc -isystem "\$res" -isystem "\$prefix/include" -DUI_LINUX_HAS_WGPU=1 -I"\$prefix/include" -L"\$prefix/lib" -L/usr/lib/aarch64-linux-gnu "-Wl,-rpath,\\\$ORIGIN/../lib" -Wl,-rpath,"\$prefix/lib" "\$@"
+exec clang-20 --target=aarch64-linux-gnu --gcc-toolchain=/usr -nostdinc -isystem "\$res" -isystem "\$prefix/include" -isystem /usr/include -DUI_LINUX_HAS_WGPU=1 -I"\$prefix/include" -L"\$prefix/lib" -L/usr/lib/aarch64-linux-gnu "-Wl,-rpath,\\\$ORIGIN/../lib" -Wl,-rpath,"\$prefix/lib" "\$@"
 WRAP
 chmod +x "$T/bin/wgpu-clang"
 echo "[arm64] toolchain at $T; build with: make linux TARGET=arm64"
