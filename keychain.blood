@@ -161,7 +161,21 @@ test "vault: owner-only encrypted file round trips and rejects tampering" {
             let magic = std.bytes.of_str("BGVAULT1")
             assert raw.len() > 40u64 && raw[0u64..8u64] == magic.view_of()
             // The plaintext never appears in the ciphertext bytes.
-            assert !st_bytes_contain(raw.view_of(), std.bytes.of_str("canary-file-value").view_of())
+            let needle_bytes = std.bytes.of_str("canary-file-value")
+            let found_needle = false
+            let wi: u64 = 0u64
+            while wi + needle_bytes.len() <= raw.len() {
+                let mj: u64 = 0u64
+                while mj < needle_bytes.len() && raw[wi + mj] == needle_bytes.view_of()[mj] {
+                    mj += 1u64
+                }
+                if mj == needle_bytes.len() {
+                    found_needle = true
+                    break
+                }
+                wi += 1u64
+            }
+            assert !found_needle
             // Tampering is detected.
             let tampered = std.sys.Fs.read(std.path.join(tmp.path(), "v.aes"))?
             tampered[tampered.len() - 1u64] = tampered[tampered.len() - 1u64] ^ 1u8
