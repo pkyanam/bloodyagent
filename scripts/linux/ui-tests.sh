@@ -207,6 +207,63 @@ for spec in "1.25 1125 800" "1.5 1350 960"; do
   fi
 done
 
+echo "== X11 open link (fake xdg-open on PATH)" | tee -a "$OUT/results.txt"
+fakebin="$OUT/fakebin"; rm -rf "$fakebin"; mkdir -p "$fakebin"
+cat > "$fakebin/xdg-open" <<'FAKE'
+#!/bin/sh
+printf '%s\n' "$@" >> "$XDG_OPEN_LOG"
+FAKE
+chmod +x "$fakebin/xdg-open"
+opened="$OUT/opened-links.txt"; rm -f "$opened"
+if x11_launch "$OUT/home-x11-link" 1280 820 dark "$OUT/log-x11-link.txt" PATH="$fakebin:$PATH" XDG_OPEN_LOG="$opened"; then
+  sleep 1.0
+  DISPLAY=$DISPLAY wmctrl -ia "$X11_W"; sleep 0.4
+  # The sample transcript draws its link chip under the message that mentions
+  # https://bloodyagent.com/docs (see x11-1280x820-dark.png).
+  DISPLAY=$DISPLAY xdotool mousemove --window "$X11_W" 360 467 click 1
+  sleep 1.2
+  got="$(cat "$opened" 2>/dev/null | tr '\n' ' ')"
+  if [ "$got" = "https://bloodyagent.com/docs " ]; then
+    ok "X11 clicking the link chip handed exactly https://bloodyagent.com/docs to xdg-open as one argv entry"
+  else
+    bad "X11 open link: xdg-open log was '$got'"
+  fi
+  x11_close "$X11_W" "$X11_PID"
+else
+  bad "X11 open-link window did not open"
+fi
+
+echo "== appearance follows gsettings (no --theme flag)" | tee -a "$OUT/results.txt"
+if command -v gsettings >/dev/null 2>&1; then
+  gsettings set org.gnome.desktop.interface color-scheme "prefer-dark"
+  rm -rf "$OUT/home-appearance"; mkdir -p "$OUT/home-appearance"
+  env -u WAYLAND_DISPLAY DISPLAY=$DISPLAY BLOODYAGENT_HOME="$OUT/home-appearance" setsid "$APP" --sample --width 900 --height 640 > "$OUT/log-appearance.txt" 2>&1 < /dev/null &
+  apid=$!
+  for _ in $(seq 1 80); do AW=$(DISPLAY=$DISPLAY xdotool search --onlyvisible --name "^bloodyagent$" 2>/dev/null | head -1); [ -n "$AW" ] && break; sleep 0.1; done
+  if [ -n "${AW:-}" ]; then
+    sleep 1.2
+    DISPLAY=$DISPLAY import -window "$AW" "$OUT/appearance-dark.png"
+    m1=$(convert "$OUT/appearance-dark.png" -format "%[fx:mean]" info: 2>/dev/null || echo 1)
+    gsettings set org.gnome.desktop.interface color-scheme "prefer-light"
+    sleep 3.2   # the loop reads appearance at most every 2 s
+    DISPLAY=$DISPLAY import -window "$AW" "$OUT/appearance-light-live.png"
+    m2=$(convert "$OUT/appearance-light-live.png" -format "%[fx:mean]" info: 2>/dev/null || echo 0)
+    dark_ok=$(awk -v m="$m1" 'BEGIN{print (m < 0.35) ? 1 : 0}')
+    light_ok=$(awk -v m="$m2" 'BEGIN{print (m > 0.65) ? 1 : 0}')
+    if [ "$dark_ok" = 1 ] && [ "$light_ok" = 1 ]; then
+      ok "appearance: gsettings prefer-dark gave mean $m1, live switch to prefer-light gave $m2"
+    else
+      bad "appearance: dark mean $m1, light mean $m2"
+    fi
+    x11_close "$AW" "$apid"
+  else
+    bad "appearance window did not open"; kill -9 "$apid" 2>/dev/null
+  fi
+  gsettings set org.gnome.desktop.interface color-scheme "prefer-dark"
+else
+  bad "gsettings not available for the appearance check"
+fi
+
 # ---------------------------------------------------------------------------
 # Wayland (headless sway compositor)
 # ---------------------------------------------------------------------------
@@ -287,7 +344,11 @@ fi
 # ---------------------------------------------------------------------------
 # Secure form (own window) on X11
 # ---------------------------------------------------------------------------
-echo "== secure form (X11)" | tee -a "$OUT/results.txt"
+echo "== secure form (X11) and vault with no unlocked keyring" | tee -a "$OUT/results.txt"
+# No keyring daemon: the vault must use the owner-only encrypted file, and
+# nothing may prompt to unlock anything.
+for p in $(pgrep -x gnome-keyring-d 2>/dev/null); do kill "$p" 2>/dev/null || true; done
+sleep 0.5
 sf_home="$OUT/home-secureform"; rm -rf "$sf_home"; mkdir -m 700 "$sf_home"
 broker_log="$OUT/log-secureform-broker.txt"
 env -u WAYLAND_DISPLAY DISPLAY=$DISPLAY BLOODYAGENT_HOME="$sf_home" setsid "$BLOODY" secret form > "$broker_log" 2>&1 < /dev/null &
@@ -318,7 +379,13 @@ else
   vis=$(DISPLAY=$DISPLAY xdotool search --onlyvisible --name "secure form" 2>/dev/null | head -1)
   if [ -z "$vis" ]; then ok "secure form: Tab moved to the second field, Enter submitted, window hid"; else bad "secure form window still visible after submit"; fi
   list=$(env -u WAYLAND_DISPLAY DISPLAY=$DISPLAY BLOODYAGENT_HOME="$sf_home" "$BLOODY" secret list --all 2>&1)
-  if echo "$list" | grep -q "active"; then ok "secure form values reached the broker (secret is active; encrypted-file or keyring vault)"; else bad "secret not active after secure form submit: $list"; fi
+  if echo "$list" | grep -q "active"; then ok "secure form values reached the broker (secret is active)"; else bad "secret not active after secure form submit: $list"; fi
+  vstatus=$(env -u WAYLAND_DISPLAY DISPLAY=$DISPLAY BLOODYAGENT_HOME="$sf_home" "$BLOODY" secret status 2>&1)
+  if echo "$vstatus" | grep -q "owner-only encrypted file" && [ -f "$sf_home/secrets.vault" ]; then
+    ok "vault without an unlocked keyring: status names the owner-only encrypted file and secrets.vault exists"
+  else
+    bad "vault without unlocked keyring did not use the encrypted file: $vstatus"
+  fi
   clip=$(timeout 2 xclip -selection clipboard -o 2>/dev/null || true)
   if [ "$clip" = "sentinel-clipboard" ]; then ok "secure form never touched the clipboard (sentinel intact)"; else bad "clipboard changed during secure form: '$clip'"; fi
   if grep -rqE "ivy@example.test|correct-horse-battery" "$sf_home"/events.jsonl "$broker_log" "$OUT"/log-secureform*.txt 2>/dev/null; then
@@ -331,6 +398,71 @@ else
   pkill -x secureform 2>/dev/null
   kill "$broker_pid" 2>/dev/null
   wait "$broker_pid" 2>/dev/null
+fi
+# ---------------------------------------------------------------------------
+# Vault with an unlocked keyring (Secret Service through secret-tool)
+# ---------------------------------------------------------------------------
+echo "== vault with an unlocked keyring (Secret Service / secret-tool)" | tee -a "$OUT/results.txt"
+if command -v secret-tool >/dev/null 2>&1 && command -v gnome-keyring-daemon >/dev/null 2>&1; then
+  for p in $(pgrep -x gnome-keyring-d 2>/dev/null); do kill "$p" 2>/dev/null || true; done
+  sleep 0.5
+  eval "$(printf 'ci-keyring-pw' | gnome-keyring-daemon --unlock --components=secrets 2>/dev/null | sed 's/^/export /')" >/dev/null 2>&1 || true
+  sleep 1.0
+  ss_home="$OUT/home-vault-ss"; rm -rf "$ss_home"; mkdir -m 700 "$ss_home"
+  vstatus=$(env -u WAYLAND_DISPLAY DISPLAY=$DISPLAY BLOODYAGENT_HOME="$ss_home" "$BLOODY" secret status 2>&1)
+  if echo "$vstatus" | grep -q "Secret Service (system keyring)"; then
+    ok "unlocked keyring: vault status names the Secret Service (system keyring)"
+  else
+    bad "unlocked keyring not detected: $vstatus"
+  fi
+  if command -v blood >/dev/null 2>&1 && [ -f "$ROOT/package.blood" ]; then
+    if (cd "$ROOT" && timeout 300 blood test "bloodyagent.vault: Linux Secret Service round trips through the system keyring" > "$OUT/log-ss-vault-test.txt" 2>&1); then
+      ok "Secret Service vault round trip test passed (store, lookup, update, clear via secret-tool)"
+    else
+      bad "Secret Service vault round trip test failed"; tail -5 "$OUT/log-ss-vault-test.txt" >> "$OUT/results.txt"
+    fi
+  fi
+  # End to end through the secure form: a fresh home must get its value into
+  # the keyring, so no secrets.vault file appears there.
+  sslog="$OUT/log-secureform-ss-broker.txt"
+  env -u WAYLAND_DISPLAY DISPLAY=$DISPLAY BLOODYAGENT_HOME="$ss_home" setsid "$BLOODY" secret form > "$sslog" 2>&1 < /dev/null &
+  ssbroker=$!
+  for _ in $(seq 1 80); do [ -S "$ss_home/core.sock" ] && break; sleep 0.1; done
+  env -u WAYLAND_DISPLAY DISPLAY=$DISPLAY BLOODYAGENT_HOME="$ss_home" "$BLOODY" secret request --bot ivy --label "Keyring login" --reason "Sign in with the keyring unlocked" \
+    --field "name=email;label=Email;dest=page_field;site=https://github.com;selector=#login_field" \
+    --field "name=password;label=Password;dest=page_field;site=https://github.com;selector=#password" >/dev/null 2>&1
+  SFW2=""
+  for _ in $(seq 1 80); do SFW2=$(DISPLAY=$DISPLAY xdotool search --onlyvisible --name "secure form" 2>/dev/null | head -1); [ -n "$SFW2" ] && break; sleep 0.1; done
+  if [ -n "$SFW2" ]; then
+    sleep 1.0
+    xdotool windowactivate --sync "$SFW2"; sleep 0.4
+    xdotool mousemove --window "$SFW2" 290 240 click 1; sleep 0.5
+    xdotool type --delay 30 "ivy@example.test"; sleep 0.4
+    xdotool key Tab; sleep 0.6
+    xdotool type --delay 30 "correct-horse-battery"; sleep 0.5
+    xdotool key Return; sleep 1.8
+    list=$(env -u WAYLAND_DISPLAY DISPLAY=$DISPLAY BLOODYAGENT_HOME="$ss_home" "$BLOODY" secret list --all 2>&1)
+    if echo "$list" | grep -q "active" && [ ! -f "$ss_home/secrets.vault" ]; then
+      ok "secure form with an unlocked keyring stored the secret in the Secret Service (no secrets.vault written)"
+    else
+      bad "secure form with unlocked keyring: active=$(echo "$list" | grep -c active) vault_file=$([ -f "$ss_home/secrets.vault" ] && echo yes || echo no)"
+    fi
+    pkill -x secureform 2>/dev/null
+    kill "$ssbroker" 2>/dev/null; wait "$ssbroker" 2>/dev/null
+  else
+    bad "secure form (unlocked keyring) did not appear"; kill -9 "$ssbroker" 2>/dev/null
+  fi
+  # Locked again: the same home must fall back to the encrypted file for new writes.
+  for p in $(pgrep -x gnome-keyring-d 2>/dev/null); do kill "$p" 2>/dev/null || true; done
+  sleep 0.6
+  vstatus2=$(env -u WAYLAND_DISPLAY DISPLAY=$DISPLAY BLOODYAGENT_HOME="$ss_home" "$BLOODY" secret status 2>&1)
+  if echo "$vstatus2" | grep -q "owner-only encrypted file"; then
+    ok "keyring locked again: vault status falls back to the owner-only encrypted file"
+  else
+    bad "locked keyring fallback not reported: $vstatus2"
+  fi
+else
+  bad "secret-tool or gnome-keyring-daemon missing on the test machine"
 fi
 # Stop the sway compositor this script started.
 pkill -f "sway -c $SWAY_CONF" 2>/dev/null
