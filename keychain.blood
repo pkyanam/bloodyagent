@@ -45,39 +45,66 @@ fn vault_outcome(ok: bool, code: i32, message: str) -> VaultOutcome {
     VaultOutcome { ok, code, message: message.clone() }
 }
 
-fn vault_backend(cfg: VaultCfg) -> str {
+// Backend choice: an explicit cfg.backend wins; otherwise Keychain on macOS
+// and, on Linux, the Secret Service (system keyring, through `secret-tool` in
+// secret_service.blood) when an unlocked collection and the tool are
+// available. A locked keyring, a missing tool or one that stays silent falls
+// back to the owner-only encrypted file.
+fn vault_backend(cfg: VaultCfg) -> str needs { std.sys.Process } {
     if cfg.backend == "keychain" {
         return "keychain"
     }
     if cfg.backend == "file" {
         return "file"
     }
+    if cfg.backend == "secret-service" {
+        return "secret-service"
+    }
     if std.os.macos() {
         "keychain"
-    } else {
-        "file"
     }
+    // The Secret Service probe lives under std.os.linux() so macOS builds drop
+    // the branch and its std.sys.Process work before linking.
+    if std.os.linux() {
+        if ss_available() {
+            return "secret-service"
+        }
+    }
+    "file"
 }
 
 // Person-facing place, used in references ("in Keychain on this Mac").
-fn vault_place(cfg: VaultCfg) -> str {
-    if vault_backend(cfg) == "keychain" {
+fn vault_place(cfg: VaultCfg) -> str needs { std.sys.Process } {
+    let backend = vault_backend(cfg)
+    if backend == "keychain" {
         "Keychain on this Mac"
+    } else if backend == "secret-service" {
+        "Secret Service (system keyring)"
     } else {
         "owner-only encrypted file on this machine"
     }
 }
 
-fn vault_put(cfg: VaultCfg, account: str, value: [u8]) -> VaultOutcome needs { std.sys.Fs, std.Unsafe, SystemCryptoOs } {
+fn vault_put(cfg: VaultCfg, account: str, value: [u8]) -> VaultOutcome needs { std.sys.Fs, std.Unsafe, SystemCryptoOs, std.sys.Process } {
     let text = try { std.text.from_utf8(value.to_vec())? } catch {
         std.Malformed { .. } => return vault_outcome(false, 0, "the vault only stores text values")
     }
-    if vault_backend(cfg.clone()) == "keychain" {
+    let backend = vault_backend(cfg.clone())
+    if backend == "keychain" {
         let saved = try { crypt_keychain_set_in(cfg.service.clone(), account.clone(), text.clone())? } catch {
             CryptFailure { message } => return vault_outcome(false, 0, message)
         }
         let _ = saved
         return vault_outcome(true, 0, "")
+    }
+    if std.os.linux() {
+        if backend == "secret-service" {
+            if ss_store(cfg.clone(), account.clone(), text.clone()) {
+                return vault_outcome(true, 0, "")
+            }
+            // Keyring refused or locked: keep the value in the owner-only
+            // encrypted file so nothing is lost; vault_get checks both.
+        }
     }
     let res = crypt_fv_set_lib(cfg.crypto_lib.clone(), cfg.dir.clone(), cfg.file.clone(), cfg.key_file.clone(), account.clone(), text.clone())
     if !res.ok {
@@ -86,14 +113,25 @@ fn vault_put(cfg: VaultCfg, account: str, value: [u8]) -> VaultOutcome needs { s
     vault_outcome(true, 0, "")
 }
 
-fn vault_get(cfg: VaultCfg, account: str) -> VaultValue needs { std.sys.Fs, std.Unsafe, SystemCryptoOs } {
-    if vault_backend(cfg.clone()) == "keychain" {
+fn vault_get(cfg: VaultCfg, account: str) -> VaultValue needs { std.sys.Fs, std.Unsafe, SystemCryptoOs, std.sys.Process } {
+    let backend = vault_backend(cfg.clone())
+    if backend == "keychain" {
         let got = try { crypt_keychain_get_in(cfg.service.clone(), account.clone())? } catch {
             CryptFailure { message } => return VaultValue { ok: false, message }
         }
         match got {
             .Some(text) => return VaultValue { ok: true, found: true, value: std.bytes.of_str(text.clone()) },
             .None => return VaultValue { ok: true, found: false },
+        }
+    }
+    if std.os.linux() {
+        if backend == "secret-service" {
+            let (_tool_ok, found, text) = ss_lookup(cfg.clone(), account.clone())
+            if found {
+                return VaultValue { ok: true, found: true, value: std.bytes.of_str(text.clone()) }
+            }
+            // Not in the keyring (or the tool went missing/silent): fall
+            // through to the encrypted-file fallback.
         }
     }
     let res = crypt_fv_get_lib(cfg.crypto_lib.clone(), cfg.dir.clone(), cfg.file.clone(), cfg.key_file.clone(), account.clone())
@@ -106,13 +144,24 @@ fn vault_get(cfg: VaultCfg, account: str) -> VaultValue needs { std.sys.Fs, std.
     VaultValue { ok: true, found: true, value: std.bytes.of_str(res.value.clone()) }
 }
 
-fn vault_delete(cfg: VaultCfg, account: str) -> VaultOutcome needs { std.sys.Fs, std.Unsafe, SystemCryptoOs } {
-    if vault_backend(cfg.clone()) == "keychain" {
+fn vault_delete(cfg: VaultCfg, account: str) -> VaultOutcome needs { std.sys.Fs, std.Unsafe, SystemCryptoOs, std.sys.Process } {
+    let backend = vault_backend(cfg.clone())
+    if backend == "keychain" {
         let gone = try { crypt_keychain_delete_in(cfg.service.clone(), account.clone())? } catch {
             CryptFailure { message } => return vault_outcome(false, 0, message)
         }
         let _ = gone
         return vault_outcome(true, 0, "")
+    }
+    if std.os.linux() {
+        if backend == "secret-service" {
+            let _ = ss_clear(cfg.clone(), account.clone())
+            // Also remove a file-fallback copy if one exists; a vault that was
+            // never written reports "not found" rather than an error.
+            let res = crypt_fv_delete_lib(cfg.crypto_lib.clone(), cfg.dir.clone(), cfg.file.clone(), cfg.key_file.clone(), account.clone())
+            let _ = res
+            return vault_outcome(true, 0, "")
+        }
     }
     let res = crypt_fv_delete_lib(cfg.crypto_lib.clone(), cfg.dir.clone(), cfg.file.clone(), cfg.key_file.clone(), account.clone())
     if !res.ok {
@@ -122,9 +171,16 @@ fn vault_delete(cfg: VaultCfg, account: str) -> VaultOutcome needs { std.sys.Fs,
 }
 
 // Whether the configured backend can be opened right now.
-priv fn vault_ready(cfg: VaultCfg) -> bool needs { std.Unsafe, SystemCryptoOs } {
-    if vault_backend(cfg.clone()) == "keychain" {
+priv fn vault_ready(cfg: VaultCfg) -> bool needs { std.Unsafe, SystemCryptoOs, std.sys.Process } {
+    let backend = vault_backend(cfg.clone())
+    if backend == "keychain" {
         return std.os.macos() && kc_open() is .Some
+    }
+    if backend == "secret-service" {
+        if std.os.linux() {
+            return ss_available()
+        }
+        return false
     }
     crypt_fv_ready_lib(cfg.crypto_lib.clone(), cfg.dir.clone(), cfg.file.clone(), cfg.key_file.clone())
 }
@@ -220,6 +276,38 @@ test "vault: Keychain stores a fresh test item device-only and removes it" {
         assert vault_put(cfg.clone(), acct.clone(), std.bytes.of_str("canary-keychain-second-88")).ok
         let got2 = vault_get(cfg.clone(), acct.clone())
         assert (std.text.from_utf8(got2.value.clone())? == "canary-keychain-second-88")
+        // Delete removes it.
+        assert vault_delete(cfg.clone(), acct.clone()).ok
+        let gone = vault_get(cfg.clone(), acct.clone())
+        assert gone.ok && !gone.found
+    }
+}
+
+test "vault: Linux Secret Service round trips through the system keyring" {
+    provide { std.sys.Host, std.Unsafe, SystemCryptoOs } {
+        if std.os.macos() {
+            return
+        }
+        let tmp = std.r#test.TempDir.with_prefix("bloodyagent-ssvault")?
+        defer comp_test_cleanup(move tmp)
+        // A unique service name per run: this test only ever reads, updates and
+        // deletes the item it created a moment ago.
+        let service = "com.bloodyagent.secrets.selftest.${comp_new_key("s")}"
+        let cfg = VaultCfg { service: service.clone(), dir: tmp.path(), file: "v.aes", key_file: "v.key" }
+        if vault_backend(cfg.clone()) != "secret-service" {
+            return
+        }
+        let acct = "self-test/item-1"
+        let pre = vault_get(cfg.clone(), acct.clone())
+        assert pre.ok && !pre.found
+        let put = vault_put(cfg.clone(), acct.clone(), std.bytes.of_str("canary-secret-service-41d2"))
+        assert put.ok
+        let got = vault_get(cfg.clone(), acct.clone())
+        assert got.ok && got.found && (std.text.from_utf8(got.value.clone())? == "canary-secret-service-41d2")
+        // Update replaces the value.
+        assert vault_put(cfg.clone(), acct.clone(), std.bytes.of_str("canary-secret-service-second-88")).ok
+        let got2 = vault_get(cfg.clone(), acct.clone())
+        assert got2.ok && got2.found && (std.text.from_utf8(got2.value.clone())? == "canary-secret-service-second-88")
         // Delete removes it.
         assert vault_delete(cfg.clone(), acct.clone()).ok
         let gone = vault_get(cfg.clone(), acct.clone())

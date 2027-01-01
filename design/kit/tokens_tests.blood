@@ -1,0 +1,32 @@
+/// Text stays readable on glass, whatever is behind the window.
+namespace kit
+
+priv fn light_of(n: f32) -> f32 { if n <= 0.04045 { n / 12.92 } else { std.f32.pow((n + 0.055) / 1.055, 2.4) } }
+priv fn number_of(l: f32) -> f32 { if l <= 0.0031308 { l * 12.92 } else { 1.055 * std.f32.pow(l, 1.0 / 2.4) - 0.055 } }
+
+/// What the eye gets when `over` lies on `base` and both lie on glass that shows `glass` (0 to 1).
+/// Photographs showed glass lifting light paint by half again, so `lift` covers that.
+priv fn seen(base: ui.Color, over: ui.Color, glass: f32, lift: f32) -> f32 {
+    let light = base.g * base.a * (1.0 - over.a) + over.g * over.a
+    let a = base.a + over.a - base.a * over.a
+    light_of(std.num.min(number_of(light) * lift + (1.0 - a) * glass, 1.0))
+}
+
+priv fn contrast(a: f32, b: f32) -> f32 { (std.num.max(a, b) + 0.05) / (std.num.min(a, b) + 0.05) }
+
+test "sidebar text keeps 4.5 to 1 on glass, in the rows at rest and in the chosen one" {
+    // Dark glass read 0.27 over a bright desktop and light glass 0.99; the ranges leave wide room.
+    for i in 0u64..=10u64 {
+        let t = i.to_f32() / 10.0
+        let d = paint(.Dark, .Glass)
+        let g = 0.44 * t
+        assert contrast(seen(d.base, d.clear, g, 1.5), d.side_quiet.g) >= 4.5
+        assert contrast(seen(d.base, d.picked, g, 1.5), d.text.g) >= 4.5
+        let l = paint(.Light, .Glass)
+        let h = 0.45 + 0.55 * t
+        assert contrast(seen(l.base, l.clear, h, 1.0), l.side_quiet.g) >= 4.5
+        assert contrast(seen(l.base, l.picked, h, 1.0), l.text.g) >= 4.5
+        // The panel is always the brighter of the two in light, and has its line besides.
+        assert seen(l.base, l.clear, h, 1.0) < 0.9 && l.edge.a > 0.1
+    }
+}

@@ -1,0 +1,52 @@
+namespace panel
+
+// The process helper behind ui/platform_linux.blood: argv only (never a shell),
+// stdin bytes, bounded stdout, a timeout that really stops the child, and a
+// clean "not launched" answer for a missing tool. Runs on macOS and Linux.
+
+test "platform exec: captures stdout, feeds stdin and reports exit codes" {
+    provide { std.sys.Host } {
+        let r = plat_exec("echo", ["hello".clone()], [], false, 2_000u64, 64u64, true)
+        assert r.launched && r.exited && r.code == 0 && !r.timed_out
+        assert std.text.from_utf8_lossy(r.out.view_of()) == "hello\n"
+        // Text on stdin, never in argv.
+        let input = std.bytes.of_str("value over stdin")
+        let c = plat_exec("cat", [], input.view_of(), true, 2_000u64, 64u64, true)
+        assert c.launched && c.exited && c.code == 0
+        assert std.text.from_utf8_lossy(c.out.view_of()) == "value over stdin"
+        // A failing tool keeps its code and is not reported as timed out.
+        let f = plat_exec("false", [], [], false, 2_000u64, 64u64, true)
+        assert f.launched && f.exited && f.code != 0 && !f.timed_out
+        // A missing tool is never launched.
+        let m = plat_exec("bloodyagent-no-such-tool", [], [], false, 500u64, 64u64, true)
+        assert !m.launched && !m.exited && !m.timed_out
+    }
+}
+
+test "platform exec: a silent child is killed at the timeout and output is capped" {
+    provide { std.sys.Host } {
+        let started = std.perf.now_ns()
+        let t = plat_exec("sleep", ["5".clone()], [], false, 150u64, 64u64, true)
+        let elapsed_ms = (std.perf.now_ns() - started) / 1_000_000u64
+        assert t.launched && !t.exited && t.timed_out
+        assert elapsed_ms < 2_000u64
+        // A chatty child stops at the cap instead of growing without bound.
+        let y = plat_exec("yes", ["x".clone()], [], false, 3_000u64, 32u64, true)
+        assert y.launched && y.full && y.out.len() == 32u64
+        assert y.timed_out
+        // Empty input over stdin still closes the pipe (cat exits at EOF).
+        let e = plat_exec("cat", [], [], true, 2_000u64, 64u64, true)
+        assert e.launched && e.exited && e.code == 0 && e.out.len() == 0u64
+    }
+}
+
+test "platform: helper parsing and argument rules" {
+    assert plat_trim("  hello \n") == "hello"
+    assert plat_trim("") == ""
+    assert plat_trim("x") == "x"
+    assert plat_contains_ci("Adwaita-dark", "DARK")
+    assert !plat_contains_ci("Adwaita", "dark")
+    assert !plat_url_allowed("file:///etc/passwd")
+    assert !plat_url_allowed("https://example.com/a\nb")
+    assert plat_url_allowed("https://example.com/docs")
+}

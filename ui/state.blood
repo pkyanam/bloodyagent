@@ -25,6 +25,11 @@ struct UiState {
     provider_loaded: bool = false
     advanced: bool = false
     dark: bool = false
+    contrast: bool = false
+    reduce_transparency: bool = false
+    reduce_motion: bool = false
+    glass_available: bool = true
+    force_fallback: bool = false
     busy: bool = false
     busy_agent: str = ""
     pending_text: str = ""
@@ -86,6 +91,15 @@ struct UiState {
     drag: bool = false
 }
 
+fn apply_variants(mut ui: UiState, v: Variants) {
+    ui.dark = v.dark
+    ui.contrast = v.increased_contrast
+    ui.reduce_transparency = v.reduce_transparency
+    ui.reduce_motion = v.reduce_motion
+    ui.glass_available = v.glass_available
+    ui.force_fallback = v.force_fallback
+}
+
 struct Chat {
     window: Id
     root: Id
@@ -95,13 +109,17 @@ struct Chat {
     scrim: Id
     scrim_hit: Id
     sheet_view: Option<Id> = .None
+    sheet_content: Option<Id> = .None
     sheet_error_label: Option<Id> = .None
     palette_view: Option<Id> = .None
+    palette_content: Option<Id> = .None
     palette_scroll: Option<Id> = .None
     palette_doc: Option<Id> = .None
     palette_field: Option<Id> = .None
+    palette_wrap: Option<Id> = .None
     palette_rows: Vec<Id> = Vec.new<Id>()
     msg_scroll: Option<Id> = .None
+    msg_doc: Option<Id> = .None
     app: Option<Id> = .None
     tick: u64 = 0u64
     command_new: Option<Id> = .None
@@ -112,12 +130,6 @@ struct Chat {
     menu_advanced: Option<Id> = .None
 }
 
-fn default_ui(advanced: bool, dark: bool) -> UiState {
-    let agents: Vec<Agent> = [
-        Agent { name: "atlas", role: "Personal assistant", description: "", preview: "", at: 0u64 }
-    ]
-    UiState { agents, selected: "atlas", advanced, dark }
-}
 
 fn ui_add_button(mut ui: UiState, key: str, id: Id) {
     ui.buttons.push(BtnRef { key: key.clone(), id, hover: true })
@@ -162,33 +174,5 @@ fn clear_overlay_lists(mut ui: UiState) {
     ui.overlay_focus.clear()
 }
 
-fn find_focus_index(ui: UiState, key: str) -> Option<u64> {
-    let n = active_focus_count(ui)
-    let i = 0u64
-    while i < n {
-        if active_focus_at(ui, i) is .Some(entry) && entry.key == key {
-            return .Some(i)
-        }
-        i += 1u64
-    }
-    .None
-}
 
-test "default ui starts simple and selects atlas" {
-    let ui = default_ui(false, false)
-    assert !ui.advanced && ui.selected == "atlas" && ui.agents.len() == 1u64
-    assert ui.agents[0].name == "atlas"
-    assert !overlay_active(ui)
-    assert active_focus_count(ui) == 0u64
-}
 
-test "focus lookup follows the active layer" {
-    let ui = default_ui(false, false)
-    ui.focus.push(FocusEntry { key: "composer", target: Id { raw: 1u64 }, field: Option.None })
-    ui.focus.push(FocusEntry { key: "send", target: Id { raw: 2u64 }, field: Option.None })
-    assert find_focus_index(ui, "send") == Option.Some(1u64)
-    ui.palette_open = true
-    ui.overlay_focus.push(FocusEntry { key: "palette-search", target: Id { raw: 3u64 }, field: Option.None })
-    assert find_focus_index(ui, "palette-search") == Option.Some(0u64)
-    assert find_focus_index(ui, "send") is .None
-}

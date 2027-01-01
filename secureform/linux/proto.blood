@@ -1,0 +1,208 @@
+namespace secureform_linux
+
+// Secret broker client for the Linux secure form. Same socket protocol as the
+// macOS helper (secureform/src/main.blood): newline-delimited JSON over the
+// owner-only <team home>/core.sock with ops next/submit/cancel/keep. The
+// broker only ever sends metadata, never a value.
+
+struct FieldReq {
+    name: str,
+    label: str,
+    where_text: str,
+    short: str,
+    shared: bool = false,
+}
+
+struct Req {
+    id: str = "",
+    label: str = "",
+    bot: str = "",
+    reason: str = "",
+    single_use: bool = false,
+    gone_by: str = "",
+    fields: Vec<FieldReq> = [],
+}
+
+// Plain single-line text for anything a bot wrote: control characters and
+// bidi overrides are dropped, length is bounded.
+fn flat_text(text: str, max_bytes: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < text.len() && b.len() < max_bytes {
+        let c = text.byte(i)
+        if c == 10u8 || c == 13u8 || c == 9u8 {
+            b.push_byte(32u8)
+            i += 1u64
+        } else if c < 32u8 || c == 127u8 {
+            i += 1u64
+        } else if c == 0xE2u8 && i + 2u64 < text.len() {
+            let b1 = text.byte(i + 1u64)
+            let b2 = text.byte(i + 2u64)
+            if b1 == 0x80u8 && (b2 == 0xAEu8 || b2 == 0x8Eu8 || b2 == 0x8Fu8 || b2 == 0xAAu8 || b2 == 0xABu8 || b2 == 0xACu8 || b2 == 0xADu8 || b2 == 0x8Bu8 || b2 == 0x8Cu8 || b2 == 0x8Du8 || b2 == 0x8Au8) {
+                i += 3u64
+            } else {
+                b.push_byte(c)
+                i += 1u64
+            }
+        } else {
+            b.push_byte(c)
+            i += 1u64
+        }
+    }
+    b.to_str() ?? ""
+}
+
+fn jstr(node: std.json.DocNode, key: str) -> str {
+    if node.get(key) is .Some(v) {
+        if v.as_str() is .Some(s) { return s.clone() }
+    }
+    ""
+}
+
+fn jbool(node: std.json.DocNode, key: str, fallback: bool) -> bool {
+    if node.get(key) is .Some(v) {
+        if v.as_bool() is .Some(b) { return b }
+    }
+    fallback
+}
+
+fn req_from_reply(reply: str) -> Req {
+    let empty = Req {}
+    let doc = try { std.json.Doc.parse(reply.clone())? } catch {
+        std.json.Bad { .. } => return empty
+    }
+    let root = doc.root()
+    let pending = match root.get("pending") {
+        .Some(p) => p
+        .None => return empty,
+    }
+    if !pending.is_object() { return empty }
+    let r = Req {}
+    r.id = jstr(pending, "id")
+    r.label = flat_text(jstr(pending, "label"), 120u64)
+    r.bot = flat_text(jstr(pending, "bot"), 40u64)
+    r.reason = flat_text(jstr(pending, "reason"), 400u64)
+    r.single_use = jbool(pending, "singleUse", false)
+    r.gone_by = flat_text(jstr(pending, "goneBy"), 60u64)
+    if pending.get("fields") is .Some(list) {
+        if list.is_array() {
+            let elems = list.elems()
+            loop {
+                let next = elems.next(list)
+                if next is .Some(item) {
+                    let f = FieldReq {
+                        name: jstr(item, "name"),
+                        label: flat_text(jstr(item, "label"), 60u64),
+                        where_text: flat_text(jstr(item, "where"), 160u64),
+                        short: flat_text(jstr(item, "short"), 80u64),
+                        shared: jbool(item, "shared", false),
+                    }
+                    if r.fields.len() < 8u64 && !f.name.is_empty() { r.fields.push(f) }
+                } else {
+                    break
+                }
+            }
+        }
+    }
+    r
+}
+
+fn extract_error(reply: str) -> str {
+    let doc = try { std.json.Doc.parse(reply.clone())? } catch {
+        std.json.Bad { .. } => return "The secret was not saved."
+    }
+    let msg = jstr(doc.root(), "error")
+    if msg.is_empty() { "The secret was not saved." } else { flat_text(msg, 200u64) }
+}
+
+// The secret broker lives on the core socket now (core.sock): bloody core
+// owns the workspace socket, the expiry timer and legacy secret ops.
+fn sock_path(home: str) -> str {
+    std.path.join(home.clone(), "core.sock")
+}
+
+fn broker_call(home: str, line: str) -> Option<str> needs { std.sys.Fs, std.sys.Unix, std.os.Libc } {
+    let path = sock_path(home.clone())
+    if !(std.sys.Fs.exists(path.clone()) ?? false) { return .None }
+    let fd = match (try { std.sys.Unix.connect(path.clone())? }) {
+        .Ok(f) => f
+        .Err(_) => return .None,
+    }
+    defer std.os.close_quiet(move fd)
+    let bytes = std.bytes.of_str("${line}\n".clone())
+    try { std.os.write_all(fd, bytes.view_of())? } catch {
+        std.os.Errno { .. } => return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    let one = std.bytes.Bytes.with_capacity(1u64)
+    one.push_byte(0u8)
+    loop {
+        let sl = one.slice_mut(0u64, 1u64)
+        let n = try { std.os.Fd.read(fd, mut sl)? } catch {
+            std.os.Errno { .. } => break
+        }
+        if n == 0u64 { break }
+        let c = one.view_of()[0u64]
+        if c == 10u8 { break }
+        if out.len() >= 1_048_576u64 { break }
+        out.push_byte(c)
+    }
+    let text = out.to_str() ?? ""
+    if text.is_empty() { .None } else { .Some(text) }
+}
+
+// One secret field's typed value. Kept only in this helper's memory, masked on
+// screen as one dot per character, overwritten with zeros when cleared. There
+// is no undo history and no clipboard path into or out of it.
+struct SecretValue {
+    bytes: Vec<u8> = Vec.new<u8>(),
+    chars: u64 = 0u64,
+}
+
+fn SecretValue.append(mut v: SecretValue, text: str) {
+    for c in text.chars() {
+        let u: u32 = c
+        // Never accept control characters into a secret value.
+        if u < 0x20u32 || u == 0x7Fu32 { continue }
+        let enc = std.text.from_scalar(u)
+        if v.bytes.len() + enc.len() > 4096u64 { break }
+        for k in 0u64..enc.len() {
+            v.bytes.push(enc.byte(k))
+        }
+        v.chars += 1u64
+    }
+}
+
+fn SecretValue.backspace(mut v: SecretValue) {
+    if v.chars == 0u64 { return }
+    // Remove one UTF-8 scalar: zero its bytes walking back over continuation
+    // bytes (10xxxxxx) to the lead byte.
+    let cut = v.bytes.len()
+    let at = cut
+    while at > 0u64 {
+        at -= 1u64
+        let b = v.bytes.items[at]
+        v.bytes.items[at] = 0u8
+        if (b & 0xC0u8) != 0x80u8 { break }
+    }
+    let kept = v.bytes.slice(0u64, at)
+    v.bytes = kept
+    v.chars -= 1u64
+}
+
+// Overwrite the buffer with zeros before dropping it, then empty it.
+fn SecretValue.wipe(mut v: SecretValue) {
+    for i in 0u64..v.bytes.len() {
+        v.bytes.items[i] = 0u8
+    }
+    v.bytes.clear()
+    v.chars = 0u64
+}
+
+fn SecretValue.as_str(v: SecretValue) -> str {
+    std.text.from_utf8_lossy(v.bytes.view_of())
+}
+
+fn SecretValue.mask(v: SecretValue) -> str {
+    "•".repeat(v.chars)
+}

@@ -1,0 +1,520 @@
+namespace panel
+
+// Linux (X11 and Wayland) platform layer for the window — Blood only.
+//
+// This is the one file that holds what differs from macOS: appearance,
+// contrast and motion settings, the side window controls sit on, menus,
+// clipboard, opening links, choosing files, notifications, font fallback, UI
+// scaling (fractional) and XDG paths. pkg/ui's Linux host draws the window
+// (Wayland xdg-shell or X11, wgpu-native Vulkan, Fontconfig/HarfBuzz/FreeType
+// text). It has no native window glass, so `plat_appearance` reports
+// glass_available = false and the window paints the tokens' solid surface;
+// BLOODYAGENT_GLASS=solid|off and BLOODYAGENT_SOLID=1 keep working as on macOS.
+//
+// Every external program is a small freedesktop tool (gdbus, gsettings,
+// wl-paste/wl-copy, xclip, xdg-open/gio, zenity/kdialog, notify-send) started
+// through std.sys.Process with an argument list — never a shell — with a fixed
+// timeout, stdin fed as bytes where needed, stderr discarded and stdout capped.
+// Appearance is read once at start and then at most every 2 seconds by the
+// window loop, never from draw. Nothing here logs a value.
+
+// XDG base directory kinds.
+const PLAT_XDG_CONFIG: u64 = 0u64
+const PLAT_XDG_DATA: u64 = 1u64
+const PLAT_XDG_STATE: u64 = 2u64
+const PLAT_XDG_CACHE: u64 = 3u64
+const PLAT_XDG_RUNTIME: u64 = 4u64
+
+// Named font fallbacks. The bundle carries Inter and JetBrains Mono (SIL OFL
+// 1.1, see licenses/) and a fonts.conf that prefers them; without the bundle,
+// Fontconfig resolves the system's sans-serif/monospace with these families.
+const PLAT_FONT_SANS: str = "Inter, Cantarell, Noto Sans, DejaVu Sans, Liberation Sans, sans-serif"
+const PLAT_FONT_MONO: str = "JetBrains Mono, DejaVu Sans Mono, Noto Sans Mono, Liberation Mono, monospace"
+
+// Desktop integration facts the window/menu layer reads: Linux has no global
+// menu bar owned by the toolkit, and window buttons are drawn by the
+// compositor/WM (server-side decorations); the host only reports their side.
+const PLAT_MENU_BAR: bool = false
+const PLAT_CLIENT_SIDE_BUTTONS: bool = false
+
+// Budgets for every helper program.
+const PLAT_SETTINGS_TIMEOUT_MS: u64 = 700u64
+const PLAT_TOOL_TIMEOUT_MS: u64 = 1500u64
+const PLAT_PICKER_TIMEOUT_MS: u64 = 120000u64
+const PLAT_OUTPUT_CAP: u64 = 65536u64
+const PLAT_SHORT_CAP: u64 = 4096u64
+
+// ---- Running small programs ------------------------------------------------
+
+struct PlatRun {
+    launched: bool = false
+    exited: bool = false
+    code: i32 = -1
+    timed_out: bool = false
+    full: bool = false
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+fn plat_exit_code(ex: std.sys.Exit) -> i32 {
+    match ex {
+        .Code { code } => code.to_i32()
+        .Signal { number } => -(number.to_i32())
+        _ => -1
+    }
+}
+
+// Runs `program` with `args` (argv, never a shell), feeds `input` on stdin when
+// `pipe_stdin`, keeps at most `cap` bytes of stdout when `capture`, discards
+// stderr, and stops the child at `timeout_ms`. Never fails: an unfindable or
+// wedged tool simply reports launched / exited / timed_out false.
+fn plat_exec(program: str, move args: Vec<str>, input: [u8], pipe_stdin: bool, timeout_ms: u64, cap: u64, capture: bool) -> PlatRun needs { std.sys.Process } {
+    let result = PlatRun {}
+    let cmd = std.sys.command(program.clone())
+    cmd.args = args
+    cmd.timeout_ns = timeout_ms * 1_000_000u64
+    cmd.stdout = if capture { std.sys.Stream.Capture } else { std.sys.Stream.Null }
+    cmd.stderr = std.sys.Stream.Null
+    let c = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: if pipe_stdin { std.sys.StdinMode.Pipe } else { std.sys.StdinMode.Null }
+            stdout: if capture { std.sys.Stream.Capture } else { std.sys.Stream.Null }
+            stderr: std.sys.Stream.Null
+            own_group: true
+            reset_sigpipe: true
+        })?
+    } catch {
+        std.sys.IoError { .. } => return result
+    }
+    result.launched = true
+    if pipe_stdin {
+        let wrote = true
+        if input.len() > 0u64 {
+            wrote = try { std.sys.IoChild.write_all(mut c, input)?; true } catch {
+                std.sys.IoError { .. } => false
+            }
+        }
+        std.sys.IoChild.close_stdin(mut c)
+        if !wrote {
+            std.sys.IoChild.abort(move c)
+            result.timed_out = true
+            return result
+        }
+    }
+    let deadline = std.perf.now_ns() + timeout_ms * 1_000_000u64
+    let out = std.bytes.Bytes.new()
+    if capture {
+        let reading = true
+        let stopped = false
+        while reading {
+            let now = std.perf.now_ns()
+            if now >= deadline {
+                stopped = true
+                break
+            }
+            let left = deadline - now
+            let slice_ns = if left < 50_000_000u64 { left } else { 50_000_000u64 }
+            let chunk = std.bytes.Bytes.with_capacity(8192u64)
+            // 1 = read something (or EOF: chunk stays empty), 2 = nothing in
+            // this slice, 0 = read failed for a reason other than timeout.
+            let got = try { std.sys.IoChild.read_stdout_within(mut c, mut chunk, slice_ns)?; 1u64 } catch {
+                std.sys.IoError { kind, .. } => if kind == .TimedOut { 2u64 } else { 0u64 }
+            }
+            if got == 0u64 {
+                reading = false
+            } else if got == 1u64 {
+                let n = chunk.len()
+                if n == 0u64 {
+                    reading = false
+                } else {
+                    let room = if cap > out.len() { cap - out.len() } else { 0u64 }
+                    let take = if n < room { n } else { room }
+                    if take > 0u64 { out.push_bytes(chunk.view_of()[0u64..take]) }
+                    if take < n || out.len() >= cap {
+                        stopped = true
+                        reading = false
+                    }
+                }
+            }
+        }
+        if stopped {
+            std.sys.IoChild.abort(move c)
+            result.timed_out = true
+            result.full = cap > 0u64 && out.len() >= cap
+            result.out = out
+            return result
+        }
+    }
+    let now2 = std.perf.now_ns()
+    let left2 = if deadline > now2 { deadline - now2 } else { 0u64 }
+    let maybe_exit: Option<std.sys.Exit> = try {
+        std.sys.IoChild.wait_within(mut c, left2)?
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    match maybe_exit {
+        .Some(ex) => {
+            let done = try { std.sys.IoChild.close_exit(move c)?; true } catch {
+                std.sys.IoError { .. } => false
+            }
+            let _ = done
+            result.exited = true
+            result.code = plat_exit_code(ex)
+        }
+        .None => {
+            std.sys.IoChild.abort(move c)
+            result.timed_out = true
+        }
+    }
+    result.out = out
+    result
+}
+
+// Runs a tool, waiting for exit and returning its trimmed stdout only when it
+// exited with status 0 inside the timeout.
+fn plat_tool(program: str, args: Vec<str>, timeout_ms: u64, cap: u64) -> Option<str> needs { std.sys.Process } {
+    let r = plat_exec(program, args.clone(), [], false, timeout_ms, cap, true)
+    if !r.exited || r.code != 0 || r.out.len() == 0u64 { return .None }
+    .Some(plat_trim(std.text.from_utf8_lossy(r.out.view_of())))
+}
+
+// Starts a program in its own session with null stdio and does not wait for it.
+fn plat_spawn_detached(program: str, move args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(program.clone())
+    cmd.args = args
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    let c = try {
+        std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true })?
+    } catch {
+        std.sys.IoError { .. } => return false
+    }
+    match std.sys.IoChild.detach(move c) {
+        .Ok(_pid) => true
+        .Err(failure) => {
+            let std.sys.IoDetachError { child, error } = move failure
+            let _ = error
+            std.sys.IoChild.abort(move child)
+            false
+        }
+    }
+}
+
+fn plat_trim(s: str) -> str {
+    let a = 0u64
+    let b = s.len()
+    while a < b {
+        let c = s.byte(a)
+        if c == 32u8 || c == 10u8 || c == 13u8 || c == 9u8 { a += 1u64 } else { break }
+    }
+    while b > a {
+        let c = s.byte(b - 1u64)
+        if c == 32u8 || c == 10u8 || c == 13u8 || c == 9u8 { b -= 1u64 } else { break }
+    }
+    s[a..b].clone()
+}
+
+fn plat_contains_ci(hay: str, needle: str) -> bool {
+    std.text.lower(hay.clone()).contains(std.text.lower(needle.clone()))
+}
+
+// ---- Window loop shims (macOS AppKit application object; a no-op on Linux) ----
+
+fn plat_app() -> Id needs { Mac } {
+    if std.os.linux() { return nil_id() }
+    Mac.shared(Mac.app_class())
+}
+
+fn plat_pool() -> u64 needs { Mac } {
+    if std.os.linux() { return 0u64 }
+    Mac.pool()
+}
+
+fn plat_drain(pool: u64) needs { Mac } {
+    if !std.os.linux() { Mac.drain(pool) }
+}
+
+// ---- Session -----------------------------------------------------------------
+
+// 1 = Wayland, 2 = X11, 0 = neither display variable is set.
+fn plat_session() -> u64 needs { std.sys.Env } {
+    if !std.sys.Env.var("WAYLAND_DISPLAY").unwrap_or("").is_empty() { return 1u64 }
+    if !std.sys.Env.var("DISPLAY").unwrap_or("").is_empty() { return 2u64 }
+    0u64
+}
+
+fn plat_is_wayland() -> bool needs { std.sys.Env } { plat_session() == 1u64 }
+fn plat_is_x11() -> bool needs { std.sys.Env } { plat_session() == 2u64 }
+
+// ---- Appearance, contrast, motion -------------------------------------------
+
+fn gsettings_get(schema: str, key: str) -> Option<str> needs { std.sys.Process } {
+    plat_tool("gsettings", ["get".clone(), schema.clone(), key.clone()], PLAT_SETTINGS_TIMEOUT_MS, PLAT_SHORT_CAP)
+}
+
+// Reads org.freedesktop.appearance.<key> from the XDG desktop portal. Returns
+// .None when gdbus is missing, the portal has no Settings interface, or the
+// answer is not a uint32 — callers then fall back to gsettings/GTK_THEME.
+fn plat_portal_uint(key: str) -> Option<u64> needs { std.sys.Process } {
+    let args: Vec<str> = [
+        "call".clone(), "--session".clone(),
+        "--dest".clone(), "org.freedesktop.portal.Desktop".clone(),
+        "--object-path".clone(), "/org/freedesktop/portal/desktop".clone(),
+        "--method".clone(), "org.freedesktop.portal.Settings.Read".clone(),
+        "org.freedesktop.appearance".clone(), key.clone(),
+    ]
+    let out = plat_tool("gdbus", args, PLAT_SETTINGS_TIMEOUT_MS, PLAT_SHORT_CAP) ?? return .None
+    let pos = out.find("uint32 ") ?? return .None
+    let i = pos + 7u64
+    let value = 0u64
+    let digits = 0u64
+    while i + digits < out.len() {
+        let c = out.byte(i + digits)
+        if c >= 48u8 && c <= 57u8 {
+            value = value * 10u64 + (c - 48u8).to_u64()
+            digits += 1u64
+        } else {
+            break
+        }
+    }
+    if digits == 0u64 { return .None }
+    .Some(value)
+}
+
+@derive(Copy)
+struct PlatAppearance {
+    known: bool = false
+    dark: bool = false
+    contrast: bool = false
+    reduce_motion: bool = false
+}
+
+// One reading of the desktop's appearance. Starts at most a handful of short
+// helper processes; call it at start and no more than once every 2 seconds.
+fn plat_read_appearance() -> PlatAppearance needs { std.sys.Env, std.sys.Process } {
+    let a = PlatAppearance {}
+    // 1. XDG desktop portal: color-scheme (1 dark, 2 light; 0 = no preference)
+    //    and contrast (1 = more contrast). No portal backend fails fast.
+    let scheme = plat_portal_uint("color-scheme".clone())
+    if scheme is .Some(v) {
+        if v == 1u64 {
+            a.known = true
+            a.dark = true
+        } else if v == 2u64 {
+            a.known = true
+            a.dark = false
+        }
+        if plat_portal_uint("contrast".clone()) is .Some(cv) {
+            if cv >= 1u64 { a.contrast = true }
+        }
+    }
+    // 2. GNOME settings.
+    if !a.known {
+        if gsettings_get("org.gnome.desktop.interface".clone(), "color-scheme".clone()) is .Some(v) {
+            if v.contains("prefer-dark") {
+                a.known = true
+                a.dark = true
+            } else if v.contains("prefer-light") {
+                a.known = true
+                a.dark = false
+            } else if gsettings_get("org.gnome.desktop.interface".clone(), "gtk-theme".clone()) is .Some(t) {
+                a.known = true
+                a.dark = plat_contains_ci(t, "dark")
+            }
+        } else if gsettings_get("org.gnome.desktop.interface".clone(), "gtk-theme".clone()) is .Some(t) {
+            a.known = true
+            a.dark = plat_contains_ci(t, "dark")
+        }
+    }
+    if !a.contrast {
+        if gsettings_get("org.gnome.desktop.interface".clone(), "high-contrast".clone()) is .Some(v) {
+            if v.contains("true") { a.contrast = true }
+        }
+    }
+    // 3. Environment.
+    let gtk_theme = std.sys.Env.var("GTK_THEME").unwrap_or("")
+    if !gtk_theme.is_empty() {
+        if !a.known && plat_contains_ci(gtk_theme.clone(), "dark") {
+            a.known = true
+            a.dark = true
+        }
+        if plat_contains_ci(gtk_theme.clone(), "highcontrast") || plat_contains_ci(gtk_theme.clone(), "high-contrast") {
+            a.contrast = true
+        }
+    }
+    if gsettings_get("org.gnome.desktop.interface".clone(), "enable-animations".clone()) is .Some(v) {
+        if v == "false" { a.reduce_motion = true }
+    }
+    a
+}
+
+// Variants for the token system. `current_dark` is kept when the desktop gives
+// no answer, so explicit --theme flags still hold. Linux has no native window
+// glass in pkg/ui: glass_available is false (tokens' solid surface).
+fn plat_appearance(current_dark: bool) -> Variants needs { std.sys.Env, std.sys.Process } {
+    let a = plat_read_appearance()
+    let force = std.sys.Env.var("BLOODYAGENT_GLASS").unwrap_or("")
+    let solid = std.sys.Env.var("BLOODYAGENT_SOLID").unwrap_or("") == "1" || force == "solid"
+    Variants {
+        dark: if a.known { a.dark } else { current_dark }
+        increased_contrast: a.contrast
+        reduce_transparency: solid
+        reduce_motion: a.reduce_motion
+        glass_available: false
+        force_fallback: force == "off"
+    }
+}
+
+fn plat_dark() -> bool needs { std.sys.Env, std.sys.Process } {
+    let a = plat_read_appearance()
+    a.dark
+}
+
+fn plat_variants(dark: bool) -> Variants needs { std.sys.Env, std.sys.Process } {
+    plat_appearance(dark)
+}
+
+// Window controls side: true = left (Ubuntu GNOME layout, Unity, Pantheon).
+fn plat_controls_left() -> bool needs { std.sys.Env } {
+    let d = std.sys.Env.var("XDG_CURRENT_DESKTOP").unwrap_or("")
+    let d2 = if d.is_empty() { std.sys.Env.var("DESKTOP_SESSION").unwrap_or("") } else { d }
+    if d2.is_empty() { return false }
+    plat_contains_ci(d2.clone(), "ubuntu") || plat_contains_ci(d2.clone(), "unity") || plat_contains_ci(d2.clone(), "pantheon")
+}
+
+// Fractional app-level UI scale in thousandths from BLOODYAGENT_UI_SCALE
+// (0.5..4.0: 1.5 -> 1500), or 0 when unset. Display scale comes from pkg/ui.
+fn plat_ui_scale_milli() -> u64 needs { std.sys.Env } {
+    let v = std.sys.Env.var("BLOODYAGENT_UI_SCALE").unwrap_or("")
+    if v.is_empty() { return 0u64 }
+    let s = std.num.parse_f64(v.clone()) ?? return 0u64
+    if !(s >= 0.5 && s <= 4.0) { return 0u64 }
+    (s * 1000.0 + 0.5).to_u64()
+}
+
+// ---- XDG paths --------------------------------------------------------------
+
+// XDG Base Directory rule: a variable counts only when it is a non-empty
+// absolute path; otherwise the default under $HOME applies. Pure for tests.
+fn plat_xdg_resolve(value: str, home: str, fallback: str) -> str {
+    if value.starts_with("/") { return value.clone() }
+    if fallback.is_empty() { return home.clone() }
+    "${home}/${fallback}"
+}
+
+// $BLOODYAGENT_HOME/window2-prefs.txt when set (tests, portable profiles),
+// otherwise $XDG_STATE_HOME/bloodyagent/window2-prefs.txt.
+fn plat_prefs_path_for(custom_home: str, xdg_state_home: str, home: str) -> str {
+    if !custom_home.is_empty() { return "${custom_home}/window2-prefs.txt" }
+    "${plat_xdg_resolve(xdg_state_home.clone(), home.clone(), ".local/state")}/bloodyagent/window2-prefs.txt"
+}
+
+priv fn xdg_or(env: str, fallback: str) -> str needs { std.sys.Env } {
+    let v = std.sys.Env.var(env).unwrap_or("")
+    let home = std.sys.Env.var("HOME").unwrap_or(".")
+    plat_xdg_resolve(v, home, fallback)
+}
+
+// 0 config, 1 data, 2 state, 3 cache, 4 runtime (empty when XDG_RUNTIME_DIR is
+// not an absolute path). ADirectory variables that are not absolute are
+// ignored, as the XDG Base Directory Specification requires.
+fn plat_xdg_dir(kind: u64) -> str needs { std.sys.Env } {
+    if kind == PLAT_XDG_CONFIG { return xdg_or("XDG_CONFIG_HOME", ".config") }
+    if kind == PLAT_XDG_DATA { return xdg_or("XDG_DATA_HOME", ".local/share") }
+    if kind == PLAT_XDG_STATE { return xdg_or("XDG_STATE_HOME", ".local/state") }
+    if kind == PLAT_XDG_CACHE { return xdg_or("XDG_CACHE_HOME", ".cache") }
+    if kind == PLAT_XDG_RUNTIME {
+        let r = std.sys.Env.var("XDG_RUNTIME_DIR").unwrap_or("")
+        if r.starts_with("/") { return r }
+    }
+    ""
+}
+
+fn plat_prefs_path() -> str needs { std.sys.Env } {
+    plat_prefs_path_for(
+        std.sys.Env.var("BLOODYAGENT_HOME").unwrap_or(""),
+        std.sys.Env.var("XDG_STATE_HOME").unwrap_or(""),
+        std.sys.Env.var("HOME").unwrap_or("."),
+    )
+}
+
+// ---- Clipboard, links, files, notifications ---------------------------------
+
+// Reads the clipboard through wl-paste (Wayland) or xclip (X11). None when the
+// clipboard is empty or the helper is missing.
+fn plat_clipboard_read() -> Option<str> needs { std.sys.Env, std.sys.Process } {
+    if plat_is_wayland() {
+        let typed = plat_exec("wl-paste", ["--no-newline".clone(), "--type".clone(), "text/plain;charset=utf-8".clone()], [], false, PLAT_TOOL_TIMEOUT_MS, PLAT_OUTPUT_CAP, true)
+        if typed.exited && typed.code == 0 && typed.out.len() > 0u64 {
+            return .Some(std.text.from_utf8_lossy(typed.out.view_of()))
+        }
+        let plain = plat_exec("wl-paste", ["--no-newline".clone()], [], false, PLAT_TOOL_TIMEOUT_MS, PLAT_OUTPUT_CAP, true)
+        if plain.exited && plain.code == 0 && plain.out.len() > 0u64 {
+            return .Some(std.text.from_utf8_lossy(plain.out.view_of()))
+        }
+        return .None
+    }
+    let r = plat_exec("xclip", ["-selection".clone(), "clipboard".clone(), "-o".clone()], [], false, PLAT_TOOL_TIMEOUT_MS, PLAT_OUTPUT_CAP, true)
+    if r.exited && r.code == 0 && r.out.len() > 0u64 {
+        return .Some(std.text.from_utf8_lossy(r.out.view_of()))
+    }
+    .None
+}
+
+// Writes UTF-8 text to the system clipboard (empty text clears it) with the
+// text on the tool's stdin — never in argv.
+fn plat_clipboard_write(text: str) -> bool needs { std.sys.Env, std.sys.Process } {
+    let bytes = std.bytes.of_str(text)
+    if plat_is_wayland() {
+        let r = plat_exec("wl-copy", ["--type".clone(), "text/plain;charset=utf-8".clone()], bytes.view_of(), true, PLAT_TOOL_TIMEOUT_MS, 0u64, false)
+        return r.exited && r.code == 0
+    }
+    let r = plat_exec("xclip", ["-selection".clone(), "clipboard".clone(), "-i".clone()], bytes.view_of(), true, PLAT_TOOL_TIMEOUT_MS, 0u64, false)
+    r.exited && r.code == 0
+}
+
+// Only web and mail links may be opened externally, and never with control
+// characters. Pure for tests.
+fn plat_url_allowed(url: str) -> bool {
+    let lower = std.text.lower(url.clone())
+    let scheme_ok = lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:")
+    if !scheme_ok || url.len > 2048u64 { return false }
+    for i in 0u64..url.len {
+        let b = url.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 { return false }
+    }
+    true
+}
+
+// Opens an http(s) or mailto link with xdg-open (gio open as fallback). The
+// URL is one argv entry handed straight to exec, never through a shell.
+fn plat_open_url(url: str) -> bool needs { std.sys.Process } {
+    if !plat_url_allowed(url.clone()) { return false }
+    if plat_spawn_detached("xdg-open", [url.clone()]) { return true }
+    plat_spawn_detached("gio", ["open".clone(), url.clone()])
+}
+
+// Opens the desktop file chooser (zenity, then kdialog when zenity is not
+// installed). None when cancelled or when neither chooser is available.
+fn plat_pick_file(title: str) -> Option<str> needs { std.sys.Process } {
+    let shown = if title.is_empty() { "Choose a file".clone() } else { title.clone() }
+    let z = plat_exec("zenity", ["--file-selection".clone(), "--title".clone(), shown.clone()], [], false, PLAT_PICKER_TIMEOUT_MS, PLAT_SHORT_CAP, true)
+    if z.launched {
+        if z.exited && z.code == 0 && z.out.len() > 0u64 {
+            let path = plat_trim(std.text.from_utf8_lossy(z.out.view_of()))
+            if !path.is_empty() { return .Some(path) }
+        }
+        return .None
+    }
+    let k = plat_exec("kdialog", ["--title".clone(), shown, "--getopenfilename".clone(), ".".clone()], [], false, PLAT_PICKER_TIMEOUT_MS, PLAT_SHORT_CAP, true)
+    if k.exited && k.code == 0 && k.out.len() > 0u64 {
+        let path = plat_trim(std.text.from_utf8_lossy(k.out.view_of()))
+        if !path.is_empty() { return .Some(path) }
+    }
+    .None
+}
+
+// Sends a desktop notification with notify-send. False when unavailable.
+fn plat_notify(title: str, body: str) -> bool needs { std.sys.Process } {
+    let r = plat_exec("notify-send", ["--app-name=bloodyagent".clone(), "--icon=bloodyagent".clone(), title.clone(), body.clone()], [], false, PLAT_TOOL_TIMEOUT_MS, 0u64, false)
+    r.exited && r.code == 0
+}

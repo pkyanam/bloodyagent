@@ -1,0 +1,269 @@
+/// What the window itself remembers: what is open, how wide, what is selected.
+namespace kit
+
+priv enum Msg {
+    Do(Action)
+    Side
+    SideGrab
+    SideDrag(f32)
+    SideDrop
+    SideReset
+    Details
+    Escape
+    Edit(ui.EditorChange)
+    SendDraft
+    Press { entry: u64, x: f32, y: f32, clicks: u32, more: bool }
+    Drag { entry: u64, x: f32, y: f32 }
+    Lift { entry: u64, x: f32, y: f32 }
+    LetGo
+    SelectAll { entry: u64 }
+    Copy
+}
+
+/// One entry of the chat, laid out.
+priv struct Placed {
+    top: f32 = 0.0
+    w: f32 = 0.0
+    h: f32 = 0.0
+    text: Prose
+    exact: Prose
+}
+
+priv struct Pick {
+    entry: u64
+    from: u64
+    to: u64
+    bars: Vec<Glow>
+}
+
+priv enum Aim {
+    Press { entry: u64, x: f32, y: f32, clicks: u32, more: bool }
+    Drag { entry: u64, x: f32, y: f32 }
+    All { entry: u64 }
+}
+
+@derive(Copy)
+priv struct Art { look: Look, mascot: Mascot, pt: u64, id: ui.ImageId }
+
+priv struct State {
+    screen: Screen
+    look: Look
+    material: Material
+    ruler: Ruler
+    art: Vec<Art>
+    out: Vec<Action>
+    /// Window size, and what follows from it.
+    w: f32 = 0.0
+    h: f32 = 0.0
+    /// Room the desktop needs for its window buttons, on the left and on the right.
+    near: f32 = 0.0
+    far: f32 = 0.0
+    beat: u64 = 0u64
+    rail: bool = false
+    side: f32 = SIDE
+    grabbed: bool = false
+    details: bool = false
+    details_over: bool = false
+    bubble: f32 = 0.0
+    /// Chat layout, and whether it is out of date.
+    placed: Vec<Placed>
+    tall: f32 = 0.0
+    stale: bool = true
+    jump: bool = true
+    scroll: f32 = 0.0
+    first: u64 = 0u64
+    end: u64 = 0u64
+    about: Prose
+    about_room: f32 = 0.0
+    pick: Option<Pick> = .None
+    aim: Vec<Aim>
+    selecting: bool = false
+    /// Where the press that began the selection was.
+    press_x: f32 = 0.0
+    press_y: f32 = 0.0
+    clip: str = ""
+    doc: ui.SharedDocument
+    pane: ui.authority.Owner
+    delta: Option<ui.doc.EditDelta> = .None
+    clear_draft: bool = false
+    drafts: Map<str, str>
+}
+
+fn State.narrow(s: State) -> bool { s.rail || s.w < RAIL_BELOW }
+
+fn State.side_target(s: State) -> f32 { if s.narrow() { RAIL } else { s.side } }
+
+/// Everything a frame needs is worked out here, so drawing only draws. True when it must be drawn again.
+fn State.settle(mut s: State, w: f32, h: f32) -> bool needs { ui.WindowHost } {
+    let dirty = false
+    let was_end = s.scroll + 2.0 >= s.tall - s.view_h()
+    if w != s.w || h != s.h { dirty = true }
+    s.w = w
+    s.h = h
+    let room = w - s.side_target() - INSET
+    s.details_over = room - DETAILS < CHAT_MIN
+    let chat = if s.details && !s.details_over { room - DETAILS } else { room }
+    let column = std.num.min(chat - COLUMN_EDGE * 2.0, COLUMN)
+    let bubble = std.num.min(BUBBLE, if column < BUBBLE { column * 0.94 } else { column * 0.8 })
+    if s.stale || bubble != s.bubble {
+        // The line being read stays where it is while the text around it is laid out again.
+        let i = s.first
+        while i < s.placed.len() && s.placed[i].top + s.placed[i].h < s.scroll { i += 1u64 }
+        let off = if i < s.placed.len() { s.scroll - s.placed[i].top } else { 0.0 }
+        s.bubble = bubble
+        s.place()
+        if was_end { s.jump = true } else if i < s.placed.len() { s.scroll = s.placed[i].top + off }
+        dirty = true
+    }
+    if was_end && dirty { s.jump = true }
+    if s.jump {
+        s.jump = false
+        s.scroll = std.num.max(s.tall - s.view_h(), 0.0)
+        dirty = true
+    }
+    let (first, end) = s.window_of(s.scroll)
+    if first != s.first || end != s.end { s.first = first; s.end = end; dirty = true }
+    let room_about = DETAILS - DETAILS_EDGE * 2.0 - 32.0
+    if s.about_room != room_about {
+        s.about_room = room_about
+        s.about = Prose {}
+        for g in s.screen.details { for i in g.items {
+            if i is .Text(t) { s.about = prose(mut s.ruler, t, room_about) }
+        } }
+        dirty = true
+    }
+    for a in std.mem.take(mut s.aim) { s.take_aim(a); dirty = true }
+    dirty
+}
+
+fn State.view_h(s: State) -> f32 { s.h - INSET * 2.0 }
+
+fn State.place(mut s: State) needs { ui.WindowHost } {
+    s.stale = false
+    let room = s.bubble - BUBBLE_X * 2.0
+    let y = CHAT_TOP
+    let out: Vec<Placed> = Vec.with_capacity(s.screen.chat.len())
+    for e in s.screen.chat {
+        let p = match e {
+            .Mine { text } | .Reply { text } => {
+                let t = prose(mut s.ruler, text, room)
+                Placed { w: t.w + BUBBLE_X * 2.0, h: t.h + BUBBLE_Y * 2.0, text: move t, exact: Prose {} }
+            }
+            .Ask { title, exact, command, answer, .. } => {
+                let t = prose(mut s.ruler, "**${title}**", room - 32.0)
+                let x = verbatim(mut s.ruler, exact, room, if command { .Code } else { .Body })
+                let foot: f32 = if answer is .Open { 22.0 + BUTTON } else { 20.0 + Type.Label.line() }
+                Placed { w: s.bubble, h: t.h + 10.0 + x.h + foot + 18.0 * 2.0, text: move t, exact: move x }
+            }
+        }
+        p.top = y
+        y += p.h + ENTRY_GAP
+        out.push(move p)
+    }
+    s.placed = move out
+    s.tall = y + (if s.screen.working { ENTRY_GAP + WORKING } else { 0.0 }) + CHAT_BOTTOM - ENTRY_GAP
+    s.pick = .None
+}
+
+/// The entries that touch the view, and a little beyond it.
+fn State.window_of(s: State, scroll: f32) -> (u64, u64) {
+    let lo = scroll - 400.0
+    let hi = scroll + s.view_h() + 400.0
+    let a = 0u64
+    while a < s.placed.len() && s.placed[a].top + s.placed[a].h < lo { a += 1u64 }
+    let b = a
+    while b < s.placed.len() && s.placed[b].top < hi { b += 1u64 }
+    (a, b)
+}
+
+priv fn letter(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 39u8 || b >= 128u8
+}
+
+fn State.take_aim(mut s: State, a: Aim) needs { ui.WindowHost } {
+    match a {
+        .Press { entry, x, y, clicks, more } => {
+            if entry >= s.placed.len() { return }
+            let at = s.placed[entry].text.hit(mut s.ruler, x, y)
+            let from = at
+            let to = at
+            let plain = s.placed[entry].text.plain.clone()
+            if clicks == 2u32 {
+                while from > 0u64 && letter(plain.byte(from - 1u64)) { from -= 1u64 }
+                while to < plain.len() && letter(plain.byte(to)) { to += 1u64 }
+            } else if clicks > 2u32 {
+                while from > 0u64 && plain.byte(from - 1u64) != 10u8 { from -= 1u64 }
+                while to < plain.len() && plain.byte(to) != 10u8 { to += 1u64 }
+            } else if more && s.pick is .Some(p) && p.entry == entry {
+                from = p.from
+            }
+            s.set_pick(entry, from, to)
+        }
+        .Drag { entry, x, y } => {
+            let .Some(p) = s.pick else { return }
+            if p.entry != entry || entry >= s.placed.len() { return }
+            let from = p.from
+            let to = s.placed[entry].text.hit(mut s.ruler, x, y)
+            s.set_pick(entry, from, to)
+        }
+        .All { entry } => if entry < s.placed.len() {
+            let n = s.placed[entry].text.plain.len()
+            s.set_pick(entry, 0u64, n)
+        }
+    }
+}
+
+fn State.set_pick(mut s: State, entry: u64, from: u64, to: u64) needs { ui.WindowHost } {
+    let a = std.num.min(from, to)
+    let b = std.num.max(from, to)
+    let bars = s.placed[entry].text.glow(mut s.ruler, a, b)
+    s.pick = .Some(Pick { entry, from, to, bars: move bars })
+}
+
+fn State.picked_text(s: State) -> str {
+    let .Some(p) = s.pick else { return "" }
+    if p.entry >= s.placed.len() { return "" }
+    let a = std.num.min(p.from, p.to)
+    let b = std.num.max(p.from, p.to)
+    s.placed[p.entry].text.plain[a..b].clone()
+}
+
+priv fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match move msg {
+        .Do(a) => s.out.push(move a)
+        .Side => { s.rail = !s.narrow() }
+        .SideGrab => { s.grabbed = true }
+        .SideDrag(x) => if s.grabbed {
+            if x < 150.0 { s.rail = true } else {
+                s.rail = false
+                s.side = std.num.clamp(x, SIDE_MIN, SIDE_MAX)
+            }
+        }
+        .SideDrop => { s.grabbed = false }
+        .SideReset => { s.grabbed = false; s.rail = false; s.side = SIDE }
+        .Details => { s.details = !s.details }
+        .Escape => { if s.pick is .Some(_) { s.pick = .None } else { s.details = false } }
+        .Edit(c) => if s.doc.apply_change(c) is .Some(d) { s.delta = .Some(d) }
+        .SendDraft => {
+            let text = s.doc.text().trim()
+            if !text.is_empty() {
+                s.out.push(.Send(text))
+                s.clear_draft = true
+                s.jump = true
+            }
+        }
+        .Press { entry, x, y, clicks, more } => { s.selecting = true; s.press_x = x; s.press_y = y; s.aim.push(.Press { entry, x, y, clicks, more }) }
+        .Drag { entry, x, y } => if s.selecting { s.aim.push(.Drag { entry, x, y }) }
+        .Lift { entry, x, y } => {
+            // The last moves may never arrive, so the release itself ends the selection. A click
+            // that did not travel keeps the word or line it chose.
+            let far = std.f32.abs(x - s.press_x) > 2.0 || std.f32.abs(y - s.press_y) > 2.0
+            if s.selecting && far { s.aim.push(.Drag { entry, x, y }) }
+            s.selecting = false
+        }
+        .LetGo => { s.selecting = false }
+        .SelectAll { entry } => s.aim.push(.All { entry })
+        .Copy => { s.clip = s.picked_text() }
+    }
+    move cmds
+}

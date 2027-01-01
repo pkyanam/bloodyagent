@@ -44,17 +44,36 @@ sign:
 	codesign --verify --deep --strict $(APP)
 
 check:
-	for part in . voice desktop ui benchmarks secureform mascot mascot_cg tests/fake_monid; do (cd "$$part" && blood check && blood lint) || exit 1; done
+	for part in . voice desktop ui benchmarks secureform secureform/linux mascot mascot_cg mascot_draw design/kit design/studio tests/fake_monid; do (cd "$$part" && blood check && blood lint) || exit 1; done
 
 test:
 	(cd tests/fake_monid && blood build -o fake-monid)
 	blood build --release -o .build/bloody-test
 	@# The root run also tests every package listed in workspace.blood.
-	for part in . secureform tests/fake_monid; do (cd "$$part" && BLOODYAGENT_CLI="$(CURDIR)/.build/bloody-test" BLOODYAGENT_TEST_BIN="$(CURDIR)/.build/bloody-test" blood test) || exit 1; done
+	for part in . secureform secureform/linux tests/fake_monid; do (cd "$$part" && BLOODYAGENT_CLI="$(CURDIR)/.build/bloody-test" BLOODYAGENT_TEST_BIN="$(CURDIR)/.build/bloody-test" blood test) || exit 1; done
 	bash tests/monid-race.sh
 
 bench:
 	blood run --release -- bench
+
+# Linux window bundle (folder, AppImage-style): ./bloodyagent runs the pkg/ui
+# window with bundled wgpu-native and fonts. Needs Blood 0.0.30, clang 19+, the
+# pkg/ui Linux packages and wgpu-native v29; scripts/linux/vm-provision.sh sets
+# those up and scripts/linux/ci.sh drives the whole Boat VM check.
+.PHONY: linux linux-arm64 linux-check linux-ci
+# `make linux` builds the host architecture; `make linux TARGET=arm64` (or
+# `make linux-arm64`) cross-builds the ARM64 bundle after setup-arm64-cross.sh.
+linux:
+	bash scripts/linux/build-bundle.sh $(if $(TARGET),--target $(TARGET),)
+
+linux-arm64:
+	bash scripts/linux/build-bundle.sh --target arm64
+
+linux-check:
+	(cd ui && blood check && blood lint && blood test)
+
+linux-ci:
+	bash scripts/linux/ci.sh
 
 setup: hex speech
 

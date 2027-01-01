@@ -280,31 +280,6 @@ fn find_agent(agents: [Agent], name: str) -> Option<Agent> {
     .None
 }
 
-fn split_fences(text: str) -> Vec<TextPart> {
-    let parts: Vec<TextPart> = []
-    let pos = 0u64
-    while pos < text.len() {
-        let open = text.find_from("```", pos) ?? text.len()
-        if open > pos {
-            let prose = text[pos..open].trim()
-            if !prose.is_empty() { parts.push(TextPart { code: false, lang: "", text: prose.clone() }) }
-        }
-        if open >= text.len() { break }
-        let close = text.find_from("```", open + 3u64) ?? text.len()
-        let inside = if close > open + 3u64 { text[open+3u64..close].clone() } else { "" }
-        let newline = inside.find("\n") ?? inside.len()
-        let lang = inside[0..newline].trim().clone()
-        let body = if newline < inside.len() { inside[newline+1u64..] } else { "" }
-        let code = if body.trim().is_empty() { lang.clone() } else { body.trim_end().clone() }
-        parts.push(TextPart { code: true, lang, text: code })
-        pos = if close < text.len() { close + 3u64 } else { text.len() }
-    }
-    if pos < text.len() && parts.is_empty() {
-        let prose = text[pos..].trim()
-        if !prose.is_empty() { parts.push(TextPart { code: false, lang: "", text: prose.clone() }) }
-    }
-    parts
-}
 
 fn is_handoff(e: EventItem) -> bool {
     e.kind == "queued" && e.parent == 0u64 && !e.key.is_empty()
@@ -473,17 +448,6 @@ test "bot search is case-insensitive across name role description and preview" {
     assert ensure_default_agent(empty_agents)[0].name == "atlas"
 }
 
-test "code fences split into prose and code segments" {
-    let parts = split_fences("Before\n```swift\nlet x = 1\nprint(x)\n```\nAfter text")
-    assert parts.len() == 3u64
-    assert !parts[0].code && parts[0].text == "Before"
-    assert parts[1].code && parts[1].lang == "swift" && parts[1].text.contains("let x = 1")
-    assert !parts[2].code && parts[2].text == "After text"
-    let plain = split_fences("Just a reply")
-    assert plain.len() == 1u64 && !plain[0].code
-    let only = split_fences("```\ncode only\n```")
-    assert only.len() == 1u64 && only[0].code && only[0].text == "code only"
-}
 
 test "command arguments stay exact argv words" {
     assert agent_add_args("nova", "reviews", "") == ["agent", "add", "nova", "reviews"]
