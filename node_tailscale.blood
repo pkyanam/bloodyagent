@@ -1,0 +1,295 @@
+namespace bloodyagent
+
+// Tailscale checks for `bloody node --mode tailnet`. Nothing here changes
+// Tailscale, SSH, firewall or sharing settings: it only reads `tailscale
+// status --json`, `tailscale whois --json`, `tailscale serve status --json`
+// and `tailscale funnel status --json`. See docs/node-protocol.md section 1.
+
+struct TailscaleSelf {
+    backend: str = ""
+    user_id: u64 = 0u64
+    dns_name: str = ""
+    hostname: str = ""
+    tailnet: str = ""
+    ips: Vec<str> = Vec.new<str>()
+}
+
+struct PeerIdentity {
+    stable_id: str = ""
+    login: str = ""
+    user_id: u64 = 0u64
+    node_name: str = ""
+}
+
+fn tailscale_bin() -> str needs { std.sys.Env } {
+    let custom = env_or_empty("BLOODYAGENT_NODE_TAILSCALE")
+    if !custom.is_empty() { custom } else { "tailscale".clone() }
+}
+
+// Read-only command runner. Any failure, timeout or nonzero exit is None.
+fn run_read_only(bin: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(bin)
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.timeout_ns = 5_000_000_000u64
+    let out = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => return .None }
+    if out.timed_out { return .None }
+    if out.status != (std.sys.Exit.Code { code: 0 }) { return .None }
+    .Some(out.stdout.trim().clone())
+}
+
+// JSON object lookup with a Null fallback; parsing failures fall back to Null.
+fn jfield(v: std.json.Value, key: str) -> std.json.Value {
+    let got = try { v.get(key)? } catch { std.NotFound { .. } => return std.json.Value.Null }
+    got
+}
+
+fn jstr(v: std.json.Value, key: str) -> str {
+    jfield(v.clone(), key).as_str() ?? ""
+}
+
+fn ju64(v: std.json.Value, key: str) -> u64 {
+    jfield(v.clone(), key).as_u64() ?? 0u64
+}
+
+fn jbool(v: std.json.Value, key: str) -> bool {
+    jfield(v, key).as_bool() ?? false
+}
+
+fn node_parse_json_value(text: str) -> Option<std.json.Value> {
+    let v = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => return .None }
+    .Some(v)
+}
+
+fn parse_tailscale_status(json_text: str) -> Option<TailscaleSelf> {
+    let v = node_parse_json_value(json_text) ?? return .None
+    if !v.is_object() { return .None }
+    let backend = jstr(v.clone(), "BackendState")
+    if backend != "Running" { return .None }
+    let me = jfield(v.clone(), "Self")
+    let user_id = ju64(me.clone(), "UserID")
+    if user_id == 0u64 { return .None }
+    let dns_name = jstr(me.clone(), "DNSName")
+    while dns_name.ends_with(".") { dns_name = dns_name[0..dns_name.len() - 1u64].clone() }
+    let hostname = jstr(me.clone(), "HostName")
+    let tailnet = jstr(v.clone(), "MagicDNSSuffix")
+    if tailnet.is_empty() {
+        tailnet = jstr(jfield(v.clone(), "CurrentTailnet"), "MagicDNSSuffix")
+    }
+    let ips: Vec<str> = []
+    let list = jfield(me, "TailscaleIPs")
+    match list {
+        std.json.Value.List { items } => {
+            let k: u64 = 0u64
+            while k < items.len() {
+                let s = items[k].as_str() ?? ""
+                if !s.is_empty() { ips.push(s.clone()) }
+                k += 1u64
+            }
+        }
+        _ => {}
+    }
+    if ips.is_empty() { return .None }
+    .Some(TailscaleSelf { backend, user_id, dns_name, hostname, tailnet, ips })
+}
+
+fn parse_whois(json_text: str) -> Option<PeerIdentity> {
+    let v = node_parse_json_value(json_text) ?? return .None
+    if !v.is_object() { return .None }
+    let node = jfield(v.clone(), "Node")
+    let user = jfield(v, "User")
+    let stable_id = jstr(node.clone(), "StableID")
+    let node_name = jstr(node, "Name")
+    let user_id = ju64(user.clone(), "ID")
+    let login = jstr(user, "LoginName")
+    if stable_id.is_empty() || user_id == 0u64 || login.is_empty() { return .None }
+    .Some(PeerIdentity { stable_id, login, user_id, node_name })
+}
+
+// The peer must resolve through the local Tailscale daemon and belong to the
+// same tailnet user as this node. Unknown peers or other users are refused.
+fn identity_is_owner(peer: PeerIdentity, owner: TailscaleSelf) -> bool {
+    peer.user_id == owner.user_id && peer.user_id != 0u64 && !peer.stable_id.is_empty() && !peer.login.is_empty()
+}
+
+fn whois_peer(bin: str, ip: str) -> Option<PeerIdentity> needs { std.sys.Process } {
+    if ip.is_empty() { return .None }
+    let text = run_read_only(bin, ["whois".clone(), "--json".clone(), ip.clone()]) ?? return .None
+    parse_whois(text)
+}
+
+fn tailscale_self(bin: str) -> Option<TailscaleSelf> needs { std.sys.Process } {
+    let text = run_read_only(bin, ["status".clone(), "--json".clone()]) ?? return .None
+    parse_tailscale_status(text)
+}
+
+// ---------- addresses ----------
+
+fn is_tailnet_ipv4(ip: str) -> bool {
+    let addr = try { std.sys.Ipv4Addr.parse(ip)? } catch { std.Malformed { .. } => return false }
+    let o = addr.octets()
+    o[0] == 100u8 && o[1] >= 64u8 && o[1] <= 127u8
+}
+
+fn is_tailnet_ipv6(ip: str) -> bool {
+    let addr = try { std.sys.Ipv6Addr.parse(ip)? } catch { std.Malformed { .. } => return false }
+    addr.hi >> 16u64 == 0xfd7a_115c_a1e0u64
+}
+
+fn is_tailnet_ip(ip: str) -> bool {
+    if ip.contains(":") { is_tailnet_ipv6(ip) } else { is_tailnet_ipv4(ip) }
+}
+
+fn is_loopback_ip(ip: str) -> bool {
+    ip == "127.0.0.1" || ip == "::1"
+}
+
+fn self_has_ip(me: TailscaleSelf, ip: str) -> bool {
+    for own in me.ips {
+        if own == ip { return true }
+    }
+    false
+}
+
+// What the node may bind in each mode. Loopback mode binds only 127.0.0.1;
+// tailnet mode binds only an address this machine owns in the tailnet ranges.
+// Wildcard, LAN, carrier-grade and public addresses never pass.
+fn bind_allowed(addr: str, mode: str, self_ips: Vec<str>) -> bool {
+    if mode == "loopback" {
+        return addr == "127.0.0.1"
+    }
+    if mode == "tailnet" {
+        if !is_tailnet_ip(addr) { return false }
+        for own in self_ips {
+            if own == addr { return true }
+        }
+        return false
+    }
+    false
+}
+
+fn bind_refusal(addr: str, mode: str) -> str {
+    if addr == "0.0.0.0" || addr == "::" || addr == "*" || addr.is_empty() {
+        return "refusing wildcard bind ${addr}: nodes listen on loopback or one tailnet address, never all interfaces"
+    }
+    if mode != "loopback" && mode != "tailnet" {
+        return "unknown transport mode ${mode}: use loopback (inside SSH) or tailnet"
+    }
+    if mode == "loopback" && addr != "127.0.0.1" {
+        return "mode loopback binds 127.0.0.1 only; ${addr} is refused"
+    }
+    if mode == "tailnet" {
+        if !is_tailnet_ip(addr) {
+            return "refusing bind ${addr}: not a tailnet address (100.64.0.0/10 or fd7a:115c:a1e0::/48)"
+        }
+        return "refusing bind ${addr}: not an address of this machine according to tailscale status"
+    }
+    "bind refused".clone()
+}
+
+// ---------- Funnel check ----------
+
+fn funnel_flag_on(v: std.json.Value, port: u16, under_allow: bool) -> bool {
+    match v {
+        std.json.Value.Object { keys, values } => {
+            let i: u64 = 0u64
+            while i < keys.len() {
+                if under_allow && keys[i].ends_with(":${port}") {
+                    if values[i].as_bool() ?? false { return true }
+                }
+                if keys[i] == "AllowFunnel" {
+                    if funnel_flag_on(values[i], port, true) { return true }
+                } else {
+                    if funnel_flag_on(values[i], port, false) { return true }
+                }
+                i += 1u64
+            }
+        }
+        std.json.Value.List { items } => {
+            let k: u64 = 0u64
+            while k < items.len() {
+                if funnel_flag_on(items[k], port, false) { return true }
+                k += 1u64
+            }
+        }
+        _ => {}
+    }
+    false
+}
+
+fn text_funnel_on(text: str, port: u16) -> bool {
+    let v = node_parse_json_value(text) ?? return false
+    funnel_flag_on(v, port, false)
+}
+
+// Before binding a tailnet address: Funnel must be off for the port.
+fn check_funnel_off(serve_json: str, funnel_json: str, port: u16) -> (bool, str) {
+    if text_funnel_on(serve_json, port) || text_funnel_on(funnel_json, port) {
+        return (false, "Funnel is ON for port ${port}; turn it off before running a node".clone())
+    }
+    (true, "Funnel is off for port ${port}".clone())
+}
+
+// ---------- tests ----------
+
+test "tailnet and public address classification" {
+    assert is_tailnet_ipv4("100.64.0.1")
+    assert is_tailnet_ipv4("100.127.255.254")
+    assert !is_tailnet_ipv4("100.63.255.255")
+    assert !is_tailnet_ipv4("100.128.0.1")
+    assert !is_tailnet_ipv4("192.168.1.4")
+    assert is_tailnet_ipv6("fd7a:115c:a1e0::9a35:902b")
+    assert !is_tailnet_ipv6("fd00::1")
+    assert is_tailnet_ip("100.81.144.42")
+    assert !is_tailnet_ip("8.8.8.8")
+    let self_ips = ["100.81.144.42".clone(), "fd7a:115c:a1e0::9a35:902b".clone()].to_vec()
+    assert bind_allowed("127.0.0.1", "loopback", self_ips.clone())
+    assert !bind_allowed("127.0.0.1", "tailnet", self_ips.clone())
+    assert bind_allowed("100.81.144.42", "tailnet", self_ips.clone())
+    assert !bind_allowed("100.81.144.43", "tailnet", self_ips.clone())
+    assert !bind_allowed("100.81.144.42", "loopback", self_ips.clone())
+    // Wildcard, LAN and public addresses are always refused.
+    for bad in ["0.0.0.0", "::", "*", "", "192.168.1.5", "8.8.8.8", "100.81.144.42"] {
+        assert !bind_allowed(bad, "loopback", self_ips.clone())
+    }
+    assert !bind_allowed("0.0.0.0", "tailnet", self_ips.clone())
+    assert bind_refusal("0.0.0.0", "loopback").contains("wildcard")
+    assert bind_refusal("8.8.8.8", "tailnet").contains("not a tailnet address")
+}
+
+test "tailscale status and whois parsing enforce tailnet identity" {
+    let status = r#"{"BackendState":"Running","TailscaleIPs":["100.81.144.42"],
+        "Self":{"UserID":7381420083345859,"DNSName":"preethams-macbook-air-1.tailb513fb.ts.net.","HostName":"Preethams-MacBook-Air","TailscaleIPs":["100.81.144.42","fd7a:115c:a1e0::9a35:902b"]},
+        "MagicDNSSuffix":"tailb513fb.ts.net"}"#
+    let me = parse_tailscale_status(status).unwrap_or(TailscaleSelf {})
+    assert me.backend == "Running"
+    assert me.user_id == 7381420083345859u64
+    assert me.dns_name == "preethams-macbook-air-1.tailb513fb.ts.net"
+    assert me.tailnet == "tailb513fb.ts.net"
+    assert me.ips.len() == 2u64
+    assert parse_tailscale_status(r#"{"BackendState":"Stopped"}"#).is_none()
+    assert parse_tailscale_status("not json").is_none()
+
+    let whois = r#"{"Node":{"StableID":"nLq937GskB11CNTRL","Name":"preethams-macbook-air-1.tailb513fb.ts.net."},"User":{"ID":7381420083345859,"LoginName":"pkyanam.github"}}"#
+    let peer = parse_whois(whois).unwrap_or(PeerIdentity {})
+    assert peer.stable_id == "nLq937GskB11CNTRL" && peer.login == "pkyanam.github"
+    assert identity_is_owner(peer, me)
+    let stranger = r#"{"Node":{"StableID":"nOtherNode"},"User":{"ID":42,"LoginName":"mallory@example.com"}}"#
+    let other = parse_whois(stranger).unwrap_or(PeerIdentity {})
+    assert !identity_is_owner(other, me)
+    assert parse_whois(r#"{"Node":{"StableID":""},"User":{"ID":1,"LoginName":"x"}}"#).is_none()
+}
+
+test "Funnel on for the node port is refused" {
+    let serve_ok = r#"{"TCP":{"48765":{"TCPForward":"127.0.0.1:48765"}}}"#
+    let funnel_empty = "{}"
+    assert check_funnel_off(serve_ok, funnel_empty, 48765u16).0
+    // Funnel on for the port is refused, whatever hostname is used.
+    let funnel_on = r#"{"TCP":{"48765":{"TCPForward":"127.0.0.1:48765"}},"AllowFunnel":{"node.tail.ts.net:48765":true}}"#
+    assert !check_funnel_off(serve_ok, funnel_on, 48765u16).0
+    assert !check_funnel_off(funnel_on, funnel_empty, 48765u16).0
+    // Another port, a false entry, or only an HTTPS handler is not Funnel for ours.
+    let funnel_other = r#"{"AllowFunnel":{"node.tail.ts.net:9000":true}}"#
+    assert check_funnel_off(funnel_other, funnel_empty, 48765u16).0
+    let funnel_false = r#"{"AllowFunnel":{"node.tail.ts.net:48765":false}}"#
+    assert check_funnel_off(serve_ok, funnel_false, 48765u16).0
+}

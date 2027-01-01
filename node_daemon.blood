@@ -1,0 +1,373 @@
+namespace bloodyagent
+
+// `bloody node run`: starts the node's own sshd instance (our config, our host
+// key, loopback and optionally one tailnet address, normal user, never root),
+// then serves the protocol on the same-user Unix socket that our `node bridge`
+// forced command connects to. The user's system sshd, Remote Login, ~/.ssh,
+// Tailscale and firewall settings are never touched.
+
+fn rt_say(s: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(s))?; true } catch { std.sys.IoError { .. } => false }
+}
+
+struct RunOptions {
+    mode: str = "loopback"
+    bind: str = ""
+    port: u16 = 48765u16
+    name: str = ""
+}
+
+fn helper_available(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    exists_opt(path)
+}
+
+fn compute_offered(mac_helper: str, test_frames: str, test_input: str, mac: bool) -> u32 needs { std.sys.Fs } {
+    let offered = CAP_EXEC | CAP_FILES
+    let with_input = if !test_input.is_empty() { offered | CAP_INPUT } else { offered }
+    if !test_frames.is_empty() {
+        return with_input | CAP_SCREEN
+    }
+    if mac && helper_available(mac_helper) {
+        return with_input | CAP_SCREEN | CAP_INPUT
+    }
+    with_input
+}
+
+fn first_stale_session(rt: NodeRuntime, now_ms: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < rt.sessions.len() {
+        let s = rt.sessions[i]
+        if !s.connected && now_ms > s.last_seen_ms + NODE_SESSION_GRACE_MS { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+fn no_whitespace(s: str) -> bool {
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 34u8 || b == 39u8 { return false }
+    }
+    true
+}
+
+fn sshd_log_tail(path: str) -> str needs { std.sys.Fs } {
+    let .Some(text) = read_opt(path) else { return "".clone() }
+    let lines = text.lines()
+    if lines.is_empty() { return "".clone() }
+    let start = if lines.len() > 4u64 { lines.len() - 4u64 } else { 0u64 }
+    let out = std.bytes.Bytes.new()
+    let i = start
+    while i < lines.len() {
+        out.push_str(lines[i])
+        out.push_str(" | ")
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+// Ensures the named host key type exists in <home>/ssh and returns its path
+// and public line.
+fn ensure_host_key_file(home: str, key_type: str, comment: str) -> Option<(str, str)> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let dir = node_ssh_dir(home)
+    ensure_dir(dir.clone())
+    let key_path = "${dir}/ssh_host_${key_type}_key"
+    let pub_path = "${key_path}.pub"
+    if !exists_opt(key_path.clone()) {
+        let cmd = std.sys.command(ssh_keygen_bin_path())
+        for a in ["-q".clone(), "-t".clone(), key_type.clone(), "-N".clone(), "".clone(), "-C".clone(), comment.clone(), "-f".clone(), key_path.clone()] { std.sys.arg(mut cmd, a) }
+        cmd.timeout_ns = 10_000_000_000u64
+        let res = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => return .None }
+        if res.status != (std.sys.Exit.Code { code: 0u8 }) { return .None }
+    }
+    let .Some(pub) = read_opt(pub_path) else { return .None }
+    .Some((key_path, pub.trim().clone()))
+}
+
+struct NodeHostKeys {
+    host_keys: Vec<str> = []
+    host_key_algs: str = "ssh-ed25519"
+    pubkey_algs: str = "ssh-ed25519"
+    pair_pat: str = "ssh-ed25519"
+    primary_path: str = ""
+    primary_pub: str = ""
+}
+
+// Chooses the node's host keys and accepted signature algorithms. On an
+// OpenSSH with ssh-mldsa44-ed25519 the ML-DSA+Ed25519 host key is primary.
+// The old Ed25519 host key stays available only while an Ed25519 device (or
+// an in-flight upgrade) still needs it; once every remaining device is
+// post-quantum it is removed and sshd offers ML-DSA only.
+fn prepare_node_host_keys(home: str, algos: SshAlgos) -> Option<NodeHostKeys> needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let .Some(primary) = ensure_host_key_file(home.clone(), algos.host_key_type.clone(), "bloody-node".clone()) else { return .None }
+    let dir = node_ssh_dir(home.clone())
+    let ed_path = "${dir}/ssh_host_ed25519_key"
+    let legacy_devices = devices_use_ed25519(home.clone())
+    if !algos.pq_signatures {
+        return .Some(NodeHostKeys {
+            host_keys: [primary.0.clone()], host_key_algs: "ssh-ed25519".clone(), pubkey_algs: "ssh-ed25519".clone(),
+            pair_pat: "ssh-ed25519".clone(), primary_path: primary.0, primary_pub: primary.1,
+        })
+    }
+    if !legacy_devices {
+        remove_quiet(ed_path.clone())
+        remove_quiet("${ed_path}.pub".clone())
+    }
+    let pq_alg = SSH_PQ_SIG.clone()
+    if exists_opt(ed_path.clone()) {
+        return .Some(NodeHostKeys {
+            host_keys: [primary.0.clone(), ed_path],
+            host_key_algs: "${pq_alg},ssh-ed25519".clone(),
+            pubkey_algs: if legacy_devices { "${pq_alg},ssh-ed25519".clone() } else { pq_alg.clone() },
+            pair_pat: if legacy_devices { "ssh-ed25519|ssh-mldsa44-ed25519*".clone() } else { "ssh-mldsa44-ed25519*".clone() },
+            primary_path: primary.0, primary_pub: primary.1,
+        })
+    }
+    .Some(NodeHostKeys {
+        host_keys: [primary.0.clone()], host_key_algs: pq_alg.clone(), pubkey_algs: pq_alg.clone(),
+        pair_pat: "ssh-mldsa44-ed25519*".clone(), primary_path: primary.0, primary_pub: primary.1,
+    })
+}
+
+// Accepts a connection from our bridge: reads the preamble, enforces the
+// tailnet second factor when in tailnet mode, and hands the authenticated
+// device ID to the protocol loop.
+fn handle_bridge_connection(fd: std.os.Fd, mut rt: NodeRuntime) needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Poll, std.sys.Clock, std.sys.Stdio, NodeOs, std.sys.Random, std.Unsafe, bloodyagent.NodeCryptoDyn, std.sys.Env } {
+    let inbox = std.bytes.Bytes.new()
+    let .Some(peer) = read_bridge_preamble(fd, mut inbox, 5000i64) else {
+        rt_log("refused connection: missing or invalid bridge preamble")
+        return
+    }
+    if peer.mode != rt.mode {
+        rt_log("refused connection: bridge mode ${peer.mode} does not match node mode ${rt.mode}")
+        return
+    }
+    rt.peer_identity = PeerIdentity {}
+    if rt.mode == "tailnet" {
+        if !is_tailnet_ip(peer.client_ip) {
+            rt_log("refused SSH connection from ${peer.client_ip}: not a tailnet address")
+            return
+        }
+        let .Some(ident) = whois_peer(rt.ts_bin.clone(), peer.client_ip.clone()) else {
+            rt_log("refused SSH connection from ${peer.client_ip}: tailscale whois found no peer")
+            return
+        }
+        if !identity_is_owner(ident, rt.owner) {
+            rt_log("refused SSH connection from ${peer.client_ip}: tailnet user ${ident.login} is not the node owner")
+            return
+        }
+        rt.peer_identity = ident
+    }
+    if peer.peer_id.is_empty() {
+        rt_log("refused connection without an authenticated SSH key")
+        return
+    }
+    let _ = serve_connection(fd, mut rt, peer.peer_id.clone(), inbox)
+}
+
+fn node_run(opts: RunOptions) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Unix, std.os.Libc, NodeOs, NodeCryptoDyn, std.Unsafe } {
+    if running_as_root() {
+        rt_log("refusing to run as root; run as the logged-in user")
+        return 1u8
+    }
+    if !os_crypto_available() {
+        rt_log("the operating system's SHA-256 library is unavailable (OpenSSL libcrypto on Linux, CommonCrypto on macOS)")
+        return 1u8
+    }
+    let home = node_home_path()
+    let user_home = user_home_dir()
+    let user = env_or_empty("USER")
+    if user.is_empty() || !ensure_ready_dir(home) || !ensure_dir_ok("${home}/ssh") {
+        rt_log("cannot prepare the node folder ${home}")
+        return 1u8
+    }
+    let cli = try { std.sys.Process.self_path()? } catch { std.sys.IoError { .. } => return 1u8 }
+    if !no_whitespace(cli.clone()) || !no_whitespace(home.clone()) {
+        rt_log("the node folder and CLI path must not contain spaces or quotes")
+        return 1u8
+    }
+    if !node_policy_ensure(home) {
+        rt_log("cannot write the default policy in ${home}")
+        return 1u8
+    }
+    let policy = node_policy_load(home, user_home.clone())
+    for root in policy.roots {
+        let _ = try { std.sys.Fs.make_dir_all(root)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    let mode = opts.mode.clone()
+    if mode != "loopback" && mode != "tailnet" {
+        rt_log("unknown transport mode ${mode}; use loopback (with SSH) or tailnet")
+        return 1u8
+    }
+    let algos = ssh_algos()
+    if !algos.kex_ok {
+        rt_log(ssh_too_old_text())
+        return 1u8
+    }
+    let macs = ssh_effective_macs()
+    algos.macs = macs
+    let .Some(hk) = prepare_node_host_keys(home.clone(), algos.clone()) else {
+        rt_log("cannot create the node's SSH host key in ${home}/ssh")
+        return 1u8
+    }
+    let _ = ssh_sync_authorized_keys(home.clone())
+    let host_pub = hk.primary_pub.clone()
+    let .Some(node_id) = ssh_pubkey_id(host_pub.clone()) else {
+        rt_log("cannot fingerprint the node's SSH host key")
+        return 1u8
+    }
+    let ts_bin = tailscale_bin()
+    let owner = TailscaleSelf {}
+    let bind_addrs: Vec<str> = ["127.0.0.1".clone()]
+    if mode == "loopback" {
+        if !opts.bind.is_empty() && opts.bind != "127.0.0.1" {
+            rt_log(bind_refusal(opts.bind.clone(), mode.clone()))
+            return 1u8
+        }
+    } else {
+        if opts.bind.is_empty() {
+            rt_log("tailnet mode needs --bind <this machine's tailnet address>; 0.0.0.0 and public addresses are refused")
+            return 1u8
+        }
+        let .Some(self_info) = tailscale_self(ts_bin.clone()) else {
+            rt_log("refused: Tailscale is not running or `tailscale status --json` failed")
+            return 1u8
+        }
+        owner = self_info.clone()
+        if !bind_allowed(opts.bind.clone(), "tailnet".clone(), self_info.ips.clone()) {
+            rt_log(bind_refusal(opts.bind.clone(), "tailnet".clone()))
+            return 1u8
+        }
+        let serve_json = run_read_only(ts_bin.clone(), ["serve".clone(), "status".clone(), "--json".clone()]) ?? ""
+        let funnel_json = run_read_only(ts_bin.clone(), ["funnel".clone(), "status".clone(), "--json".clone()]) ?? ""
+        let (ok, detail) = check_funnel_off(serve_json, funnel_json, opts.port)
+        if !ok {
+            rt_log("refused: ${detail}")
+            return 1u8
+        }
+        bind_addrs.push(opts.bind.clone())
+    }
+    // Our own sshd instance: our config, our host key, our AuthorizedKeysCommand,
+    // one forced command. It binds only 127.0.0.1 (and the validated tailnet IP).
+    let cfg_path = "${home}/ssh/sshd_config"
+    let sshd_log = "${home}/ssh/sshd.log"
+    let cfg = sshd_config_text(home.clone(), user.clone(), opts.port, bind_addrs.clone(), hk.host_keys.clone(), hk.host_key_algs.clone(), hk.pubkey_algs.clone(), hk.pair_pat.clone(), cli.clone(), mode.clone(), algos.clone())
+    if !write_private_text(cfg_path.clone(), cfg) {
+        rt_log("cannot write ${cfg_path}")
+        return 1u8
+    }
+    if !sshd_config_check(cfg_path.clone()) {
+        rt_log("our sshd rejected its own config; see `${SSHD_BIN} -t -f ${cfg_path}`")
+        return 1u8
+    }
+    let sshd_cmd = std.sys.command(sshd_bin_path())
+    for a in ["-D".clone(), "-f".clone(), cfg_path.clone(), "-E".clone(), sshd_log.clone()] { std.sys.arg(mut sshd_cmd, a) }
+    let .Some(sshd_child) = try { let c = std.sys.spawn_io(sshd_cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true })?; .Some(c) } catch { std.sys.IoError { .. } => .None } else {
+        rt_log("cannot start our sshd (${SSHD_BIN})")
+        return 1u8
+    }
+    // Wait for sshd to accept connections on loopback.
+    let ready = false
+    let waits: u64 = 0u64
+    while waits < 100u64 && !ready {
+        let exited = try { sshd_child.try_wait()? } catch { std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown) }
+        if exited is .Some {
+            rt_log("our sshd exited during startup: ${sshd_log_tail(sshd_log.clone())}")
+            std.sys.IoChild.abort(move sshd_child)
+            return 1u8
+        }
+        let .Some(probe) = connect_tcp("127.0.0.1:${opts.port}", 200i64) else {
+            std.sys.Clock.sleep(std.time.millis(50i64))
+            waits += 1u64
+            continue
+        }
+        std.sys.Net.close_quiet(move probe)
+        ready = true
+    }
+    if !ready {
+        rt_log("our sshd did not start listening on 127.0.0.1:${opts.port}: ${sshd_log_tail(sshd_log.clone())}")
+        std.sys.IoChild.abort(move sshd_child)
+        return 1u8
+    }
+    // Same-user daemon socket for our bridge.
+    let sock_dir = node_sock_dir(home.clone())
+    let sock_path = node_sock_path(home.clone())
+    let _ = try { std.sys.Fs.create_dir_mode(sock_dir.clone(), 448u32)?; true } catch { std.sys.IoError { .. } => false }
+    remove_quiet(sock_path.clone())
+    let listener = try { std.sys.Unix.listen_with_mode(sock_path.clone(), 16i32, 384u32)? } catch {
+        std.sys.IoError { .. } => { rt_log("cannot listen on ${sock_path}"); std.sys.IoChild.abort(move sshd_child); return 1u8 }
+    }
+    let host = try { current_host()? } catch { std.sys.IoError { .. } => Host.macos(user_home.clone(), "") }
+    let mac_helper = host.helper(.Desktop)
+    let test_frames = env_or_empty("BLOODYAGENT_NODE_TEST_FRAMES")
+    let test_input = env_or_empty("BLOODYAGENT_NODE_TEST_INPUT")
+    let is_mac = std.os.macos()
+    let offered = compute_offered(mac_helper.clone(), test_frames.clone(), test_input.clone(), is_mac)
+    let screen_helper = if is_mac && offered & CAP_SCREEN != 0u32 && test_frames.is_empty() { mac_helper.clone() } else { "".clone() }
+    let frames_tmp = "${home}/frames/current.jpg"
+    if offered & CAP_SCREEN != 0u32 && test_frames.is_empty() {
+        let _ = try { std.sys.Fs.make_dir_all("${home}/frames")?; true } catch { std.sys.IoError { .. } => false }
+    }
+    let sink = input_sink_for(if is_mac { mac_helper.clone() } else { "".clone() })
+    let watch_helper = env_or_empty("BLOODYAGENT_NODE_WATCH_HELPER")
+    if watch_helper.is_empty() {
+        if is_mac && env_or_empty("BLOODYAGENT_NODE_TEST_NO_TAKEOVER") != "1" && helper_available(mac_helper.clone()) {
+            watch_helper = mac_helper.clone()
+        }
+    }
+    let watcher = watcher_start(watch_helper)
+    let rt = NodeRuntime {
+        home: home.clone(), user_home: user_home.clone(), node_host_pub: host_pub.clone(), node_id: node_id.clone(), user: user.clone(),
+        name: if opts.name.is_empty() { if owner.hostname.is_empty() { "bloody-node".clone() } else { owner.hostname.clone() } } else { opts.name.clone() },
+        mode: mode.clone(), public_port: opts.port, bind_addr: bind_addrs[bind_addrs.len() - 1u64].clone(), offered,
+        helper: mac_helper, screen_helper, screen_test_dir: test_frames, frames_tmp: frames_tmp.clone(),
+        input: sink, owner, peer_identity: PeerIdentity {}, ts_bin: ts_bin.clone(),
+        sessions: [], lease: Lease {}, watcher, live_idx: .None, last_notified_lease_state: LEASE_NONE,
+        stop_now: false, watch_events_file: env_or_empty("BLOODYAGENT_NODE_TEST_WATCH"), started_ms: now_ms(),
+        port: opts.port, status_state: 255u8, status_fencing: 0u64, status_bot: "", status_device: "",
+        pq_signatures: algos.pq_signatures,
+    }
+    stop_clear(home)
+    let caps_text = cap_names(offered)
+    let signin = if algos.pq_signatures { "post-quantum (ssh-mldsa44-ed25519@openssh.com)" } else { "classical only (Ed25519) - sign-in not yet ready for post-quantum policy" }
+    rt_say("bloody node listening\n  ssh      127.0.0.1:${opts.port}${if bind_addrs.len() > 1u64 { " and ${bind_addrs[1]}" } else { "" }}\n  mode     ${mode}\n  device   ${node_id}\n  host key ${ssh_pubkey_type(host_pub.clone())}\n  kex      ${algos.kex} (only)\n  ciphers  ${algos.ciphers} (only)\n  sign-in  ${signin}\n  caps     ${caps_text}\n  policy   exec=${level_name(policy.exec_level)} files=${level_name(policy.files_level)} screen=${level_name(policy.screen_level)} input=${level_name(policy.input_level)}\n")
+    let _ = status_save(home, NodeStatusFile { pid: std.sys.Process.pid(), port: opts.port, mode: mode.clone(), addr: "127.0.0.1:${opts.port}", started_ms: rt.started_ms })
+    while true {
+        let now = now_ms()
+        periodic_local(mut rt, now)
+        if rt.stop_now { break }
+        while first_stale_session(rt, now) is .Some(stale) {
+            drop_session(mut rt, stale)
+        }
+        // Our sshd must stay alive; if it dies, stop the node.
+        let sshd_exited = try { sshd_child.try_wait()? } catch { std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown) }
+        if sshd_exited is .Some {
+            rt_log("our sshd exited: ${sshd_log_tail(sshd_log.clone())}")
+            break
+        }
+        if wait_fd(listener, false, 100i64) {
+            let accepted: Option<std.os.Fd> = try { let fd = std.sys.Unix.accept(listener)?; .Some(fd) } catch { std.sys.IoError { .. } => .None }
+            match accepted {
+                .Some(cfd) => {
+                    handle_bridge_connection(cfd, mut rt)
+                    std.sys.Net.close_quiet(move cfd)
+                }
+                .None => {}
+            }
+        }
+    }
+    std.sys.IoChild.abort(move sshd_child)
+    runtime_close(rt)
+    std.sys.Net.close_quiet(move listener)
+    remove_quiet(sock_path)
+    if exists_opt(frames_tmp) { remove_quiet(frames_tmp) }
+    status_clear(home)
+    stop_clear(home)
+    0u8
+}
+
+fn ensure_dir_ok(path: str) -> bool needs { std.sys.Fs } {
+    ensure_dir(path.clone())
+    exists_opt(path)
+}
