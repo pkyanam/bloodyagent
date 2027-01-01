@@ -217,22 +217,6 @@ fn plat_contains_ci(hay: str, needle: str) -> bool {
     std.text.lower(hay.clone()).contains(std.text.lower(needle.clone()))
 }
 
-// ---- Window loop shims (macOS AppKit application object; a no-op on Linux) ----
-
-fn plat_app() -> Id needs { Mac } {
-    if std.os.linux() { return nil_id() }
-    Mac.shared(Mac.app_class())
-}
-
-fn plat_pool() -> u64 needs { Mac } {
-    if std.os.linux() { return 0u64 }
-    Mac.pool()
-}
-
-fn plat_drain(pool: u64) needs { Mac } {
-    if !std.os.linux() { Mac.drain(pool) }
-}
-
 // ---- Session -----------------------------------------------------------------
 
 // 1 = Wayland, 2 = X11, 0 = neither display variable is set.
@@ -345,32 +329,6 @@ fn plat_read_appearance() -> PlatAppearance needs { std.sys.Env, std.sys.Process
         if v == "false" { a.reduce_motion = true }
     }
     a
-}
-
-// Variants for the token system. `current_dark` is kept when the desktop gives
-// no answer, so explicit --theme flags still hold. Linux has no native window
-// glass in pkg/ui: glass_available is false (tokens' solid surface).
-fn plat_appearance(current_dark: bool) -> Variants needs { std.sys.Env, std.sys.Process } {
-    let a = plat_read_appearance()
-    let force = std.sys.Env.var("BLOODYAGENT_GLASS").unwrap_or("")
-    let solid = std.sys.Env.var("BLOODYAGENT_SOLID").unwrap_or("") == "1" || force == "solid"
-    Variants {
-        dark: if a.known { a.dark } else { current_dark }
-        increased_contrast: a.contrast
-        reduce_transparency: solid
-        reduce_motion: a.reduce_motion
-        glass_available: false
-        force_fallback: force == "off"
-    }
-}
-
-fn plat_dark() -> bool needs { std.sys.Env, std.sys.Process } {
-    let a = plat_read_appearance()
-    a.dark
-}
-
-fn plat_variants(dark: bool) -> Variants needs { std.sys.Env, std.sys.Process } {
-    plat_appearance(dark)
 }
 
 // Window controls side: true = left (Ubuntu GNOME layout, Unity, Pantheon).

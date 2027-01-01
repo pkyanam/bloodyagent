@@ -1,0 +1,207 @@
+/// What a journal becomes in the chat.
+namespace panel
+
+/// As much of a long history as the window lays out.
+const TALK_MOST: u64 = 600u64
+
+/// A bot's name as a person would write it.
+fn title(name: str) -> str {
+    let plain = name.replace("-", " ").replace("_", " ")
+    large(plain)
+}
+
+fn large(text: str) -> str {
+    if text.is_empty() { return "" }
+    let head = text[0u64..1u64].clone()
+    "${std.text.ascii_upper_str(head)}${text[1u64..]}"
+}
+
+/// Where `what` begins in `text`.
+fn seek(text: str, what: str) -> Option<u64> {
+    let at = text.find(what) ?? return .None
+    .Some(at)
+}
+
+fn line_of(text: str) -> str {
+    let t = text.trim()
+    t[0u64..(t.find("\n") ?? t.len())].trim().clone()
+}
+
+/// A short name for what a tool does, and what it did it to.
+fn step(e: Event) -> (str, str) {
+    let what = if e.command.is_empty() { line_of(e.description) } else { line_of(e.command) }
+    let name = match e.tool {
+        "computer/run_command" => "Ran a command"
+        "computer/read_file" => "Read a file"
+        "computer/write_file" => "Wrote a file"
+        "computer/list_files" => "Looked in a folder"
+        "computer/screenshot" => "Looked at the screen"
+        "computer/click" => "Clicked"
+        "computer/type_text" => "Typed"
+        "computer/press_key" => "Pressed a key"
+        "computer/scroll" => "Scrolled"
+        "secrets/request_secret" => "Asked for a secret"
+        _ => {
+            let at = e.tool.rfind("/") ?? 0u64
+            let short = title(if at > 0u64 { e.tool[at + 1u64..].clone() } else { e.tool.clone() })
+            return (if short.is_empty() { "Worked" } else { short }, if what.starts_with("{") { "" } else { what })
+        }
+    }
+    (name, if what.starts_with("{") { "" } else { what })
+}
+
+fn went(status: str) -> kit.Went { if status == "ok" || status == "done" { .Well } else { .Badly } }
+
+/// What a question is about, and the exact thing that would happen.
+fn question(e: Event) -> (str, str, bool) {
+    let whole = if e.text.starts_with("computer \"") && seek(e.text, " · ") is .Some(at) { e.text[at + 4u64..].clone() } else { e.text.clone() }
+    if whole.starts_with("run_command in ") && seek(whole, ": ") is .Some(at) {
+        return ("Run this in ${whole[15u64..at]}?", whole[at + 2u64..].clone(), true)
+    }
+    let pairs: [(str, str); 8] = [
+        ("read_file ", "Read this file?"), ("write_file ", "Write this file?"), ("list_files ", "Look in this folder?"), ("click ", "Click here?")
+        ("type_text ", "Type this?"), ("press_key ", "Press this key?"), ("scroll ", "Scroll here?"), ("screenshot", "Look at the screen?")
+    ]
+    for (start, ask) in pairs { if whole.starts_with(start) { return (ask.clone(), if start == "screenshot" { whole } else { whole[start.len()..].clone() }, true) } }
+    // Other tools: the text names the tool and the action holds exactly what it would be given.
+    let action = act_of(e.description)
+    let exact = if action.is_empty() || action == whole { whole } else { "${whole}\n${action}" }
+    let short = e.tool[(e.tool.rfind("/") ?? 0u64)..].clone()
+    let name = title(short.replace("/", ""))
+    (if name.is_empty() { "Allow this?" } else { "Use ${name}?" }, exact, true)
+}
+
+fn act_of(description: str) -> str {
+    let d = std.json.Doc.parse(description) ?? return ""
+    words_at(d.root(), "action")
+}
+
+/// A failure in words a person can use.
+fn trouble(text: str) -> str {
+    let t = line_of(text)
+    let low = std.text.ascii_lower_str(t)
+    if low.contains("not configured") || low.contains("api key") && low.contains("set ") { return "No model is set up." }
+    if low.contains("401") || low.contains("unauthorized") { return "The model did not accept the sign-in." }
+    if low.contains("429") || low.contains("rate limit") { return "The model is busy." }
+    if low.contains("could not resolve") || low.contains("connection") || low.contains("network") || low.contains("dns") { return "No connection to the model." }
+    if low.contains("outcome unknown") { return "It stopped before it was done." }
+    if t.is_empty() { "That did not work." } else { t }
+}
+
+/// What the person pressed in an interface, without the name the bot gave it.
+fn press_words(text: str) -> str { if text.starts_with("Interface · ") { let t = text[13u64..].clone(); t.replace("_", " ") } else { text.clone() } }
+
+/// Work a bot did in a row, gathered under one line.
+struct Work { id: u64 = 0u64, steps: Vec<kit.Step> = [] }
+
+fn Work.close(mut w: Work, mut out: Vec<kit.Entry>, going: bool) {
+    if w.steps.is_empty() { return }
+    let names: Vec<str> = []
+    let bad = true
+    for s in w.steps {
+        if !(s.went is .Badly) { bad = false }
+        let head = s.label[0u64..1u64].clone()
+        let n = if names.is_empty() { s.label.clone() } else { "${std.text.ascii_lower_str(head)}${s.label[1u64..]}" }
+        let seen = false
+        for k in names { if std.text.ascii_lower_str(k) == std.text.ascii_lower_str(n) { seen = true } }
+        if !seen && names.len() < 3u64 { names.push(n) }
+    }
+    let label = if going { w.steps[w.steps.len() - 1u64].label.clone() } else { std.text.join(names, ", ") }
+    out.push(.Did { id: w.id, label, steps: std.mem.take(mut w.steps), went: if going { .Now } else if bad { .Badly } else { .Well } })
+    w.id = 0u64
+}
+
+fn aside(id: u64, label: str, note: str) -> kit.Entry {
+    .Did { id, label: label.clone(), steps: if note.is_empty() { [] } else { [kit.Step { label: note.clone() }] }, went: .Well }
+}
+
+/// The chat with one bot.
+fn talk(r: Record, makes: Vec<Made>, bot: str, now: u64) -> Vec<kit.Entry> {
+    let out: Vec<kit.Entry> = []
+    let work = Work {}
+    let turn = r.turn_of(bot)
+    let mine: Vec<u64> = []
+    for i in 0u64..r.events.len() { if r.events[i].agent == bot { mine.push(i) } }
+    let newest = 0u64
+    for i in mine { let e = r.events[i]; if asks_bot(e) || ends_turn(e) { newest = e.id } }
+    for k in mine.len().saturating_sub(TALK_MOST)..mine.len() {
+        let e = r.events[mine[k]]
+        if e.kind == "tool" {
+            // A step that waits for a yes has its question right below.
+            if e.status == "ask" || e.status == "waiting" { continue }
+            let (label, note) = step(e)
+            if work.steps.is_empty() { work.id = e.id }
+            work.steps.push(kit.Step { label, note, went: went(e.status) })
+            continue
+        }
+        let shown = asks_bot(e) || ends_turn(e) || e.kind == "request" || e.kind == "memory" || e.kind == "forget" || e.kind == "routine"
+        if !shown { continue }
+        work.close(mut out, false)
+        match e.kind {
+            "user" => out.push(.Mine { text: press_words(e.text) })
+            "skill" => out.push(.Mine { text: if e.text.is_empty() { "/${e.key}" } else { "/${e.key} ${e.text}" } })
+            "queued" => {
+                if e.parent > 0u64 { out.push(aside(e.id, "Routine", e.text)) }
+                else if !e.key.is_empty() { out.push(aside(e.id, "Asked by ${title(e.key)}", e.text)) }
+                else { out.push(.Mine { text: e.text.clone() }) }
+            }
+            "reply" | "result" => {
+                if !e.text.trim().is_empty() { out.push(.Reply { text: e.text.clone() }) }
+                for m in makes { if m.entry == e.id { out.push(.Made { id: e.id, part: m.part(now), live: e.id == newest }) } }
+            }
+            "unknown" if e.status == "stopped" => out.push(aside(e.id, "Stopped", ""))
+            "error" | "unknown" => out.push(.Trouble { id: e.id, text: trouble(e.text), again: e.id == newest && r.said_before(e) is .Some(_) })
+            "request" => {
+                let (ask, exact, command) = question(e)
+                out.push(.Ask { id: e.id, title: ask, exact, command, answer: r.answer(e, now) })
+            }
+            "memory" => out.push(aside(e.id, "Remembered", e.text))
+            "forget" => out.push(aside(e.id, "Forgot", e.key))
+            "routine" => out.push(aside(e.id, "Set a routine", e.text))
+            _ => {}
+        }
+    }
+    work.close(mut out, turn > 0u64)
+    out
+}
+
+/// What the person had written before something went wrong.
+fn Record.said_before(r: Record, e: Event) -> Option<str> {
+    let .Some(p) = r.find(e.parent) else { return .None }
+    if p.kind != "user" || !p.ui_action.is_empty() { return .None }
+    .Some(p.text.clone())
+}
+
+fn tool(id: u64, name: str, status: str, command: str) -> Event {
+    let e = ev(id, "tool", "", 1u64)
+    e.tool = name.clone()
+    e.status = status.clone()
+    e.command = command.clone()
+    move e
+}
+
+test "work in a row is one line, and the question stands on its own" {
+    let r = Record {}
+    r.add(ev(1u64, "user", "Tidy up", 0u64))
+    r.add(tool(2u64, "computer/list_files", "ok", ""))
+    r.add(tool(3u64, "computer/run_command", "ok", "ls"))
+    r.add(tool(4u64, "computer/run_command", "error", "rm x"))
+    r.add(ev(5u64, "request", "computer \"c1\" · run_command in /home/user/: rm -r old", 0u64))
+    let t = talk(r, [], "ivy", 110u64)
+    assert t.len() == 3u64
+    let .Did { label, steps, went, .. } = t[1u64] else { assert false; return }
+    assert label == "Looked in a folder, ran a command" && steps.len() == 3u64 && went is .Well && steps[2u64].note == "rm x"
+    let .Ask { title, exact, answer, .. } = t[2u64] else { assert false; return }
+    assert title == "Run this in /home/user/?" && exact == "rm -r old" && answer is .Open
+}
+
+test "a failed turn can be tried again, but only the last one" {
+    let r = Record {}
+    r.add(ev(1u64, "user", "Hi", 0u64))
+    r.add(ev(2u64, "error", "HTTP 401 unauthorized", 1u64))
+    let .Trouble { text, again, .. } = talk(r, [], "ivy", 110u64)[1u64] else { assert false; return }
+    assert again && text == "The model did not accept the sign-in." && r.said_before(r.events[1u64]) == .Some("Hi")
+    r.add(ev(3u64, "user", "Hi", 0u64))
+    let .Trouble { again, .. } = talk(r, [], "ivy", 110u64)[1u64] else { assert false; return }
+    assert !again
+}

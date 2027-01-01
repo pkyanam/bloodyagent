@@ -70,7 +70,7 @@ linux-arm64:
 	bash scripts/linux/build-bundle.sh --target arm64
 
 linux-check:
-	(cd ui && blood check && blood lint && blood test)
+	(cd ui && blood check && blood lint && blood test panel)
 
 linux-ci:
 	bash scripts/linux/ci.sh

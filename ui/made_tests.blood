@@ -1,0 +1,51 @@
+namespace panel
+
+const EXAMPLES: [str; 9] = ["01-flights", "02-expenses", "03-weekly-plan", "04-deploy-status", "05-poll", "06-budget", "07-review-diff", "08-callback-form", "catalog"]
+
+fn example(name: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text("../examples/generated-interface/${name}.jsonl") ?? (std.sys.Fs.read_text("examples/generated-interface/${name}.jsonl") ?? "")
+}
+
+fn count(p: kit.Part) -> u64 {
+    match p { .Down(ps) | .Across(ps) => { let n = 0u64; for q in ps { n += count(q) }; n }, _ => 1u64 }
+}
+
+fn writes(p: kit.Part, name: str) -> bool {
+    match p { .Down(ps) | .Across(ps) => { for q in ps { if writes(q, name) { return true } }; false }, .Write { label, .. } => label == name, _ => false }
+}
+
+test "every example answer becomes parts of the kit" {
+    provide { std.sys.Host } {
+        for name in EXAMPLES {
+            let .Some(m) = made(1u64, "atlas", example(name), 1_000u64) else { assert false; return }
+            assert count(m.part(1_010u64)) > 3u64
+        }
+    }
+}
+
+test "what the person sets goes back with the button, and only what the button asks for" {
+    provide { std.sys.Host } {
+        let .Some(m) = made(1u64, "atlas", example("08-callback-form"), 1_000u64) else { assert false; return }
+        assert m.touch("callback|name||", "Mira", 1_010u64) is .Changed
+        let .Tell(json) = m.touch("callback|send||", "", 1_010u64) else { assert false; return }
+        assert json.contains("\"name\":\"Mira\"") && json.contains("\"request_callback\"") && !json.contains("note")
+    }
+}
+
+test "several choices add and remove one at a time" {
+    provide { std.sys.Host } {
+        let .Some(m) = made(1u64, "atlas", example("03-weekly-plan"), 1_000u64) else { assert false; return }
+        assert m.touch("+weekly|tasks||", "thu", 1_010u64) is .Changed
+        assert m.touch("+weekly|tasks||", "mon", 1_010u64) is .Changed
+        assert chosen(bloodyagent.gen_render_surface(m.store.surfaces[0u64], 1_010u64).root, "+weekly|tasks||") == ["tue", "wed", "thu"]
+    }
+}
+
+test "a field that asks for a secret is never a field, and an old interface is quiet" {
+    provide { std.sys.Host } {
+        let .Some(m) = made(1u64, "atlas", example("catalog"), 1_000u64) else { assert false; return }
+        assert !writes(m.part(1_010u64), "Password") && writes(m.part(1_010u64), "Name")
+        assert m.touch("catalog|c_sec||", "", 1_000u64 + 90_000u64) is .Cannot(_)
+        assert m.touch("catalog|c_link||", "", 1_010u64) is .Open(_)
+    }
+}

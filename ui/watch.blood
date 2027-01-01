@@ -1,0 +1,122 @@
+/// A computer's live screen: who has it, and how the person takes it and gives it back.
+namespace panel
+
+struct Watch {
+    /// The computer that is shown, or nothing.
+    id: str = ""
+    /// The link of the picture, until the stream has taken it. It is a credential: it never
+    /// reaches a label, a log, the clipboard or a file.
+    url: str = ""
+    picture: bool = false
+    /// When a picture was asked for, so a lost one is asked for again, but not in a hurry.
+    asked: u64 = 0u64
+    looked: u64 = 0u64
+    trouble: str = ""
+}
+
+fn Watch.live(w: Watch) -> bool { !w.id.is_empty() && w.picture }
+
+fn Watch.shut(mut w: Watch) { w.id = ""; w.url = ""; w.picture = false; w.asked = 0u64; w.trouble = "" }
+
+fn awake(state: str) -> bool { state == "running" }
+
+/// A computer's state as a person would say it.
+fn state_of(state: str) -> str {
+    match state {
+        "running" => "Running"
+        "stopped" | "archived" => "Asleep"
+        "starting" | "provisioning" => "Starting"
+        "stopping" | "archiving" => "Going to sleep"
+        "not_setup" | "unconfigured" => "Not set up"
+        "vanished" => "Gone"
+        "signedOut" => "Signed out"
+        "offline" | "unavailable" => "Offline"
+        "error" => "Not reachable"
+        _ => title(state)
+    }
+}
+
+/// Who has a screen, from the lease the core keeps.
+fn hands_of(lease: bloodyagent.GVal) -> (kit.Hands, str) {
+    if truth(lease, "person") { return (.Mine, "You are in control") }
+    let holder = word(lease, "holder")
+    if !holder.is_empty() { return (.Bot, "${title(holder)} is working") }
+    (.Nobody, "Ready")
+}
+
+fn App.look_in(mut a: App, id: str) needs { std.sys.Process } {
+    if id.is_empty() { return }
+    a.pages = []
+    a.inner = []
+    a.watch.shut()
+    a.watch.id = id.clone()
+    a.read("computer/${id}")
+}
+
+/// Keeps an open screen up to date.
+fn App.keep_watch(mut a: App) needs { std.sys.Process } {
+    if a.watch.id.is_empty() || a.now < a.watch.looked + 1_500u64 { return }
+    a.watch.looked = a.now
+    let id = a.watch.id.clone()
+    a.read("lease/${id}")
+    let state = word(a.got("computer/${id}"), "state")
+    if !awake(state) { a.read("computer/${id}"); return }
+    if !a.watch.picture && a.watch.url.is_empty() && !a.jobs.busy("view") && (a.watch.asked == 0u64 || a.now > a.watch.asked + 10_000u64) && a.can_see(id) {
+        a.watch.asked = a.now
+        a.jobs.run(Tag { what: "view", arg: id.clone() }, ["computer", "view", "--computer", id])
+    }
+}
+
+/// Only Boat computers have a live picture today.
+fn App.can_see(a: App, id: str) -> bool { word(a.machine(id), "kind") == "boat" }
+
+fn App.viewed(mut a: App, d: Done) {
+    if d.tag.arg != a.watch.id { return }
+    let url = line_of(d.out)
+    if d.ok && url.starts_with("http") { a.watch.url = url; a.watch.trouble = "" } else { a.watch.trouble = "No picture." }
+}
+
+fn App.stage(a: App) -> Option<kit.Stage> {
+    if a.watch.id.is_empty() { return .None }
+    let id = a.watch.id
+    let now = a.got("computer/${id}")
+    let state = word(now, "state")
+    let lease = if at(a.got("lease/${id}"), "lease") is .Obj { .. } { at(a.got("lease/${id}"), "lease") } else { at(now, "lease") }
+    let (hands, who) = hands_of(lease)
+    let name = word(a.machine(id), "name")
+    let s = kit.Stage { name: if name.is_empty() { title(id) } else { name }, state: if awake(state) { who } else { "" }, hands: if awake(state) { hands } else { .Nobody } }
+    if state.is_empty() || a.jobs.on("stage") && !awake(state) { s.empty = "One moment" }
+    else if !awake(state) {
+        s.empty = if let_trouble(a, "stage") is .Some(t) { t } else { state_of(state) }
+        if state == "stopped" || state == "archived" { s.start = button("wake/${id}", "Start") }
+    }
+    else if !a.can_see(id) { s.empty = "No live picture for this computer." }
+    else if !a.watch.picture { s.empty = if a.watch.trouble.is_empty() { "One moment" } else { a.watch.trouble.clone() } }
+    .Some(move s)
+}
+
+fn let_trouble(a: App, page: str) -> Option<str> { a.trouble.lookup(page) }
+
+/// True once the core has confirmed that the person has the screen. No input goes there before.
+fn App.in_control(a: App) -> bool { truth(at(a.got("lease/${a.watch.id}"), "lease"), "person") }
+
+fn App.take_hold(mut a: App) needs { std.sys.Process } {
+    if a.watch.id.is_empty() { return }
+    a.ask("stage", ["computer", "take", "--computer", a.watch.id.clone(), "--json"], ["read/lease/${a.watch.id}"])
+}
+
+fn App.hand_back(mut a: App) needs { std.sys.Process } {
+    if a.watch.id.is_empty() { return }
+    // Input stops at once; the core follows.
+    a.data.remove("lease/${a.watch.id}")
+    a.ask("stage", ["computer", "hand-back", "--computer", a.watch.id.clone(), "--json"], ["read/lease/${a.watch.id}"])
+}
+
+test "the person always shows as the one in control, then the bot, then nobody" {
+    let (h, _) = hands_of(answer_of("{\"person\":true,\"holder\":\"ivy\"}"))
+    assert h is .Mine
+    let (b, who) = hands_of(answer_of("{\"person\":false,\"holder\":\"ivy\"}"))
+    assert b is .Bot && who == "Ivy is working"
+    let (n, _) = hands_of(.Null)
+    assert n is .Nobody
+}

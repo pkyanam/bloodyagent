@@ -1,225 +1,90 @@
 namespace panel
 
-/// Events made by software (another process as source, or our own driver's
-/// BAGDESK tag) never reach the app: approval and permission buttons answer
-/// hardware input only. A synthetic CGEventPost from a bot or helper has a
-/// non-zero source pid, and every event our driver posts carries the tag.
-const EVENT_SOURCE_PID: u32 = 41u32
-const EVENT_SOURCE_USER_DATA: u32 = 42u32
-const BAGDESK_TAG: i64 = 0x4241474445534B31i64
-
-fn event_from_software(source_pid: i64, user_data: i64) -> bool {
-    source_pid != 0i64 || user_data == BAGDESK_TAG
+fn flag(args: Vec<str>, name: str) -> Option<str> {
+    for i in 0u64..args.len() { if args[i] == name { return .Some(if i + 1u64 < args.len() { args[i + 1u64].clone() } else { "" }) } }
+    .None
 }
 
-fn software_event(ev: Id) -> bool needs { Mac } {
-    let et = Mac.event_type(ev)
-    let interactive = et == 1u64 || et == 2u64 || et == 3u64 || et == 4u64 || et == 5u64 || et == 6u64 || et == 7u64
-        || et == 10u64 || et == 11u64 || et == 12u64 || et == 22u64 || et == 25u64 || et == 26u64 || et == 27u64
-    if !interactive {
-        return false
-    }
-    match Mac.event_cg(ev) {
-        .Some(cg) => event_from_software(Mac.cg_field(cg, EVENT_SOURCE_PID), Mac.cg_field(cg, EVENT_SOURCE_USER_DATA)),
-        .None => false,
-    }
+fn number(args: Vec<str>, name: str, other: f32) -> f32 { (std.num.parse_f64(flag(args, name) ?? "") ?? other.to_f64()).to_f32() }
+
+/// What was kept since the last time, if it can be read.
+fn kept(home: str) -> Prefs needs { std.sys.Fs } {
+    let t = std.sys.Fs.read_text(std.path.join(home, "window.json")) ?? return Prefs {}
+    std.json.decode<Prefs>(t) ?? Prefs {}
 }
 
-fn events(app: Id, delay:f64) needs { Mac } {
-    if Mac.next_event(app,std.u64.MAX,Mac.until(Mac.date(),delay),ns("kCFRunLoopDefaultMode"),true) is .Some(ev) {
-        if !software_event(ev) {
-            Mac.send(app,ev)
-        }
-    }
-    Mac.update(app)
-}
-
-test "approval and permission clicks made by software are ignored, hardware is kept" {
-    assert event_from_software(123i64, 0i64)
-    assert event_from_software(0i64, 0x4241474445534B31i64)
-    assert event_from_software(123i64, 0x4241474445534B31i64)
-    assert !event_from_software(0i64, 0i64)
-    assert event_from_software(-1i64, 7i64)
-}
-
-fn run(mut p:Panel,app:Id) needs { Mac,std.sys.Process,std.sys.Clock,std.sys.Env } fails { std.sys.IoError } {
-    let exe = std.sys.Process.self_path()?
-    let dir = std.path.parent(exe) ?? "."
-    let watch = spawn(dir,"bagdesktop","watch")?
-    defer std.sys.IoChild.abort(move watch)
-    let keys = Stream {}
-    let ready = false
-    let control = true
-    let help = false
-    let video = false
-    let expanded = true
-    let dock = location()
-    let last = std.sys.Clock.now()
-    let check = last
-    let access = check_access(dir)
-    idle(p,control,ready,false,video)
-    hint(p,access)
-    animate(p,app,dock,true)
-    loop {
-        let cycle = Mac.pool()
-        defer Mac.drain(cycle)
-        events(app,0.05)
-        let now = std.sys.Clock.now()
-        if now-check > 1_000_000_000 {
-            check=now
-            let next = location()
-            if next.center!=dock.center || next.top!=dock.top || next.width!=dock.width {
-                dock=next
-                fit(p,dock,if expanded {1.0} else {0.0})
-            }
-            let v = read_variants(true)
-            if v != p.tokens.variants {
-                Mac.close_window(p.window)
-                p = create_panel()
-                update_video(p, video)
-                if help {
-                    let st = read_permissions(dir)
-                    update_permissions(p, st)
-                    set_permissions(p, true)
-                } else {
-                    idle(p, control, ready, false, video)
-                    hint(p, access)
-                }
-                fit(p, dock, if expanded {1.0} else {0.0})
-            }
-            if help {
-                let state = read_permissions(dir)
-                update_permissions(p,state)
-                access=missing_permission(state)
-            }
-        }
-        let mouse = Mac.mouse(Mac.event())
-        let hover = if expanded && help { inside_permissions(dock,mouse) } else { inside(dock,mouse,if expanded {1.0} else {0.0}) }
-        if hover { last=now }
-        let start = pressed(p.start)
-        if pressed(p.close) { return }
-        if pressed(p.chat) { open_chat(exe); last=now }
-        if pressed(p.dismiss) { clear_reply(p); idle(p,control,ready,true,video); last=now }
-        for key in keys.read(mut watch) {
-            if key=="stop" { return }
-            if key=="cancel" { clear_reply(p); last=now }
-            if key=="toggle" { start=true }
-            if key=="ready" { ready=true; if access!="ListenEvent" { Mac.value(p.shortcut,ns("⌃ ⌥ Space")) } }
-        }
-        if !expanded && (hover || start) {
-            if control {
-                access=check_access(dir)
-                idle(p,control,ready,false,video)
-                hint(p,access)
-            }
-            animate(p,app,dock,true)
-            expanded=true
-            last=std.sys.Clock.now()
-        } else if expanded && Mac.is_hidden(p.card) && !hover && !start && now-last>4_000_000_000 {
-            animate(p,app,dock,false)
-            expanded=false
-            if help {
-                help=false
-                set_permissions(p,false)
-                fit(p,dock,0.0)
-            }
-            idle(p,control,ready,false,video)
-            if control { hint(p,access) }
-            continue
-        }
-        if pressed(p.help) {
-            help = !help
-            if help {
-                clear_reply(p)
-                let state = read_permissions(dir)
-                update_permissions(p,state)
-                access = missing_permission(state)
-                set_permissions(p,true)
-            } else {
-                set_permissions(p,false)
-                access=check_access(dir)
-                idle(p,control,ready,false,video)
-                if control { hint(p,access) }
-            }
-            fit(p,dock,if expanded {1.0} else {0.0})
-            last=now
-            continue
-        }
-        if help {
-            if pressed(p.back) {
-                help=false
-                set_permissions(p,false)
-                access=check_access(dir)
-                idle(p,control,ready,false,video)
-                if control { hint(p,access) }
-                fit(p,dock,if expanded {1.0} else {0.0})
-                last=now
-                continue
-            }
-            if pressed(p.video) {
-                video = !video
-                update_video(p,video)
-                last=now
-                continue
-            }
-            let chosen = 4u64
-            for i in 0u64..4u64 {
-                if pressed(p.rows[i]) { chosen=i }
-            }
-            if chosen<4u64 {
-                settings(permission_key(chosen))
-                last=now
-                continue
-            }
-            if !start { continue }
-            help=false
-            set_permissions(p,false)
-            idle(p,control,ready,false,video)
-            fit(p,dock,if expanded {1.0} else {0.0})
-        }
-        if pressed(p.mode) {
-            clear_reply(p)
-            control = !control
-            help=false
-            idle(p,control,ready,false,video)
-            if control { access=check_access(dir); hint(p,access) }
-            continue
-        }
-        if !start { continue }
-        access=check_access(dir)
-        if control && (!ready || keys.eof || access=="ListenEvent") {
-            status(p,"Enable Input Monitoring","Allow bloodyagent, then reopen it. This lets you take over with your mouse or keyboard.")
-            primary(p,"Open Settings","gearshape")
-            settings("ListenEvent")
-            continue
-        }
-        let quit = try { active(p,app,dir,control,video,mut watch,mut keys)? } catch {
-            std.sys.IoError { .. } => { idle(p,control,ready,true,video); status(p,"Couldn’t start","Check your microphone and Hex installation."); false }
-        }
-        last=std.sys.Clock.now()
-        if quit { return }
-    }
-}
-
-pub fn main() {
-    provide { Mac, std.sys.Host, std.os.Libc } {
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, kit.Desktop, kit.Live, mascot_cg.CG, Mic } {
         let args = std.os.args()
-        // On Linux the window is the whole app (there is no macOS menu-bar
-        // panel), so `bloodyagent`, `bloodyagent chat`, and the .desktop entry
-        // all open it. On macOS only `chat` opens the pkg/ui window.
-        if (args.len() > 0u64 && args[0] == "chat") || std.os.linux() {
-            provide { ui.WindowHost } { let _ = window_main() }
-            return
+        let dir = std.path.parent(std.sys.Process.self_path() ?? "") ?? "."
+        let home = workspace()
+        if home.is_empty() || !make_workspace(home) { std.sys.Stdio.eprintln("bloodyagent: no folder to work in"); return 2u8 }
+        startup_sweep(dir)
+        let a = App { home, jobs: Jobs { dir }, home_dir: std.sys.Env.var_non_empty("HOME") ?? "", prefs: kept(home) }
+        // Asking who is here also wakes the core.
+        for k in ["bots", "access", "computers", "provider"] { a.read(k) }
+        let look: Option<kit.Look> = if flag(args, "--dark") is .Some(_) { .Some(.Dark) } else if flag(args, "--light") is .Some(_) { .Some(.Light) } else { .None }
+        let opened = kit.Window.open(kit.Start {
+            w: number(args, "--width", 1180.0), h: number(args, "--height", 760.0), look
+            material: if flag(args, "--solid") is .Some(_) { .Some(kit.Material.Solid) } else { .None }
+            rail: flag(args, "--rail") is .Some(_), details: flag(args, "--details") is .Some(_)
+        }, a.screen())
+        let .Some(w) = move opened else { a.jobs.close(); return 3u8 }
+        let born = std.perf.now_ns()
+        let scene = Scene.from(args, std.sys.Env.var_non_empty("BLOODYAGENT_HOME") is .Some(_))
+        while w.turn(a.patience()) is .Some(asked) {
+            let changed = false
+            for act in move asked { if a.take(move act) { changed = true } }
+            if (a.page() == "mac" || a.page() == "first-mac") && a.now > a.mac_at + 1_500u64 { a.mac_at = a.now; a.mic = mic_ready(); a.read("mac") }
+            if a.tick() { changed = true }
+            if scene.play(mut a, std.perf.now_ns() - born) { changed = true }
+            if changed { w.show(a.screen()) }
+            if scene.done(std.perf.now_ns() - born) { let _ = w.picture(scene.picture); break }
         }
-        startup_sweep(std.path.parent(std.sys.Process.self_path() ?? "") ?? ".")
-        let pool = Mac.pool()
-        let app = Mac.shared(Mac.app_class())
-        let _ = Mac.policy(app,1)
-        Mac.finish(app)
-        let p = create_panel()
-        try { run(mut p, app)? } catch {
-            std.sys.IoError { path,.. } => std.sys.Stdio.eprintln("Missing desktop helper: ${path}")
-        }
-        Mac.drain(pool)
+        w.close()
+        a.jobs.close()
+        a.feed.close()
     }
+    0u8
 }
+
+/// How long the window may sleep when the person does nothing.
+fn App.patience(a: App) -> u64 {
+    if !a.feed.up() || a.jobs.any() || a.working() || !a.watch.id.is_empty() { 50u64 } else { 250u64 }
+}
+
+/// For photographs in tests: walks to a page and saves what the window drew. It answers no
+/// questions, and only runs on a workspace that was named for it.
+struct Scene { picture: str, steps: Vec<str>, at: u64 = 0u64 }
+
+fn Scene.from(args: Vec<str>, named: bool) -> Scene {
+    Scene { picture: flag(args, "--picture") ?? "", steps: if flag(args, "--steps") is .Some(s) && named { s.split(" ") } else { [] } }
+}
+
+/// One step every 0.7 s, after the core had time to answer.
+fn Scene.play(mut s: Scene, mut a: App, ns: u64) -> bool needs { std.sys.Process, std.sys.Fs } {
+    if s.at >= s.steps.len() || ns < 1_500_000_000u64 + s.at * 700_000_000u64 { return false }
+    let step = s.steps[s.at].clone()
+    s.at += 1u64
+    if step.starts_with("bot=") { a.turn_to(step[4u64..].clone()) }
+    else if step == "settings" { let _ = a.take(.Settings) }
+    else if step == "search" { let _ = a.take(.Search) }
+    else if step == "new" { let _ = a.take(.NewBot) }
+    else if step == "edit" { let _ = a.take(.EditBot) }
+    else if step.starts_with("say=") { let t = step[4u64..].clone(); a.say(t.replace("+", " ")) }
+    else {
+        // `id?name=Ivy&job=Sorts+mail` fills in the page first.
+        let bits = step.split("?")
+        let words: Vec<kit.Word> = []
+        if bits.len() > 1u64 { for w in bits[1u64].split("&") { let (k, v) = pair(w); words.push(kit.Word { id: k, text: v.replace("+", " ") }) } }
+        a.tap(bits[0u64], words)
+    }
+    true
+}
+
+fn pair(text: str) -> (str, str) {
+    let at = text.find("=") ?? return (text.clone(), "")
+    (text[0u64..at].clone(), text[at + 1u64..].clone())
+}
+
+fn Scene.done(s: Scene, ns: u64) -> bool { !s.picture.is_empty() && ns > 2_500_000_000u64 + s.steps.len() * 700_000_000u64 }

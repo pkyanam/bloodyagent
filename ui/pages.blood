@@ -1,0 +1,268 @@
+/// Every page that is not the chat, made from what was read.
+namespace panel
+
+fn link(id: str, label: str, value: str = "") -> kit.Item { .Link { id: id.clone(), label: label.clone(), value: value.clone() } }
+fn fact(label: str, value: str) -> kit.Item { .Fact { label: label.clone(), value: value.clone() } }
+fn deed(id: str, label: str) -> kit.Item { .Deed { id: id.clone(), label: label.clone(), harm: false } }
+fn harm(id: str, label: str) -> kit.Item { .Deed { id: id.clone(), label: label.clone(), harm: true } }
+fn field(id: str, label: str, value: str = "", hint: str = "") -> kit.Item { .Field { id: id.clone(), label: label.clone(), value: value.clone(), hint: hint.clone(), live: false } }
+fn pick(id: str, label: str, on: bool) -> kit.Item { .Choice { id: id.clone(), label: label.clone(), note: "", on } }
+fn turn(id: str, label: str, on: bool, risky: bool = false) -> kit.Item { .Switch { id: id.clone(), label: label.clone(), on, risky } }
+fn group(move items: Vec<kit.Item>, title: str = "") -> kit.Group { kit.Group { title: title.clone(), items: move items } }
+fn sheet(title: str, move groups: Vec<kit.Group>) -> kit.Sheet { kit.Sheet { id: "", title: title.clone(), groups: move groups } }
+fn button(id: str, label: str) -> Option<kit.Button> { .Some(kit.Button { id: id.clone(), label: label.clone() }) }
+
+/// What stands in a field of the page.
+fn typed(words: Vec<kit.Word>, id: str) -> str {
+    for w in words { if w.id == id { return w.text.trim().clone() } }
+    ""
+}
+
+/// `kind/NAME` in two. The name keeps its own slashes.
+fn halves(id: str) -> (str, str) {
+    let at = id.find("/") ?? return (id.clone(), "")
+    (id[0u64..at].clone(), id[at + 1u64..].clone())
+}
+
+/// A free name as the core can keep it.
+fn slug(name: str) -> str {
+    let out = ""
+    for c in std.text.ascii_lower_str(name.trim()).chars() {
+        let n: u32 = c
+        let s = std.text.from_scalar(n)
+        if n >= 97u32 && n <= 122u32 || !out.is_empty() && (n >= 48u32 && n <= 57u32 || n == 95u32) { out.push(s) }
+        else if (n == 32u32 || n == 45u32) && !out.is_empty() && !out.ends_with("-") { out.push("-") }
+        if out.len() >= 32u64 { break }
+    }
+    while out.ends_with("-") { out = out[0u64..out.len() - 1u64].clone() }
+    out
+}
+
+/// A face nobody has picked yet.
+fn new_face(seed: u64) -> str {
+    let out = ""
+    let n = seed % 1_000_003u64 * 48_271u64 % 2_147_483_647u64 + seed % 97u64
+    for part in 0u64..5u64 {
+        out = mascot.set_pin(out, part, (n % mascot.part_count(part)).to_i64())
+        n = n / 3u64 + 7u64 * (part + 1u64)
+    }
+    out
+}
+
+fn model_name(v: bloodyagent.GVal) -> str {
+    match word(v, "source") { "opencode-go" => "OpenCode Go", "none" | "" => "None", _ => word(v, "model") }
+}
+
+/// A command's refusal, short enough for a page.
+fn plain_trouble(text: str) -> str {
+    let t = line_of(text)
+    for start in ["bloody node: ", "bloody computer: ", "error: ", "pairing failed: "] { if t.starts_with(start) { t = t[start.len()..].clone() } }
+    if t.contains("ot approved. Nothing changed") || t.contains("did not approve") { return NOT_APPROVED.clone() }
+    if t.contains("BOAT_API_KEY") || t.contains("ot signed in to Boat") { return "Sign in to Boat first." }
+    if let_go(t) { return "That took too long." }
+    // Help for a terminal is no help here.
+    if seek(t, " with: bloody ") is .Some(at) { t = "${t[0u64..at]}." }
+    if seek(t, "; run bloody ") is .Some(at) { t = "${t[0u64..at]}." }
+    if t.is_empty() { return "That did not work." }
+    large(t)
+}
+
+fn let_go(t: str) -> bool { t == "That took too long." }
+
+/// The person said no to the system's own question. That is an answer, not a failure.
+const NOT_APPROVED: str = "Not approved. Nothing changed."
+
+fn money(amount: str) -> str { if amount == "none" { "No limit" } else { "$${amount}" } }
+
+fn App.sheet(a: App, page: str) -> kit.Sheet {
+    let (kind, id) = halves(page)
+    match kind {
+        "first" => a.model_page(true)
+        "first-bot" => a.maker(true)
+        "first-mac" => a.mac_page(true)
+        "new" => a.maker(false)
+        "settings" => a.settings_page()
+        "model" => a.model_page(false)
+        "service" => a.service_page()
+        "mac" => a.mac_page(false)
+        "voice" => a.voice_page()
+        "search" => a.search_page()
+        "edit" | "part" | "routines" | "routine" | "routine-new" | "memory" | "note" | "tools" | "abilities" | "computer" | "full" => a.bot_sheet(kind, id)
+        "machines" | "machine" | "rent" | "pair" | "this" | "device" | "boat" => a.machine_sheet(kind, id)
+        _ => a.link_sheet(kind, id)
+    }
+}
+
+// ----- First run and settings -----
+
+fn App.model_page(a: App, first: bool) -> kit.Sheet {
+    let v = a.got("provider")
+    let source = word(v, "source")
+    let rows: Vec<kit.Item> = []
+    if truth(v, "openCodeInstalled") || source == "opencode-go" { rows.push(pick("use-go", "OpenCode Go", source == "opencode-go")) }
+    if source == "environment" || source == "saved" { rows.push(.Choice { id: "go/service", label: word(v, "model"), note: word(v, "host"), on: true }) }
+    if !(v is .Null) { rows.push(link("go/service", "Another service")) }
+    let s = sheet(if first { "Choose a model" } else { "Model" }, [group(move rows)])
+    if first {
+        s.back = false
+        if truth(v, "ready") { s.main = button("first/first-bot", "Continue") }
+    } else if source == "saved" { s.groups.push(group([harm("provider-remove", "Remove")])) }
+    move s
+}
+
+fn App.service_page(a: App) -> kit.Sheet {
+    let v = a.got("provider")
+    let mine = word(v, "source") == "saved"
+    let api = a.choice("api", if mine { word(v, "api") } else { "chat" })
+    let keyed = a.choice("keyed", "true") == "true"
+    let s = sheet("Another service", [
+        group([field("url", "Address", "", "https://"), field("model", "Model", if mine { word(v, "model") } else { "" }), turn("set/keyed/${!keyed}", "Needs a key", keyed)])
+    ])
+    if a.prefs.advanced { s.groups.push(group([pick("set/api/chat", "Chat", api == "chat"), pick("set/api/responses", "Responses", api == "responses"), pick("set/api/anthropic", "Anthropic", api == "anthropic")], "Kind")) }
+    s.main = button("provider-set", if keyed { "Enter key" } else { "Save" })
+    move s
+}
+
+fn App.maker(a: App, first: bool) -> kit.Sheet {
+    let s = sheet(if first { "Meet your first bot" } else { "New bot" }, [group([
+        field("name", "Name", if first { "Atlas" } else { "" })
+        field("job", "What should it do?", "", "Plan trips and keep lists")
+    ])])
+    s.face = .Some(kit.Mascot.of(0u64, a.face))
+    s.back = !first
+    s.main = button("make", "Create")
+    s.other = button("face", "New face")
+    move s
+}
+
+fn App.settings_page(a: App) -> kit.Sheet {
+    let rows: Vec<kit.Item> = [link("go/model", "Model", model_name(a.got("provider"))), link("go/machines", "Computers"), link("go/links", "Connections")]
+    if std.os.macos() { rows.push(link("go/voice", "Voice")); rows.push(link("go/mac", "Permissions")) }
+    let s = sheet("Settings", [group(move rows), group([turn("advanced", "Advanced", a.prefs.advanced)])])
+    if a.prefs.advanced {
+        s.groups.push(group([link("go/limits", "Spending limits"), link("go/secrets", "Secrets")]))
+    }
+    move s
+}
+
+fn App.search_page(a: App) -> kit.Sheet {
+    let q = std.text.ascii_lower_str(a.choice("q", ""))
+    let rows: Vec<kit.Item> = [.Field { id: "q", label: "Search", value: a.choice("q", ""), hint: "", live: true }]
+    let found: Vec<kit.Item> = []
+    for m in a.mates {
+        if q.is_empty() || m.name.contains(q) || std.text.ascii_lower_str(m.role).contains(q) { found.push(.Who { id: "find/${m.name}", name: title(m.name), note: m.role.clone(), mascot: m.face() }) }
+    }
+    if q.len() > 1u64 {
+        let i = a.record.events.len()
+        let n = 0u64
+        while i > 0u64 && n < 20u64 {
+            i -= 1u64
+            let e = a.record.events[i]
+            if e.kind != "user" && e.kind != "reply" && e.kind != "result" { continue }
+            let at = std.text.ascii_lower_str(e.text).find(q) ?? continue
+            let .Some(m) = a.mate(e.agent) else { continue }
+            found.push(.Who { id: "find/${m.name}", name: title(m.name), note: around(e.text, at), mascot: m.face() })
+            n += 1u64
+        }
+    }
+    sheet("Search", [group(move rows), group(move found)])
+}
+
+/// The words round a place in a text, on one line.
+fn around(text: str, at: u64) -> str {
+    let from = at.saturating_sub(24u64)
+    while from > 0u64 && !text.is_char_boundary(from) { from -= 1u64 }
+    let to = std.num.min(at + 72u64, text.len())
+    while to < text.len() && !text.is_char_boundary(to) { to += 1u64 }
+    let cut = text[from..to].clone()
+    let t = cut.replace("\n", " ")
+    "${if from > 0u64 { "…" } else { "" }}${t.trim()}${if to < text.len() { "…" } else { "" }}"
+}
+
+// ----- What a press does -----
+
+fn App.tap(mut a: App, id: str, words: Vec<kit.Word>) needs { std.sys.Process, std.sys.Fs } {
+    let (kind, rest) = halves(id)
+    let page = a.page()
+    match kind {
+        "go" => a.go(rest)
+        "in" => { a.inner.push(rest.clone()); a.enter(rest) }
+        "first" => { a.pages = [rest.clone()]; a.enter(rest) }
+        "home" => { a.pages = []; a.inner = [] }
+        "set" => { let (k, v) = halves(rest); a.picked.insert(k, v) }
+        "q" => { a.picked.insert("q", typed(words, "q")) }
+        "find" => a.turn_to(rest)
+        "advanced" => { a.prefs.advanced = !a.prefs.advanced; a.keep() }
+        "face" => { a.face = new_face(a.now) }
+        "make" => a.make(words)
+        "use-go" => a.ask(page, ["provider", "use", "opencode-go", "--json"], ["read/provider"])
+        "provider-remove" => a.ask(page, ["provider", "remove", "--json"], ["read/provider"])
+        "provider-set" => {
+            let (url, model) = (typed(words, "url"), typed(words, "model"))
+            if url.is_empty() || model.is_empty() { a.trouble.insert(page, "Fill in the address and the model."); return }
+            let cmd: Vec<str> = ["provider", "set", url.clone(), "--model", model, "--api", a.choice("api", "chat"), "--json"]
+            if a.choice("keyed", "true") == "true" { cmd.push("--key-stdin"); a.keyed(page, "Key for ${host_of(url)}", cmd, ["read/provider", "back"]) }
+            else { a.ask(page, cmd, ["read/provider", "back"]) }
+        }
+        "mac" => a.allow_mac(rest)
+        _ => if !a.bot_tap(kind, rest, words) && !a.machine_tap(kind, rest, words) { a.link_tap(kind, rest, words) }
+    }
+}
+
+/// Runs a command that wants a key. The key goes from the secure form straight into the command,
+/// so this window never holds it.
+fn App.keyed(mut a: App, page: str, label: str, words: Vec<str>, then: Vec<str>) needs { std.sys.Process } {
+    if a.jobs.on(page) { return }
+    a.trouble.remove(page)
+    let all: Vec<str> = ["--key", label.clone(), "--"]
+    for w in words { all.push(w.clone()) }
+    a.jobs.start("secureform", Tag { what: "key", page: page.clone(), then: then.clone() }, all, "", 0u64)
+}
+
+fn host_of(url: str) -> str {
+    let t = if seek(url, "://") is .Some(at) { url[at + 3u64..].clone() } else { url.clone() }
+    t[0u64..(t.find("/") ?? t.len())].clone()
+}
+
+fn App.keep(a: App) needs { std.sys.Fs } {
+    std.sys.Fs.write(std.path.join(a.home, "window.json"), std.bytes.of_str(std.json.encode(a.prefs))) ?? ()
+}
+
+/// Creates the bot on the page: the one that is always there gets the person's name for it, and
+/// any other is added.
+fn App.make(mut a: App, words: Vec<kit.Word>) needs { std.sys.Process } {
+    let page = a.page()
+    let name = slug(typed(words, "name"))
+    let job = typed(words, "job")
+    if name.is_empty() { a.trouble.insert(page, "Give it a name."); return }
+    if name == "shared" || a.mate(name) is .Some(_) && page != "first-bot" { a.trouble.insert(page, "That name is taken."); return }
+    if job.is_empty() { a.trouble.insert(page, "Say what it should do."); return }
+    let first = page == "first-bot"
+    let cmd: Vec<str> = if first { ["agent", "edit", "atlas", name.clone(), job] } else { ["agent", "add", name.clone(), job] }
+    a.ask(page, cmd, if first { ["look/${name}", "open/${name}", "first/first-mac"] } else { ["look/${name}", "open/${name}"] })
+}
+
+test "a free name becomes one the core can keep" {
+    assert slug("Ivy") == "ivy" && slug(" Mail Sorter 2 ") == "mail-sorter-2" && slug("42") == "" && slug("Zoë!") == "zo"
+    assert slug("a".repeat(50u64)).len() == 32u64 && slug("end - ") == "end"
+}
+
+test "a new face is whole, and pressing again gives another" {
+    let one = new_face(81_234u64)
+    assert one.len() == 7u64 && !one.contains("*") && mascot.parse_code(one) is .Some(_)
+    assert one != new_face(81_235u64) || one != new_face(81_236u64)
+}
+
+test "no to the system's question is an answer, and terminal help stays out" {
+    assert plain_trouble("bloody node: Not approved. Nothing changed.") == NOT_APPROVED
+    assert plain_trouble("The person did not approve. Nothing changed.") == NOT_APPROVED
+    assert plain_trouble("cap reached; run bloody computer list") == "Cap reached."
+    assert plain_trouble("") == "That did not work."
+}
+
+test "a found message shows the words round the match" {
+    assert around("one\ntwo", 4u64) == "one two"
+    let long = "${"a ".repeat(40u64)}needle${" b".repeat(60u64)}"
+    let t = around(long, 80u64)
+    assert t.starts_with("…") && t.ends_with("…") && t.contains("needle")
+}

@@ -1,0 +1,52 @@
+/// What macOS has to allow, and how it stands.
+namespace panel
+
+const MAC_ASKS: [(str, str, str); 4] = [
+    ("Microphone", "Microphone", "To hear you"), ("ListenEvent", "Input Monitoring", "For the shortcut")
+    ("Accessibility", "Accessibility", "To click and type for you"), ("ScreenCapture", "Screen Recording", "To see what you ask about")
+]
+
+@derive(Copy) @repr(transparent)
+struct Id { priv raw: u64 }
+
+extern service Mic {
+    @objc_class("AVCaptureDevice") fn device() -> Id
+    @objc("authorizationStatusForMediaType:") fn status(c: Id, kind: Id) -> i64
+    @objc_class("NSString") fn text() -> Id
+    @objc("stringWithUTF8String:") fn string(c: Id, s: std.ffi.CStr) -> Id
+}
+
+fn mic_ready() -> bool needs { Mic } {
+    if !std.os.macos() { return false }
+    Mic.status(Mic.device(), Mic.string(Mic.text(), c"soun")) == 3i64
+}
+
+fn allowed_in(out: str, key: str) -> bool {
+    let want = match key { "ListenEvent" => "listen_events=1", "Accessibility" => "accessibility=1", "ScreenCapture" => "screen_capture=1", _ => "microphone=1" }
+    for l in out.lines() { if l.trim() == want { return true } }
+    false
+}
+
+fn App.mac_page(a: App, first: bool) -> kit.Sheet {
+    let out = text_of(a.got("mac"))
+    let rows: Vec<kit.Item> = []
+    for (key, name, why) in MAC_ASKS {
+        rows.push(.Choice { id: "mac/${key}", label: name.clone(), note: why.clone(), on: allowed_in(out, key) })
+    }
+    let s = sheet(if first { "For voice" } else { "Permissions" }, [group(move rows)])
+    if first { s.back = false; s.main = button("home", "Done") }
+    move s
+}
+
+/// Opens the right place in System Settings. Only the person can switch it on.
+fn App.allow_mac(mut a: App, key: str) needs { std.sys.Process } {
+    let _ = plat_spawn_detached("/usr/bin/open", ["x-apple.systempreferences:com.apple.preference.security?Privacy_${key}"])
+}
+
+fn App.voice_page(a: App) -> kit.Sheet {
+    sheet("Voice", [group([fact("Shortcut", "⌃ ⌥ Space")]), group([link("go/mac", "Permissions")])])
+}
+
+test "a permission counts only when the check says so" {
+    assert allowed_in("listen_events=1\naccessibility=0", "ListenEvent") && !allowed_in("accessibility=0", "Accessibility") && !allowed_in("", "Microphone")
+}

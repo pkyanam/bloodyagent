@@ -1,0 +1,228 @@
+/// Interfaces that bots make. `genui` in the core package reads, checks and resolves them; this
+/// only says which part of the kit each piece becomes, and passes on what the person does.
+namespace panel
+
+/// One interface under one reply, with what the person has changed in it.
+struct Made {
+    entry: u64
+    bot: str
+    store: bloodyagent.GenStore
+}
+
+fn made(entry: u64, bot: str, stream: str, at: u64) -> Option<Made> {
+    let store = bloodyagent.gen_store_new()
+    let _ = bloodyagent.gen_apply_stream(mut store, stream, at)
+    if store.surfaces.is_empty() { return .None }
+    .Some(Made { entry, bot: bot.clone(), store: move store })
+}
+
+fn text_of(v: bloodyagent.GVal) -> str {
+    match v {
+        .Str { v } => v.clone()
+        .Num { v } => if std.f64.abs(v) < 1.0e15 && std.f64.round(v) == v { "${v.to_i64()}" } else { "${v}" }
+        .Bool { v } => if v { "true" } else { "false" }
+        _ => ""
+    }
+}
+
+fn at(v: bloodyagent.GVal, key: str) -> bloodyagent.GVal {
+    match v {
+        .Obj { fields } => for f in fields { if f.key == key { return f.val.clone() } }
+        _ => {}
+    }
+    .Null
+}
+
+fn word(v: bloodyagent.GVal, key: str) -> str { text_of(at(v, key)) }
+
+fn size(v: bloodyagent.GVal, key: str, other: f64) -> f64 {
+    match at(v, key) { .Num { v } => v, .Str { v } => std.num.parse_f64(v) ?? other, _ => other }
+}
+
+fn truth(v: bloodyagent.GVal, key: str) -> bool { match at(v, key) { .Bool { v } => v, _ => false } }
+
+fn list(v: bloodyagent.GVal, key: str) -> Vec<bloodyagent.GVal> { match at(v, key) { .List { items } => items.clone(), _ => [] } }
+
+fn tone(name: str) -> kit.Tone { match name { "success" => .Good, "danger" => .Bad, _ => .Plain } }
+
+/// Which piece it is, and where in a repeated list.
+fn place(surface: str, n: bloodyagent.GNode) -> str {
+    "${surface}|${n.id}|${n.scope}|${if n.has_index { "${n.index}" } else { "" }}"
+}
+
+fn Made.part(m: Made, now: u64) -> kit.Part {
+    let out: Vec<kit.Part> = []
+    for s in m.store.surfaces {
+        let r = bloodyagent.gen_render_surface(s, now)
+        if r.root is .Some(n) { out.push(piece(s.id, n)) }
+    }
+    .Down(move out)
+}
+
+fn kids(surface: str, n: bloodyagent.GNode) -> Vec<kit.Part> {
+    let out: Vec<kit.Part> = []
+    for k in n.children { if !k.hidden { out.push(piece(surface, k)) } }
+    out
+}
+
+fn say(text: str, voice: kit.Voice) -> kit.Part { .Say { text: text.clone(), voice } }
+
+fn options(p: bloodyagent.GVal) -> Vec<kit.Choosing> {
+    let out: Vec<kit.Choosing> = []
+    for o in list(p, "options") { out.push(kit.Choosing { label: bloodyagent.gen_option_label(o), value: bloodyagent.gen_option_value(o) }) }
+    out
+}
+
+/// A part with a quiet line under it, when there is one.
+fn captioned(move part: kit.Part, caption: str) -> kit.Part {
+    if caption.is_empty() { part } else { .Down([move part, say(caption, .Quiet)]) }
+}
+
+fn piece(surface: str, n: bloodyagent.GNode) -> kit.Part {
+    if !n.error.is_empty() { return say(n.error, .Quiet) }
+    let p = n.props
+    let id = place(surface, n)
+    match n.kind {
+        "Text" => say(word(p, "text"), match word(p, "variant") { "strong" => .Strong, "mono" => .Code, "caption" | "muted" => .Quiet, _ => .Body })
+        "Heading" => say(word(p, "text"), .Title)
+        "Divider" => .Divide
+        "Badge" => .Mark { text: word(p, "text"), tone: tone(word(p, "tone")) }
+        "Row" => .Across(kids(surface, n))
+        "Table" => {
+            let grid = bloodyagent.gen_table_grid(p)
+            let heads: Vec<str> = []
+            let right: Vec<bool> = []
+            for c in list(p, "columns") { heads.push(word(c, "label")); right.push(word(c, "align") == "right") }
+            let rows: Vec<Vec<str>> = []
+            for g in grid { rows.push(g.clone()) }
+            captioned(.Grid { heads: move heads, right: move right, rows: move rows }, word(p, "caption"))
+        }
+        "Button" => {
+            let act = at(p, "action")
+            if at(act, "functionCall") is .Obj { .. } { .Visit { id, label: word(p, "label"), host: n.link_host.clone() } } else { .Press { id, label: word(p, "label") } }
+        }
+        "Link" => if n.link_ok { .Visit { id, label: if word(p, "label").is_empty() { n.link_host.clone() } else { word(p, "label") }, host: n.link_host.clone() } } else { say(word(p, "label"), .Quiet) }
+        "Choice" => .Pick { id, label: word(p, "label"), options: options(p), picked: [word(p, "value")] }
+        "MultiChoice" => {
+            let picked: Vec<str> = []
+            for v in list(p, "values") { picked.push(text_of(v)) }
+            .Pick { id: "+${id}", label: word(p, "label"), options: options(p), picked: move picked }
+        }
+        // A bot may not ask for a secret here. It has the secure form for that.
+        "TextInput" => if n.secret { say("${word(p, "label")} is asked for in the secure form.", .Quiet) } else { .Write { id, label: word(p, "label"), value: word(p, "value"), hint: word(p, "placeholder") } }
+        "Number" => {
+            let unit = word(p, "unit").trim()
+            .Write { id, label: if unit.is_empty() { word(p, "label") } else { "${word(p, "label")}, ${unit}" }, value: word(p, "value"), hint: "" }
+        }
+        "Date" => .Write { id, label: word(p, "label"), value: word(p, "value"), hint: "2027-01-31" }
+        "Slider" => .Slide { id, label: word(p, "label"), value: size(p, "value", 0.0), low: size(p, "min", 0.0), high: size(p, "max", 100.0), step: size(p, "step", 1.0), unit: word(p, "unit") }
+        "Switch" => captioned(.Flip { id, label: word(p, "label"), on: truth(p, "checked") }, word(p, "description"))
+        "Progress" => .Meter { label: word(p, "label"), value: size(p, "value", 0.0), whole: size(p, "max", 100.0) }
+        "Chart" => {
+            let labels: Vec<str> = []
+            let values: Vec<f64> = []
+            for d in list(p, "data") {
+                match d {
+                    .Num { v } => values.push(v)
+                    _ => { labels.push(word(d, "label")); values.push(size(d, "value", 0.0)) }
+                }
+            }
+            let graph: kit.Graph = match word(p, "chart") { "line" | "inline" => .Line, "area" => .Area, "donut" => .Ring, _ => .Bars }
+            captioned(.Chart { graph, title: word(p, "title"), labels: move labels, values: move values }, word(p, "caption"))
+        }
+        "Code" => {
+            let lines: Vec<(kit.Tone, str)> = []
+            for l in word(p, "code").lines() { lines.push((kit.Tone.Plain, l.clone())) }
+            captioned(.Lines { title: "", lines: move lines }, word(p, "caption"))
+        }
+        "Diff" => {
+            let lines: Vec<(kit.Tone, str)> = []
+            for l in bloodyagent.gen_diff_rows(word(p, "before"), word(p, "after")) {
+                lines.push((match l.mark { "+" => kit.Tone.Good, "-" => .Bad, _ => .Plain }, l.text.clone()))
+            }
+            .Lines { title: word(p, "title"), lines: move lines }
+        }
+        "File" => .File { name: word(p, "name"), note: word(p, "meta") }
+        "Steps" => {
+            let steps: Vec<kit.Step> = []
+            for s in list(p, "items") {
+                let state = word(s, "status")
+                steps.push(kit.Step { label: word(s, "label"), note: word(s, "detail"), ahead: state == "pending", went: match state { "current" => kit.Went.Now, "error" => .Badly, _ => .Well } })
+            }
+            .Steps { title: word(p, "title"), steps: move steps }
+        }
+        // There is no checked way to load a picture yet, so its words stand in for it.
+        "Image" => say(if word(p, "caption").is_empty() { word(p, "alt") } else { word(p, "caption") }, .Quiet)
+        _ => .Down(kids(surface, n))
+    }
+}
+
+/// What comes of something the person did in an interface.
+enum Touched {
+    Nothing
+    /// Something they set has changed.
+    Changed
+    Open(str)
+    /// A message for the bot, in the form the core checks.
+    Tell(str)
+    Cannot(str)
+}
+
+fn Made.touch(mut m: Made, id: str, value: str, now: u64) -> Touched {
+    let many = id.starts_with("+")
+    let bits = (if many { id[1u64..].clone() } else { id.clone() }).split("|")
+    if bits.len() != 4u64 { return .Nothing }
+    let (sid, cid, scope) = (bits[0u64].clone(), bits[1u64].clone(), bits[2u64].clone())
+    let repeated = !bits[3u64].is_empty()
+    let index = std.num.parse_u64(bits[3u64]) ?? 0u64
+    for s in m.store.surfaces {
+        if s.id != sid { continue }
+        for c in s.components {
+            if c.id != cid { continue }
+            if c.kind == "Link" {
+                let host = find_link(bloodyagent.gen_render_surface(s, now).root, id)
+                return if host.is_empty() { .Nothing } else { .Open(host) }
+            }
+            if c.kind == "Button" {
+                let act = bloodyagent.gen_action_for(s, cid, scope, repeated, index, now)
+                if !act.ok { return .Cannot(act.error.clone()) }
+                return if act.kind == "open" { .Open(act.local_url.clone()) } else { .Tell(act.event_json.clone()) }
+            }
+            let prop = match c.kind { "Switch" => "checked", "MultiChoice" => "values", _ => "value" }
+            let v: bloodyagent.GVal = match c.kind {
+                "Switch" => .Bool { v: value == "true" }
+                "Number" | "Slider" => .Num { v: std.num.parse_f64(value.trim()) ?? return .Nothing }
+                "MultiChoice" => {
+                    let now_on = chosen(bloodyagent.gen_render_surface(s, now).root, id)
+                    let left: Vec<bloodyagent.GVal> = []
+                    for x in now_on { if x != value { left.push(.Str { v: x.clone() }) } }
+                    if left.len() == now_on.len() { left.push(.Str { v: value.clone() }) }
+                    .List { items: move left }
+                }
+                _ => .Str { v: value.clone() }
+            }
+            if bloodyagent.gen_write_binding(mut m.store, sid, cid, scope, prop, v, now) is .Some(issue) { return .Cannot(issue.message.clone()) }
+            return .Changed
+        }
+    }
+    .Nothing
+}
+
+fn find(root: Option<bloodyagent.GNode>, id: str) -> Option<bloodyagent.GNode> {
+    let .Some(n) = root else { return .None }
+    find_in(n, if id.starts_with("+") { id[1u64..].clone() } else { id.clone() })
+}
+
+fn find_in(n: bloodyagent.GNode, id: str) -> Option<bloodyagent.GNode> {
+    if id.ends_with(place("", n)) { return .Some(n.clone()) }
+    for k in n.children { if find_in(k, id) is .Some(x) { return .Some(move x) } }
+    .None
+}
+
+fn find_link(root: Option<bloodyagent.GNode>, id: str) -> str { if find(root, id) is .Some(n) { if n.link_ok { n.link_href.clone() } else { "" } } else { "" } }
+
+fn chosen(root: Option<bloodyagent.GNode>, id: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if find(root, id) is .Some(n) { for v in list(n.props, "values") { out.push(text_of(v)) } }
+    out
+}

@@ -1,0 +1,398 @@
+/// The app between the window and the core: what is open, what was read, and what a press does.
+namespace panel
+
+/// A bot as the core lists it.
+struct Mate { name: str, role: str, about: str, seed: u64, look: str }
+
+/// Something only this window knows: a message that never reached the core, or its short answer.
+struct Local { id: u64, bot: str, text: str, bad: bool, again: str = "" }
+
+@derive(std.Json)
+struct Prefs { advanced: bool = false, rail: bool = false, hotkey: bool = false }
+
+struct App {
+    home: str
+    jobs: Jobs
+    now: u64 = 0u64
+    /// Seconds since 1970, as the journal counts.
+    wall: u64 = 0u64
+    feed: Feed = Feed {}
+    record: Record = Record {}
+    mates: Vec<Mate> = []
+    /// The core has told everything it had when the window opened.
+    told: bool = false
+    open: str = ""
+    makes: Vec<Made> = []
+    local: Vec<Local> = []
+    /// Answers given here that the journal does not show yet.
+    given: Map<u64, kit.Answer> = Map.new<u64, kit.Answer>()
+    pages: Vec<str> = []
+    inner: Vec<str> = []
+    /// What went wrong, by page.
+    trouble: Map<str, str> = Map.new<str, str>()
+    /// What the core's commands said last, by name.
+    data: Map<str, bloodyagent.GVal> = Map.new<str, bloodyagent.GVal>()
+    /// Choices made on a page that is not done yet.
+    picked: Map<str, str> = Map.new<str, str>()
+    /// The face of a bot that is being made.
+    face: str = ""
+    access: Access = Access {}
+    watch: Watch = Watch {}
+    prefs: Prefs = Prefs {}
+    home_dir: str = ""
+    /// The microphone may be used.
+    mic: bool = false
+    /// When the permissions were last looked at.
+    mac_at: u64 = 0u64
+    /// When to ask again how this computer stands as a place to work.
+    node_soon: u64 = 0u64
+    welcomed: bool = false
+    ready_at: u64 = 0u64
+    /// What has to be read once more.
+    again: Vec<str> = []
+    dirty: bool = true
+}
+
+fn App.page(a: App) -> str { if a.pages.is_empty() { "" } else { a.pages[a.pages.len() - 1u64].clone() } }
+fn App.side(a: App) -> str { if a.inner.is_empty() { "" } else { a.inner[a.inner.len() - 1u64].clone() } }
+
+fn App.mate(a: App, name: str) -> Option<Mate> {
+    for m in a.mates { if m.name == name { return .Some(m.clone()) } }
+    .None
+}
+
+fn Mate.face(m: Mate) -> kit.Mascot { kit.Mascot.of(m.seed, m.look) }
+
+fn App.got(a: App, key: str) -> bloodyagent.GVal { a.data.lookup(key) ?? .Null }
+fn App.choice(a: App, key: str, other: str) -> str { a.picked.lookup(key) ?? other.clone() }
+
+/// Nothing has ever been said or set up here.
+fn App.fresh(a: App) -> bool {
+    for e in a.record.events { if e.kind == "user" || e.kind == "agent" || e.kind == "reply" || e.kind == "queued" { return false } }
+    true
+}
+
+// ----- Reading -----
+
+/// The command that answers a question about everything that is not in the journal.
+fn read_words(key: str) -> Vec<str> {
+    let bits = key.split("/")
+    let id = if bits.len() > 1u64 { bits[1u64].clone() } else { "" }
+    match bits[0u64] {
+        "bots" => ["agent", "list"]
+        "access" => ["access", "status", "--json"]
+        "node" => ["node", "status", "--json"]
+        "computers" => ["computer", "list", "--json"]
+        "computer" => ["computer", "status", "--computer", id, "--json"]
+        "lease" => ["computer", "lease", "status", "--computer", id, "--json"]
+        "boat" => ["boat", "--json", "status"]
+        "price" => ["computer", "price", "--json"]
+        "servers" => ["mcp", "list", "--json"]
+        "server" => ["mcp", "show", id, "--json"]
+        "skills" => ["skill", "list", "--json"]
+        "skill" => ["skill", "show", id, "--json"]
+        "recipes" => ["connect", "list", "--json"]
+        "monid" => ["monid", "status", "--json"]
+        "secrets" => ["secret", "list", "--json"]
+        _ => ["provider", "status", "--json"]
+    }
+}
+
+/// What each page is made from.
+fn read_keys(page: str) -> Vec<str> {
+    let bits = page.split("/")
+    let id = if bits.len() > 1u64 { bits[1u64].clone() } else { "" }
+    match bits[0u64] {
+        "model" | "first" | "service" | "settings" => ["provider"]
+        "machines" => ["computers", "node"]
+        "machine" => ["computers", "computer/${id}"]
+        "rent" => ["price", "boat"]
+        "this" | "device" | "level" => ["node"]
+        "links" => ["servers", "skills", "monid", "recipes"]
+        "recipe" => ["recipes", "servers"]
+        "server" | "link" => ["server/${id}"]
+        "catalog" => ["recipes"]
+        "skill" => ["skill/${id}", "skills"]
+        "skills" => ["skills"]
+        "monid" | "limits" => ["monid"]
+        "first-mac" | "mac" | "voice" => ["mac"]
+        "secrets" => ["secrets"]
+        "tools" => ["servers", "monid"]
+        "computer" => ["computers"]
+        "full" => ["access"]
+        _ => []
+    }
+}
+
+/// Asks for something again. An answer that is on its way may already be old, so it is asked
+/// for once more after that.
+fn App.read(mut a: App, key: str) needs { std.sys.Process } {
+    if a.jobs.busy("read", key) { if !a.again.contains(key) { a.again.push(key.clone()) } }
+    else if key == "mac" { a.jobs.start("bagdesktop", Tag { what: "read", arg: key.clone() }, ["check"], "", 10u64) }
+    else { a.jobs.run(Tag { what: "read", arg: key.clone() }, read_words(key)) }
+}
+
+fn App.enter(mut a: App, page: str) needs { std.sys.Process } {
+    a.trouble.remove(page)
+    for k in read_keys(page) { a.read(k) }
+}
+
+fn mates_of(out: str) -> Vec<Mate> {
+    let all: Vec<Mate> = []
+    for l in out.lines() {
+        let v = json(l) ?? continue
+        if word(v, "kind") != "agent" { continue }
+        all.push(Mate { name: word(v, "agent"), role: word(v, "text"), about: word(v, "description"), seed: size(v, "bot", 0.0).to_u64(), look: word(v, "look") })
+    }
+    all
+}
+
+// ----- Time passing -----
+
+/// Takes in everything that happened since the last time. True when the screen changed.
+fn App.tick(mut a: App) -> bool needs { std.sys.Clock, std.sys.Process, std.sys.Fs, std.sys.Unix, std.os.Libc } {
+    let was_up = a.feed.up()
+    let old = a.now
+    a.now = std.perf.now_ns() / 1_000_000u64
+    a.wall = (std.sys.Clock.wall().ns / 1_000_000_000).to_u64()
+    let lines = a.feed.read(a.home, a.record.last, a.now)
+    for l in lines {
+        let .Some(e) = event_of(l) else { continue }
+        if e.kind == "agent" || e.kind == "look" { a.read("bots") }
+        if e.kind == "agent" && !e.key.is_empty() && e.key == a.open { a.open = e.agent.clone() }
+        if !e.ui.is_empty() { if made(e.id, e.agent, e.ui, e.at) is .Some(m) { a.makes.push(move m) } }
+        if e.kind == "approve" || e.kind == "deny" { a.given.remove(e.parent) }
+        a.record.add(move e)
+        a.dirty = true
+    }
+    if was_up != a.feed.up() { a.dirty = true }
+    for d in a.jobs.done() { a.finish(d); a.dirty = true }
+    if a.node_soon > 0u64 && a.now > a.node_soon { a.node_soon = 0u64; a.read("node") }
+    a.keep_watch()
+    a.welcome()
+    // A question runs out without any event.
+    if old / 1000u64 != a.now / 1000u64 && a.asks() { a.dirty = true }
+    let d = a.dirty
+    a.dirty = false
+    d
+}
+
+/// The very first time, the window leads through a model and a first bot.
+fn App.welcome(mut a: App) needs { std.sys.Process } {
+    if a.welcomed || !a.told || !a.feed.up() { return }
+    // The journal comes in right after the line is up.
+    if a.ready_at == 0u64 { a.ready_at = a.now + 250u64; return }
+    if a.now < a.ready_at { return }
+    a.welcomed = true
+    if a.fresh() && a.pages.is_empty() { a.pages = ["first"]; a.enter("first"); a.dirty = true }
+}
+
+fn App.asks(a: App) -> bool {
+    let now = a.wall
+    for m in a.mates { if a.record.waiting(m.name, now.saturating_sub(2u64)) { return true } }
+    false
+}
+
+fn drop_last(mut v: Vec<str>) { let _ = v.pop() ?? "" }
+
+fn App.working(a: App) -> bool { for m in a.mates { if a.record.turn_of(m.name) > 0u64 { return true } }; false }
+
+/// What follows when a command has ended.
+fn App.finish(mut a: App, d: Done) needs { std.sys.Process } {
+    match d.tag.what {
+        "read" => {
+            let old = a.again.contains(d.tag.arg)
+            if old {
+                let left: Vec<str> = []
+                for k in a.again { if k != d.tag.arg { left.push(k.clone()) } }
+                a.again = move left
+                a.read(d.tag.arg)
+            }
+            if d.tag.arg == "bots" {
+                let all = mates_of(d.out)
+                if !all.is_empty() {
+                    a.mates = move all
+                    a.told = true
+                    if a.mate(a.open) is .None && !old { a.open = a.mates[0u64].name.clone() }
+                }
+                return
+            }
+            if d.tag.arg == "mac" { a.data.insert("mac", .Str { v: "${d.out}\nmicrophone=${if a.mic { 1u64 } else { 0u64 }}" }); return }
+            if d.out.trim().is_empty() { return }
+            a.data.insert(d.tag.arg.clone(), if d.tag.arg == "skills" || d.tag.arg == "recipes" { answers_of(d.out) } else { answer_of(d.out) })
+            if d.tag.arg == "access" { a.access = access_of(a.got("access")) }
+        }
+        "say" => {
+            for l in d.out.lines() {
+                let v = json(l) ?? continue
+                if size(v, "id", 1.0) != 0.0 { continue }
+                let bad = word(v, "kind") == "error"
+                a.tell(d.tag.arg, if bad { trouble(word(v, "text")) } else { word(v, "text") }, bad, if bad { d.tag.page } else { "" })
+            }
+            if d.out.trim().is_empty() && !d.ok { a.tell(d.tag.arg, trouble(d.trouble), true, d.tag.page) }
+        }
+        "answer" => if !d.ok {
+            a.given.remove(std.num.parse_u64(d.tag.arg) ?? 0u64)
+            a.tell(a.open, trouble(d.trouble), true, "")
+        }
+        "view" => a.viewed(d)
+        "link" => if !d.ok { a.tell(a.open, "The link did not open.", true, "") }
+        _ => {
+            if !d.ok {
+                a.trouble.insert(d.tag.page.clone(), plain_trouble(d.trouble))
+                for t in d.tag.then { if t.starts_with("read/") { a.read(t[5u64..].clone()) } }
+                return
+            }
+            a.trouble.remove(d.tag.page)
+            if d.tag.what == "node pair" { a.data.insert("pairing", .Str { v: pairing_code(d.out) }) }
+            for t in d.tag.then { a.follow(t, d.tag.page) }
+        }
+    }
+}
+
+fn App.follow(mut a: App, step: str, page: str) needs { std.sys.Process } {
+    if step == "back" {
+        // Only if the person is still there.
+        if a.page() == page { drop_last(mut a.pages) }
+        else if a.side() == page { drop_last(mut a.inner) }
+        if !a.page().is_empty() { a.enter(a.page()) }
+        if !a.side().is_empty() { a.enter(a.side()) }
+    }
+    else if step == "home" { a.pages = []; a.inner = [] }
+    else if step.starts_with("read/") { a.read(step[5u64..].clone()) }
+    else if step.starts_with("look/") { a.jobs.run(Tag { what: "look" }, ["agent", "look", step[5u64..].clone(), if a.face.is_empty() { "auto" } else { a.face.clone() }]) }
+    else if step.starts_with("open/") { a.turn_to(step[5u64..].clone()) }
+    else if step.starts_with("go/") { a.go(step[3u64..].clone()) }
+    else if step.starts_with("first/") { a.pages = [step[6u64..].clone()]; a.enter(a.page()) }
+}
+
+fn App.go(mut a: App, page: str) needs { std.sys.Process } { a.pages.push(page.clone()); a.enter(page) }
+
+fn App.turn_to(mut a: App, bot: str) {
+    a.open = bot.clone()
+    a.pages = []
+    a.inner = []
+    a.watch.shut()
+}
+
+fn App.tell(mut a: App, bot: str, text: str, bad: bool, again: str) {
+    a.local.push(Local { id: 1_000_000_000_000u64 + a.local.len(), bot: bot.clone(), text: text.clone(), bad, again: again.clone() })
+}
+
+// ----- What the person does -----
+
+fn App.say(mut a: App, text: str) needs { std.sys.Process } {
+    if text.trim().is_empty() || a.open.is_empty() { return }
+    let left: Vec<Local> = []
+    for l in a.local { if l.bot != a.open { left.push(l.clone()) } }
+    a.local = move left
+    a.jobs.run(Tag { what: "say", arg: a.open.clone(), page: text.clone() }, ["chat-stdin", a.open.clone()], text, 0u64)
+}
+
+/// Runs a command for a page. What follows is in `then`.
+fn App.ask(mut a: App, page: str, words: Vec<str>, then: Vec<str>, say: str = "", seconds: u64 = 180u64) needs { std.sys.Process } {
+    if a.jobs.on(page) { return }
+    a.trouble.remove(page)
+    a.jobs.run(Tag { what: "${words[0u64]} ${if words.len() > 1u64 { words[1u64].clone() } else { "" }}", page: page.clone(), then: then.clone() }, words, say, seconds)
+}
+
+fn App.stop_all(mut a: App) needs { std.sys.Process } {
+    a.jobs.run(Tag { what: "stop" }, ["computer", "cancel", "--json"])
+    a.jobs.run(Tag { what: "stop" }, ["computer", "stop-everything", "--json"])
+    a.watch.shut()
+}
+
+/// True when the screen changed.
+fn App.take(mut a: App, move act: kit.Action) -> bool needs { std.sys.Process, std.sys.Fs } {
+    match move act {
+        .OpenBot(id) => a.turn_to(id)
+        .Send(text) => a.say(text)
+        .Allow(id) => { a.given.insert(id, .Allowed); a.jobs.run(Tag { what: "answer", arg: "${id}" }, ["approve", "${id}"], "", 0u64) }
+        .Deny(id) => { a.given.insert(id, .Denied); a.jobs.run(Tag { what: "answer", arg: "${id}" }, ["deny", "${id}"], "", 0u64) }
+        .Retry(id) => {
+            for l in a.local { if l.id == id { let t = l.again.clone(); a.say(t); return true } }
+            if a.record.find(id) is .Some(e) { if a.record.said_before(e) is .Some(t) { a.say(t) } }
+        }
+        .Stop => a.jobs.run(Tag { what: "stop" }, ["computer", "cancel", a.open.clone(), "--json"])
+        .StopAll => a.stop_all()
+        .Settings => if a.page() == "settings" { a.pages = [] } else { a.pages = ["settings"]; a.enter("settings") }
+        .Search => { a.picked.insert("q", ""); a.pages = ["search"] }
+        .NewBot => { a.face = new_face(a.now); a.pages = ["new"] }
+        .EditBot => { a.inner = ["edit"]; a.face = (a.mate(a.open) ?? return false).look }
+        .HandBack => a.hand_back()
+        .Back => {
+            if !a.inner.is_empty() { drop_last(mut a.inner) }
+            else if !a.pages.is_empty() { drop_last(mut a.pages); if !a.page().is_empty() { a.enter(a.page()) } }
+            else { a.watch.shut() }
+        }
+        .Touch { entry, id, value } => {
+            for i in 0u64..a.makes.len() {
+                if a.makes[i].entry != entry { continue }
+                let bot = a.makes[i].bot.clone()
+                match a.makes[i].touch(id, value, a.wall) {
+                    .Nothing => return false
+                    .Changed => {}
+                    .Open(url) => a.visit(url)
+                    .Tell(event) => a.jobs.run(Tag { what: "say", arg: bot.clone() }, ["ui-action", bot, event], "", 0u64)
+                    .Cannot(why) => a.tell(bot, why, true, "")
+                }
+            }
+        }
+        .Tap { id, words } => a.tap(id, words)
+        .Attach | .Talk => return false
+    }
+    true
+}
+
+/// Opens a web address in the person's browser.
+fn App.visit(mut a: App, url: str) needs { std.sys.Process } {
+    if !plat_url_allowed(url) { return }
+    if !plat_spawn_detached(if std.os.macos() { "/usr/bin/open" } else { "xdg-open" }, [url.clone()]) { a.tell(a.open, "The link did not open.", true, "") }
+}
+
+// ----- The screen -----
+
+fn App.chat(a: App) -> Vec<kit.Entry> {
+    let out = talk(a.record, a.makes, a.open, a.wall)
+    for i in 0u64..out.len() {
+        if out[i] is .Ask { id, title, exact, command, .. } {
+            if a.given.lookup(id) is .Some(g) { out[i] = .Ask { id, title: title.clone(), exact: exact.clone(), command, answer: g } }
+        }
+    }
+    for l in a.local {
+        if l.bot != a.open { continue }
+        out.push(if l.bad { .Trouble { id: l.id, text: l.text.clone(), again: !l.again.is_empty() } } else { .Did { id: l.id, label: l.text.clone(), steps: [], went: .Well } })
+    }
+    out
+}
+
+fn App.screen(a: App) -> kit.Screen {
+    let bots: Vec<kit.Bot> = []
+    let now = a.wall
+    let running = false
+    for m in a.mates {
+        if a.record.turn_of(m.name) > 0u64 { running = true }
+        bots.push(kit.Bot { id: m.name.clone(), name: title(m.name), mascot: m.face(), waiting: a.record.waiting(m.name, now), free: a.access.free(m.name) })
+    }
+    let busy = a.record.turn_of(a.open) > 0u64 && !a.record.waiting(a.open, now)
+    let s = kit.Screen {
+        bots: move bots, open: a.open.clone(), role: if a.mate(a.open) is .Some(m) { m.role.clone() } else { "" }
+        chat: a.chat(), working: busy || a.jobs.busy("say", a.open) && a.record.turn_of(a.open) == 0u64
+        can_stop: busy, details: a.details(), running: running || a.watch.live()
+        offline: if a.feed.up() || a.now < a.feed.seen + 3_000u64 { "" } else { "Offline" }
+    }
+    if !a.page().is_empty() { s.page = .Some(a.dress(a.sheet(a.page()), a.page())) }
+    if !a.side().is_empty() { s.inner = .Some(a.dress(a.sheet(a.side()), a.side())) }
+    s.stage = a.stage()
+    // Before the first bot there is nothing to choose from.
+    if a.page().starts_with("first") { s.bots = [] }
+    move s
+}
+
+/// Gives a page its trouble and its waiting state.
+fn App.dress(a: App, move s: kit.Sheet, page: str) -> kit.Sheet {
+    s.id = page.clone()
+    s.busy = a.jobs.on(page)
+    if a.trouble.lookup(page) is .Some(t) { if t == NOT_APPROVED { s.note = t } else { s.trouble = t } }
+    move s
+}

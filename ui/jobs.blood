@@ -1,206 +1,191 @@
+/// Work handed to the core's own commands. The window never waits for any of it.
 namespace panel
 
-// Non-blocking bagcore process jobs. UI code never waits on a child.
+/// What a piece of work is for. `page` is where its trouble is shown, and `then` is what follows
+/// when it went well: `back`, `go/PAGE`, `in/PAGE`, `out`, `read/KEY`.
+struct Tag { what: str, arg: str = "", page: str = "", then: Vec<str> = [] }
 
-struct ActiveJob {
+struct Job {
     child: std.sys.IoChild
+    tag: Tag
     out: std.bytes.Bytes
     err: std.bytes.Bytes
-    purpose: str
-    arg: str
-    out_eof: bool
-    err_eof: bool
-    started: u64
+    out_end: bool
+    err_end: bool
+    /// When it is given up, or 0 for work that may take as long as it likes.
+    until: u64
 }
 
-struct JobDone {
-    purpose: str
-    arg: str
-    ok: bool
-    stdout: str
-    stderr: str
-    error: str
+struct Done { tag: Tag, ok: bool, out: str, trouble: str }
+
+struct Jobs {
+    dir: str
+    going: Vec<Job> = Vec.new_linear<Job>()
+    failed: Vec<Done> = []
 }
 
-struct CoreJobs {
-    active: Vec<ActiveJob> = Vec.new_linear<ActiveJob>()
-    failed: Vec<JobDone> = Vec.new<JobDone>()
+/// Starts `bagcore` with exactly these words. `say` goes in through standard input, never as an argument.
+fn Jobs.run(mut j: Jobs, tag: Tag, words: Vec<str>, say: str = "", seconds: u64 = 60u64) needs { std.sys.Process } {
+    j.start("bagcore", tag, words, say, seconds)
 }
 
-struct CommandResult {
-    ok: bool
-    timed_out: bool
-    code: u8
-    stdout: str
-    stderr: str
-    error: str
-}
-
-fn bagcore_command(dir: str, args: Vec<str>) -> std.sys.Command {
-    let command = std.sys.command("${dir}/bagcore")
-    for arg in args {
-        std.sys.arg(mut command, arg)
-    }
-    command
-}
-
-fn run_core(dir: str, args: Vec<str>) -> CommandResult needs { std.sys.Process } {
-    let command = bagcore_command(dir, args)
-    command.timeout_ns = 4_000_000_000u64
-    let out = try { std.sys.Process.run_status(command)? } catch {
-        std.sys.IoError { .. } => {
-            return CommandResult {
-                ok: false, timed_out: false, code: 1u8,
-                stdout: "", stderr: "", error: "Couldn’t run bagcore"
-            }
-        }
-    }
-    let code = match out.status {
-        std.sys.Exit.Code { code } => code
-        _ => 1u8
-    }
-    CommandResult {
-        ok: code == 0u8 && !out.timed_out
-        timed_out: out.timed_out
-        code
-        stdout: out.stdout
-        stderr: out.stderr
-        error: ""
-    }
-}
-
-fn command_failure(result: CommandResult) -> str {
-    if !result.error.is_empty() { return result.error.clone() }
-    if result.timed_out { return "bagcore timed out" }
-    let rows = parse_rows(result.stdout)
-    if first_error(rows.view_of()) is .Some(message) && !message.trim().is_empty() {
-        return message.trim().clone()
-    }
-    let stderr = result.stderr.trim()
-    if !stderr.is_empty() { return stderr.clone() }
-    if result.ok { return "" }
-    "bagcore exited with code ${result.code}"
-}
-
-fn spawn_core(mut core: CoreJobs, dir: str, args: Vec<str>, purpose: str, arg: str) needs { std.sys.Process, std.sys.Clock } {
-    let command = bagcore_command(dir, args)
+fn Jobs.start(mut j: Jobs, tool: str, tag: Tag, words: Vec<str>, say: str, seconds: u64) needs { std.sys.Process } {
+    let c = std.sys.command(std.path.join(j.dir, tool))
+    for w in words { std.sys.arg(mut c, w) }
     let child = try {
-        std.sys.spawn_io(command, std.sys.SpawnOptions {
-            stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true
-        })?
-    } catch {
-        std.sys.IoError { .. } => {
-            core.failed.push(JobDone {
-                purpose: purpose.clone(), arg: arg.clone(), ok: false, stdout: "", stderr: "", error: "Couldn’t run bagcore"
-            })
+        std.sys.spawn_io(c, std.sys.SpawnOptions { stdin: if say.is_empty() { .Null } else { .Pipe }, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true })?
+    } catch { std.sys.IoError { .. } => {
+        j.failed.push(Done { tag: tag.clone(), ok: false, out: "", trouble: "A part of the app is missing." })
+        return
+    } }
+    if !say.is_empty() {
+        let fed = try { child.write_all(say)? }
+        if fed is .Err(_) {
+            std.sys.IoChild.abort(move child)
+            j.failed.push(Done { tag: tag.clone(), ok: false, out: "", trouble: "That did not work." })
             return
         }
+        child.close_stdin()
     }
-    core.active.push_linear(ActiveJob {
-        child, out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new(),
-        purpose: purpose.clone(), arg: arg.clone(), out_eof: false, err_eof: false, started: std.sys.Clock.now()
+    j.going.push_linear(Job {
+        child, tag: tag.clone(), out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new(), out_end: false, err_end: false
+        until: if seconds == 0u64 { 0u64 } else { std.perf.now_ns() + seconds * 1_000_000_000u64 }
     })
 }
 
-fn spawn_chat(mut core: CoreJobs, dir: str, name: str, message: str) -> Result<(), str> needs { std.sys.Process, std.sys.Clock } {
-    if message.len() > 4096u64 { return .Err("Shorten this message to 4 KB.") }
-    let command = bagcore_command(dir, chat_args(name))
-    let child = try {
-        std.sys.spawn_io(command, std.sys.SpawnOptions {
-            stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true
-        })?
-    } catch {
-        std.sys.IoError { .. } => return .Err("Couldn’t start bagcore chat")
-    }
-    try { child.write_all(message)? } catch {
-        std.sys.IoError { .. } => {
-            std.sys.IoChild.abort(move child)
-            return .Err("Couldn’t send this message")
+fn Jobs.busy(j: Jobs, what: str, arg: str = "") -> bool {
+    for x in j.going { if x.tag.what == what && (arg.is_empty() || x.tag.arg == arg) { return true } }
+    false
+}
+
+fn Jobs.any(j: Jobs) -> bool { !j.going.is_empty() }
+
+/// True while a page waits for something the person asked of it there.
+fn Jobs.on(j: Jobs, page: str) -> bool {
+    for x in j.going { if x.tag.page == page { return true } }
+    false
+}
+
+/// True at the end.
+fn drain(mut child: std.sys.IoChild, mut into: std.bytes.Bytes, err: bool) -> bool {
+    for _ in 0u64..32u64 {
+        let got = std.bytes.Bytes.new()
+        let n = try { if err { child.read_stderr_within(mut got, 0u64)? } else { child.read_stdout_within(mut got, 0u64)? } } catch {
+            std.sys.IoError { kind, .. } => return kind != .TimedOut
         }
-    }
-    child.close_stdin()
-    core.active.push_linear(ActiveJob {
-        child, out: std.bytes.Bytes.new(), err: std.bytes.Bytes.new(),
-        purpose: "send", arg: name.clone(), out_eof: false, err_eof: false, started: std.sys.Clock.now()
-    })
-    .Ok(())
-}
-
-fn has_job(core: CoreJobs, purpose: str, arg: str) -> bool {
-    for job in core.active {
-        if job.purpose == purpose && job.arg == arg { return true }
+        if n == 0u64 { return true }
+        into.push_bytes(got.view_of())
     }
     false
 }
 
-fn drain_one(mut proc: std.sys.IoChild, mut into: std.bytes.Bytes, is_err: bool) -> bool {
-    let tmp = std.bytes.Bytes.new()
-    let count = try {
-        if is_err { proc.read_stderr_within(mut tmp, 0u64)? } else { proc.read_stdout_within(mut tmp, 0u64)? }
-    } catch {
-        std.sys.IoError { kind, .. } => {
-            if kind == .TimedOut { return false }
-            return true
-        }
-    }
-    if count == 0u64 { return true }
-    into.push_bytes(tmp.view_of())
-    false
+fn finish(move j: Job) -> Done needs { std.sys.Process } {
+    let out = std.text.from_utf8_lossy(j.out.view_of())
+    let err = std.text.from_utf8_lossy(j.err.view_of())
+    let exit = try { j.child.close_exit()? } catch { std.sys.IoError { .. } => std.sys.Exit.Unknown }
+    let ok = exit == (std.sys.Exit.Code { code: 0u8 })
+    let said = refusal(out)
+    Done { tag: j.tag.clone(), ok: ok && said.is_empty(), out, trouble: if !said.is_empty() { said } else if ok { "" } else { line_of(err) } }
 }
 
-fn finish_active(move job: ActiveJob) -> JobDone needs { std.sys.Process } {
-    let stdout = job.out.to_str() ?? std.text.from_utf8_lossy(job.out.view_of())
-    let stderr = job.err.to_str() ?? std.text.from_utf8_lossy(job.err.view_of())
-    let exit = try { job.child.close_exit()? } catch {
-        std.sys.IoError { .. } => std.sys.Exit.Unknown
+/// Everything that has finished since the last time.
+fn Jobs.done(mut j: Jobs) -> Vec<Done> needs { std.sys.Process } {
+    let out = std.mem.take(mut j.failed)
+    let now = std.perf.now_ns()
+    let n = j.going.len()
+    let left: Vec<Job> = Vec.new_linear<Job>()
+    for _ in 0u64..n {
+        let x = std.Vec.pop_linear(mut j.going) ?? break
+        if !x.out_end { x.out_end = drain(mut x.child, mut x.out, false) }
+        if !x.err_end { x.err_end = drain(mut x.child, mut x.err, true) }
+        if x.out_end && x.err_end { out.push(finish(move x)) }
+        else if x.until > 0u64 && now > x.until {
+            out.push(Done { tag: x.tag.clone(), ok: false, out: "", trouble: "That took too long." })
+            std.sys.IoChild.abort(move x.child)
+        } else { left.push_linear(move x) }
     }
-    let rows = parse_rows(stdout)
-    let message_error = first_error(rows.view_of())
-    let ok = exit == (std.sys.Exit.Code { code: 0u8 }) && message_error.is_none()
-    let message = if message_error is .Some(m) && !m.trim().is_empty() {
-        m.trim().clone()
-    } else if !stderr.trim().is_empty() {
-        stderr.trim().clone()
-    } else {
-        match exit {
-            std.sys.Exit.Code { code } => if code == 0u8 { "" } else { "bagcore exited with code ${code}" }
-            std.sys.Exit.Signal { number } => "bagcore stopped by signal ${number}"
-            std.sys.Exit.Unknown => "bagcore ended unexpectedly"
-        }
-    }
-    JobDone { purpose: job.purpose.clone(), arg: job.arg.clone(), ok, stdout, stderr, error: message }
+    while !left.is_empty() { j.going.push_linear(std.Vec.pop_linear(mut left) ?? break) }
+    left.drain_with(|move x| { std.sys.IoChild.abort(move x.child) })
+    out
 }
 
-// Drain all finished jobs without blocking. Returns completed jobs plus spawn failures.
-fn poll_jobs(mut core: CoreJobs) -> Vec<JobDone> needs { std.sys.Process, std.sys.Clock } {
-    let done: Vec<JobDone> = []
-    let failed = std.mem.replace(mut core.failed, Vec.new<JobDone>())
-    for item in failed { done.push(item.clone()) }
-    let now = std.sys.Clock.now()
-    while !core.active.is_empty() {
-        let job = std.Vec.pop_linear(mut core.active) ?? break
-        let out_done = job.out_eof || drain_one(mut job.child, mut job.out, false)
-        job.out_eof = out_done
-        let err_done = job.err_eof || drain_one(mut job.child, mut job.err, true)
-        job.err_eof = err_done
-        if out_done && err_done {
-            done.push(finish_active(move job))
-        } else if now - job.started > 45_000_000_000 {
-            std.sys.IoChild.abort(move job.child)
-            done.push(JobDone {
-                purpose: job.purpose.clone(), arg: job.arg.clone(), ok: false,
-                stdout: job.out.to_str() ?? "", stderr: job.err.to_str() ?? "",
-                error: "Timed out waiting for bagcore"
-            })
-        } else {
-            core.active.push_linear(move job)
-        }
-    }
-    done
-}
-
-fn close_jobs(move core: CoreJobs) needs { std.sys.Process } {
-    let CoreJobs { active, failed } = move core
+fn Jobs.close(move j: Jobs) needs { std.sys.Process } {
+    let Jobs { dir, going, failed } = move j
+    let _ = dir
     let _ = failed
-    active.drain_with(|move job| { std.sys.IoChild.abort(move job.child) })
+    going.drain_with(|move x| { std.sys.IoChild.abort(move x.child) })
+}
+
+/// What a command said when it would not do something, or nothing.
+fn refusal(out: str) -> str {
+    for l in out.lines() {
+        let doc = std.json.Doc.parse(l.trim()) ?? continue
+        let n = doc.root()
+        if words_at(n, "kind") == "error" { return words_at(n, "text") }
+        if n.get("error") is .Some(e) {
+            if e.as_str() is .Some(t) { return t.clone() }
+            let m = words_at(e, "message")
+            if !m.is_empty() { return m }
+        }
+    }
+    ""
+}
+
+/// Every JSON line a command printed.
+fn answers_of(out: str) -> bloodyagent.GVal {
+    let all: Vec<bloodyagent.GVal> = []
+    for l in out.lines() { if json(l) is .Some(v) { all.push(move v) } }
+    .List { items: move all }
+}
+
+/// The last JSON object a command printed.
+fn answer_of(out: str) -> bloodyagent.GVal {
+    let found: bloodyagent.GVal = .Null
+    for l in out.lines() { if json(l) is .Some(v) { found = move v } }
+    if found is .Null { json(out) ?? .Null } else { found }
+}
+
+fn json(text: str) -> Option<bloodyagent.GVal> {
+    let v = std.json.Value.parse(text.trim()) ?? return .None
+    .Some(tree(v))
+}
+
+fn tree(v: std.json.Value) -> bloodyagent.GVal {
+    match v {
+        .Null => .Null
+        .Bool { value } => .Bool { v: value }
+        .Number { value } => .Num { v: std.num.parse_f64(std.json.encode(std.json.Value.Number { value: value.clone() })) ?? 0.0 }
+        .Str { value } => .Str { v: value.clone() }
+        .List { items } => { let out: Vec<bloodyagent.GVal> = []; for i in 0u64..items.len() { out.push(tree(items[i])) }; .List { items: move out } }
+        .Object { keys, values } => {
+            let out: Vec<bloodyagent.GPair> = []
+            for i in 0u64..keys.len() { out.push(bloodyagent.GPair { key: keys[i].clone(), val: tree(values[i]) }) }
+            .Obj { fields: move out }
+        }
+    }
+}
+
+test "a refusal is found in every shape the commands use" {
+    assert refusal("{\"ok\":false,\"error\":\"no such server\"}") == "no such server"
+    assert refusal("{\"ok\":false,\"command\":\"take\",\"error\":{\"message\":\"no computer\"}}\n") == "no computer"
+    assert refusal("{\"id\":0,\"kind\":\"error\",\"agent\":\"\",\"text\":\"closed\",\"at\":0}") == "closed"
+    assert refusal("{\"ok\":true,\"error\":null}") == "" && refusal("plain words") == ""
+}
+
+test "jobs run without a wait, are fed through standard input, and say how they ended" {
+    provide { std.sys.Host } {
+        let j = Jobs { dir: "/bin" }
+        j.start("cat", Tag { what: "echo" }, [], "hello", 5u64)
+        j.start("no-such-tool", Tag { what: "gone" }, [], "", 5u64)
+        j.start("sleep", Tag { what: "slow" }, ["5"], "", 0u64)
+        let all: Vec<Done> = []
+        let began = std.perf.now_ns()
+        while all.len() < 2u64 && std.perf.now_ns() - began < 4_000_000_000u64 {
+            for d in j.done() { all.push(d.clone()) }
+            std.sys.Clock.sleep(std.time.millis(5i64))
+        }
+        assert all.len() == 2u64 && j.busy("slow")
+        for d in all { assert if d.tag.what == "echo" { d.ok && d.out == "hello" } else { !d.ok && !d.trouble.is_empty() } }
+        j.close()
+    }
 }

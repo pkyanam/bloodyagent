@@ -1,0 +1,185 @@
+/// The core's journal as the window sees it: what came in, in order.
+namespace panel
+
+struct Event {
+    id: u64
+    kind: str
+    agent: str
+    text: str
+    key: str
+    parent: u64
+    at: u64
+    period: u64
+    trigger: str
+    description: str
+    tool: str
+    command: str
+    status: str
+    full: bool
+    ui: str
+    ui_action: str
+}
+
+fn words_at(n: std.json.DocNode, key: str) -> str {
+    let v = n.get(key) ?? return ""
+    (v.as_str() ?? return "").clone()
+}
+
+fn number_at(n: std.json.DocNode, key: str) -> u64 {
+    let v = n.get(key) ?? return 0u64
+    v.as_u64() ?? 0u64
+}
+
+fn event_at(n: std.json.DocNode) -> Option<Event> {
+    let kind = words_at(n, "kind")
+    let id = number_at(n, "id")
+    if kind.is_empty() || id == 0u64 { return .None }
+    let full = if n.get("full_access") is .Some(f) { f.as_bool() ?? false } else { false }
+    .Some(Event {
+        id, kind, agent: words_at(n, "agent"), text: words_at(n, "text"), key: words_at(n, "key")
+        parent: number_at(n, "parent"), at: number_at(n, "at"), period: number_at(n, "period"), trigger: words_at(n, "trigger")
+        description: words_at(n, "description"), tool: words_at(n, "tool"), command: words_at(n, "command"), status: words_at(n, "status")
+        full, ui: words_at(n, "ui"), ui_action: words_at(n, "ui_action")
+    })
+}
+
+/// One pushed line of the subscription.
+fn event_of(line: str) -> Option<Event> {
+    let doc = std.json.Doc.parse(line) ?? return .None
+    let root = doc.root()
+    if words_at(root, "event") != "journal" { return .None }
+    event_at(root.get("data") ?? return .None)
+}
+
+struct Note { scope: str, key: str, value: str }
+
+struct Routine { id: str, bot: str, text: str, period: u64, trigger: str }
+
+/// Everything read so far, and what follows from it.
+struct Record {
+    events: Vec<Event> = []
+    notes: Vec<Note> = []
+    routines: Vec<Routine> = []
+    last: u64 = 0u64
+}
+
+/// Takes one event in. A renamed bot keeps its past.
+fn Record.add(mut r: Record, move e: Event) {
+    if e.id <= r.last { return }
+    r.last = e.id
+    match e.kind {
+        "agent" => if !e.key.is_empty() && e.key != e.agent {
+            for i in 0u64..r.events.len() { if r.events[i].agent == e.key { r.events[i].agent = e.agent.clone() } }
+            for i in 0u64..r.notes.len() { if r.notes[i].scope == e.key { r.notes[i].scope = e.agent.clone() } }
+            for i in 0u64..r.routines.len() { if r.routines[i].bot == e.key { r.routines[i].bot = e.agent.clone() } }
+        }
+        "memory" | "forget" => {
+            let left: Vec<Note> = []
+            for n in r.notes { if n.scope != e.agent || n.key != e.key { left.push(n.clone()) } }
+            if e.kind == "memory" { left.push(Note { scope: e.agent.clone(), key: e.key.clone(), value: e.text.clone() }) }
+            r.notes = move left
+        }
+        "routine" | "remove" => {
+            let left: Vec<Routine> = []
+            for n in r.routines { if n.id != e.key { left.push(n.clone()) } }
+            if e.kind == "routine" { left.push(Routine { id: e.key.clone(), bot: e.agent.clone(), text: e.text.clone(), period: e.period, trigger: e.trigger.clone() }) }
+            r.routines = move left
+        }
+        _ => {}
+    }
+    r.events.push(move e)
+}
+
+fn Record.find(r: Record, id: u64) -> Option<Event> {
+    let (lo, hi) = (0u64, r.events.len())
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        if r.events[mid].id < id { lo = mid + 1u64 } else { hi = mid }
+    }
+    if lo < r.events.len() && r.events[lo].id == id { .Some(r.events[lo].clone()) } else { .None }
+}
+
+fn asks_bot(e: Event) -> bool { e.kind == "user" || e.kind == "queued" || e.kind == "skill" }
+fn ends_turn(e: Event) -> bool { e.kind == "reply" || e.kind == "result" || e.kind == "error" || e.kind == "unknown" }
+
+/// The turn a bot is busy with, or 0. Only its latest one can be open.
+fn Record.turn_of(r: Record, bot: str) -> u64 {
+    let i = r.events.len()
+    while i > 0u64 {
+        i -= 1u64
+        let e = r.events[i]
+        if e.agent != bot { continue }
+        if ends_turn(e) { return 0u64 }
+        if asks_bot(e) { return e.id }
+    }
+    0u64
+}
+
+/// How long a question stays open, as in the core.
+const ASK_SECONDS: u64 = 300u64
+
+fn Record.answer(r: Record, e: Event, now: u64) -> kit.Answer {
+    for x in r.events {
+        if x.id <= e.id || x.parent != e.id { continue }
+        if x.kind == "approve" { return .Allowed }
+        if x.kind == "deny" { return .Denied }
+    }
+    if now > e.at + ASK_SECONDS { .Late } else { .Open }
+}
+
+fn Record.waiting(r: Record, bot: str, now: u64) -> bool {
+    let i = r.events.len()
+    while i > 0u64 {
+        i -= 1u64
+        let e = r.events[i]
+        if e.at + ASK_SECONDS < now { return false }
+        if e.agent == bot && e.kind == "request" && r.answer(e, now) is .Open { return true }
+    }
+    false
+}
+
+test "a journal line is read, and everything else is left alone" {
+    let .Some(e) = event_of("{\"v\":1,\"event\":\"journal\",\"seq\":4,\"at\":9,\"data\":{\"id\":4,\"kind\":\"tool\",\"agent\":\"ivy\",\"text\":\"t\",\"tool\":\"computer/read_file\",\"status\":\"ok\",\"parent\":2,\"new_field\":1}}") else { assert false; return }
+    assert e.id == 4u64 && e.tool == "computer/read_file" && e.parent == 2u64
+    assert event_of("{\"v\":1,\"id\":\"feed\",\"ok\":true,\"result\":{}}") is .None
+    assert event_of("nonsense") is .None
+}
+
+fn ev(id: u64, kind: str, text: str, parent: u64) -> Event {
+    Event { id, kind: kind.clone(), agent: "ivy", text: text.clone(), key: "", parent, at: 100u64, period: 0u64, trigger: "", description: "", tool: "", command: "", status: "", full: false, ui: "", ui_action: "" }
+}
+
+test "a bot is busy from the message to the reply" {
+    let r = Record {}
+    r.add(ev(1u64, "user", "Hi", 0u64))
+    assert r.turn_of("ivy") == 1u64 && r.turn_of("atlas") == 0u64
+    r.add(ev(2u64, "claim", "", 1u64))
+    r.add(ev(3u64, "tool", "", 1u64))
+    assert r.turn_of("ivy") == 1u64
+    r.add(ev(4u64, "reply", "Hello", 1u64))
+    r.add(ev(4u64, "reply", "Hello", 1u64))
+    assert r.turn_of("ivy") == 0u64 && r.events.len() == 4u64
+}
+
+test "a question is open for five minutes, and the answer closes it" {
+    let r = Record {}
+    r.add(ev(1u64, "request", "x", 0u64))
+    assert r.waiting("ivy", 200u64) && !r.waiting("ivy", 401u64)
+    assert r.answer(r.events[0u64], 401u64) is .Late
+    let yes = ev(2u64, "approve", "x", 1u64)
+    r.add(move yes)
+    assert !r.waiting("ivy", 200u64) && r.answer(r.events[0u64], 900u64) is .Allowed
+}
+
+test "a renamed bot keeps its words, notes and routines" {
+    let r = Record {}
+    r.add(ev(1u64, "user", "Hi", 0u64))
+    let n = ev(2u64, "memory", "ink", 0u64)
+    n.key = "theme"
+    r.add(move n)
+    let a = ev(3u64, "agent", "Mail", 0u64)
+    a.key = "ivy"
+    a.agent = "iris"
+    r.add(move a)
+    assert r.events[0u64].agent == "iris" && r.notes[0u64].scope == "iris" && r.notes[0u64].value == "ink"
+}

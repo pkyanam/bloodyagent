@@ -1,0 +1,226 @@
+/// Connections, skills, the Monid account, limits and kept secrets.
+namespace panel
+
+fn App.recipe(a: App, id: str) -> bloodyagent.GVal {
+    if a.got("recipes") is .List { items } { for r in items { if word(at(r, "recipe"), "id") == id { return at(r, "recipe") } } }
+    .Null
+}
+
+/// True when a checked recipe, not the person, made this connection.
+fn App.from_recipe(a: App, id: str) -> bool {
+    if a.got("recipes") is .List { items } { for r in items { if word(at(r, "added"), "id") == id { return true } } }
+    false
+}
+
+fn App.link_sheet(a: App, kind: str, id: str) -> kit.Sheet {
+    let bot = a.open.clone()
+    match kind {
+        "links" => {
+            let rows: Vec<kit.Item> = []
+            for s in list(a.got("servers"), "servers") { rows.push(link("go/server/${word(s, "id")}", word(s, "name"))) }
+            sheet("Connections", [
+                group(move rows)
+                group([link("go/catalog", "Add a connection"), link("go/custom", "Add your own")])
+                group([link("go/skills", "Skills"), link("go/monid", "Monid", if truth(a.got("monid"), "connected") { "Signed in" } else { "" })])
+            ])
+        }
+        "catalog" => {
+            let rows: Vec<kit.Item> = []
+            if a.got("recipes") is .List { items } {
+                for r in items { let c = at(r, "recipe"); if !word(c, "id").is_empty() && word(c, "id") != "custom" { rows.push(link("go/recipe/${word(c, "id")}", word(c, "name"))) } }
+            }
+            sheet("Add a connection", [group(move rows)])
+        }
+        "recipe" => {
+            let r = a.recipe(id)
+            let s = sheet(word(r, "name"), [group([kit.Item.Text(word(r, "leaves"))]), group([fact("Address", host_of(word(r, "endpoint"))), link("visit/${word(r, "source")}", "About it", host_of(word(r, "source")))])])
+            s.main = button("recipe-add/${id}", "Add for ${title(bot)}")
+            move s
+        }
+        "custom" => {
+            let way = a.choice("way", "web")
+            let auth = a.choice("auth", "oauth")
+            let s = sheet("Add your own", [
+                group([pick("set/way/web", "On the web", way == "web"), pick("set/way/program", if std.os.macos() { "A program on this Mac" } else { "A program on this computer" }, way == "program")])
+                group([field("name", "Name"), if way == "web" { field("url", "Address", "", "https://") } else { field("command", "Command") }])
+            ])
+            if way == "web" { s.groups.push(group([pick("set/auth/oauth", "In the browser", auth == "oauth"), pick("set/auth/api_key", "With a key", auth == "api_key"), pick("set/auth/none", "Not needed", auth == "none")], "Sign-in")) }
+            s.main = button("custom-add", "Add")
+            move s
+        }
+        "server" => {
+            let v = a.got("server/${id}")
+            let c = at(v, "server")
+            let auth = word(c, "auth")
+            let program = word(c, "transport") == "stdio"
+            let facts: Vec<kit.Item> = [if program { let w: Vec<str> = []; for x in list(c, "command") { w.push(text_of(x)) }; fact("Runs", std.text.join(w, " ")) } else { fact("Address", host_of(word(c, "url"))) }]
+            let signed = at(c, "token") is .Obj { .. }
+            if signed { facts.push(fact("Signed in", host_of(word(at(c, "token"), "issuer")))) }
+            let s = sheet(word(c, "name"), [group(move facts)])
+            let ways: Vec<kit.Item> = []
+            if auth.starts_with("oauth") { ways.push(deed("sign-in/${id}", if signed { "Sign in again" } else { "Sign in" })) }
+            if auth != "none" && !program && auth != "oauth" { ways.push(deed("server-key/${id}", "Enter key")) }
+            if signed { ways.push(deed("sign-out/${id}", "Sign out")) }
+            s.groups.push(group(move ways))
+            let bots: Vec<kit.Item> = []
+            for m in a.mates { let on = has(list(v, "enabledBots"), m.name); bots.push(turn("lend/${id}/${m.name}/${!on}", title(m.name), on)) }
+            s.groups.push(group(move bots, "Who may use it"))
+            let tools: Vec<kit.Item> = []
+            for t in list(c, "toolApprovals") { tools.push(kit.Item.Text(title(word(t, "name")))) }
+            tools.push(deed("tools-read/${id}", if tools.is_empty() { "Allow its tools" } else { "Look for new tools" }))
+            s.groups.push(group(move tools, "Tools"))
+            s.groups.push(group([harm("server-remove/${id}", "Remove")]))
+            move s
+        }
+        "skills" => {
+            let rows: Vec<kit.Item> = []
+            if a.got("skills") is .List { items } { for k in items { if !word(k, "name").is_empty() { rows.push(link("go/skill/${word(k, "name")}", title(word(k, "name")), skill_state(word(k, "status")))) } } }
+            sheet("Skills", [group(move rows), group([link("go/skill-new", "Add a skill")])])
+        }
+        "skill-new" => {
+            let s = sheet("Add a skill", [group([field("from", "Folder or link", "", "~/Skills/notes")])])
+            s.main = button("skill-add", "Add")
+            move s
+        }
+        "skill" => {
+            let k = a.got("skill/${id}")
+            let s = sheet(title(id), [group([kit.Item.Text(word(k, "description"))])])
+            if word(k, "status") == "changed" { s.groups.push(group([fact("State", "Changed since you allowed it"), deed("skill-accept/${id}", "Allow the change")])) }
+            let bots: Vec<kit.Item> = []
+            for m in a.mates { let on = has(list(k, "bots"), m.name); bots.push(turn("teach/${id}/${m.name}/${!on}", title(m.name), on)) }
+            s.groups.push(group(move bots, "Who may use it"))
+            s.groups.push(group([harm("skill-remove/${id}", "Remove")]))
+            move s
+        }
+        "monid" => {
+            let v = a.got("monid")
+            if !truth(v, "connected") {
+                let s = sheet("Monid", [group([link("visit/https://monid.ai", "About it", "monid.ai")])])
+                if !(v is .Null) { s.main = button("monid-key", "Enter key") }
+                return move s
+            }
+            let facts: Vec<kit.Item> = []
+            if !word(v, "http_error").is_empty() { facts.push(fact("State", "Not reachable")) }
+            if !word(v, "email").is_empty() { facts.push(fact("Account", word(v, "email"))) }
+            if !word(v, "balance").is_empty() { facts.push(fact("Balance", money(word(v, "balance")))) }
+            if !word(v, "spent_today").is_empty() { facts.push(fact("Spent today", money(word(v, "spent_today")))) }
+            sheet("Monid", [
+                group(move facts)
+                group([link("go/limits", "Spending limits")])
+                group([deed("monid-lend/enable", "Let ${title(bot)} use it"), deed("monid-lend/disable", "Stop ${title(bot)} using it")])
+                group([harm("monid-off", "Sign out")])
+            ])
+        }
+        "limits" => {
+            let l = at(a.got("monid"), "limits")
+            let s = sheet("Spending limits", [group([
+                field("call", "Each use, in dollars", word(l, "per_call")), field("day", "Each day, in dollars", word(l, "per_day")), field("bot", "Each bot, in dollars a day", word(l, "per_bot"))
+            ])])
+            s.main = button("limits", "Save")
+            move s
+        }
+        "secrets" => {
+            let s = sheet("Secrets", [])
+            let rows: Vec<kit.Item> = []
+            for k in list(a.got("secrets"), "secrets") { rows.push(link("go/secret/${word(k, "id")}", word(k, "label"), title(word(k, "status")))) }
+            if rows.is_empty() { rows.push(kit.Item.Text("Nothing is kept.")) }
+            s.groups = [group(move rows)]
+            move s
+        }
+        "secret" => {
+            for k in list(a.got("secrets"), "secrets") {
+                if word(k, "id") == id { return sheet(word(k, "label"), [group([fact("For", title(word(k, "bot"))), fact("State", title(word(k, "status")))]), group([harm("secret-remove/${id}", "Delete")])]) }
+            }
+            sheet("Secret", [])
+        }
+        "level" => a.level_page(id)
+        "paired" => {
+            let s = sheet("Almost done", [group([kit.Item.Text("Allow this computer on ${title(id)} too.")])])
+            s.main = button("home", "Done")
+            move s
+        }
+        _ => sheet("", [])
+    }
+}
+
+fn skill_state(status: str) -> str { match status { "changed" => "Changed", "missing" => "Missing", "invalid" => "Not usable", _ => "" } }
+
+fn App.link_tap(mut a: App, kind: str, rest: str, words: Vec<kit.Word>) needs { std.sys.Process } {
+    let page = a.page()
+    match kind {
+        "visit" => a.visit(rest)
+        "recipe-add" => a.ask(page, ["connect", "add", rest.clone(), "--bot", a.open.clone(), "--json"], ["read/servers", "back", "go/server/${rest}"])
+        "custom-add" => {
+            let name = typed(words, "name")
+            let id = slug(name)
+            if id.is_empty() { a.trouble.insert(page, "Give it a name."); return }
+            if a.choice("way", "web") == "program" {
+                let cmd: Vec<str> = ["mcp", "add", id.clone(), "--name", name, "--approve-command", "--json", "--stdio"]
+                let parts = command_words(typed(words, "command"))
+                if parts.is_empty() { a.trouble.insert(page, "Fill in the command."); return }
+                for w in parts { cmd.push(w.clone()) }
+                a.ask(page, cmd, ["read/servers", "back", "go/server/${id}"])
+                return
+            }
+            let url = typed(words, "url")
+            if !url.starts_with("https://") || url.len() < 12u64 { a.trouble.insert(page, "The address starts with https://"); return }
+            let auth = a.choice("auth", "oauth")
+            let cmd: Vec<str> = ["mcp", "add", id.clone(), url.clone(), "--name", name, "--auth", auth.clone(), "--json"]
+            if auth == "api_key" { cmd.push("--api-key-stdin"); a.keyed(page, "Key for ${host_of(url)}", cmd, ["read/servers", "back", "go/server/${id}"]) }
+            else { a.ask(page, cmd, ["read/servers", "back", "go/server/${id}"]) }
+        }
+        "sign-in" => a.ask(page, ["mcp", "login", rest.clone(), "--json"], ["read/server/${rest}"], "", 330u64)
+        "sign-out" => a.ask(page, ["mcp", "logout", rest.clone(), "--json"], ["read/server/${rest}"])
+        "server-key" => a.keyed(page, "Key for ${word(at(a.got("server/${rest}"), "server"), "name")}", ["mcp", "login", rest.clone(), "--api-key-stdin", "--json"], ["read/server/${rest}"])
+        "tools-read" => a.ask(page, ["mcp", "tools", rest.clone(), "--approve", "--json"], ["read/server/${rest}"])
+        "server-remove" => a.ask(page, if a.from_recipe(rest) { ["connect", "remove", rest.clone(), "--json"] } else { ["mcp", "remove", rest.clone(), "--json"] }, ["read/servers", "read/recipes", "back"])
+        "lend" => {
+            let (id, more) = halves(rest)
+            let (bot, on) = halves(more)
+            a.ask(page, ["mcp", if on == "true" { "enable" } else { "disable" }, id.clone(), "--bot", bot, "--json"], ["read/server/${id}"])
+        }
+        "skill-add" => {
+            let from = typed(words, "from")
+            if from.is_empty() { a.trouble.insert(page, "Fill in a folder or a link."); return }
+            a.ask(page, ["skill", "add", if from.starts_with("~/") { "${std.path.parent(a.home_dir) ?? ""}/${std.path.file_name(a.home_dir) ?? ""}/${from[2u64..]}" } else { from }, "--json"], ["read/skills", "back"])
+        }
+        "skill-accept" => a.ask(page, ["skill", "review", rest.clone(), "--accept", "--json"], ["read/skill/${rest}", "read/skills"])
+        "skill-remove" => a.ask(page, ["skill", "remove", rest.clone(), "--json"], ["read/skills", "back"])
+        "teach" => {
+            let (name, more) = halves(rest)
+            let (bot, on) = halves(more)
+            a.ask(page, ["skill", if on == "true" { "enable" } else { "disable" }, name.clone(), bot, "--json"], ["read/skill/${name}", "read/skills"])
+        }
+        "monid-key" => a.keyed(page, "Monid key", ["monid", "connect", "--key-stdin", "--json"], ["read/monid"])
+        "monid-lend" => a.ask(page, ["monid", rest.clone(), a.open.clone(), "--json"], ["read/monid"])
+        "monid-off" => a.ask(page, ["monid", "disconnect", "--json"], ["read/monid"])
+        "limits" => a.ask(page, ["monid", "limits", "--call", dollars(typed(words, "call")), "--day", dollars(typed(words, "day")), "--bot-default", dollars(typed(words, "bot")), "--json"], ["read/monid", "back"])
+        "secret-remove" => a.ask(page, ["secret", "delete", rest.clone()], ["read/secrets", "back"])
+        _ => {}
+    }
+}
+
+fn dollars(text: str) -> str { if text.starts_with("$") { text[1u64..].trim().clone() } else { text.clone() } }
+
+/// A command as separate words. Quotes keep words together; nothing else is special, and no
+/// shell ever sees it.
+fn command_words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    let (open, quote) = (false, 0u32)
+    for ch in text.chars() {
+        let c: u32 = ch
+        if quote != 0u32 { if c == quote { quote = 0u32 } else { word.push(std.text.from_scalar(c)) }; continue }
+        if c == 34u32 || c == 39u32 { quote = c; open = true; continue }
+        if c == 32u32 || c == 9u32 { if open { out.push(word.clone()); word = ""; open = false }; continue }
+        word.push(std.text.from_scalar(c))
+        open = true
+    }
+    if open { out.push(word) }
+    out
+}
+
+test "a command is split into words the way it was written" {
+    assert command_words("npx -y \"my tool\" --dir='a b'") == ["npx", "-y", "my tool", "--dir=a b"]
+    assert command_words("  ").is_empty() && command_words("x ''") == ["x", ""]
+}

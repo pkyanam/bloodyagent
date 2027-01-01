@@ -1,0 +1,257 @@
+/// A bot's own side of the window: what it is, what it may do, and what it remembers.
+namespace panel
+
+/// How a bot may act without asking, as the core keeps it.
+struct Access { all: bool = false, until: str = "", left: u64 = 0u64, bots: Vec<Grant> = [] }
+struct Grant { bot: str, until: str, left: u64 }
+
+fn access_of(v: bloodyagent.GVal) -> Access {
+    let w = at(v, "workspace")
+    let out = Access { all: truth(w, "active"), until: word(w, "until"), left: size(w, "remainingSeconds", 0.0).to_u64() }
+    if at(v, "bots") is .Obj { fields } {
+        for f in fields { if truth(f.val, "active") { out.bots.push(Grant { bot: f.key.clone(), until: word(f.val, "until"), left: size(f.val, "remainingSeconds", 0.0).to_u64() }) } }
+    }
+    move out
+}
+
+fn Access.free(x: Access, bot: str) -> bool {
+    if x.all { return true }
+    for g in x.bots { if g.bot == bot { return true } }
+    false
+}
+
+/// How long it still lasts, in words.
+fn Access.lasts(x: Access, bot: str) -> str {
+    for g in x.bots { if g.bot == bot { return lasting(g.until, g.left) } }
+    if x.all { lasting(x.until, x.left) } else { "" }
+}
+
+fn lasting(until: str, left: u64) -> str {
+    if until == "hour" { return if left < 60u64 { "Under a minute" } else { "${left / 60u64} min" } }
+    if until == "quit" { "Until quit" } else { "Until turned off" }
+}
+
+fn every(seconds: u64) -> str {
+    match seconds {
+        3600u64 => "Every hour"
+        86_400u64 => "Every day"
+        604_800u64 => "Every week"
+        _ => if seconds % 86_400u64 == 0u64 { "Every ${seconds / 86_400u64} days" } else if seconds % 3600u64 == 0u64 { "Every ${seconds / 3600u64} hours" } else { "Every ${std.num.max(seconds / 60u64, 1u64)} min" }
+    }
+}
+
+/// The computer a bot works on, or nothing.
+fn App.machine_of(a: App, bot: str) -> str {
+    let v = a.got("computers")
+    let own = word(at(v, "assignments"), bot)
+    if !own.is_empty() && own != "shared" { own } else { word(v, "shared") }
+}
+
+fn App.machine(a: App, id: str) -> bloodyagent.GVal {
+    for c in list(a.got("computers"), "computers") { if word(c, "id") == id { return c.clone() } }
+    .Null
+}
+
+fn App.details(a: App) -> Vec<kit.Group> {
+    let .Some(m) = a.mate(a.open) else { return [] }
+    let out: Vec<kit.Group> = []
+    if !m.about.is_empty() { out.push(group([.Text(m.about.clone())])) }
+    let id = a.machine_of(m.name)
+    let c = a.machine(id)
+    out.push(group([if c is .Null { link("in/computer", "Computer", "None") } else {
+        .Computer { id: "watch", name: word(c, "name"), state: state_of(word(c, "state")), awake: awake(word(c, "state")) }
+    }]))
+    let rows: Vec<kit.Item> = [link("go/model", "Model", model_name(a.got("provider")))]
+    if !(c is .Null) { rows.push(link("in/computer", "Computer")) }
+    rows.push(link("in/abilities", "Skills"))
+    rows.push(link("in/tools", "Tools"))
+    rows.push(link("in/routines", "Routines"))
+    rows.push(link("in/memory", "Memory"))
+    out.push(group(move rows))
+    let free = a.access.free(m.name)
+    let power: Vec<kit.Item> = [turn("full", "Full Access", free, true)]
+    if free { power.push(fact("Lasts", a.access.lasts(m.name))) }
+    out.push(group(move power))
+    move out
+}
+
+fn App.bot_sheet(a: App, kind: str, id: str) -> kit.Sheet {
+    let m = a.mate(a.open) ?? Mate { name: a.open.clone(), role: "", about: "", seed: 0u64, look: "" }
+    let now = mascot.look_for(m.seed, a.face)
+    match kind {
+        "edit" => {
+            let s = sheet("Edit", [
+                group([field("name", "Name", title(m.name)), field("job", "What it does", m.role), field("about", "About", m.about)])
+                group([
+                    link("in/part/0", mascot.part_label(0u64), mascot.part_name(0u64, now.body)), link("in/part/1", "Colour", mascot.part_name(1u64, now.color))
+                    link("in/part/2", mascot.part_label(2u64), mascot.part_name(2u64, now.eyes)), link("in/part/3", mascot.part_label(3u64), mascot.part_name(3u64, now.detail))
+                    link("in/part/4", mascot.part_label(4u64), mascot.part_name(4u64, now.finish))
+                ])
+            ])
+            s.face = .Some(kit.Mascot.of(m.seed, a.face))
+            s.main = button("save-bot", "Save")
+            s.other = button("face", "New face")
+            move s
+        }
+        "part" => {
+            let part = std.num.parse_u64(id) ?? 0u64
+            let rows: Vec<kit.Item> = []
+            for i in 0u64..mascot.part_count(part) { rows.push(pick("part/${part}/${i}", mascot.part_name(part, i), mascot.part_value(now, part) == i)) }
+            let s = sheet(if part == 1u64 { "Colour" } else { mascot.part_label(part) }, [group(move rows)])
+            s.face = .Some(kit.Mascot.of(m.seed, a.face))
+            move s
+        }
+        "routines" => {
+            let rows: Vec<kit.Item> = []
+            for r in a.record.routines { if r.bot == m.name { rows.push(link("in/routine/${r.id}", clip(r.text, 60u64), if r.trigger.is_empty() { every(r.period) } else { "On ${r.trigger}" })) } }
+            sheet("Routines", [group(move rows), group([link("in/routine-new", "New routine")])])
+        }
+        "routine" => {
+            for r in a.record.routines {
+                if r.id != id { continue }
+                return sheet("Routine", [group([kit.Item.Text(r.text.clone())]), group([fact("When", if r.trigger.is_empty() { every(r.period) } else { "On ${r.trigger}" })]), group([harm("routine-remove/${id}", "Remove")])])
+            }
+            sheet("Routine", [])
+        }
+        "routine-new" => {
+            let p = a.choice("period", "86400")
+            let s = sheet("New routine", [
+                group([field("what", "What should it do?", "", "Look for new mail")])
+                group([pick("set/period/3600", "Every hour", p == "3600"), pick("set/period/86400", "Every day", p == "86400"), pick("set/period/604800", "Every week", p == "604800")])
+            ])
+            s.main = button("routine-add", "Add")
+            move s
+        }
+        "memory" => {
+            let (own, all): (Vec<kit.Item>, Vec<kit.Item>) = ([], [])
+            for n in a.record.notes {
+                let row = link("in/note/${n.scope}/${n.key}", clip(n.value, 80u64))
+                if n.scope == m.name { own.push(row) } else if n.scope == "shared" { all.push(row) }
+            }
+            if own.is_empty() && all.is_empty() { own.push(kit.Item.Text("Nothing yet.")) }
+            sheet("Memory", [group(move own), group(move all, "Every bot")])
+        }
+        "note" => {
+            let (scope, key) = halves(id)
+            for n in a.record.notes { if n.scope == scope && n.key == key { return sheet("Memory", [group([kit.Item.Text(n.value.clone())]), group([harm("forget/${id}", "Forget")])]) } }
+            sheet("Memory", [])
+        }
+        "tools" => {
+            let rows: Vec<kit.Item> = []
+            for s in list(a.got("servers"), "servers") {
+                let sid = word(s, "id")
+                let on = has(list(a.got("server/${sid}"), "enabledBots"), m.name)
+                rows.push(turn("grant/${sid}/${!on}", word(s, "name"), on))
+            }
+            if rows.is_empty() { rows.push(kit.Item.Text("No connections yet.")) }
+            sheet("Tools", [group(move rows), group([link("go/links", "Connections")])])
+        }
+        "abilities" => {
+            let rows: Vec<kit.Item> = []
+            if a.got("skills") is .List { items } {
+                for s in items {
+                    if word(s, "name").is_empty() { continue }
+                    let on = has(list(s, "bots"), m.name)
+                    rows.push(turn("skill-for/${word(s, "name")}/${!on}", title(word(s, "name")), on))
+                }
+            }
+            if rows.is_empty() { rows.push(kit.Item.Text("No skills yet.")) }
+            sheet("Skills", [group(move rows), group([link("go/skills", "Add a skill")])])
+        }
+        "computer" => {
+            let rows: Vec<kit.Item> = []
+            let mine = a.machine_of(m.name)
+            for c in list(a.got("computers"), "computers") {
+                rows.push(.Choice { id: "assign/${word(c, "id")}", label: word(c, "name"), note: state_of(word(c, "state")), on: word(c, "id") == mine })
+            }
+            sheet("Computer", [group(move rows), group([link("go/machines", "Add a computer")])])
+        }
+        _ => {
+            let p = a.choice("until", "1h")
+            let s = sheet("Full Access", [
+                group([kit.Item.Text("${title(m.name)} will act without asking you first. You can stop it at any time.")])
+                group([pick("set/until/1h", "One hour", p == "1h"), pick("set/until/off", "Until turned off", p == "off")])
+            ])
+            s.main = button("full-on", "Turn on")
+            move s
+        }
+    }
+}
+
+fn has(items: Vec<bloodyagent.GVal>, name: str) -> bool {
+    for i in items { if text_of(i) == name { return true } }
+    false
+}
+
+fn clip(text: str, most: u64) -> str {
+    let t = line_of(text)
+    if t.len() <= most { return t }
+    let n = most
+    while !t.is_char_boundary(n) { n -= 1u64 }
+    "${t[0u64..n].trim()}…"
+}
+
+fn App.bot_tap(mut a: App, kind: str, rest: str, words: Vec<kit.Word>) -> bool needs { std.sys.Process } {
+    let bot = a.open.clone()
+    let side = a.side()
+    match kind {
+        "part" => { let (p, v) = halves(rest); let m = a.mate(bot) ?? return true; let whole = mascot.look_for(m.seed, a.face); a.face = pinned(whole, std.num.parse_u64(p) ?? 0u64, std.num.parse_u64(v) ?? 0u64) }
+        "save-bot" => {
+            let name = slug(typed(words, "name"))
+            let job = typed(words, "job")
+            if name.is_empty() { a.trouble.insert(side, "Give it a name."); return true }
+            if name == "shared" || name != bot && a.mate(name) is .Some(_) { a.trouble.insert(side, "That name is taken."); return true }
+            if job.is_empty() { a.trouble.insert(side, "Say what it should do."); return true }
+            let cmd: Vec<str> = ["agent", "edit", bot, name.clone(), job]
+            let about = typed(words, "about")
+            if !about.is_empty() { cmd.push(about) }
+            a.ask(side, cmd, ["look/${name}", "back"])
+        }
+        "routine-add" => {
+            let what = typed(words, "what")
+            if what.is_empty() { a.trouble.insert(side, "Say what it should do."); return true }
+            a.ask(side, ["routine", "every", "r${a.now}", bot, a.choice("period", "86400"), what], ["back"])
+        }
+        "routine-remove" => a.ask(side, ["routine", "remove", rest.clone()], ["back"])
+        "forget" => { let (scope, key) = halves(rest); a.ask(side, ["memory", "forget", scope, key], ["back"]) }
+        "grant" => { let (sid, on) = halves(rest); a.ask(side, ["mcp", if on == "true" { "enable" } else { "disable" }, sid.clone(), "--bot", bot], ["read/server/${sid}"]) }
+        "skill-for" => { let (name, on) = halves(rest); a.ask(side, ["skill", if on == "true" { "enable" } else { "disable" }, name, bot, "--json"], ["read/skills"]) }
+        "assign" => a.ask(side, ["computer", "assign", bot, if rest == word(a.got("computers"), "shared") { "shared" } else { rest.clone() }, "--json"], ["read/computers"])
+        "full" => {
+            if a.access.free(bot) {
+                // Taking power away never asks.
+                let own = false
+                for g in a.access.bots { if g.bot == bot { own = true } }
+                if own { a.ask("", ["access", "off", "--bot", bot.clone(), "--json"], ["read/access"]) }
+                if a.access.all { a.ask("all", ["access", "off", "--workspace", "--json"], ["read/access"]) }
+            } else { a.inner.push("full"); a.enter("full") }
+        }
+        "full-on" => a.ask(side, ["access", "full", "--bot", bot, "--until", a.choice("until", "1h"), "--confirm", "--json"], ["read/access", "back"])
+        "watch" => a.look_in(a.machine_of(bot))
+        _ => return false
+    }
+    true
+}
+
+/// A whole face with one part changed.
+fn pinned(l: mascot.Look, part: u64, value: u64) -> str {
+    let code = ""
+    for p in 0u64..5u64 { code = mascot.set_pin(code, p, (if p == part { value } else { mascot.part_value(l, p) }).to_i64()) }
+    code
+}
+
+test "full access is read from what the core says, bot by bot" {
+    let x = access_of(answer_of("{\"workspace\":{\"active\":false,\"until\":\"off\",\"remainingSeconds\":0},\"bots\":{\"ivy\":{\"active\":true,\"until\":\"hour\",\"remainingSeconds\":1900},\"sol\":{\"active\":false}}}"))
+    assert x.free("ivy") && !x.free("sol") && !x.free("atlas") && x.lasts("ivy") == "31 min"
+    assert access_of(.Null).bots.is_empty()
+}
+
+test "times are said the way people say them" {
+    assert every(3600u64) == "Every hour" && every(172_800u64) == "Every 2 days" && every(900u64) == "Every 15 min"
+}
+
+test "changing one part keeps the others" {
+    let l = mascot.look_for(9u64, "")
+    let n = mascot.look_for(9u64, pinned(l, 1u64, 3u64))
+    assert n.color == 3u64 && n.body == l.body && n.eyes == l.eyes && n.detail == l.detail && n.finish == l.finish
+}

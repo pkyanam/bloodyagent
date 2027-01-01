@@ -1,0 +1,184 @@
+/// Computers: the ones bots work on, this one as a place to work, and how to get another.
+namespace panel
+
+/// The code inside what `node pair` prints.
+fn pairing_code(out: str) -> str {
+    for l in out.lines() { if l.starts_with("Pairing code: ") { return l[14u64..].trim().clone() } }
+    ""
+}
+
+fn this_one() -> str { if std.os.macos() { "This Mac" } else { "This computer" } }
+
+fn level_words(level: str) -> str {
+    match level { "off" => "Off", "watch" => "Look only", "rules" => "By your rules", "full" => "Without asking", _ => "Ask" }
+}
+
+fn part_words(cap: str) -> str { match cap { "exec" => "Commands", "files" => "Files", "screen" => "Screen", _ => "Mouse and keyboard" } }
+
+const PARTS: [str; 4] = ["exec", "files", "screen", "input"]
+
+fn App.machine_sheet(a: App, kind: str, id: str) -> kit.Sheet {
+    let v = a.got("computers")
+    let node = a.got("node")
+    match kind {
+        "machines" => {
+            let rows: Vec<kit.Item> = []
+            for c in list(v, "computers") {
+                let who = a.users_of(word(c, "id"))
+                let state = state_of(word(c, "state"))
+                rows.push(.Computer { id: "go/machine/${word(c, "id")}", name: word(c, "name"), state: if who.is_empty() { state } else { "${state} · ${who}" }, awake: awake(word(c, "state")) })
+            }
+            let s = sheet("Computers", [
+                group(move rows)
+                group([link("go/this", this_one(), if truth(node, "running") { "Open to bots" } else { "" })])
+                group([link("go/rent", "Get a computer"), link("go/pair", "Add one of yours")])
+            ])
+            if v is .Null { s.note = "One moment" }
+            move s
+        }
+        "machine" => {
+            let c = a.machine(id)
+            let now = a.got("computer/${id}")
+            let state = if word(now, "state").is_empty() { word(c, "state") } else { word(now, "state") }
+            let facts: Vec<kit.Item> = [fact("State", state_of(state))]
+            let (hands, who) = hands_of(at(now, "lease"))
+            if !(hands is .Nobody) { facts.push(fact("Screen", who)) }
+            let price = word(at(now, "price"), "display")
+            if word(c, "kind") == "boat" && !price.is_empty() { facts.push(fact("Price", price)) }
+            let spent = at(v, "spend")
+            if word(c, "kind") == "boat" && truth(spent, "ok") { facts.push(fact("Spent today", "${word(spent, "spentToday")} of ${word(spent, "limit")}")) }
+            let s = sheet(word(c, "name"), [group(move facts)])
+            let deeds: Vec<kit.Item> = []
+            if awake(state) { deeds.push(deed("look/${id}", "Open")); if word(c, "kind") == "boat" { deeds.push(deed("sleep/${id}", "Put to sleep")) } }
+            else if state == "stopped" || state == "archived" { deeds.push(deed("wake/${id}", "Start")) }
+            s.groups.push(group(move deeds))
+            let bots: Vec<kit.Item> = []
+            for m in a.mates { bots.push(pick("give/${id}/${m.name}", title(m.name), a.machine_of(m.name) == id)) }
+            s.groups.push(group(move bots, "Used by"))
+            if word(c, "kind") == "node" { s.groups.push(group([harm("unpair/${id}", "Remove")])) }
+            move s
+        }
+        "rent" => {
+            let p = at(a.got("price"), "price")
+            let s = sheet("Get a computer", [group([field("name", "Name", "", "Desk")])])
+            if !(p is .Null) { s.groups.push(group([fact("Runs on", "Boat"), fact("Price", word(p, "display")), fact("Memory", "${word(p, "memoryGB")} GB")])) }
+            if truth(a.got("boat"), "signedIn") { s.main = button("rent", "Get it") }
+            else if !(a.got("boat") is .Null) { s.main = button("boat-key", "Sign in to Boat") }
+            move s
+        }
+        "pair" => {
+            let s = sheet("Add one of yours", [group([
+                field("name", "Name", "", "Desk")
+                field("addr", "Address", "", "10.0.0.12")
+                field("port", "Port", "48765")
+                field("user", "User there")
+                field("code", "Pairing code")
+            ])])
+            s.main = button("pair", "Pair")
+            move s
+        }
+        "this" => {
+            let on = truth(node, "running")
+            let s = sheet(this_one(), [group([turn("node/${!on}", "Let bots work here", on)])])
+            for p in list(node, "approvals") {
+                s.groups.push(group([kit.Item.Text(word(p, "summary")), deed("node-yes/${word(p, "id")}", "Allow"), harm("node-no/${word(p, "id")}", "Deny")]))
+            }
+            let devices: Vec<kit.Item> = []
+            for d in list(node, "devices") { devices.push(link("go/device/${word(d, "id")}", clip(word(d, "name"), 40u64), if word(d, "status") == "approved" { "Allowed" } else if word(d, "status") == "pending" { "Waiting for you" } else { title(word(d, "status")) })) }
+            s.groups.push(group(move devices, "Who may use it"))
+            if on {
+                let code = text_of(a.got("pairing"))
+                s.groups.push(group(if code.is_empty() { [deed("node-pair", "New pairing code")] } else { [kit.Item.Copy { label: "Pairing code, for 10 minutes", value: code }, fact("Port", word(node, "port"))] }))
+            }
+            if a.prefs.advanced {
+                let levels = at(node, "levels")
+                let rows: Vec<kit.Item> = []
+                for c in PARTS { rows.push(link("go/level/${c}", part_words(c), level_words(word(levels, c)))) }
+                rows.push(turn("node-full/${!truth(node, "fullAccessAllowed")}", "Allow Full Access", truth(node, "fullAccessAllowed"), true))
+                s.groups.push(group(move rows, "What they may do"))
+            }
+            move s
+        }
+        _ => {
+            for d in list(node, "devices") {
+                if word(d, "id") != id { continue }
+                let waits = word(d, "status") == "pending"
+                let s = sheet(clip(word(d, "name"), 40u64), [])
+                if !word(d, "words").is_empty() { s.groups.push(group([.Text(word(d, "words"))], "Both screens must show these words")) }
+                let may: Vec<str> = []
+                for c in list(d, if waits { "requested" } else { "granted" }) { may.push(part_words(text_of(c))) }
+                if !may.is_empty() { s.groups.push(group([fact(if waits { "Asks for" } else { "May use" }, std.text.join(may, ", "))])) }
+                if waits { s.main = button("device-yes/${id}", "Allow"); s.other = button("device-no/${id}", "Deny") }
+                else { s.groups.push(group([harm("device-off/${id}", "Remove")])) }
+                return move s
+            }
+            sheet("Computer", [])
+        }
+    }
+}
+
+fn App.level_page(a: App, cap: str) -> kit.Sheet {
+    let now = word(at(a.got("node"), "levels"), cap)
+    let rows: Vec<kit.Item> = []
+    for l in ["off", "watch", "ask", "rules", "full"] { rows.push(pick("level/${cap}/${l}", level_words(l), l == now)) }
+    sheet(part_words(cap), [group(move rows)])
+}
+
+/// Who works on a computer, in a few words.
+fn App.users_of(a: App, id: str) -> str {
+    let names: Vec<str> = []
+    for m in a.mates { if a.machine_of(m.name) == id { names.push(title(m.name)) } }
+    if names.len() > 1u64 && names.len() == a.mates.len() { return "Every bot" }
+    std.text.join(names, ", ")
+}
+
+fn App.machine_tap(mut a: App, kind: str, rest: str, words: Vec<kit.Word>) -> bool needs { std.sys.Process } {
+    let page = a.page()
+    match kind {
+        "stage" => a.take_hold()
+        "look" => a.look_in(rest)
+        "wake" => a.ask(if page.is_empty() { "stage" } else { page }, ["computer", "start", "--computer", rest.clone(), "--json"], ["read/computer/${rest}", "read/computers"], "", 300u64)
+        "sleep" => a.ask(page, ["computer", "stop", "--computer", rest.clone(), "--json"], ["read/computer/${rest}", "read/computers"], "", 300u64)
+        "give" => {
+            let (id, bot) = halves(rest)
+            a.ask(page, ["computer", "assign", bot, if id == word(a.got("computers"), "shared") { "shared" } else { id }, "--json"], ["read/computers"])
+        }
+        "unpair" => a.ask(page, ["computer", "remove", rest.clone()], ["read/computers", "back"])
+        "rent" => {
+            let name = typed(words, "name")
+            let id = slug(name)
+            if id.is_empty() { a.trouble.insert(page, "Give it a name."); return true }
+            a.ask(page, ["computer", "setup", id, "--name", name, "--confirm", "--json"], ["read/computers", "back"], "", 600u64)
+        }
+        "boat-key" => a.keyed(page, "Boat key", ["boat", "login", "--key-stdin", "--json"], ["read/boat", "read/computers", "read/price"])
+        "pair" => {
+            let name = typed(words, "name")
+            let (id, addr, code, port) = (slug(name), typed(words, "addr"), typed(words, "code"), typed(words, "port"))
+            if id.is_empty() { a.trouble.insert(page, "Give it a name."); return true }
+            if addr.is_empty() || code.is_empty() { a.trouble.insert(page, "Fill in the address and the code."); return true }
+            let cmd: Vec<str> = ["computer", "add-node", "--name", id.clone(), "--title", name, "--addr", addr, "--port", port, "--code", code]
+            let user = typed(words, "user")
+            if !user.is_empty() { cmd.push("--user"); cmd.push(user) }
+            a.ask(page, cmd, ["read/computers", "back", "go/paired/${id}"])
+        }
+        "node" => if rest == "true" {
+            // It works for as long as this window is open, and stops with it.
+            a.jobs.run(Tag { what: "node" }, ["node", "run"], "", 0u64)
+            a.node_soon = a.now + 1_500u64
+        } else { a.ask(page, ["node", "stop"], ["read/node"]) }
+        "node-pair" => a.ask(page, ["node", "pair"], ["read/node"])
+        "node-yes" => a.ask(page, ["node", "approve", rest.clone()], ["read/node"])
+        "node-no" => a.ask(page, ["node", "deny", rest.clone()], ["read/node"])
+        "node-full" => a.ask(page, ["node", "policy", "full-access", if rest == "true" { "on" } else { "off" }], ["read/node"])
+        "level" => { let (cap, level) = halves(rest); a.ask(page, ["node", "policy", "set", cap, level], ["read/node", "back"]) }
+        "device-yes" => a.ask(page, ["node", "approve", rest.clone(), "--caps", "all"], ["read/node", "back"])
+        "device-no" => a.ask(page, ["node", "deny", rest.clone()], ["read/node", "back"])
+        "device-off" => a.ask(page, ["node", "revoke", rest.clone()], ["read/node", "back"])
+        _ => return false
+    }
+    true
+}
+
+test "the pairing code is taken out of what the node prints" {
+    assert pairing_code("Pairing code: ABCD-1234\nValid for 10 minutes") == "ABCD-1234" && pairing_code("no") == ""
+}
