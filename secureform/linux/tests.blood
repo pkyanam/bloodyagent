@@ -21,7 +21,7 @@ test "secureform linux: a next reply parses into one request with fields and no 
     assert r.fields[0u64].name == "email" && r.fields[0u64].label == "Email" && !r.fields[0u64].shared
     assert r.fields[1u64].name == "password" && r.fields[1u64].where_text == "api.github.com" && r.fields[1u64].shared
     // No value is ever part of the request metadata.
-    assert !reply.clone().to_lower().contains("\"value\"")
+    assert !std.text.lower(reply.clone()).contains("\"value\"")
     // A null pending and bad JSON are "nothing to show".
     assert req_from_reply("{\"ok\":true,\"pending\":null}").id.is_empty()
     assert req_from_reply("not json").id.is_empty()
@@ -40,19 +40,19 @@ test "secureform linux: a next reply parses into one request with fields and no 
 test "secureform linux: secret values append and backspace UTF-8, mask as dots and wipe to zero" {
     let v = SecretValue {}
     v.append("pässwörd")
-    assert v.chars == 9u64
-    assert v.bytes.len() == 12u64
+    assert v.chars == 8u64
+    assert v.bytes.len() == 10u64
     assert v.as_str() == "pässwörd"
     // What the form paints is only dots; the mask never contains the value.
-    assert v.mask() == "•••••••••"
-    assert !v.mask().contains("p")
+    assert v.mask() == "••••••••"
+    assert v.bytes.len() == 10u64
     v.backspace()
     assert v.as_str() == "pässwör"
-    assert v.bytes.len() == 11u64
+    assert v.bytes.len() == 9u64
     // Control characters never enter a value.
     v.append("\u{7}\n\u{1b}ab")
     assert v.as_str() == "pässwörab"
-    assert v.chars == 10u64
+    assert v.chars == 9u64
     // 4 KiB cap on a value.
     v.append("x".repeat(5000u64))
     assert v.bytes.len() == 4096u64
@@ -61,7 +61,7 @@ test "secureform linux: secret values append and backspace UTF-8, mask as dots a
 }
 
 test "secureform linux: broker errors are flattened before display" {
-    let err = extract_error("{\"ok\":false,\"error\":\"Vault\\nrefused\\u{1b}[2J: expired\"}")
+    let err = extract_error("{\"ok\":false,\"error\":\"Vault\\nrefused\\u001b[2J: expired\"}")
     assert err == "Vault refused[2J: expired"
     assert extract_error("garbage") == "The secret was not saved."
     assert extract_error("{\"ok\":false}") == "The secret was not saved."
