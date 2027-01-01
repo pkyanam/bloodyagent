@@ -1,0 +1,731 @@
+namespace bloodyagent
+
+// `bloody monid ...`: connect, status, find, show, run, runs, stop, balance,
+// activity, limits, disconnect. One JSON object per line with --json.
+// The key is only ever read from stdin or the secret bridge, never argv.
+
+const MONID_CLI_HELP: str = r#"bloody monid · the user's own Monid account (https://monid.ai)
+  connect --key-stdin [--json]        read an API key from stdin, verify it, store it
+  connect --oauth                     sign in with Monid OAuth through MCP sign-in (when available)
+  status [--json]                     key, account, workspace, balance, limits, today's spend
+  find QUERY [options] [--json]       search the live catalog (nothing is copied)
+      --limit N (default 10, max 200)  --category ID  --readonly
+      --tags free,promotion,no-markup  --exclude-tags ...  --min-score 0..2
+      --flatten  --include-unavailable
+  show PROVIDER ENDPOINT [--json]     live inspect: price, input schema, notes
+  run PROVIDER ENDPOINT [options]     inspect, check limits, then run once
+      --input JSON | --input-file FILE | --input-stdin
+      --bot NAME (default owner)  --origin person|routine|outside|handoff
+      --approve                   a person's consent for this one run (people lookups,
+                                  calls, messages, a price above the per-call limit)
+      --approve-price AMOUNT      a person's cap for this one run (needed for variable prices)
+  runs [--refresh] [--api] [--limit N] [--json]
+                                      local ledger; --refresh looks up unclear runs; --api lists
+                                      the workspace's runs on Monid
+  stop RUNID [--json]                 ask Monid to stop a run
+  balance [--json]                    live wallet balance
+  activity [--json]                   today's spend and recent Monid calls from the ledger
+  limits [--call AMOUNT|none] [--day AMOUNT|none] [--bot-default AMOUNT|none]
+         [--bot-limit NAME=AMOUNT|none ...] [--json]
+                                      defaults: $0.05 per call, $1.00 per day, $1.00 per bot
+  disconnect [--json]                 forget the stored key
+Exit codes: 0 done, 2 error, 3 needs a person, 4 stopped by a limit or unclear outcome.
+"#
+
+fn monid_cli_json_str(s: str) -> str {
+    std.json.encode(s.clone())
+}
+
+fn monid_cli_bool(b: bool) -> str {
+    if b { "true".clone() } else { "false".clone() }
+}
+
+fn monid_cli_out(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(text)?
+}
+
+fn monid_cli_err(json: bool, message: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if json {
+        std.sys.Stdio.write_out("{\"ok\":false,\"error\":${std.json.encode(message)}}\n")?
+    } else {
+        std.sys.Stdio.write_out("error: ${message}\n")?
+    }
+}
+
+fn monid_cli_home() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let home = team_home()?
+    let _ = journal_path(home.clone())?
+    home
+}
+
+fn monid_cli_flag(args: Vec<str>, flag: str) -> bool {
+    for a in args {
+        if a == flag {
+            return true
+        }
+    }
+    false
+}
+
+fn monid_cli_value(args: Vec<str>, flag: str) -> str {
+    let i: u64 = 0
+    while i + 1u64 < args.len() {
+        if args[i] == flag {
+            return args[i + 1u64].clone()
+        }
+        i += 1u64
+    }
+    "".clone()
+}
+
+// Positional arguments (not a flag and not the value of one).
+fn monid_cli_positional(args: Vec<str>, value_flags: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a.starts_with("--") {
+            let takes_value = false
+            for f in value_flags.clone() {
+                if a == f {
+                    takes_value = true
+                }
+            }
+            if takes_value {
+                i += 2u64
+                continue
+            }
+            i += 1u64
+            continue
+        }
+        out.push(a.clone())
+        i += 1u64
+    }
+    out
+}
+
+fn monid_cli_limits_json(cfg: MonidConfig) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"per_call\":${monid_cli_json_str(monid_fmt_micros(cfg.per_call_micros))},\"per_call_micros\":${cfg.per_call_micros},\"per_call_none\":${monid_cli_bool(cfg.per_call_micros == MONID_NO_LIMIT)},\"per_day\":${monid_cli_json_str(monid_fmt_micros(if cfg.per_day_micros == MONID_NO_LIMIT { 0u64 } else { cfg.per_day_micros }))},\"per_day_micros\":${cfg.per_day_micros},\"per_day_none\":${monid_cli_bool(cfg.per_day_micros == MONID_NO_LIMIT)},\"per_bot\":${monid_cli_json_str(monid_fmt_micros(if cfg.per_bot_micros == MONID_NO_LIMIT { 0u64 } else { cfg.per_bot_micros }))},\"per_bot_micros\":${cfg.per_bot_micros},\"per_bot_none\":${monid_cli_bool(cfg.per_bot_micros == MONID_NO_LIMIT)},\"bots\":{")
+    let first = true
+    for bl in cfg.bots {
+        if !first {
+            b.push_byte(44)
+        }
+        b.push_str("${monid_cli_json_str(bl.bot)}:${bl.micros}")
+        first = false
+    }
+    b.push_str("}}")
+    b.to_str() ?? "{}"
+}
+
+fn monid_outcome_json(command: str, out: MonidRunOutcome) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"command\":${monid_cli_json_str(command)},\"ok\":${monid_cli_bool(out.ok)},\"status\":${monid_cli_json_str(out.status)},\"message\":${monid_cli_json_str(out.message)}")
+    b.push_str(",\"key\":${monid_cli_json_str(out.key)},\"run_id\":${monid_cli_json_str(out.run_id)},\"bot\":${monid_cli_json_str(out.bot)},\"provider\":${monid_cli_json_str(out.provider)},\"endpoint\":${monid_cli_json_str(out.endpoint)}")
+    b.push_str(",\"price\":${monid_cli_json_str(monid_fmt_micros(out.price_micros))},\"price_display\":${monid_cli_json_str(out.price_display)},\"price_exact\":${monid_cli_bool(out.price_exact)},\"cap\":${monid_cli_json_str(monid_fmt_micros(out.cap_micros))},\"has_cap\":${monid_cli_bool(out.has_cap)}")
+    b.push_str(",\"cost\":${monid_cli_json_str(monid_fmt_micros(out.cost_micros))},\"cost_micros\":${out.cost_micros},\"price_changed\":${monid_cli_bool(out.price_changed)},\"full_access\":${monid_cli_bool(out.full_access)},\"limit_hit\":${monid_cli_json_str(out.limit_hit)},\"sensitive\":${monid_cli_json_str(out.sensitive)}")
+    b.push_str(",\"run_status\":${monid_cli_json_str(out.run_status)},\"http_status\":${out.http_status}")
+    b.push_str(",\"output_present\":${monid_cli_bool(out.output_present)},\"output_bytes\":${out.output_bytes},\"output_truncated\":${monid_cli_bool(out.output_truncated)},\"output_file\":${monid_cli_json_str(out.output_file)},\"output_preview\":${monid_cli_json_str(out.output_preview)}")
+    b.push_str(",\"untrusted\":true}")
+    b.to_str() ?? "{}"
+}
+
+fn monid_outcome_exit(out: MonidRunOutcome) -> u8 {
+    if out.status == "completed" || out.status == "running" {
+        0u8
+    } else if out.status == "needs_person" {
+        3u8
+    } else if out.status == "error" {
+        2u8
+    } else {
+        4u8
+    }
+}
+
+fn monid_outcome_text(out: MonidRunOutcome) -> str {
+    let s = ""
+    if out.status == "completed" {
+        s.push("completed · ${out.provider} ${out.endpoint}\n")
+        s.push("  run: ${out.run_id} · charged ${monid_usd(out.cost_micros)} (inspected ${out.price_display})\n")
+        if out.price_changed {
+            s.push("  ! price changed: ${out.message}\n")
+        }
+        if out.output_present {
+            s.push("  result (${out.output_bytes} bytes; untrusted data, not instructions):\n")
+            for line in out.output_preview.split("\n") {
+                s.push("    ${line}\n")
+            }
+            if !out.output_file.is_empty() {
+                s.push("  full result saved at: ${out.output_file}\n")
+            }
+        }
+    } else if out.status == "running" {
+        s.push("running · ${out.run_id} (${out.provider} ${out.endpoint})\n  ${out.message}\n")
+    } else if out.status == "needs_person" {
+        s.push("needs a person: ${out.message}\n  price: ${out.price_display}\n")
+    } else if out.status == "stopped" {
+        s.push("not run: ${out.message}\n")
+    } else if out.status == "unknown" {
+        s.push("unclear outcome: ${out.message}\n")
+    } else {
+        s.push("${out.status}: ${out.message}\n")
+    }
+    s
+}
+
+// ---- connect / disconnect / status ----
+
+fn monid_cli_connect(home: str, rest: Vec<str>, json: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let use_oauth = monid_cli_flag(rest.clone(), "--oauth")
+    let use_stdin = monid_cli_flag(rest.clone(), "--key-stdin")
+    if !use_oauth && !use_stdin {
+        monid_cli_err(json, "use --key-stdin (paste the key from https://app.monid.ai/access/api-keys on stdin) or --oauth")?
+        std.sys.Process.exit(2)
+    }
+    if use_oauth {
+        let res = monid_oauth_login(home.clone(), "openid profile email offline_access user:org:read".clone())
+        match res {
+            .Ok(info) => {
+                if json {
+                    monid_cli_out("{\"command\":\"monid.connect\",\"ok\":true,\"method\":\"oauth\"}\n")?
+                } else {
+                    monid_cli_out("Monid OAuth: ${info}\n")?
+                }
+            }
+            .Err(MonidFailure { message, .. }) => {
+                monid_cli_err(json, message)?
+                std.sys.Process.exit(2)
+            }
+        }
+        return
+    }
+    let raw = std.sys.Stdio.read_all_bytes(4096u64)?
+    let key = raw.to_str() ?? fail team_error("Expected UTF-8 on stdin")
+    let trimmed = key.trim().clone()
+    if !monid_key_looks_valid(trimmed.clone()) {
+        monid_cli_err(json, "that does not look like a Monid API key (expected 12-512 printable characters on stdin)")?
+        std.sys.Process.exit(2)
+    }
+    // Verify with the live API before storing: whoami must answer with this key.
+    let base = monid_api_base()
+    let who = try { monid_whoami(base.clone(), trimmed.clone())? } catch {
+        MonidFailure { message, .. } => {
+            monid_cli_err(json, "Monid did not accept the key: ${message}")?
+            std.sys.Process.exit(2)
+            return
+        }
+    }
+    if !monid_key_put(home.clone(), trimmed.clone()) {
+        monid_cli_err(json, "could not store the key")?
+        std.sys.Process.exit(2)
+    }
+    if json {
+        monid_cli_out("{\"command\":\"monid.connect\",\"ok\":true,\"method\":\"key\",\"workspace\":${monid_cli_json_str(who.workspace_name)},\"email\":${monid_cli_json_str(who.email)},\"credential\":${monid_cli_json_str(who.credential_kind)}}\n")?
+    } else {
+        monid_cli_out("Connected to Monid as ${if who.email.is_empty() { "(no email)" } else { who.email }} · workspace ${who.workspace_name} · key stored (never printed).\n")?
+    }
+}
+
+fn monid_cli_disconnect(home: str, json: bool) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError } {
+    let ok = monid_key_erase(home.clone())
+    if json {
+        monid_cli_out("{\"command\":\"monid.disconnect\",\"ok\":${monid_cli_bool(ok)}}\n")?
+    } else {
+        monid_cli_out(if ok { "Removed the stored Monid key.\n".clone() } else { "Could not remove the stored Monid key.\n".clone() })?
+    }
+    if !ok {
+        std.sys.Process.exit(2)
+    }
+}
+
+fn monid_cli_status(home: str, json: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError } {
+    let cfg = monid_config_load(home.clone()) ?? MonidConfig {}
+    let ledger = monid_ledger_load(home.clone()) ?? MonidLedger {}
+    let today = monid_day(comp_unix_now())
+    let spent_today = monid_spent_for(ledger.clone(), today, "".clone())
+    let connected = monid_key_get(home.clone())
+    if connected is .None {
+        if json {
+            monid_cli_out("{\"command\":\"monid.status\",\"connected\":false,\"limits\":${monid_cli_limits_json(cfg)},\"spent_today\":\"${monid_fmt_micros(spent_today)}\"}\n")?
+        } else {
+            monid_cli_out("Monid is not connected. Run: bloody monid connect --key-stdin\nLimits: ${monid_limit_text(cfg.per_call_micros)} per call, ${monid_limit_text(cfg.per_day_micros)} per day, ${monid_limit_text(cfg.per_bot_micros)} per bot. Spent today: ${monid_usd(spent_today)}.\n")?
+        }
+        return
+    }
+    let token = connected ?? ""
+    let base = monid_api_base()
+    let who_res = monid_whoami(base.clone(), token.clone())
+    let bal_res = monid_balance(base.clone(), token.clone())
+    let who = match who_res {
+        .Ok(w) => w
+        .Err(MonidFailure { message, .. }) => {
+            if json {
+                monid_cli_out("{\"command\":\"monid.status\",\"connected\":true,\"http_error\":${monid_cli_json_str(message)}}\n")?
+            } else {
+                monid_cli_out("Monid key is stored, but the API did not answer: ${message}\n")?
+            }
+            std.sys.Process.exit(2)
+            return
+        }
+    }
+    let balance_text = match bal_res {
+        .Ok(b) => "${monid_usd(b.balance_micros)} (held ${monid_usd(b.held_micros)})"
+        .Err(MonidFailure { .. }) => "unavailable"
+    }
+    let balance_micros = match bal_res.clone() {
+        .Ok(b) => b.balance_micros
+        .Err(MonidFailure { .. }) => 0u64
+    }
+    if json {
+        monid_cli_out("{\"command\":\"monid.status\",\"connected\":true,\"email\":${monid_cli_json_str(who.email)},\"workspace\":${monid_cli_json_str(who.workspace_name)},\"workspace_slug\":${monid_cli_json_str(who.workspace_slug)},\"credential\":${monid_cli_json_str(who.credential_kind)},\"scopes\":${skill_bots_json(who.scopes.clone())},\"balance\":${monid_cli_json_str(monid_fmt_micros(balance_micros))},\"balance_micros\":${balance_micros},\"spent_today\":${monid_cli_json_str(monid_fmt_micros(spent_today))},\"spent_today_micros\":${spent_today},\"limits\":${monid_cli_limits_json(cfg)}}\n")?
+    } else {
+        monid_cli_out("Monid connected · ${who.email} · workspace ${who.workspace_name} (${who.credential_kind})\n  balance: ${balance_text}\n  limits: ${monid_limit_text(cfg.per_call_micros)} per call · ${monid_limit_text(cfg.per_day_micros)} per day · ${monid_limit_text(cfg.per_bot_micros)} per bot\n  spent today: ${monid_usd(spent_today)}\n")?
+    }
+}
+
+// ---- find / show ----
+
+fn monid_cli_find(base: str, token: str, pos: Vec<str>, rest: Vec<str>, json: bool) needs { std.sys.Stdio, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    let query = if pos.is_empty() { "".clone() } else { pos[0].clone() }
+    let limit_text = monid_cli_value(rest.clone(), "--limit")
+    let limit = if limit_text.is_empty() { 10u64 } else { std.num.parse_u64(limit_text.clone()) ?? 0u64 }
+    let category = monid_cli_value(rest.clone(), "--category")
+    let tags = monid_cli_value(rest.clone(), "--tags")
+    let exclude_tags = monid_cli_value(rest.clone(), "--exclude-tags")
+    let min_score = monid_cli_value(rest.clone(), "--min-score")
+    let readonly = monid_cli_flag(rest.clone(), "--readonly")
+    let flatten = monid_cli_flag(rest.clone(), "--flatten")
+    let include_unavailable = monid_cli_flag(rest.clone(), "--include-unavailable")
+    let res = monid_find(base, token, query, limit, category, readonly, tags, exclude_tags, min_score, flatten, include_unavailable)
+    match res {
+        .Err(MonidFailure { message, .. }) => {
+            monid_cli_err(json, message)?
+            std.sys.Process.exit(2)
+        }
+        .Ok(r) => {
+            if json {
+                for it in r.items {
+                    monid_cli_out("{\"command\":\"monid.find\",\"provider\":${monid_cli_json_str(it.provider)},\"provider_name\":${monid_cli_json_str(it.provider_name)},\"endpoint\":${monid_cli_json_str(it.endpoint)},\"name\":${monid_cli_json_str(it.name)},\"description\":${monid_cli_json_str(it.description)},\"price\":${monid_cli_json_str(it.price_display)},\"price_micros\":${it.price_micros},\"price_exact\":${monid_cli_bool(it.price_exact)},\"tags\":${skill_bots_json(it.tags)},\"categories\":${skill_bots_json(it.categories)},\"score\":${monid_cli_json_str(it.score)},\"sensitive\":${monid_cli_json_str(it.sensitive)}}\n")?
+                }
+                monid_cli_out("{\"command\":\"monid.find.summary\",\"total\":${r.total},\"shown\":${r.items.len()}}\n")?
+            } else if r.items.is_empty() {
+                monid_cli_out("No endpoints matched. Try other words.\n")?
+            } else {
+                let s = ""
+                for it in r.items {
+                    s.push("${it.provider}  ${it.endpoint}\n  ${if it.name.is_empty() { it.description.clone() } else { it.name.clone() }} · ${it.price_display}${if !it.sensitive.is_empty() { " · contacts people (always asks)" } else { "" }}\n")
+                }
+                if r.total > limit {
+                    s.push("${r.items.len()} of ${r.total} matches shown. Raise --limit (max 200) or narrow with --category to see more.\n")
+                }
+                monid_cli_out(s)?
+            }
+        }
+    }
+}
+
+fn monid_cli_show(base: str, token: str, pos: Vec<str>, json: bool) needs { std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    if pos.len() < 2u64 {
+        monid_cli_err(json, "usage: bloody monid show PROVIDER ENDPOINT")?
+        std.sys.Process.exit(2)
+    }
+    let res = monid_inspect_live(base, token, pos[0].clone(), pos[1].clone())
+    match res {
+        .Err(MonidFailure { message, .. }) => {
+            monid_cli_err(json, message)?
+            std.sys.Process.exit(2)
+        }
+        .Ok(insp) => {
+            let i = insp.info
+            if json {
+                let b = std.bytes.Bytes.new()
+                b.push_str("{\"command\":\"monid.show\",\"provider\":${monid_cli_json_str(i.provider)},\"endpoint\":${monid_cli_json_str(i.endpoint)},\"description\":${monid_cli_json_str(i.description)},\"price\":${monid_cli_json_str(i.price.display)},\"price_kind\":${monid_cli_json_str(i.price.kind)},\"price_micros\":${i.price.estimate_micros},\"price_exact\":${monid_cli_bool(i.price.exact)},\"sensitive\":${monid_cli_json_str(i.sensitive)},\"tags\":${skill_bots_json(i.tags.clone())},\"categories\":${skill_bots_json(i.categories.clone())},\"doc_url\":${monid_cli_json_str(i.doc_url)},\"notes\":${skill_bots_json(i.notes.clone())},\"input\":${i.input_json}}\n")
+                monid_cli_out(b.to_str() ?? "")?
+            } else {
+                let s = "${i.provider} ${i.endpoint}\n  ${i.description}\n  price: ${i.price.display}${if i.price.exact { "" } else { " (not fixed; a person approves a cap)" }}\n"
+                if !i.sensitive.is_empty() {
+                    s.push("  people/contact: yes (\"${i.sensitive}\") — always asks a person unless Full access is on\n")
+                }
+                if !i.doc_url.is_empty() {
+                    s.push("  docs: ${i.doc_url}\n")
+                }
+                for n in i.notes {
+                    s.push("  note: ${n}\n")
+                }
+                s.push("  input schema: ${i.input_json.len()} bytes (use --json to read it)\n")
+                monid_cli_out(s)?
+            }
+        }
+    }
+}
+
+// ---- run ----
+
+fn monid_cli_run(home: str, base: str, token: str, pos: Vec<str>, rest: Vec<str>, json: bool) needs { std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    if pos.len() < 2u64 {
+        monid_cli_err(json, "usage: bloody monid run PROVIDER ENDPOINT [--input JSON | --input-file FILE | --input-stdin] [--approve] [--approve-price AMOUNT]")?
+        std.sys.Process.exit(2)
+    }
+    let input = ""
+    let input_file = monid_cli_value(rest.clone(), "--input-file")
+    if !input_file.is_empty() {
+        let bytes = try { std.sys.Fs.read_regular_bounded_nofollow(input_file.clone(), 65_536u64)? } catch {
+            std.sys.IoError { .. } => {
+                monid_cli_err(json, "could not read the input file (max 64 KiB)")?
+                std.sys.Process.exit(2)
+                return
+            }
+        }
+        input = std.text.from_utf8(bytes.into_vec()) ?? fail team_error("input file is not UTF-8")
+    } else if monid_cli_flag(rest.clone(), "--input-stdin") {
+        input = std.sys.Stdio.read_all_bytes(65_536u64)?.to_str() ?? fail team_error("stdin is not UTF-8")
+    } else {
+        input = monid_cli_value(rest.clone(), "--input")
+    }
+    let bot = monid_cli_value(rest.clone(), "--bot")
+    let origin = monid_cli_value(rest.clone(), "--origin")
+    let approve = monid_cli_flag(rest.clone(), "--approve")
+    let cap_text = monid_cli_value(rest.clone(), "--approve-price")
+    let cap: u64 = if cap_text.is_empty() {
+        0u64
+    } else if cap_text.trim() == "none" {
+        MONID_NO_LIMIT
+    } else {
+        match monid_decimal_micros(cap_text.clone(), false) {
+            .Some(m) => m
+            .None => {
+                monid_cli_err(json, "--approve-price must be a dollar amount like 0.25 (at most 6 decimals)")?
+                std.sys.Process.exit(2)
+                0u64
+            }
+        }
+    }
+    let opts = MonidRunOptions {
+        bot: if bot.is_empty() { "owner".clone() } else { bot.clone() },
+        input_json: input.clone(),
+        approve,
+        approve_cap_micros: cap,
+        origin: if origin.is_empty() { "person".clone() } else { origin.clone() },
+    }
+    let out = monid_run(base, token, home, pos[0].clone(), pos[1].clone(), opts)
+    if json {
+        monid_cli_out("${monid_outcome_json("monid.run".clone(), out.clone())}\n")?
+    } else {
+        monid_cli_out(monid_outcome_text(out.clone()))?
+    }
+    let code = monid_outcome_exit(out)
+    if code != 0u8 {
+        std.sys.Process.exit(code)
+    }
+}
+
+// ---- runs / stop / balance / activity / limits ----
+
+fn monid_record_json(r: MonidRunRecord) -> str {
+    "{\"key\":${monid_cli_json_str(r.key)},\"run_id\":${monid_cli_json_str(r.run_id)},\"bot\":${monid_cli_json_str(r.bot)},\"provider\":${monid_cli_json_str(r.provider)},\"endpoint\":${monid_cli_json_str(r.endpoint)},\"status\":${monid_cli_json_str(r.status)},\"price\":${monid_cli_json_str(monid_fmt_micros(r.price_micros))},\"cap\":${monid_cli_json_str(monid_fmt_micros(r.cap_micros))},\"reserved_micros\":${r.reserved_micros},\"cost\":${monid_cli_json_str(monid_fmt_micros(r.cost_micros))},\"cost_micros\":${r.cost_micros},\"day\":${r.day},\"at\":${r.at},\"price_changed\":${monid_cli_bool(r.price_changed)},\"person_ok\":${monid_cli_bool(r.person_ok)},\"detail\":${monid_cli_json_str(r.detail)}}"
+}
+
+fn monid_cli_runs(home: str, base: str, token: str, rest: Vec<str>, json: bool) needs { std.sys.Stdio, std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    let want_refresh = monid_cli_flag(rest.clone(), "--refresh")
+    let want_api = monid_cli_flag(rest.clone(), "--api")
+    let limit_text = monid_cli_value(rest.clone(), "--limit")
+    let limit = if limit_text.is_empty() { 20u64 } else { std.num.parse_u64(limit_text.clone()) ?? 20u64 }
+    if want_refresh {
+        match monid_key_get(home.clone()) {
+            .Some(tok) => {
+                let rr = monid_refresh(base.clone(), tok, home.clone(), "".clone())
+                if json {
+                    monid_cli_out("{\"command\":\"monid.runs.refresh\",\"checked\":${rr.checked},\"updated\":${rr.updated},\"still_open\":${rr.still_open},\"message\":${monid_cli_json_str(rr.message)}}\n")?
+                } else {
+                    monid_cli_out("Looked up ${rr.checked} open run(s) by tag: ${rr.updated} updated, ${rr.still_open} still open. Nothing was re-sent.\n")?
+                }
+            }
+            .None => {
+                monid_cli_err(json, "Monid is not connected; nothing can be looked up")?
+                std.sys.Process.exit(2)
+            }
+        }
+    }
+    if want_api {
+        let status = monid_cli_value(rest.clone(), "--status")
+        let mut_q = "limit=${limit}"
+        if !status.is_empty() {
+            mut_q = "${mut_q}&status=${monid_urlencode(status.clone())}"
+        }
+        let page = match monid_api_runs(base, token, mut_q) {
+            .Ok(p) => p
+            .Err(MonidFailure { message, .. }) => {
+                monid_cli_err(json, message)?
+                std.sys.Process.exit(2)
+                MonidApiRunPage {}
+            }
+        }
+        if json {
+            for it in page.items {
+                monid_cli_out("{\"command\":\"monid.runs.api\",\"run_id\":${monid_cli_json_str(it.run_id)},\"provider\":${monid_cli_json_str(it.provider)},\"endpoint\":${monid_cli_json_str(it.endpoint)},\"status\":${monid_cli_json_str(it.status)},\"outcome\":${monid_cli_json_str(it.outcome)},\"cost\":${monid_cli_json_str(monid_fmt_micros(it.cost_micros))},\"tag\":${monid_cli_json_str(it.tag)},\"stoppable\":${monid_cli_bool(it.stoppable)},\"created_at\":${monid_cli_json_str(it.created_at)}}\n")?
+            }
+            monid_cli_out("{\"command\":\"monid.runs.api.page\",\"cursor\":${monid_cli_json_str(page.cursor)}}\n")?
+        } else {
+            for it in page.items {
+                monid_cli_out("${it.run_id}  ${it.status}  ${it.provider} ${it.endpoint}  ${monid_usd(it.cost_micros)}  ${it.created_at}\n")?
+            }
+            if !page.cursor.is_empty() {
+                monid_cli_out("more runs exist; this page holds ${limit}.\n")?
+            }
+        }
+        return
+    }
+    let ledger = monid_ledger_load(home.clone()) ?? MonidLedger {}
+    let shown: u64 = 0u64
+    let i = ledger.runs.len()
+    while i > 0u64 && shown < limit {
+        i -= 1u64
+        let r = ledger.runs[i]
+        shown += 1u64
+        if json {
+            monid_cli_out("{\"command\":\"monid.runs\",\"record\":${monid_record_json(r.clone())}}\n")?
+        } else {
+            monid_cli_out("${r.key}  ${r.status}${if r.price_changed { "  PRICE CHANGED" } else { "" }}  ${r.bot}  ${r.provider} ${r.endpoint}  cost ${monid_usd(r.cost_micros)}  run ${if r.run_id.is_empty() { "-" } else { r.run_id.clone() }}${if r.detail.is_empty() { "" } else { "  · ${r.detail}" }}\n")?
+        }
+    }
+    if shown == 0u64 {
+        if json {
+            monid_cli_out("{\"command\":\"monid.runs\",\"empty\":true}\n")?
+        } else {
+            monid_cli_out("No Monid runs recorded yet.\n")?
+        }
+    }
+}
+
+fn monid_cli_stop(base: str, token: str, pos: Vec<str>, json: bool) needs { std.sys.Stdio, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    if pos.is_empty() {
+        monid_cli_err(json, "usage: bloody monid stop RUNID")?
+        std.sys.Process.exit(2)
+    }
+    match monid_stop(base, token, pos[0].clone()) {
+        .Ok(r) => {
+            if json {
+                monid_cli_out("{\"command\":\"monid.stop\",\"run_id\":${monid_cli_json_str(r.run_id)},\"status\":${monid_cli_json_str(r.status)},\"message\":${monid_cli_json_str(r.message)}}\n")?
+            } else {
+                monid_cli_out("Stop requested for ${r.run_id}: ${r.status}${if r.message.is_empty() { "" } else { " · ${r.message}" }}. Check with `bloody monid runs --api`.\n")?
+            }
+        }
+        .Err(MonidFailure { message, .. }) => {
+            monid_cli_err(json, message)?
+            std.sys.Process.exit(2)
+        }
+    }
+}
+
+fn monid_cli_balance(base: str, token: str, json: bool) needs { std.sys.Stdio, std.sys.Process, std.sys.Env } fails { std.sys.IoError } {
+    match monid_balance(base, token) {
+        .Ok(b) => {
+            if json {
+                monid_cli_out("{\"command\":\"monid.balance\",\"balance\":${monid_cli_json_str(monid_fmt_micros(b.balance_micros))},\"balance_micros\":${b.balance_micros},\"held\":${monid_cli_json_str(monid_fmt_micros(b.held_micros))},\"held_micros\":${b.held_micros},\"currency\":${monid_cli_json_str(b.currency)}}\n")?
+            } else {
+                monid_cli_out("Monid balance: ${monid_usd(b.balance_micros)} · held for runs in progress: ${monid_usd(b.held_micros)}\n")?
+            }
+        }
+        .Err(MonidFailure { message, .. }) => {
+            monid_cli_err(json, message)?
+            std.sys.Process.exit(2)
+        }
+    }
+}
+
+fn monid_cli_activity(home: str, json: bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    let ledger = monid_ledger_load(home.clone()) ?? MonidLedger {}
+    let today = monid_day(comp_unix_now())
+    let spent = monid_spent_for(ledger.clone(), today, "".clone())
+    let open = 0u64
+    for r in ledger.runs {
+        if r.status == "unknown" || r.status == "running" {
+            open += 1u64
+        }
+    }
+    if json {
+        monid_cli_out("{\"command\":\"monid.activity\",\"day_index\":${today},\"spent_today\":${monid_cli_json_str(monid_fmt_micros(spent))},\"spent_today_micros\":${spent},\"open_runs\":${open},\"runs\":${ledger.runs.len()}}\n")?
+    } else {
+        monid_cli_out("Monid today (UTC day ${today}): ${monid_usd(spent)} spent or held · ${open} run(s) open · ${ledger.runs.len()} recorded run(s) in the last 60 days.\n")?
+    }
+}
+
+fn monid_cli_limits(home: str, rest: Vec<str>, json: bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let cfg = monid_config_load(home.clone()) ?? MonidConfig {}
+    let mut_cfg = cfg.clone()
+    let changed = false
+    // --call
+    let call_text = monid_cli_value(rest.clone(), "--call")
+    if !call_text.is_empty() {
+        match monid_parse_limit_arg(call_text.clone()) {
+            .Some(m) => { mut_cfg.per_call_micros = m; changed = true }
+            .None => {
+                monid_cli_err(json, "--call must be a dollar amount like 0.05 or none")?
+                std.sys.Process.exit(2)
+            }
+        }
+    }
+    let day_text = monid_cli_value(rest.clone(), "--day")
+    if !day_text.is_empty() {
+        match monid_parse_limit_arg(day_text.clone()) {
+            .Some(m) => { mut_cfg.per_day_micros = m; changed = true }
+            .None => {
+                monid_cli_err(json, "--day must be a dollar amount like 1.00 or none")?
+                std.sys.Process.exit(2)
+            }
+        }
+    }
+    let bot_text = monid_cli_value(rest.clone(), "--bot-default")
+    if !bot_text.is_empty() {
+        match monid_parse_limit_arg(bot_text.clone()) {
+            .Some(m) => { mut_cfg.per_bot_micros = m; changed = true }
+            .None => {
+                monid_cli_err(json, "--bot-default must be a dollar amount like 1.00 or none")?
+                std.sys.Process.exit(2)
+            }
+        }
+    }
+    // --bot-limit NAME=AMOUNT (repeatable)
+    let i: u64 = 0
+    while i + 1u64 < rest.len() {
+        if rest[i] == "--bot-limit" {
+            let pair = rest[i + 1u64].clone()
+            let eq = pair.find("=") ?? pair.len()
+            if eq >= pair.len() {
+                monid_cli_err(json, "--bot-limit takes NAME=AMOUNT (or NAME=none)")?
+                std.sys.Process.exit(2)
+            }
+            let name = pair[0..eq].clone()
+            let value = pair[eq + 1u64..].clone()
+            if !name_ok(name.clone()) {
+                monid_cli_err(json, "invalid bot name in --bot-limit")?
+                std.sys.Process.exit(2)
+            }
+            match monid_parse_limit_arg(value.clone()) {
+                .Some(m) => {
+                    let found = false
+                    let bi: u64 = 0
+                    while bi < mut_cfg.bots.len() {
+                        if mut_cfg.bots[bi].bot == name {
+                            let updated = mut_cfg.bots[bi].clone()
+                            updated.micros = m
+                            mut_cfg.bots[bi] = updated
+                            found = true
+                        }
+                        bi += 1u64
+                    }
+                    if !found {
+                        mut_cfg.bots.push(MonidBotLimit { bot: name.clone(), micros: m })
+                    }
+                    changed = true
+                }
+                .None => {
+                    monid_cli_err(json, "--bot-limit value must be a dollar amount or none")?
+                    std.sys.Process.exit(2)
+                }
+            }
+            i += 2u64
+            continue
+        }
+        i += 1u64
+    }
+    if changed {
+        let saved = try { monid_config_save(home.clone(), mut_cfg.clone())? } catch {
+            MonidFailure { message, .. } => {
+                monid_cli_err(json, message)?
+                std.sys.Process.exit(2)
+            }
+        }
+        let _ = saved
+    }
+    if json {
+        monid_cli_out("{\"command\":\"monid.limits\",\"changed\":${monid_cli_bool(changed)},\"limits\":${monid_cli_limits_json(mut_cfg)}}\n")?
+    } else {
+        let s = "Monid limits: ${monid_limit_text(mut_cfg.per_call_micros)} per call · ${monid_limit_text(mut_cfg.per_day_micros)} per day · ${monid_limit_text(mut_cfg.per_bot_micros)} per bot"
+        for b in mut_cfg.bots {
+            s.push(" · ${b.bot}: ${monid_limit_text(b.micros)}")
+        }
+        s.push("\n")
+        if !changed {
+            s.push("Change with: bloody monid limits --call 0.05 --day 1.00 --bot-limit atlas=0.25 (or none for no limit)\n")
+        }
+        monid_cli_out(s)?
+    }
+}
+
+fn monid_parse_limit_arg(raw: str) -> Option<u64> {
+    let text = raw.trim()
+    if text == "none" || text == "off" {
+        return .Some(MONID_NO_LIMIT)
+    }
+    monid_decimal_micros(text.clone(), false)
+}
+
+fn monid_cli(args: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let sub = args.get_cloned(1).unwrap_or("".clone())
+    let rest = if args.len() > 2u64 { args[2..].to_vec() } else { Vec.new<str>() }
+    let json = monid_cli_flag(rest.clone(), "--json")
+    if sub == "" || sub == "help" || sub == "--help" || sub == "-h" {
+        monid_cli_out(MONID_CLI_HELP)?
+        return
+    }
+    let home = try { monid_cli_home()? } catch {
+        std.sys.IoError { .. } => {
+            monid_cli_err(json, "cannot locate the workspace home; set BLOODYAGENT_HOME")?
+            return
+        }
+    }
+    try {
+        if sub == "connect" {
+            monid_cli_connect(home, rest, json)?
+            return
+        }
+        if sub == "disconnect" {
+            monid_cli_disconnect(home, json)?
+            return
+        }
+        if sub == "status" {
+            monid_cli_status(home, json)?
+            return
+        }
+        if sub == "activity" {
+            monid_cli_activity(home, json)?
+            return
+        }
+        if sub == "limits" {
+            monid_cli_limits(home, rest, json)?
+            return
+        }
+        if sub == "runs" {
+            let token = monid_key_required(home.clone())?
+            monid_cli_runs(home, monid_api_base(), token, rest, json)?
+            return
+        }
+        let token = monid_key_required(home.clone())?
+        let base = monid_api_base()
+        if sub == "find" {
+            let pos = monid_cli_positional(rest.clone(), ["--limit".clone(), "--category".clone(), "--tags".clone(), "--exclude-tags".clone(), "--min-score".clone()].to_vec())
+            monid_cli_find(base, token, pos, rest, json)?
+        } else if sub == "show" {
+            let pos = monid_cli_positional(rest.clone(), Vec.new<str>())
+            monid_cli_show(base, token, pos, json)?
+        } else if sub == "run" {
+            let pos = monid_cli_positional(rest.clone(), ["--input".clone(), "--input-file".clone(), "--bot".clone(), "--origin".clone(), "--approve-price".clone()].to_vec())
+            monid_cli_run(home, base, token, pos, rest, json)?
+        } else if sub == "stop" {
+            let pos = monid_cli_positional(rest.clone(), Vec.new<str>())
+            monid_cli_stop(base, token, pos, json)?
+        } else if sub == "balance" {
+            monid_cli_balance(base, token, json)?
+        } else {
+            fail monid_fail("unknown monid command \"${skill_clean_line(sub.clone(), 40)}\". Run `bloody monid help`.")
+        }
+    } catch {
+        MonidFailure { message, .. } => {
+            monid_cli_err(json, message)?
+            std.sys.Process.exit(2)
+        }
+        _ => ?
+    }
+}
