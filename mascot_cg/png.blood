@@ -1,0 +1,36 @@
+namespace mascot_cg
+
+// PNG encoding for a Bitmap (RGBA8, premultiplied sRGB) through ImageIO.
+
+pub fn encode_png(bmp: Bitmap) -> Vec<u8> needs { mascot_cg.CG } {
+    let w = bmp.width
+    let h = bmp.height
+    let space = CG.rgb_space()
+    let provider = CG.provider_create(0u64, bmp.pixels.view_of(), w * h * 4u64, 0u64)
+    let image = CG.image_create(w, h, 8u64, 32u64, w * 4u64, space, 1u32, provider, 0u64, false, 0u32)
+    CG.provider_release(provider)
+    let data = CG.cf_data_mutable(0u64, 0i64)
+    let uti = CG.cf_string_create(0u64, c"public.png", 0x08000100u32)
+    let dest = CG.dest_create_data(data, uti, 1u64, 0u64)
+    CG.dest_add_image(dest, image, 0u64)
+    let ok = CG.dest_finalize(dest)
+    let out: Vec<u8> = []
+    if ok {
+        let len = CG.cf_data_len(data).to_u64()
+        let buf = std.bytes.Bytes.with_capacity(len)
+        buf.resize(len, 0u8)
+        CG.memcpy_raw(mut buf.slice_mut(0u64, len), CG.cf_data_ptr(data), len)
+        out = buf.into_vec()
+    }
+    CG.cf_release(dest)
+    CG.cf_release(uti)
+    CG.cf_release(data)
+    CG.image_release(image)
+    CG.cf_release(space)
+    out
+}
+
+pub fn write_png(path: str, bmp: Bitmap) needs { mascot_cg.CG, std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = encode_png(bmp)
+    std.sys.Fs.write_atomic(path, bytes.view_of())?
+}

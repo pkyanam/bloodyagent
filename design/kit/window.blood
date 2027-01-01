@@ -1,0 +1,272 @@
+/// The window: opens, listens, lays out, draws and sleeps.
+namespace kit
+
+extern service Live {
+    @c_symbol("bloodyagent_kit_live")
+    fn callback() -> std.ffi.CFn<ui.LiveEventCAbi>
+}
+
+/// How the window starts. Leave `look` and `material` empty to follow the desktop.
+pub struct Start {
+    pub w: f32 = 1180.0
+    pub h: f32 = 760.0
+    pub look: Option<Look> = .None
+    pub material: Option<Material> = .None
+    pub rail: bool = false
+    pub details: bool = false
+}
+
+pub struct Window {
+    priv host: u64
+    /// Where the window lives between turns, so the system can reach it during a resize.
+    priv room: u64
+    priv events: buf<ui.engine.HostEvent>
+    priv start: Start
+    priv looked: u64
+}
+
+priv struct Parts {
+    sh: ui.Window
+    scene: ui.Scene<Msg>
+    state: State
+    /// The longest a frame has taken, in microseconds.
+    slowest: u64 = 0u64
+}
+
+priv fn chat_id() -> ui.Id { ui.key("root").child("body").child("main").child("panel").child("talk").child("chat") }
+priv fn draft_id() -> ui.Id { ui.key("root").child("body").child("main").child("panel").child("talk").child("foot").child("composer").child("field").child("text") }
+
+pub fn Window.open(move start: Start, move screen: Screen) -> Option<Window> needs { ui.WindowHost, Desktop, mascot_cg.CG } {
+    let sh = ui.Window.open(start.w, start.h, "bloodyagent", .Dark, .Standard { unified_toolbar: true, min_w_pt: WINDOW_MIN_W, min_h_pt: WINDOW_MIN_H })
+    if !sh.is_open() { sh.close(); return .None }
+    let .Some(doc) = ui.SharedDocument.new(ui.key("draft"), "", ui.doc.HistoryLimit {}, 2u64) else { sh.close(); return .None }
+    let .Some(pane) = doc.mount(ui.key("draft pane"), 1u64) else { sh.close(); return .None }
+    let host = sh.host_handle()
+    let scene = ui.Scene.open<Msg>(4096u64, start.w, start.h)
+    let want = wishes()
+    let ruler = Ruler.new()
+    ruler.host = host
+    let state = State {
+        screen: move screen
+        look: start.look ?? want.look
+        material: start.material ?? (if want.solid { Material.Solid } else { Material.Glass })
+        ruler: move ruler
+        art: [], out: [], placed: [], about: Prose {}, aim: []
+        doc: move doc
+        pane
+        rail: start.rail
+        details: start.details
+        drafts: Map.new<str, str>()
+    }
+    if want.still { scene.prefer(.Reduced) }
+    let parts = Parts { sh: move sh, scene: move scene, state: move state }
+    parts.dress()
+    parts.frame()
+    parts.write_here()
+    let w = Window {
+        host
+        room: std.hot.box_new<Parts>(move parts)
+        events: std.buf.filled<ui.engine.HostEvent>(64u64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+        start: move start
+        looked: std.perf.now_ns()
+    }
+    .Some(move w)
+}
+
+/// Shows a changed screen.
+pub fn Window.show(mut w: Window, move screen: Screen) needs { ui.WindowHost, mascot_cg.CG } {
+    let parts = std.hot.box_take<Parts>(w.room)
+    let moved = parts.state.screen.open != screen.open
+    if moved {
+        let old = parts.state.screen.open.clone()
+        parts.state.drafts.insert(old, parts.state.doc.text().to_owned())
+        parts.write(parts.state.drafts.lookup(screen.open) ?? "")
+    }
+    parts.state.screen = move screen
+    parts.faces()
+    parts.state.stale = true
+    parts.state.about_room = 0.0
+    if moved { parts.state.jump = true }
+    parts.scene.invalidate()
+    parts.frame()
+    if moved { parts.write_here() }
+    std.hot.box_put<Parts>(w.room, move parts)
+}
+
+/// Waits up to `wait_ms` for the person, and gives what they asked for. `.None` once the window is gone.
+pub fn Window.turn(mut w: Window, wait_ms: u64) -> Option<Vec<Action>> needs { ui.WindowHost, Desktop, Live, mascot_cg.CG } {
+    let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut w.events, 0u64, 64u64)
+    let n = ui.poll_live(w.host, wait_ms, mut into, Live.callback(), w.room)
+    let parts = std.hot.box_take<Parts>(w.room)
+    let alive = true
+    for i in 0u64..n {
+        if !ui.engine.route_event_step_with(mut parts.sh, into[i], mut parts.scene, mut parts.state, draw, on) { alive = false; break }
+    }
+    if alive {
+        let now = std.perf.now_ns()
+        if now - w.looked > 1_000_000_000u64 {
+            w.looked = now
+            let want = wishes()
+            let look = w.start.look ?? want.look
+            let material = w.start.material ?? (if want.solid { Material.Solid } else { Material.Glass })
+            if look != parts.state.look || material != parts.state.material {
+                parts.state.look = look
+                parts.state.material = material
+                parts.dress()
+                parts.scene.invalidate()
+            }
+            parts.scene.prefer(if want.still { .Reduced } else { .Full })
+        }
+        if parts.state.screen.working {
+            let beat = now / 320_000_000u64
+            if beat != parts.state.beat { parts.state.beat = beat; parts.scene.invalidate() }
+        }
+        parts.frame()
+    }
+    let out = std.mem.take(mut parts.state.out)
+    std.hot.box_put<Parts>(w.room, move parts)
+    if alive { .Some(move out) } else { .None }
+}
+
+/// Writes what the window last drew to a PNG. The desktop's glass is not in it.
+pub fn Window.picture(mut w: Window, path: str) -> bool needs { ui.WindowHost } {
+    let parts = std.hot.box_take<Parts>(w.room)
+    let ok = parts.sh.screenshot(path)
+    std.hot.box_put<Parts>(w.room, move parts)
+    ok
+}
+
+/// The longest frame since the last time this was asked, in microseconds.
+pub fn Window.slowest(mut w: Window) -> u64 {
+    let parts = std.hot.box_take<Parts>(w.room)
+    let us = parts.slowest
+    parts.slowest = 0u64
+    std.hot.box_put<Parts>(w.room, move parts)
+    us
+}
+
+pub fn Window.close(move w: Window) needs { ui.WindowHost } {
+    let parts = std.hot.box_into_inner<Parts>(w.room)
+    parts.sh.close()
+}
+
+/// Called by the system while the person drags an edge of the window.
+@c_fn("bloodyagent_kit_live")
+pub fn live(host: u64, ev: ui.engine.HostEvent, room: u64) -> u64 needs { ui.WindowHost } {
+    if room == 0u64 { return 0u64 }
+    let parts = std.hot.box_take<Parts>(room)
+    let _ = ui.engine.route_event_step_with(mut parts.sh, ev, mut parts.scene, mut parts.state, draw, on)
+    parts.frame()
+    std.hot.box_put<Parts>(room, move parts)
+    1u64
+}
+
+/// Lays out and draws what changed. Asleep when nothing did.
+fn Parts.frame(mut p: Parts) needs { ui.WindowHost } {
+    let began = std.perf.now_ns()
+    defer p.slowest = std.num.max(p.slowest, (std.perf.now_ns() - began) / 1000u64)
+    let busy = p.scene.wants_frame_now()
+    if p.state.clear_draft {
+        p.state.clear_draft = false
+        p.write("")
+    }
+    if p.state.delta is .Some(d) {
+        p.scene.reconcile_document(p.state.doc, d)
+        p.state.delta = .None
+    }
+    if !p.state.clip.is_empty() {
+        let _ = p.sh.clipboard_write(p.state.clip)
+        p.state.clip = ""
+    }
+    let edge = p.sh.titlebar_insets()
+    p.state.near = edge.left
+    p.state.far = edge.right
+    p.state.scroll = p.scene.scroll_of(chat_id())
+    let size = p.scene.vp()
+    if p.state.settle(size.w, size.h) {
+        p.scene.invalidate()
+        let _ = p.scene.set_host_scroll(chat_id(), p.state.scroll, .Settled, std.perf.now_ns())
+    }
+    let _ = p.sh.set_cursor(p.scene.cursor())
+    if !busy && !p.scene.wants_frame_now() { return }
+    let kind = p.scene.step_host_with(p.state, mut p.sh, draw)
+    if !(kind is .Idle) { let _ = p.sh.present(mut p.scene, kind, p.scene.wants_frame()) }
+}
+
+/// The next key goes to the composer.
+fn Parts.write_here(mut p: Parts) needs { ui.WindowHost } {
+    p.scene.input_with(mut p.state, .Focus { id: draft_id() }, draw, on)
+    p.frame()
+}
+
+/// Puts `text` in the composer in place of what is there.
+fn Parts.write(mut p: Parts, text: str) {
+    let n = p.state.doc.len()
+    if n == 0u64 && text.is_empty() { return }
+    let rev = p.state.doc.rev()
+    let _ = p.scene.edit_document(mut p.state.doc, draft_id(), rev, .Replace { selection: ui.doc.Selection { anchor: 0u64, caret: n }, text: text.clone() })
+}
+
+/// Gives the window its look: light or dark, glass or solid, and the mascots that go with it.
+fn Parts.dress(mut p: Parts) needs { ui.WindowHost, mascot_cg.CG } {
+    let dark = p.state.look is .Dark
+    let _ = p.sh.set_theme(if dark { .Dark } else { .Light })
+    let _ = p.sh.set_traffic_light_inset(.Some(ui.TrafficLightInset { start: LIGHTS_X, top: TOP_LINE - 8.0 }))
+    if p.state.material is .Glass { if !p.sh.set_glass(glass(p.state.look)) { p.state.material = .Solid } } else { let _ = p.sh.set_glass(ui.GlassKnobs.off()) }
+    p.faces()
+}
+
+/// Draws the faces this screen needs and does not have yet.
+fn Parts.faces(mut p: Parts) needs { ui.WindowHost, mascot_cg.CG } {
+    for i in 0u64..p.state.screen.bots.len() {
+        let who = p.state.screen.bots[i].mascot
+        let here = p.state.screen.bots[i].id == p.state.screen.open
+        for pt in MASCOT_SIZES {
+            if pt != 36u64 && !here { continue }
+            let have = false
+            for a in p.state.art { if a.look == p.state.look && a.pt == pt && mascot.look_eq(a.mascot.drop, who.drop) { have = true } }
+            if have { continue }
+            let scale = p.sh.ui_scale().to_f64()
+            let px = (pt.to_f64() * scale + 0.5).to_u64()
+            let big = mascot_cg.render_look(who.drop, mascot.S_IDLE, pt.to_f64(), scale * 4.0, if p.state.look is .Dark { 1u64 } else { 0u64 }, 0u64, mascot.STYLE_A)
+            let small = shrink(big, px)
+            let id = p.sh.upload_image(small.view_of(), px, px)
+            p.state.art.push(Art { look: p.state.look, mascot: who, pt, id })
+        }
+    }
+}
+
+/// A smaller square picture without the empty margins, every pixel the fair average of those it
+/// covers. The colours come in already multiplied by their alpha and go out plain.
+priv fn shrink(img: mascot_cg.Bitmap, px: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(px * px * 4u64)
+    let all = img.width
+    let (l, r0, t, b0) = (all, 0u64, all, 0u64)
+    for y in 0u64..all { for x in 0u64..all {
+        if img.pixels[(y * all + x) * 4u64 + 3u64] > 110u8 {
+            l = std.num.min(l, x)
+            r0 = std.num.max(r0, x + 1u64)
+            t = std.num.min(t, y)
+            b0 = std.num.max(b0, y + 1u64)
+        }
+    } }
+    let n = std.num.min(std.num.max(r0.saturating_sub(l), b0.saturating_sub(t)) + 4u64, all)
+    let left = std.num.min((l + r0).saturating_sub(n) / 2u64, all - n)
+    let top = std.num.min((t + b0).saturating_sub(n) / 2u64, all - n)
+    for y in 0u64..px {
+        let y0 = y * n / px
+        let y1 = std.num.max((y + 1u64) * n / px, y0 + 1u64)
+        for x in 0u64..px {
+            let x0 = x * n / px
+            let x1 = std.num.max((x + 1u64) * n / px, x0 + 1u64)
+            let sum: [u64; 4] = [0u64; 4]
+            for j in y0..y1 { for i in x0..x1 {
+                let k = ((top + j) * all + left + i) * 4u64
+                for c in 0u64..4u64 { sum[c] += img.pixels[k + c].to_u64() }
+            } }
+            for c in 0u64..3u64 { out.push(std.num.min(sum[c] * 255u64 / std.num.max(sum[3], 1u64), 255u64).to_u8()) }
+            out.push((sum[3] / ((y1 - y0) * (x1 - x0))).to_u8())
+        }
+    }
+    out
+}

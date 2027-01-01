@@ -1,0 +1,42 @@
+/// Everything the kit asks of the desktop that `ui` does not answer. This is the only file that
+/// knows AppKit; another platform answers the same questions in its own way.
+namespace kit
+
+@derive(Copy) @repr(transparent)
+priv struct Ref { priv raw: u64 }
+
+extern service Desktop {
+    priv fn push() -> u64 = "objc_autoreleasePoolPush"
+    priv fn pop(pool: u64) = "objc_autoreleasePoolPop"
+    @objc_class("NSApplication") priv fn app_class() -> Ref
+    @objc("sharedApplication") priv fn shared(c: Ref) -> Ref
+    @objc("effectiveAppearance") priv fn appearance(app: Ref) -> Ref
+    @objc("name") priv fn name(of: Ref) -> Ref
+    @objc("UTF8String") priv fn utf8(text: Ref) -> std.ffi.CStr
+    @objc_class("NSWorkspace") priv fn workspace_class() -> Ref
+    @objc("sharedWorkspace") priv fn workspace(c: Ref) -> Ref
+    @objc("accessibilityDisplayShouldReduceTransparency") priv fn solid(w: Ref) -> bool
+    @objc("accessibilityDisplayShouldReduceMotion") priv fn still(w: Ref) -> bool
+}
+
+/// What the person has asked of their desktop.
+@derive(Copy, Eq)
+priv struct Wishes {
+    look: Look
+    /// No see-through surfaces.
+    solid: bool
+    /// No movement.
+    still: bool
+}
+
+priv fn wishes() -> Wishes needs { Desktop } {
+    let pool = Desktop.push()
+    defer Desktop.pop(pool)
+    let name = Desktop.utf8(Desktop.name(Desktop.appearance(Desktop.shared(Desktop.app_class())))).to_str() ?? ""
+    let w = Desktop.workspace(Desktop.workspace_class())
+    Wishes {
+        look: if name.contains("Dark") { .Dark } else { .Light }
+        solid: Desktop.solid(w)
+        still: Desktop.still(w)
+    }
+}

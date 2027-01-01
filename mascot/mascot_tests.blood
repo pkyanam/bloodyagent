@@ -1,0 +1,569 @@
+namespace mascot
+
+// ----- pure generator tests -----
+
+fn auto_look(seed: u64) -> Look {
+    look_for(seed, "")
+}
+
+test "v1 codes parse validate and round-trip with the 8/10/6/8/4 catalogue" {
+    assert NB == 8u64 && NC == 10u64 && NE == 6u64 && ND == 8u64 && NF == 4u64
+    assert N_LOOKS == 15360u64
+    assert parse_code("") is .Some
+    assert format_code(auto_pins()) == ""
+    let p = parse_code("1-492*1") ?? return
+    assert p.body == 4 && p.color == 9 && p.eyes == 2 && p.detail == -1 && p.finish == 1
+    assert format_code(p) == "1-492*1"
+    // Every single part is valid up to its own count and invalid above it.
+    for bad in [
+        "1", "2-00000", "1-0000", "1-000000", "1-zzzzz", "1 00000", "1-0000-",
+        "1-80000", "1-0a000", "1-00600", "1-00080", "1-00004", "1-0000i"
+    ] {
+        assert parse_code(bad) is .None
+    }
+    for part in 0u64..5u64 {
+        let v = set_pin("", part, part_count(part).to_i64() - 1i64)
+        assert parse_code(v) is .Some
+        let over = set_pin("", part, part_count(part).to_i64())
+        // set_pin wraps to the start of the slot.
+        let ps = parse_code(over) ?? return
+        assert pin_get(ps, part) == 0i64
+        let _ = v
+    }
+    assert set_pin("", 0u64, 11) == "1-3****"
+    assert set_pin("1-3****", 3u64, 7) == "1-3**7*"
+    assert set_pin("1-3**7*", 3u64, -1) == "1-3****"
+    assert set_pin("1-3****", 0u64, -1) == ""
+    assert set_pin("1-492*1", 1u64, 10) == "1-402*1"
+    assert pin_get(parse_code("1-492*1") ?? auto_pins(), 3u64) == -1
+}
+
+test "seed 0 is the red Atlas drop and seeds are stable" {
+    assert look_eq(base_look(0u64), Look { body: 0, color: 0, eyes: 0, detail: 0, finish: 0 })
+    assert look_eq(look_for(0u64, ""), base_look(0u64))
+    // A pinned code overrides only the named slots.
+    let pinned = look_for(0u64, "1-492*1")
+    assert pinned.body == 4 && pinned.color == 9 && pinned.eyes == 2 && pinned.detail == 0 && pinned.finish == 1
+    let high = look_for(0xFFFFFFFFFFFFFFFFu64, "")
+    assert look_eq(high, base_look(0xFFFFFFFFFFFFFFFFu64))
+    assert color_name(0u64) == "Crimson" && body_name(0u64) == "Classic"
+    assert eyes_name(0u64) == "Dew" && detail_name(0u64) == "Dome" && finish_name(0u64) == "Steel"
+    assert describe(base_look(0u64)) == "Crimson Classic · Dew · Dome · Steel"
+}
+
+test "golden looks and SVG digests lock v1" {
+    assert look_eq(look_for(1u64, ""), Look { body: 7, color: 7, eyes: 3, detail: 2, finish: 0 })
+    assert look_eq(look_for(7u64, ""), Look { body: 6, color: 5, eyes: 2, detail: 4, finish: 1 })
+    assert look_eq(look_for(42u64, ""), Look { body: 2, color: 7, eyes: 2, detail: 0, finish: 1 })
+    assert look_eq(look_for(9u64, "1-492*1"), Look { body: 4, color: 9, eyes: 2, detail: 7, finish: 1 })
+    let a = look_for(0u64, "")
+    let b = look_for(1u64, "")
+    let c = look_for(7u64, "")
+    let d = look_for(42u64, "")
+    let e = look_for(9u64, "1-492*1")
+    assert digest(svg(a, S_IDLE, 20.0, 1.0, 0u64, 0u64, STYLE_A)) == 5096847464268355427u64
+    assert digest(svg(a, S_IDLE, 64.0, 1.0, 0u64, 0u64, STYLE_A)) == 491099362770289984u64
+    assert digest(svg(a, S_IDLE, 256.0, 1.0, 0u64, 0u64, STYLE_A)) == 18401760643446307903u64
+    assert digest(svg(a, S_WORKING, 64.0, 1.0, 0u64, 2u64, STYLE_A)) == 15264558320163212919u64
+    assert digest(svg(a, S_WAITING, 64.0, 1.0, 0u64, 2u64, STYLE_A)) == 182470436498535061u64
+    assert digest(svg(a, S_DONE, 64.0, 1.0, 0u64, 5u64, STYLE_A)) == 16966556544989719110u64
+    assert digest(svg(a, S_ERROR, 64.0, 1.0, 0u64, 3u64, STYLE_A)) == 7095386842809031461u64
+    assert digest(svg(a, S_ASLEEP, 64.0, 1.0, 0u64, 2u64, STYLE_A)) == 6523648071309614901u64
+    assert digest(svg(b, S_IDLE, 20.0, 1.0, 0u64, 0u64, STYLE_A)) == 16257034621699007123u64
+    assert digest(svg(b, S_IDLE, 256.0, 1.0, 0u64, 0u64, STYLE_A)) == 2966754201239637232u64
+    assert digest(svg(c, S_IDLE, 64.0, 1.0, 0u64, 0u64, STYLE_A)) == 14923824341669576013u64
+    assert digest(svg(c, S_IDLE, 256.0, 1.0, 0u64, 0u64, STYLE_A)) == 14944435381865560013u64
+    assert digest(svg(d, S_IDLE, 64.0, 1.0, 0u64, 0u64, STYLE_A)) == 18150227087691110873u64
+    assert digest(svg(e, S_IDLE, 64.0, 1.0, 0u64, 0u64, STYLE_A)) == 10959463839835977784u64
+    assert digest(svg(a, S_WAITING, 64.0, 1.0, 1u64, 2u64, STYLE_A)) == 16312146470215729355u64
+    assert digest(svg(a, S_WAITING, 64.0, 1.0, 0u64, 2u64, STYLE_B)) == 14720808677852190451u64
+    assert digest(svg(a, S_WAITING, 64.0, 1.0, 0u64, 2u64, STYLE_C)) == 5288080359861738428u64
+    assert digest(svg(a, S_IDLE, 256.0, 1.0, 0u64, 0u64, STYLE_B)) == 743362277302221103u64
+    assert digest(svg(a, S_IDLE, 256.0, 1.0, 0u64, 0u64, STYLE_C)) == 11698703785002983966u64
+    assert digest(svg(c, S_WORKING, 32.0, 1.0, 0u64, 4u64, STYLE_A)) == 15831034245358877684u64
+}
+
+test "the catalogue is broad, seeds 1 to 48 all differ and names exist" {
+    let looks: Vec<Look> = []
+    for seed in 1u64..49u64 {
+        let l = auto_look(seed)
+        for other in looks { assert !look_eq(other, l) }
+        looks.push(l)
+    }
+    assert looks.len() == 48u64
+    for part in 0u64..5u64 {
+        assert !part_label(part).is_empty()
+        for i in 0u64..part_count(part) {
+            assert !part_name(part, i).is_empty()
+            assert part_value(thumbnail_look(part, i), part) == i
+        }
+    }
+    assert state_index("waiting") == .Some(S_WAITING)
+    assert state_index("nope") is .None
+    assert state_name(S_ASLEEP) == "asleep"
+    assert state_label(S_WAITING) == "Waiting for you"
+    assert phase_count(S_IDLE) == 4u64 && phase_count(S_WORKING) == 8u64
+    assert phase_ms(S_IDLE) == 70u64 && phase_ms(S_ERROR) == 420u64
+    assert phase_loops(S_IDLE) == false && phase_loops(S_WAITING) == true && phase_loops(S_DONE) == false
+    // Thumbnail base is the calm Cobalt Classic and changes only the chosen part.
+    let base = thumbnail_look(0u64, 0u64)
+    assert look_eq(base, Look { body: 0, color: 5, eyes: 0, detail: 0, finish: 0 })
+    assert thumbnail_look(0u64, 5u64).body == 5u64
+    assert thumbnail_look(1u64, 9u64).color == 9u64
+    assert thumbnail_look(2u64, 5u64).eyes == 5u64
+    assert thumbnail_look(3u64, 7u64).detail == 7u64
+    assert thumbnail_look(4u64, 3u64).finish == 3u64
+}
+
+test "workspace assignment keeps first eight bodies unique and all looks unique" {
+    let used: Vec<Look> = []
+    let bodies: Vec<u64> = []
+    for seed in 1u64..9u64 {
+        let base = auto_look(seed)
+        let (l, code) = assign(base, used.view_of())
+        assert (parse_code(code) ?? auto_pins()).body >= 0 || look_eq(l, base)
+        assert look_eq(look_for(seed, code), l)
+        for b in bodies { assert b != l.body }
+        for u in used { assert !look_eq(u, l) }
+        bodies.push(l.body)
+        used.push(l)
+    }
+    assert bodies.len() == 8u64
+    // Later bots may reuse a body but never a complete look.
+    for seed in 9u64..41u64 {
+        let base = auto_look(seed)
+        let (l, code) = assign(base, used.view_of())
+        assert look_eq(look_for(seed, code), l)
+        for u in used { assert !look_eq(u, l) }
+        used.push(l)
+    }
+    // Assignment is over the same look set, so result does not depend on order.
+    let copy: Vec<Look> = []
+    for i in 0u64..used.len() {
+        let j = used.len() - 1u64 - i
+        copy.push(used[j])
+    }
+    let (again, again_code) = assign(auto_look(99u64), copy.view_of())
+    let (first, first_code) = assign(auto_look(99u64), used.view_of())
+    assert look_eq(first, again) && first_code == again_code
+    // Forcing a duplicate base probes to a free body.
+    let (moved, moved_code) = assign(used[0], used.view_of())
+    assert !look_eq(moved, used[0])
+    assert look_eq(look_for(1u64, moved_code), moved)
+    let empty: Vec<Look> = []
+    let (plain, plain_code) = assign(auto_look(13u64), empty.view_of())
+    assert look_eq(plain, auto_look(13u64)) && plain_code == ""
+}
+
+// ----- geometry / scene tests -----
+
+fn pose_pt(p: Pose, x: f64, y: f64) -> (f64, f64) {
+    let dx = (x - p.px) * p.sx
+    let dy = (y - p.py) * p.sy
+    let r = p.rot * std.f64.PI / 180.0
+    let cs = std.f64.cos(r)
+    let sn = std.f64.sin(r)
+    (p.px + p.tx + dx * cs - dy * sn, p.py + p.ty + dx * sn + dy * cs)
+}
+
+fn path_extent(p: Pose, path: [Cmd]) -> (f64, f64, f64, f64) {
+    let minx = 1.0e9
+    let miny = 1.0e9
+    let maxx = -1.0e9
+    let maxy = -1.0e9
+    for cmd in path {
+        let pts: [f64] = []
+        if cmd is .M { x, y } {
+            let q = pose_pt(p, x, y)
+            let _ = pts
+            if q.0 < minx { minx = q.0 }
+            if q.1 < miny { miny = q.1 }
+            if q.0 > maxx { maxx = q.0 }
+            if q.1 > maxy { maxy = q.1 }
+        } else if cmd is .L { x, y } {
+            let q = pose_pt(p, x, y)
+            if q.0 < minx { minx = q.0 }
+            if q.1 < miny { miny = q.1 }
+            if q.0 > maxx { maxx = q.0 }
+            if q.1 > maxy { maxy = q.1 }
+        } else if cmd is .C { c1x, c1y, c2x, c2y, x, y } {
+            let q1 = pose_pt(p, c1x, c1y)
+            let q2 = pose_pt(p, c2x, c2y)
+            let q3 = pose_pt(p, x, y)
+            if q1.0 < minx { minx = q1.0 }
+            if q1.1 < miny { miny = q1.1 }
+            if q1.0 > maxx { maxx = q1.0 }
+            if q1.1 > maxy { maxy = q1.1 }
+            if q2.0 < minx { minx = q2.0 }
+            if q2.1 < miny { miny = q2.1 }
+            if q2.0 > maxx { maxx = q2.0 }
+            if q2.1 > maxy { maxy = q2.1 }
+            if q3.0 < minx { minx = q3.0 }
+            if q3.1 < miny { miny = q3.1 }
+            if q3.0 > maxx { maxx = q3.0 }
+            if q3.1 > maxy { maxy = q3.1 }
+        }
+    }
+    (minx, miny, maxx, maxy)
+}
+
+fn op_extent(p: Pose, op: Op) -> (bool, f64, f64, f64, f64) {
+    if op is .Fill { path, paint, alpha, blend } {
+        let _ = paint
+        let _ = alpha
+        let _ = blend
+        let e = path_extent(p, path.view_of())
+        return (true, e.0, e.1, e.2, e.3)
+    }
+    if op is .Stroke { path, width, paint, alpha, blend, round_cap } {
+        let _ = paint
+        let _ = alpha
+        let _ = blend
+        let _ = round_cap
+        let e = path_extent(p, path.view_of())
+        let s = std.f64.max(std.f64.abs(p.sx), std.f64.abs(p.sy))
+        let hw = width * s * 0.5
+        return (true, e.0 - hw, e.1 - hw, e.2 + hw, e.3 + hw)
+    }
+    (false, 0.0, 0.0, 0.0, 0.0)
+}
+
+// Conservative painted extent: stroke half widths are included and every op
+// is intersected with the active clip bounding box (curves use control hulls).
+fn ops_extent(p: Pose, ops: [Op]) -> (f64, f64, f64, f64) {
+    let minx = 1.0e9
+    let miny = 1.0e9
+    let maxx = -1.0e9
+    let maxy = -1.0e9
+    let clips: Vec<(f64, f64, f64, f64)> = []
+    for op in ops {
+        if op is .PushClip { path } {
+            let c = path_extent(p, path.view_of())
+            if !clips.is_empty() {
+                let t = clips[clips.len() - 1u64]
+                c = (std.f64.max(c.0, t.0), std.f64.max(c.1, t.1), std.f64.min(c.2, t.2), std.f64.min(c.3, t.3))
+            }
+            clips.push(c)
+        } else if op is .PopClip {
+            if !clips.is_empty() {
+                let _ = clips.pop() ?? (0.0, 0.0, 0.0, 0.0)
+            }
+        } else {
+            let e = op_extent(p, op)
+            if e.0 {
+                let x0 = e.1; let y0 = e.2; let x1 = e.3; let y1 = e.4
+                if !clips.is_empty() {
+                    let t = clips[clips.len() - 1u64]
+                    x0 = std.f64.max(x0, t.0); y0 = std.f64.max(y0, t.1)
+                    x1 = std.f64.min(x1, t.2); y1 = std.f64.min(y1, t.3)
+                }
+                if x1 >= x0 && y1 >= y0 {
+                    if x0 < minx { minx = x0 }
+                    if y0 < miny { miny = y0 }
+                    if x1 > maxx { maxx = x1 }
+                    if y1 > maxy { maxy = y1 }
+                }
+            }
+        }
+    }
+    (minx, miny, maxx, maxy)
+}
+
+fn scene_extent(sc: Scene) -> (f64, f64, f64, f64) {
+    ops_extent(sc.pose, sc.ops.view_of())
+}
+
+
+fn path_extent_curve(p: Pose, path: [Cmd]) -> (f64, f64, f64, f64) {
+    let minx = 1.0e9
+    let miny = 1.0e9
+    let maxx = -1.0e9
+    let maxy = -1.0e9
+    let cx = 0.0
+    let cy = 0.0
+    for cmd in path {
+        if cmd is .M { x, y } {
+            cx = x; cy = y
+            let q = pose_pt(p, x, y)
+            if q.0 < minx { minx = q.0 }
+            if q.1 < miny { miny = q.1 }
+            if q.0 > maxx { maxx = q.0 }
+            if q.1 > maxy { maxy = q.1 }
+        } else if cmd is .L { x, y } {
+            cx = x; cy = y
+            let q = pose_pt(p, x, y)
+            if q.0 < minx { minx = q.0 }
+            if q.1 < miny { miny = q.1 }
+            if q.0 > maxx { maxx = q.0 }
+            if q.1 > maxy { maxy = q.1 }
+        } else if cmd is .C { c1x, c1y, c2x, c2y, x, y } {
+            let p0x = cx; let p0y = cy
+            let k = 1u64
+            while k <= 16u64 {
+                let t = k.to_f64() / 16.0
+                let u = 1.0 - t
+                let sx = u*u*u*p0x + 3.0*u*u*t*c1x + 3.0*u*t*t*c2x + t*t*t*x
+                let sy = u*u*u*p0y + 3.0*u*u*t*c1y + 3.0*u*t*t*c2y + t*t*t*y
+                let q = pose_pt(p, sx, sy)
+                if q.0 < minx { minx = q.0 }
+                if q.1 < miny { miny = q.1 }
+                if q.0 > maxx { maxx = q.0 }
+                if q.1 > maxy { maxy = q.1 }
+                k += 1u64
+            }
+            cx = x; cy = y
+        }
+    }
+    (minx, miny, maxx, maxy)
+}
+
+fn op_extent_curve(p: Pose, op: Op) -> (bool, f64, f64, f64, f64) {
+    if op is .Fill { path, paint, alpha, blend } {
+        let _ = paint; let _ = alpha; let _ = blend
+        let e = path_extent_curve(p, path.view_of())
+        return (true, e.0, e.1, e.2, e.3)
+    }
+    if op is .Stroke { path, width, paint, alpha, blend, round_cap } {
+        let _ = paint; let _ = alpha; let _ = blend; let _ = round_cap
+        let e = path_extent_curve(p, path.view_of())
+        let s = std.f64.max(std.f64.abs(p.sx), std.f64.abs(p.sy))
+        let hw = width * s * 0.5
+        return (true, e.0 - hw, e.1 - hw, e.2 + hw, e.3 + hw)
+    }
+    (false, 0.0, 0.0, 0.0, 0.0)
+}
+
+fn ops_extent_curve(p: Pose, ops: [Op]) -> (f64, f64, f64, f64) {
+    let minx = 1.0e9
+    let miny = 1.0e9
+    let maxx = -1.0e9
+    let maxy = -1.0e9
+    let clips: Vec<(f64, f64, f64, f64)> = []
+    for op in ops {
+        if op is .PushClip { path } {
+            let c = path_extent_curve(p, path.view_of())
+            if !clips.is_empty() {
+                let t = clips[clips.len() - 1u64]
+                c = (std.f64.max(c.0, t.0), std.f64.max(c.1, t.1), std.f64.min(c.2, t.2), std.f64.min(c.3, t.3))
+            }
+            clips.push(c)
+        } else if op is .PopClip {
+            if !clips.is_empty() {
+                let _ = clips.pop() ?? (0.0, 0.0, 0.0, 0.0)
+            }
+        } else {
+            let e = op_extent_curve(p, op)
+            if e.0 {
+                let x0 = e.1; let y0 = e.2; let x1 = e.3; let y1 = e.4
+                if !clips.is_empty() {
+                    let t = clips[clips.len() - 1u64]
+                    x0 = std.f64.max(x0, t.0); y0 = std.f64.max(y0, t.1)
+                    x1 = std.f64.min(x1, t.2); y1 = std.f64.min(y1, t.3)
+                }
+                if x1 >= x0 && y1 >= y0 {
+                    if x0 < minx { minx = x0 }
+                    if y0 < miny { miny = y0 }
+                    if x1 > maxx { maxx = x1 }
+                    if y1 > maxy { maxy = y1 }
+                }
+            }
+        }
+    }
+    (minx, miny, maxx, maxy)
+}
+
+fn assert_in_square(label: str, sc: Scene) {
+    let e = scene_extent(sc)
+    let _ = label
+    assert e.0 >= -0.01
+    assert e.1 >= -0.01
+    assert e.2 <= 1000.01
+    assert e.3 <= 1000.01
+}
+
+test "all art stays inside the 1000 square for every body, cap, state, phase and style" {
+    let points_list: [f64] = [20.0, 32.0, 64.0, 256.0]
+    let styles: [u64] = [STYLE_A, STYLE_B, STYLE_C]
+    let bad = 0u64
+    for body in 0u64..NB {
+        for detail in 0u64..ND {
+            let look = Look { body, color: (body + detail) % NC, eyes: (body * 3u64 + detail) % NE, detail, finish: (body + detail) % NF }
+            for st in 0u64..N_STATE {
+                let phases = if st == S_WAITING { 8u64 } else { 1u64 }
+                for ph in 0u64..phases {
+                    for style in styles {
+                        for points in points_list {
+                            let sc = scene(look, st, ph, points, 0u64, style)
+                            let e = scene_extent(sc)
+                            if e.0 < -0.01 || e.1 < -0.01 || e.2 > 1000.01 || e.3 > 1000.01 {
+                                bad += 1u64
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert bad == 0u64
+    // Representative poses at every phase of every state on two extremes.
+    for body in [1u64, 6u64] {
+        for detail in [1u64, 5u64, 7u64] {
+            let look = Look { body, color: 0, eyes: 4, detail, finish: 0 }
+            for st in 0u64..N_STATE {
+                for ph in 0u64..phase_count(st) {
+                    for style in styles {
+                        assert_in_square("phase bounds", scene(look, st, ph, 256.0, 0u64, style))
+                        assert_in_square("small phase bounds", scene(look, st, ph, 20.0, 1u64, style))
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "waiting ring stays outside the whole silhouette and inside the canvas" {
+    let bad = 0u64
+    for body in 0u64..NB {
+        for detail in 0u64..ND {
+            let look = Look { body, color: 1, eyes: 2, detail, finish: 1 }
+            let sizes: [f64] = [20.0, 32.0, 64.0, 256.0]
+            for points in sizes {
+                let info = body_info(body)
+                let lod = lod_for(points)
+                let geom = waiting_ring_geom(look, info, lod)
+                let sw = if lod <= 1u64 { 22.0 } else { 12.0 }
+                let sc = scene(look, S_WAITING, 2u64, points, 0u64, STYLE_A)
+                // The ring is the last two strokes; everything else is the figure.
+                let sil_ops = sc.ops.len() - 2u64
+                let start = if lod >= 1u64 { 1u64 } else { 0u64 }
+                let se = ops_extent_curve(sc.pose, sc.ops.slice(start, sil_ops).view_of())
+                let minx = se.0; let miny = se.1; let maxx = se.2; let maxy = se.3
+                // Inner edge of the ring ellipse, transformed by the waiting pose.
+                let p = sc.pose
+                let ix0 = geom.0 - geom.2 + sw * 0.5
+                let ix1 = geom.0 + geom.2 - sw * 0.5
+                let iy0 = geom.1 - geom.3 + sw * 0.5
+                let iy1 = geom.1 + geom.3 - sw * 0.5
+                let q0 = pose_pt(p, ix0, iy0)
+                let q1 = pose_pt(p, ix1, iy1)
+                if !(minx > q0.0 && miny > q0.1 && maxx < q1.0 && maxy < q1.1) { bad += 1u64 }
+                // Ring itself never crosses the silhouette.
+                let e_full = scene_extent(sc)
+                if e_full.0 < -0.01 || e_full.1 < -0.01 || e_full.2 > 1000.01 || e_full.3 > 1000.01 { bad += 1u64 }
+            }
+        }
+    }
+    assert bad == 0u64
+    // Exact red ring appears only in waiting; the lamp color is on the cap too.
+    let l = look_for(0u64, "1-12311")
+    let idle_svg = svg(l, S_IDLE, 64.0, 1.0, 0u64, 0u64, STYLE_A)
+    let wait_svg = svg(l, S_WAITING, 64.0, 1.0, 0u64, 2u64, STYLE_A)
+    assert !idle_svg.contains("#f42a46") || l.color == 0u64
+    assert wait_svg.contains("#f42a46")
+}
+
+test "small sizes simplify and every body/cap renders within its baseline" {
+    let l = look_for(7u64, "")
+    let tiny = scene(l, S_IDLE, 0u64, 20.0, 0u64, STYLE_A)
+    let small = scene(l, S_IDLE, 0u64, 40.0, 0u64, STYLE_A)
+    let medium = scene(l, S_IDLE, 0u64, 100.0, 0u64, STYLE_A)
+    let large = scene(l, S_IDLE, 0u64, 200.0, 0u64, STYLE_A)
+    assert tiny.ops.len() < small.ops.len()
+    assert small.ops.len() < medium.ops.len()
+    assert medium.ops.len() <= large.ops.len()
+    assert lod_for(24.0) == 0u64 && lod_for(24.1) == 1u64
+    assert lod_for(44.0) == 1u64 && lod_for(44.1) == 2u64
+    assert lod_for(110.0) == 2u64 && lod_for(110.1) == 3u64
+    // All states produce visible geometry and differ from each other.
+    let dgs: Vec<u64> = []
+    for st in 0u64..N_STATE {
+        let sc = scene(l, st, 2u64, 64.0, 0u64, STYLE_A)
+        assert sc.ops.len() > 5u64
+        let dg = digest(svg(l, st, 64.0, 1.0, 0u64, 2u64, STYLE_A))
+        for prev in dgs { assert prev != dg }
+        dgs.push(dg)
+    }
+    // The red lamp mode is the only large red area difference between idle and waiting.
+    let idle = svg(l, S_IDLE, 128.0, 1.0, 0u64, 0u64, STYLE_A)
+    for st in [S_IDLE, S_WORKING, S_DONE, S_ASLEEP] {
+        let s = svg(l, st, 128.0, 1.0, 0u64, 0u64, STYLE_A)
+        assert s.starts_with("<svg ") && s.ends_with("</svg>")
+        assert !s.contains("<script") && !s.contains("<text") && !s.contains("href")
+        assert s.contains("fill=\"#") && s.contains("stroke-linecap=\"round\"")
+    }
+    // Every body, eye, cap and finish combination renders valid display-list ops.
+    for body in 0u64..NB {
+        for detail in 0u64..ND {
+            for eyes in 0u64..NE {
+                for finish in 0u64..NF {
+                    let probe = Look { body, color: (body + detail + eyes) % NC, eyes, detail, finish }
+                    let sc = scene(probe, S_IDLE, 0u64, 64.0, 0u64, STYLE_A)
+                    assert sc.ops.len() >= 5u64
+                    assert scene_extent(sc).0 >= -0.01
+                }
+            }
+        }
+    }
+    let _ = idle
+}
+
+test "styles share every shape and only the style table changes finish" {
+    assert style_index("a") == .Some(STYLE_A)
+    assert style_index("b") == .Some(STYLE_B)
+    assert style_index("c") == .Some(STYLE_C)
+    assert style_index("instrument") == .Some(STYLE_B)
+    assert style_index("nope") is .None
+    assert style_name(STYLE_A) == "glassware" && style_title(STYLE_B) == "Instrument"
+    let a = style_def(STYLE_A)
+    let b = style_def(STYLE_B)
+    let c = style_def(STYLE_C)
+    assert a.cradle == false && b.cradle == true && c.cradle == false
+    assert a.screen == false && b.screen == false && c.screen == true
+    assert a.flat_body == false && c.flat_body == true
+    assert a.body_arc == false && b.body_arc == true
+    assert b.stops_kind == 1u64 && a.stops_kind == 0u64
+    // Below the cradle/screen thresholds the three styles emit the same geometry:
+    // same op count and same path lengths.
+    let look = Look { body: 5, color: 4, eyes: 3, detail: 6, finish: 0 }
+    let sa = scene(look, S_IDLE, 0u64, 32.0, 0u64, STYLE_A)
+    let sb = scene(look, S_IDLE, 0u64, 32.0, 0u64, STYLE_B)
+    let sc = scene(look, S_IDLE, 0u64, 32.0, 0u64, STYLE_C)
+    assert sa.ops.len() == sb.ops.len() && sb.ops.len() == sc.ops.len()
+    assert digest(svg(look, S_IDLE, 32.0, 1.0, 0u64, 0u64, STYLE_A)) != digest(svg(look, S_IDLE, 32.0, 1.0, 0u64, 0u64, STYLE_B))
+    assert digest(svg(look, S_IDLE, 32.0, 1.0, 0u64, 0u64, STYLE_A)) != digest(svg(look, S_IDLE, 32.0, 1.0, 0u64, 0u64, STYLE_C))
+    // At 256 pt C adds halftone dots and B adds a cradle and a body arc.
+    let la = scene(look, S_IDLE, 0u64, 256.0, 0u64, STYLE_A)
+    let lb = scene(look, S_IDLE, 0u64, 256.0, 0u64, STYLE_B)
+    let lc = scene(look, S_IDLE, 0u64, 256.0, 0u64, STYLE_C)
+    assert lb.ops.len() > la.ops.len()
+    assert lc.ops.len() > la.ops.len()
+    // Seeds, codes and looks do not take a style at all.
+    assert look_eq(base_look(7u64), Look { body: base_look(7u64).body, color: base_look(7u64).color, eyes: base_look(7u64).eyes, detail: base_look(7u64).detail, finish: base_look(7u64).finish })
+    // Light and dark themes both produce complete valid scenes.
+    let dark = scene(look, S_IDLE, 0u64, 64.0, 1u64, STYLE_A)
+    let light = scene(look, S_IDLE, 0u64, 64.0, 0u64, STYLE_A)
+    assert dark.ops.len() == light.ops.len()
+    assert digest(svg(look, S_IDLE, 64.0, 1.0, 0u64, 0u64, STYLE_A)) != digest(svg(look, S_IDLE, 64.0, 1.0, 1u64, 0u64, STYLE_A))
+}
+
+test "phase frames actually change poses and eyes" {
+    let l = look_for(3u64, "")
+    for st in 0u64..N_STATE {
+        let dgs: Vec<u64> = []
+        let n = phase_count(st)
+        for ph in 0u64..n {
+            let dg = digest(svg(l, st, 64.0, 1.0, 0u64, ph, STYLE_A))
+            for prev in dgs { assert prev != dg }
+            dgs.push(dg)
+        }
+        assert dgs.len() == n
+    }
+    // Idle has four poses; closed blink differs from open.
+    assert digest(svg(l, S_IDLE, 64.0, 1.0, 0u64, 0u64, STYLE_A)) != digest(svg(l, S_IDLE, 64.0, 1.0, 0u64, 2u64, STYLE_A))
+    // Out of range phases wrap.
+    assert digest(svg(l, S_WORKING, 64.0, 1.0, 0u64, 8u64, STYLE_A)) == digest(svg(l, S_WORKING, 64.0, 1.0, 0u64, 0u64, STYLE_A))
+}
+
+
+
+

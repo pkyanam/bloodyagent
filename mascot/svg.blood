@@ -1,0 +1,130 @@
+namespace mascot
+
+// SVG backend for the same display list used by the native rasterizer.
+
+fn fmt_num(v: f64) -> str {
+    let r = std.f64.round(v * 100.0) / 100.0
+    if r == 0.0 { return "0" }
+    "${r}"
+}
+
+fn hex2(b: u8) -> str {
+    let hi = b >> 4u8
+    let lo = b & 15u8
+    let s = "0123456789abcdef"
+    "${std.text.from_scalar(s.byte(hi.to_u64()).to_u32())}${std.text.from_scalar(s.byte(lo.to_u64()).to_u32())}"
+}
+
+fn hex_color(col: Color) -> str {
+    let r = (std.f64.clamp(col.r, 0.0, 1.0) * 255.0 + 0.5).to_i64().to_u8()
+    let g = (std.f64.clamp(col.g, 0.0, 1.0) * 255.0 + 0.5).to_i64().to_u8()
+    let b = (std.f64.clamp(col.b, 0.0, 1.0) * 255.0 + 0.5).to_i64().to_u8()
+    "#${hex2(r)}${hex2(g)}${hex2(b)}"
+}
+
+fn svg_d(cmds: [Cmd]) -> str {
+    let out = ""
+    for cmd in cmds {
+        if cmd is .M { x, y } {
+            out.push("M${fmt_num(x)} ${fmt_num(y)}")
+        } else if cmd is .L { x, y } {
+            out.push("L${fmt_num(x)} ${fmt_num(y)}")
+        } else if cmd is .C { c1x, c1y, c2x, c2y, x, y } {
+            out.push("C${fmt_num(c1x)} ${fmt_num(c1y)} ${fmt_num(c2x)} ${fmt_num(c2y)} ${fmt_num(x)} ${fmt_num(y)}")
+        } else {
+            out.push("Z")
+        }
+    }
+    out
+}
+
+fn svg_stops(stops: [Stop]) -> str {
+    let out = ""
+    for s in stops {
+        out.push("<stop offset=\"${fmt_num(s.off)}\" stop-color=\"${hex_color(s.col)}\"")
+        if s.col.a < 0.999 {
+            out.push(" stop-opacity=\"${fmt_num(clamp01(s.col.a))}\"")
+        }
+        out.push("/>")
+    }
+    out
+}
+
+fn paint_def(paint: Paint, id: str, mut defs: Vec<str>) -> str {
+    if paint is .Flat { col } {
+        let _ = col
+        return id.clone()
+    }
+    if paint is .Linear { x1, y1, x2, y2, stops } {
+        let s = "<linearGradient id=\"${id}\" gradientUnits=\"userSpaceOnUse\" x1=\"${fmt_num(x1)}\" y1=\"${fmt_num(y1)}\" x2=\"${fmt_num(x2)}\" y2=\"${fmt_num(y2)}\">${svg_stops(stops.view_of())}</linearGradient>"
+        defs.push(s)
+        return "url(#${id})"
+    }
+    if paint is .Radial { cx, cy, rx, ry, stops } {
+        let s = "<radialGradient id=\"${id}\" gradientUnits=\"userSpaceOnUse\" cx=\"0\" cy=\"0\" r=\"1\" gradientTransform=\"translate(${fmt_num(cx)} ${fmt_num(cy)}) scale(${fmt_num(rx)} ${fmt_num(ry)})\">${svg_stops(stops.view_of())}</radialGradient>"
+        defs.push(s)
+        return "url(#${id})"
+    }
+    let _ = defs
+    id.clone()
+}
+
+fn svg_paint_attrs(paint0: Paint, alpha: f64, is_fill: bool, id: str, mut defs: Vec<str>, mut out: Vec<str>) {
+    let prop = if is_fill { "fill" } else { "stroke" }
+    if paint0 is .Flat { col } {
+        let a = clamp01(col.a * alpha)
+        let _ = defs
+        out.push(" ${prop}=\"${hex_color(col)}\"")
+        if a < 0.999 {
+            out.push(" ${prop}-opacity=\"${fmt_num(a)}\"")
+        }
+        return
+    }
+    let url = paint_def(paint0, id, mut defs)
+    out.push(" ${prop}=\"${url}\"")
+    if alpha < 0.999 {
+        out.push(" opacity=\"${fmt_num(clamp01(alpha))}\"")
+    }
+}
+
+pub fn scene_to_svg(sc: Scene, points: f64) -> str {
+    let defs: Vec<str> = []
+    let body: Vec<str> = []
+    let gid = 0u64
+    let cid = 0u64
+    for op in sc.ops {
+        if op is .Fill { path, paint, alpha, blend } {
+            let attrs: Vec<str> = []
+            gid += 1u64
+            svg_paint_attrs(paint, alpha, true, "g${gid}", mut defs, mut attrs)
+            let blend_attr = if blend == BLEND_SCREEN { " style=\"mix-blend-mode:screen\"" } else if blend == BLEND_MULTIPLY { " style=\"mix-blend-mode:multiply\"" } else { "" }
+            body.push("<path d=\"${svg_d(path.view_of())}\"${attrs[0]}${blend_attr}/>")
+        } else if op is .Stroke { path, width, paint, alpha, blend, round_cap } {
+            let attrs: Vec<str> = []
+            gid += 1u64
+            svg_paint_attrs(paint, alpha, false, "g${gid}", mut defs, mut attrs)
+            let cap = if round_cap { "round" } else { "butt" }
+            let blend_attr = if blend == BLEND_SCREEN { " style=\"mix-blend-mode:screen\"" } else if blend == BLEND_MULTIPLY { " style=\"mix-blend-mode:multiply\"" } else { "" }
+            body.push("<path d=\"${svg_d(path.view_of())}\" fill=\"none\"${attrs[0]} stroke-width=\"${fmt_num(width)}\" stroke-linecap=\"${cap}\" stroke-linejoin=\"round\"${blend_attr}/>")
+        } else if op is .PushClip { path } {
+            cid += 1u64
+            defs.push("<clipPath id=\"c${cid}\"><path d=\"${svg_d(path.view_of())}\"/></clipPath>")
+            body.push("<g clip-path=\"url(#c${cid})\">")
+        } else {
+            body.push("</g>")
+        }
+    }
+    let p = sc.pose
+    let identity = p.tx == 0.0 && p.ty == 0.0 && p.rot == 0.0 && p.sx == 1.0 && p.sy == 1.0
+    let open = if identity {
+        "<g>"
+    } else {
+        "<g transform=\"translate(${fmt_num(p.px + p.tx)} ${fmt_num(p.py + p.ty)}) rotate(${fmt_num(p.rot)}) scale(${fmt_num(p.sx)} ${fmt_num(p.sy)}) translate(${fmt_num(-p.px)} ${fmt_num(-p.py)})\">"
+    }
+    let out = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"${fmt_num(points)}\" height=\"${fmt_num(points)}\" viewBox=\"0 0 1000 1000\"><defs>"
+    for d in defs { out.push(d) }
+    out.push("</defs>${open}")
+    for e in body { out.push(e) }
+    out.push("</g></svg>")
+    out
+}

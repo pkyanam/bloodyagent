@@ -1,0 +1,221 @@
+/// Every colour, size and distance in the app. All of it is private to this package.
+namespace kit
+
+/// `ui` mixes see-through colours as light, not as numbers, so whites here are far fainter than
+/// they would be in a drawing program and blacks a little stronger.
+priv struct Paint {
+    dark: bool
+    solid_base: bool
+    /// Behind everything. On glass it is a thin veil, so that text stays readable and the panel
+    /// keeps its edge whatever lies behind the window.
+    base: ui.Color
+    /// The line round the panel.
+    edge: ui.Color
+    panel: ui.Color
+    bubble: ui.Color
+    mine: ui.Color
+    group: ui.Color
+    float: ui.Color
+    hair: ui.Color
+    text: ui.Color
+    quiet: ui.Color
+    /// In the sidebar, where what lies behind is glass or the base.
+    side_quiet: ui.Color
+    side_hover: ui.Color
+    side_press: ui.Color
+    picked: ui.Color
+    hover: ui.Color
+    press: ui.Color
+    solid: ui.Color
+    on_solid: ui.Color
+    mark: ui.Color
+    select: ui.Color
+    clear: ui.Color
+    /// Details when they lie over the chat, and what dims the chat behind them.
+    sheet: ui.Color
+    veil: ui.Color
+}
+
+priv fn hex(rgb: u32, a: f32) -> ui.Color { ui.Color.from_rgb(rgb, a) }
+
+/// A colour that looks like `rgb` at strength `a` over the desktop's glass. The desktop mixes the
+/// window with its glass as numbers, not as light, so the light has to be worked out backwards.
+priv fn over_glass(rgb: u32, a: f32) -> ui.Color {
+    let c = ui.Color.from_rgb(rgb, 1.0)
+    ui.Color { r: under(c.r, a), g: under(c.g, a), b: under(c.b, a), a }
+}
+
+priv fn under(light: f32, a: f32) -> f32 {
+    let n = (if light <= 0.0031308 { light * 12.92 } else { 1.055 * std.f32.pow(light, 1.0 / 2.4) - 0.055 }) * a
+    (if n <= 0.04045 { n / 12.92 } else { std.f32.pow((n + 0.055) / 1.055, 2.4) }) / a
+}
+
+priv fn paint(look: Look, material: Material) -> Paint {
+    let solid = material is .Solid
+    let red = hex(0xF42A46u32, 1.0)
+    if look is .Dark {
+        Paint {
+            dark: true
+            solid_base: solid
+            base: if solid { hex(0x1B1B1Du32, 1.0) } else { over_glass(0x161618u32, 0.50) }
+            edge: if solid { ui.Color.clear() } else { hex(0xFFFFFFu32, 0.022) }
+            side_quiet: if solid { hex(0xA6A6ABu32, 1.0) } else { hex(0xBCBCC1u32, 1.0) }
+            side_hover: hex(0xFFFFFFu32, if solid { 0.014 } else { 0.005 })
+            side_press: hex(0xFFFFFFu32, if solid { 0.026 } else { 0.010 })
+            panel: hex(0x121213u32, 1.0)
+            bubble: hex(0x1E1E20u32, 1.0)
+            mine: hex(0x303033u32, 1.0)
+            group: hex(0x202022u32, 1.0)
+            float: hex(0x222224u32, 1.0)
+            hair: hex(0xFFFFFFu32, 0.022)
+            text: hex(0xF2F2F3u32, 1.0)
+            quiet: hex(0xA6A6ABu32, 1.0)
+            picked: hex(0xFFFFFFu32, if solid { 0.032 } else { 0.012 })
+            hover: hex(0xFFFFFFu32, 0.014)
+            press: hex(0xFFFFFFu32, 0.026)
+            solid: hex(0xF5F5F6u32, 1.0)
+            on_solid: hex(0x111112u32, 1.0)
+            mark: red
+            select: hex(0x4C8DFFu32, 0.42)
+            sheet: hex(0x171719u32, 1.0)
+            veil: hex(0x000000u32, 0.5)
+            clear: ui.Color.clear()
+        }
+    } else {
+        Paint {
+            dark: false
+            solid_base: solid
+            base: if solid { hex(0xEDEDEFu32, 1.0) } else { over_glass(0xE6E6E9u32, 0.60) }
+            edge: if solid { ui.Color.clear() } else { hex(0x000000u32, 0.13) }
+            side_quiet: if solid { hex(0x626268u32, 1.0) } else { hex(0x48484Eu32, 1.0) }
+            side_hover: hex(0x000000u32, 0.07)
+            side_press: hex(0x000000u32, 0.12)
+            panel: hex(0xFFFFFFu32, 1.0)
+            bubble: hex(0xF4F4F5u32, 1.0)
+            mine: hex(0xE7E7EAu32, 1.0)
+            group: hex(0xF5F5F6u32, 1.0)
+            float: hex(0xFFFFFFu32, 1.0)
+            hair: hex(0x000000u32, 0.12)
+            text: hex(0x19191Bu32, 1.0)
+            quiet: hex(0x626268u32, 1.0)
+            picked: hex(0x000000u32, 0.15)
+            hover: hex(0x000000u32, 0.07)
+            press: hex(0x000000u32, 0.12)
+            solid: hex(0x1B1B1Du32, 1.0)
+            on_solid: hex(0xFFFFFFu32, 1.0)
+            mark: red
+            select: hex(0x3B82F6u32, 0.28)
+            sheet: hex(0xFFFFFFu32, 1.0)
+            veil: hex(0x000000u32, 0.13)
+            clear: ui.Color.clear()
+        }
+    }
+}
+
+/// The desktop's glass, in one place.
+priv fn glass(look: Look) -> ui.GlassKnobs {
+    let dark = look is .Dark
+    ui.GlassKnobs {
+        glass_opacity: 1.0
+        frost_opacity: 0.0
+        tint_alpha: if dark { 0.30 } else { 0.25 }
+        corner_radius: 0.0
+        tint_rgb: if dark { 0x101012u32 } else { 0xF6F6F8u32 }
+        style: .Regular
+        appearance: if dark { .Dark } else { .Light }
+    }
+}
+
+// ----- Type -----
+
+@derive(Copy, Eq)
+priv enum Type { Body, Strong, Heading, Code, Label, Name, Title, Hello, Small }
+
+priv const TYPES: u64 = 4
+
+fn Type.size(t: Type) -> f32 {
+    match t {
+        .Body | .Strong => 16.0
+        .Heading => 18.0
+        .Code => 14.0
+        .Label | .Name => 15.0
+        .Title => 22.0
+        .Hello => 28.0
+        .Small => 13.0
+    }
+}
+
+fn Type.line(t: Type) -> f32 {
+    match t {
+        .Body | .Strong => 25.0
+        .Heading => 26.0
+        .Code => 22.0
+        .Label | .Name => 20.0
+        .Title => 28.0
+        .Hello => 36.0
+        .Small => 18.0
+    }
+}
+
+fn Type.face(t: Type) -> u8 {
+    match t {
+        .Strong | .Heading | .Title | .Hello => ui.FACE_SEMIBOLD
+        .Name => ui.FACE_MEDIUM
+        .Code => ui.FACE_MONO
+        .Body | .Label | .Small => ui.FACE_REGULAR
+    }
+}
+
+fn Type.font(t: Type) -> ui.Font { ui.Font.sized(t.size(), t.face()) }
+
+/// The slot of a prose type in the ruler's memory.
+fn Type.slot(t: Type) -> u64 {
+    match t { .Strong => 1u64, .Heading => 2u64, .Code => 3u64, _ => 0u64 }
+}
+
+// ----- Distance -----
+
+priv const WINDOW_MIN_W: f32 = 640.0
+priv const WINDOW_MIN_H: f32 = 480.0
+priv const LIGHTS_X: f32 = 20.0
+priv const MASCOT_SIZES: [u64; 4] = [28u64, 36u64, 112u64, 128u64]
+
+/// The panel floats in the glass by this much on three sides.
+priv const INSET: f32 = 8.0
+priv const PANEL_RADIUS: f32 = 18.0
+/// The middle of the top row: lights, sidebar button, bot name, close button.
+priv const TOP_LINE: f32 = 38.0
+priv const BUTTON: f32 = 40.0
+
+priv const RAIL: f32 = 84.0
+priv const SIDE: f32 = 264.0
+priv const SIDE_MIN: f32 = 200.0
+priv const SIDE_MAX: f32 = 360.0
+priv const ROW: f32 = 52.0
+priv const ROW_RADIUS: f32 = 14.0
+priv const ROW_EDGE: f32 = 12.0
+priv const MASCOT: f32 = 36.0
+priv const SIDE_TOP: f32 = 72.0
+
+priv const COLUMN: f32 = 860.0
+priv const COLUMN_EDGE: f32 = 28.0
+priv const BUBBLE: f32 = 664.0
+priv const BUBBLE_RADIUS: f32 = 20.0
+priv const BUBBLE_X: f32 = 18.0
+priv const BUBBLE_Y: f32 = 14.0
+priv const ENTRY_GAP: f32 = 18.0
+priv const WORKING: f32 = 46.0
+priv const CHAT_TOP: f32 = 92.0
+priv const CHAT_BOTTOM: f32 = 112.0
+
+priv const COMPOSER: f32 = 56.0
+priv const COMPOSER_MAX: f32 = 220.0
+priv const COMPOSER_LIFT: f32 = 20.0
+
+priv const DETAILS: f32 = 348.0
+priv const DETAILS_EDGE: f32 = 20.0
+priv const GROUP_RADIUS: f32 = 16.0
+/// Below this much room for the chat, details slide over it.
+priv const CHAT_MIN: f32 = 520.0
+/// Below this window width the sidebar is always a rail.
+priv const RAIL_BELOW: f32 = 760.0
