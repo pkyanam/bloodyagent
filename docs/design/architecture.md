@@ -21,6 +21,7 @@ Status: design for the next release. See also [computers](computers.md) and [too
    bagdesktop · bagvoice · Hex     helpers with Mac permissions, started only when needed
 ```
 
+- **Cryptography comes from the operating system.** Blood's own `std.crypto` and TLS are marked unaudited and not for production by their authors, so we do not use them for anything that protects a person.
 - **One file, four roles:** `bloody <command>`, `bloody core`, `bloody node`, `bloody mcp serve`. The app carries the same file inside it. The command in `~/.local/bin` is a link to that copy when the app is installed, so versions cannot drift. On Linux it is the download.
 - **The core is the only writer.** It owns the journal, runs turns, holds connections and timers. Everything else asks it. This ends duplicate work, file locks between processes, and polling.
 - **It starts by itself** when the app or a command needs it, and stops when nothing is open, running or scheduled. Keeping it running after the app closes, or after a restart, is a setting that is off until chosen.
@@ -69,9 +70,13 @@ A bot can answer with a small interface instead of a paragraph: a table to sort,
 
 ## The window
 
-- **Traffic lights** keep the system's own position with full clear space around them. Nothing of ours sits under or beside them closer than the system's margin. The layout reads the real button frames and safe areas, and adapts when they hide in full screen.
-- **Sidebar:** drag to resize between 200 and 360 points, double-click the edge to reset, drag past the minimum or press Command-Control-S to collapse to a rail of mascots. The button sits just past the divider, as in other Mac apps, and stays put when the sidebar moves. Width and state are remembered. Below 720 points wide it becomes the rail by itself.
-- The inspector on the right follows the same rules.
+**Foundation.** The app moves from hand-placed AppKit views to Blood's own UI package, `pkg/ui` (Metal, real layout, state in and view out), on Blood 0.0.30. Our tokens and components sit on top. Layout is described once and follows the window while it is being dragged, with no rebuild, flicker or lost state. System services that need AppKit (Keychain prompts, secure fields, the one stream view, menus) stay small islands behind an interface.
+
+- **Traffic lights** keep the system's own position with full clear space around them. The layout reads the real insets and adapts when they hide in full screen.
+- **Sidebar:** drag to resize between 200 and 360 points, double-click the edge to reset, drag past the minimum or press Command-Control-S to collapse to a rail of mascots. The button sits just past the divider and stays put. Width and state are remembered.
+- **One details panel, no icon strips.** Click the bot's name in the header. A panel opens on the right about that bot: its mascot, name and role; its computer; then a plain list with a short summary on each row: Memory, Routines, Tools, Access, Activity, Model. A row opens its page inside the same panel, with Back. Pending approvals appear at the top only when there are some. Nothing floats, and every control has words.
+- **Simple and advanced** are the same layout. Advanced keeps the panel open, and adds Model, handoffs inside Activity, and the terminal in the viewer.
+- **Responsive:** from 1040 points wide, three columns. From 720 to 1040, the panel slides over the chat and closes with Escape. Below 720, the sidebar is a rail. The chat column is never narrower than 420 or wider than 720.
 
 ## Addresses
 
@@ -85,6 +90,7 @@ Nothing secret ever travels in a link on any of them.
 
 ## Build order
 
+0. Move to Blood 0.0.30 and `pkg/ui`.
 1. Land computers, tools, mascots and the component library as libraries with tests.
 2. Move ownership into `bloody core` and turn the app and commands into clients.
 3. Secrets, then generated interface, on top of the core.
