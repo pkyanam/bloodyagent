@@ -25,7 +25,7 @@ below is guessed.
 | Rule | `registry.rules[]` | Exact simple command rule: `{bot, computer, program, args[], directOnly}`. |
 | Screen lease | `<team home>/computers/<id>/lease.json` | Right to drive the screen for a while. One per computer. |
 | Approval | journal request event + decision | Binds one exact action (`computer`, `tool`, `action_hash`). |
-| Journal event | `<team home>/events.jsonl` | `kind: "computer"` for tool calls, `kind: "lease"` for lease changes, `kind: "request"` / `approve` / `deny` for approvals. |
+| Journal event | `<team home>/events.jsonl` | `kind: "tool"` for tool calls (stable id `computer/<name>`, `source`, `status`, `action_hash`, `fence`; see [tools.md](tools.md)), `kind: "lease"` for lease changes, `kind: "request"` / `approve` / `deny` for approvals. |
 
 Storage (all private, mode 0600, under the workspace home from
 [teammates.md](teammates.md)):
@@ -59,6 +59,17 @@ computers/<id>/spend.json           cached cost-today per sandbox (documented us
 
 Computer ids are `[a-z0-9][a-z0-9_-]{0,31}` and cannot be `shared`. Unknown
 registry keys, unknown kinds, duplicate ids and dangling `shared` are refused.
+
+## Tool registry
+
+Every tool a bot can use goes through the tool registry in `tools.blood` (see
+[tools.md](tools.md)): `ToolDef` (stable id `source/name`, source, title,
+description, input schema, fingerprint, level), per-bot grants by source,
+`tools_check` as the one permission check, fingerprint-bound exact-action
+approvals, bounded `ToolResult`s, `tools_journal` (`kind: "tool"`). The shared
+computer is the built-in `computer` source (`tools_computer_source()`); MCP,
+connectors, Monid and skills register their own sources through
+`tools_register_source`.
 
 ## Provider interface
 

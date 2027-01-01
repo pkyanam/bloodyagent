@@ -78,53 +78,7 @@ fn comp_io_error(message: str) -> std.sys.IoError {
 }
 
 fn comp_agent_tools() -> Vec<bagvision.ToolSpec> {
-    let out: Vec<bagvision.ToolSpec> = []
-    out.push(bagvision.ToolSpec {
-        name: "run_command".clone(),
-        description: "Run a shell command on the shared Linux computer. Runs in your working folder unless cwd is given. 30 s timeout.".clone(),
-        parameters_json: "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"Shell command to run\"},\"cwd\":{\"type\":\"string\",\"description\":\"Optional working directory relative to your working folder\"}},\"required\":[\"command\"]}".clone(),
-    })
-    out.push(bagvision.ToolSpec {
-        name: "read_file".clone(),
-        description: "Read a UTF-8 text file on the shared computer. Relative paths start in your working folder.".clone(),
-        parameters_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}".clone(),
-    })
-    out.push(bagvision.ToolSpec {
-        name: "write_file".clone(),
-        description: "Atomically write (create or replace) a UTF-8 text file on the shared computer. Relative paths start in your working folder. At most 65536 bytes.".clone(),
-        parameters_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}".clone(),
-    })
-    out.push(bagvision.ToolSpec {
-        name: "list_files".clone(),
-        description: "List a folder on the shared computer. Defaults to your working folder.".clone(),
-        parameters_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}".clone(),
-    })
-    out.push(bagvision.ToolSpec {
-        name: "screenshot".clone(),
-        description: "Capture the shared screen as an image you can see. Refused while a person has control.".clone(),
-        parameters_json: "{\"type\":\"object\",\"properties\":{}}".clone(),
-    })
-    out.push(bagvision.ToolSpec {
-        name: "click".clone(),
-        description: "Click on the shared screen at pixel coordinates x, y (from a screenshot). Takes the screen lease automatically.".clone(),
-        parameters_json: "{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"},\"button\":{\"type\":\"string\",\"enum\":[\"left\",\"right\",\"middle\"]},\"count\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":3}},\"required\":[\"x\",\"y\"]}".clone(),
-    })
-    out.push(bagvision.ToolSpec {
-        name: "type_text".clone(),
-        description: "Type text into the focused window on the shared screen. Takes the screen lease automatically.".clone(),
-        parameters_json: "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}},\"required\":[\"text\"]}".clone(),
-    })
-    out.push(bagvision.ToolSpec {
-        name: "press_key".clone(),
-        description: "Press one key (return, tab, escape, arrows, f1-f12, a letter or digit) with optional modifiers (ctrl, shift, alt, super). Takes the screen lease automatically.".clone(),
-        parameters_json: "{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"},\"modifiers\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"ctrl\",\"shift\",\"alt\",\"super\"]}}},\"required\":[\"key\"]}".clone(),
-    })
-    out.push(bagvision.ToolSpec {
-        name: "scroll".clone(),
-        description: "Scroll up, down, left or right at the pointer (or at x, y). Takes the screen lease automatically.".clone(),
-        parameters_json: "{\"type\":\"object\",\"properties\":{\"direction\":{\"type\":\"string\",\"enum\":[\"up\",\"down\",\"left\",\"right\"]},\"amount\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":50},\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"}},\"required\":[\"direction\"]}".clone(),
-    })
-    out
+    tools_computer_specs()
 }
 
 fn comp_tool_is_screen_input(name: str) -> bool {
@@ -471,75 +425,12 @@ fn comp_note_tool(
     action_hash: str,
     fence: u64,
 ) needs { std.sys.Fs, std.sys.Clock } {
-    let e = event("computer", agent.clone(), boat_sanitize_inline(text, 400))
-    e.parent = parent
-    e.key = tool.clone()
-    e.computer = comp_id.clone()
-    e.tool = tool.clone()
-    e.command = boat_sanitize_inline(command_text, 500)
-    e.status = status.clone()
-    e.description = boat_sanitize_inline(desc, 400)
-    e.elapsed_ms = elapsed_ms
-    e.action_hash = action_hash.clone()
-    e.fence = fence
-    let _ = comp_journal_try_append(home, e)
+    let _ = tools_journal(home, agent, parent, "computer".clone(), "computer/${tool}", status, text, command_text, desc, elapsed_ms, action_hash, fence, comp_id);
 }
 
 fn comp_note_simple(home: str, agent: str, parent: u64, comp_id: str, tool: str, status: str, text: str, desc: str) needs { std.sys.Fs, std.sys.Clock } {
-    comp_note_tool(home, agent, parent, comp_id, tool, "", status, text, desc, 0u64, "", 0u64)
-}
-
-// Appends an approval request and returns its journal id (0 on failure).
-fn comp_append_request(home: str, req_entry: Entry) -> u64 needs { std.sys.Fs, std.sys.Clock } {
-    let path = try { journal_path(home)? } catch { std.sys.IoError { .. } => return 0u64 }
-    let b = fresh_book()
-    let lock = try { std.sys.Fs.lock_path(path)? } catch { std.sys.IoError { .. } => return 0u64 }
-    defer std.sys.Fs.Lock.release(move lock)
-    let refreshed = try { b.refresh(path)? }
-    match refreshed {
-        .Ok(_) => {}
-        .Err(_) => return 0u64
-    }
-    let appended = try { b.append(path, req_entry.clone())? }
-    match appended {
-        .Ok(_) => {}
-        .Err(_) => return 0u64
-    }
-    b.entries[b.entries.len() - 1u64].id
-}
-
-// Reads the decision for a request: pending, approved, denied or void. An
-// approval only counts when computer, tool and action hash all match the
-// stored request exactly.
-fn comp_poll_decision(home: str, req_id: u64) -> str needs { std.sys.Fs, std.sys.Clock } {
-    let path = try { journal_path(home)? } catch { std.sys.IoError { .. } => return "void".clone() }
-    let b = fresh_book()
-    let lock = try { std.sys.Fs.lock_path(path)? } catch { std.sys.IoError { .. } => return "void".clone() }
-    defer std.sys.Fs.Lock.release(move lock)
-    let refreshed = try { b.refresh(path)? }
-    match refreshed {
-        .Ok(_) => {}
-        .Err(_) => return "void".clone()
-    }
-    if req_id == 0u64 || req_id > b.entries.len() {
-        return "void".clone()
-    }
-    let request = b.entries[req_id - 1u64].clone()
-    for e in b.entries {
-        if e.parent == req_id && (e.kind == "approve" || e.kind == "deny") {
-            if e.kind == "deny" {
-                return "denied".clone()
-            }
-            if e.computer == request.computer && e.tool == request.tool && e.action_hash == request.action_hash && !request.action_hash.is_empty() {
-                return "approved".clone()
-            }
-            return "void".clone()
-        }
-    }
-    if b.open.contains(req_id) {
-        return "pending".clone()
-    }
-    "void".clone()
+    let tool_id = if tool == "limit" || tool == "cancel" { "computer/turn".clone() } else { "computer/${tool}".clone() }
+    let _ = tools_journal(home, agent, parent, "computer".clone(), tool_id, status, text, "", desc, 0u64, "", 0u64, comp_id);
 }
 
 fn comp_turn_cancel_reason(home: str, comp_dir: str, agent: str, start_ns: u64) -> str needs { std.sys.Fs } {
@@ -822,6 +713,11 @@ pub fn computer_agent_turn(home: str, turn: Turn) -> str needs { std.sys.Env, st
     let ctx = comp_perm_context(reg.clone(), agent.clone(), comp_id.clone(), direct)
     let ceiling = perm_strictest(perm_strictest(ctx.workspace, ctx.grant), ctx.provider)
     let cfg = bagvision.agent_config()?
+    let tools_loaded = try { tools_load(home.clone())? }
+    let tools_file = match tools_loaded {
+        .Ok(f) => f
+        .Err(_) => tools_default(),
+    }
     let system = "${COMP_AGENT_SYSTEM}\n\nComputer: \"${comp_id}\" (${entry.kind}). You are @${agent}. Your working folder: ${comp_bot_workdir(agent)} (relative paths resolve here). Permission level: ${perm_name(ceiling)}. Request origin: ${if direct { "direct user request" } else { "routine, handoff or external work; saved direct-only rules do not apply" }}."
     let msgs: Vec<bagvision.AgentMsg> = [bagvision.AgentMsg { role: "user".clone(), text: turn.prompt.clone() }]
     let tools = comp_agent_tools()
@@ -934,11 +830,17 @@ pub fn computer_agent_turn(home: str, turn: Turn) -> str needs { std.sys.Env, st
                 if mut_skip_reason.is_empty() {
                     let lnow = comp_lease_peek(home.clone(), comp_id.clone())
                     mut_req.fence = lnow.fence
-                    let extra_fence = "fence=${mut_req.fence};${mut_req.extra}".clone()
-                    mut_req.hash = comp_action_hash(comp_id.clone(), mut_req.name.clone(), mut_req.subject.clone(), extra_fence)
                 }
-            } else {
-                mut_req.hash = comp_action_hash(comp_id.clone(), mut_req.name.clone(), mut_req.subject.clone(), mut_req.extra.clone())
+            }
+            if mut_skip_reason.is_empty() {
+                // Exact-action hash bound to the tool fingerprint, the computer
+                // and (for screen input) the lease fence number.
+                let mut_def = match tools_find_in(tools_default(), "computer/${mut_req.name}") {
+                    .Some(d) => d
+                    .None => return "Unknown computer tool.".clone(),
+                }
+                let extra_binding = "computer=${comp_id};fence=${mut_req.fence};${mut_req.extra}".clone()
+                mut_req.hash = tools_action_hash(mut_def, mut_req.canonical.clone(), extra_binding)
             }
             if !mut_skip_reason.is_empty() {
                 comp_note_tool(home.clone(), agent.clone(), turn.parent, comp_id.clone(), mut_req.name.clone(), mut_req.human.clone(), mut_skip_status.clone(), "${mut_req.name}: ${mut_skip_status}".clone(), "", (std.sys.Clock.now() - call_started) / 1_000_000u64, mut_req.hash.clone(), mut_req.fence)
@@ -948,8 +850,14 @@ pub fn computer_agent_turn(home: str, turn: Turn) -> str needs { std.sys.Env, st
                 continue
             }
 
-            // Permission check.
-            let decision = perm_evaluate(ctx.clone(), agent.clone(), comp_id.clone(), mut_req.name.clone(), mut_req.command.clone())
+            // One permission check: the computer permission model and the tool
+            // registry check are both applied; the stricter answer wins.
+            let comp_decision = perm_evaluate(ctx.clone(), agent.clone(), comp_id.clone(), mut_req.name.clone(), mut_req.command.clone())
+            let reg_decision = try { tools_check(tools_file.clone(), agent.clone(), "computer/${mut_req.name}", mut_req.command.clone(), direct, ceiling)? }
+            let decision = match reg_decision {
+                .Ok(rd) => tools_combine_decisions(comp_decision, rd)
+                .Err(e) => perm_decision("deny", e.message),
+            }
             let approved_by_person = false
             let mut_ask_result = ""
             if decision.kind == "deny" {
@@ -960,22 +868,21 @@ pub fn computer_agent_turn(home: str, turn: Turn) -> str needs { std.sys.Env, st
                 msgs.push(bagvision.AgentMsg { role: "tool".clone(), text: fit.0, call_id: call.id.clone(), name: tool_name })
                 continue
             }
+            let req_id: u64 = 0u64
             if decision.kind == "ask" {
                 // Request one exact approval and wait, without holding locks.
-                let req_entry = event("request", agent.clone(), "computer \"${comp_id}\" · ${mut_req.human}")
-                req_entry.computer = comp_id.clone()
-                req_entry.tool = mut_req.name.clone()
-                req_entry.action_hash = mut_req.hash.clone()
-                req_entry.status = "pending".clone()
-                req_entry.description = mut_req.canonical.clone()
-                let req_id = comp_append_request(home.clone(), req_entry)
+                let mut_def = match tools_find_in(tools_default(), "computer/${mut_req.name}") {
+                    .Some(d) => d
+                    .None => return "Unknown computer tool.".clone(),
+                }
+                req_id = tools_append_request(home.clone(), agent.clone(), comp_id.clone(), mut_def.clone(), mut_req.hash.clone(), mut_req.canonical.clone(), "computer \"${comp_id}\" · ${mut_req.human}")
                 if req_id == 0u64 {
                     mut_ask_result = "error".clone()
                 } else {
                     comp_note_simple(home.clone(), agent.clone(), turn.parent, comp_id.clone(), mut_req.name.clone(), "ask".clone(), "${mut_req.name} waits for approval (request ${req_id})".clone(), mut_req.canonical.clone())
                     let wait_start = std.sys.Clock.now()
                     loop {
-                        let verdict = comp_poll_decision(home.clone(), req_id)
+                        let verdict = tools_poll_decision(home.clone(), req_id)
                         if verdict == "approved" {
                             mut_ask_result = "approved".clone()
                             break
@@ -1003,14 +910,31 @@ pub fn computer_agent_turn(home: str, turn: Turn) -> str needs { std.sys.Env, st
                 }
             }
             if mut_ask_result == "approved" {
-                // Re-evaluate: a policy change while waiting voids the approval.
-                let fresh_reg = try { comp_registry_load(home.clone())? } catch { CompFailure { .. } => reg.clone() }
-                let fresh_ctx = comp_perm_context(fresh_reg, agent.clone(), comp_id.clone(), direct)
-                let fresh_decision = perm_evaluate(fresh_ctx, agent.clone(), comp_id.clone(), mut_req.name.clone(), mut_req.command.clone())
-                if fresh_decision.kind == "deny" || fresh_decision.kind == "ask" && fresh_decision.reason.contains("no saved exact rule") && false {
-                    mut_ask_result = "void".clone()
+                // Re-evaluate: a policy change, a changed tool fingerprint or a
+                // changed action while waiting voids the approval.
+                let fresh_loaded = try { comp_registry_load(home.clone())? }
+                let fresh_reg = match fresh_loaded {
+                    .Ok(r) => r
+                    .Err(_) => reg.clone(),
                 }
-                if fresh_decision.kind == "deny" {
+                let fresh_ctx = comp_perm_context(fresh_reg.clone(), agent.clone(), comp_id.clone(), direct)
+                let fresh_ceiling = perm_strictest(perm_strictest(fresh_ctx.workspace, fresh_ctx.grant), fresh_ctx.provider)
+                let fresh_tools_res = try { tools_load(home.clone())? }
+                let fresh_tools = match fresh_tools_res {
+                    .Ok(f) => f
+                    .Err(_) => tools_default(),
+                }
+                let fresh_comp = perm_evaluate(fresh_ctx, agent.clone(), comp_id.clone(), mut_req.name.clone(), mut_req.command.clone())
+                let fresh_reg_dec = try { tools_check(fresh_tools, agent.clone(), "computer/${mut_req.name}", mut_req.command.clone(), direct, fresh_ceiling)? }
+                let fresh_decision = match fresh_reg_dec {
+                    .Ok(rd) => tools_combine_decisions(fresh_comp, rd)
+                    .Err(e) => perm_decision("deny", e.message),
+                }
+                let mut_def_ok = false
+                if tools_find_in(tools_default(), "computer/${mut_req.name}") is .Some(cur_def) {
+                    mut_def_ok = tools_approval_binding_ok(home.clone(), req_id, cur_def, mut_req.hash.clone())
+                }
+                if fresh_decision.kind != "allow" || !mut_def_ok {
                     mut_ask_result = "void".clone()
                 } else {
                     approved_by_person = true
