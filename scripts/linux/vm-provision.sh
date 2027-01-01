@@ -59,9 +59,11 @@ WRAP
 chmod +x "$WGPU/bin/wgpu-clang"
 ls "$WGPU/include" "$WGPU/lib" | head
 
-# Checkout
-if [ ! -d "$HOME/bloodyagent/.git" ]; then
+# Checkout (CLONE=0 skips it: scripts/linux/ci.sh copies the local working tree instead)
+if [ "${CLONE:-1}" = 1 ] && [ ! -d "$HOME/bloodyagent/.git" ]; then
   git clone -q -b "$BRANCH" "$REPO" "$HOME/bloodyagent"
 fi
-echo "[provision] repo $(git -C "$HOME/bloodyagent" log --oneline -1)"
+if [ -d "$HOME/bloodyagent/.git" ]; then
+  echo "[provision] repo $(git -C "$HOME/bloodyagent" log --oneline -1)"
+fi
 echo "[provision] OK"

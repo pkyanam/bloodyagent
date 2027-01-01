@@ -69,7 +69,7 @@ cp LICENSE NOTICE "$STAGE/licenses/"
 cp packaging/linux/bloodyagent "$STAGE/bloodyagent"
 cp packaging/linux/install.sh "$STAGE/install.sh"
 chmod +x "$STAGE/bloodyagent" "$STAGE/install.sh"
-printf '%s\n' "$(git rev-parse --short HEAD 2>/dev/null || echo unknown)" > "$STAGE/share/bloodyagent-revision.txt"
+printf '%s\n' "${BLOODYAGENT_REVISION:-$(git rev-parse --short HEAD 2>/dev/null || echo unknown)}" > "$STAGE/share/bloodyagent-revision.txt"
 
 mv "$STAGE" "$BUNDLE"
 echo "[bundle] $BUNDLE"
