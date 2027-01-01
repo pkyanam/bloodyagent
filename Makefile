@@ -44,7 +44,7 @@ sign:
 	codesign --verify --deep --strict $(APP)
 
 check:
-	for part in . voice desktop ui benchmarks secureform secureform/linux mascot mascot_cg mascot_draw design/kit design/studio tests/fake_monid; do (cd "$$part" && blood check && blood lint) || exit 1; done
+	for part in . voice desktop ui benchmarks secureform secureform/linux mascot mascot_cg mascot_draw design/tone design/kit design/studio tests/fake_monid; do (cd "$$part" && blood check && blood lint) || exit 1; done
 
 test:
 	(cd tests/fake_monid && blood build -o fake-monid)

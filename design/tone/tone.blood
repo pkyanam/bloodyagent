@@ -1,0 +1,57 @@
+/// The few looks that are shared by everything we draw, in any process: the window through
+/// `design/kit`, and the secure form, which keeps to itself so that it holds nothing else.
+namespace tone
+
+/// Colours as 0xRRGGBB.
+@derive(Copy, Eq)
+pub struct Tones {
+    pub panel: u32
+    pub group: u32
+    pub mine: u32
+    pub text: u32
+    pub quiet: u32
+    pub solid: u32
+    pub on_solid: u32
+    pub bad: u32
+}
+
+pub fn of(dark: bool) -> Tones {
+    if dark { Tones { panel: 0x121213u32, group: 0x202022u32, mine: 0x303033u32, text: 0xF2F2F3u32, quiet: 0xA6A6ABu32, solid: 0xF5F5F6u32, on_solid: 0x111112u32, bad: 0xFF7385u32 } }
+    else { Tones { panel: 0xFFFFFFu32, group: 0xF5F5F6u32, mine: 0xE7E7EAu32, text: 0x19191Bu32, quiet: 0x626268u32, solid: 0x1B1B1Du32, on_solid: 0xFFFFFFu32, bad: 0xBE1230u32 } }
+}
+
+/// Type sizes in points. Nothing is ever smaller than `SMALL`.
+pub const SMALL: f32 = 13.0
+pub const LABEL: f32 = 15.0
+pub const BODY: f32 = 16.0
+pub const TITLE: f32 = 22.0
+
+pub const ROW: f32 = 52.0
+pub const BUTTON: f32 = 40.0
+pub const GROUP_RADIUS: f32 = 16.0
+pub const EDGE: f32 = 20.0
+
+/// How far apart two colours are to the eye, from 1 to 21. Words need 4.5.
+pub fn contrast(a: u32, b: u32) -> f64 {
+    let (x, y) = (light(a), light(b))
+    (std.num.max(x, y) + 0.05) / (std.num.min(x, y) + 0.05)
+}
+
+fn light(rgb: u32) -> f64 { 0.2126 * part(rgb >> 16u32) + 0.7152 * part(rgb >> 8u32) + 0.0722 * part(rgb) }
+
+fn part(c: u32) -> f64 {
+    let v = (c & 255u32).to_f64() / 255.0
+    if v <= 0.04045 { v / 12.92 } else { std.f64.pow((v + 0.055) / 1.055, 2.4) }
+}
+
+test "every word can be read on every surface, light and dark" {
+    for dark in [false, true] {
+        let t = of(dark)
+        for under in [t.panel, t.group, t.mine] {
+            assert contrast(t.text, under) >= 4.5
+            if under != t.mine { assert contrast(t.quiet, under) >= 4.5 && contrast(t.bad, under) >= 4.5 }
+        }
+        assert contrast(t.on_solid, t.solid) >= 4.5
+    }
+    assert contrast(0u32, 0xFFFFFFu32) > 20.9 && contrast(0u32, 0u32) == 1.0
+}
