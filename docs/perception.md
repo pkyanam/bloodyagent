@@ -117,8 +117,25 @@ seconds and adds the current frame. It packs them into a silent MJPEG MP4 at
 removed when the decision finishes. An incompatible frame size or insufficient
 history falls back to the current JPEG. Missing fresh capture blocks the request.
 
-The Go request includes the clip and, within the payload budget, ordered JPEGs
-to help preserve brief transitions. Adjacent duplicates are skipped. The last
-frame is the reference for actions. Each decision uses a separate HTTP request.
-There is no continuous remote stream. Interrupts can cancel a pending action
-but cannot recall data already sent.
+The observation request sends the task and the clip's ordered JPEG frames to
+MiMo V2.6 Flash through Go. Adjacent duplicates are skipped. The MP4 container
+stays local. In synthetic color tests, MiMo repeated or missed states when given
+the MP4, and reported them in order from frames alone. MiMo is asked to describe ordered events, the last frame and relevant visible text in
+plain text. It receives no action schema and does not choose actions. Its reply
+is trimmed, stripped of control characters except newline, capped at 2000 bytes
+on a UTF-8 boundary and treated as unavailable if empty.
+
+The action request goes separately to DeepSeek V4.1 Flash through Go. It
+contains the task, history, the single last JPEG from the clip as the current
+screen, and MiMo's description inside a clearly delimited untrusted block. MiMo
+output is never parsed as an action. Only DeepSeek's reply is parsed and encoded
+as the action. The observation request has a 9 second limit and the action
+request has a 14 second limit inside the controller's 25 second decision limit.
+
+If the MiMo request fails, times out or returns no usable text, the action
+request still runs with the latest frame and a block stating that video
+interpretation was unavailable, so DeepSeek must not claim knowledge of earlier
+changes. When no clip is available, including startup, the controller skips
+MiMo and sends a single JPEG directly to DeepSeek. Each decision uses two Go
+requests when a clip is present. There is no continuous remote stream.
+Interrupts can cancel a pending chain but cannot recall data already sent.

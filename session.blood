@@ -228,15 +228,15 @@ fn visual_step(mut s: Session, cfg: Setup, mut keys: Lines, mut watch: std.sys.I
         pump(mut s,cfg,mut keys,mut watch,mut mic,mut hex)?
         if s.state.paused || s.state.epoch!=epoch { return }
     }
-    s.link.record("inference",if clip { "MiMo video" } else if share {"main display"} else {"text only"},0)?
-    let job = child(cfg.host.helper(.Vision),["act",if share { file.path() } else { "-" },"-","-","${s.session_id}",if stall {"stall"} else {"normal"},"pipe",if clip {"mimo-video"} else if cfg.video {"mimo-frame"} else {"default"},std.json.encode(sizes)])?
+    s.link.record("inference",if clip { "MiMo + DeepSeek" } else if cfg.video { "DeepSeek" } else if share {"main display"} else {"text only"},0)?
+    let job = child(cfg.host.helper(.Vision),["act",if share { file.path() } else { "-" },"-","-","${s.session_id}",if stall {"stall"} else {"normal"},"pipe",if clip {"mimo-video"} else if cfg.video {"go-frame"} else {"default"},std.json.encode(sizes)])?
     defer std.sys.IoChild.abort(move job)
     let context=s.link.context.clone()
     context.push(s.state.history)
     let pair:Vec<str> = [s.state.goal.clone(),move context]
     job.write_all(std.json.encode(pair))?
     job.close_stdin()
-    log(if clip { "Thinking · MiMo video" } else if cfg.video { "Video mode · Using the latest frame while the clip fills." } else if share { "Thinking" } else { "Thinking without screen" })
+    log(if clip { "Watching · MiMo" } else if cfg.video { "Deciding · DeepSeek" } else if share { "Thinking" } else { "Thinking without screen" })
     let output = Lines {}
     loop {
         pump(mut s,cfg,mut keys,mut watch,mut mic,mut hex)?
@@ -303,7 +303,7 @@ fn listen(cfg: Setup, mut keys: Lines, mut watch: std.sys.IoChild, simulate: boo
     }
     join_control(mut s)?
     if cfg.video && !simulate {
-        if s.screen_allowed { log("Video mode · MiMo via OpenCode Go") }
+        if s.screen_allowed { log("Video mode · MiMo and DeepSeek via OpenCode Go") }
         else { log("Video unavailable · Enable Screen Recording in Settings.") }
     }
     if !simulate && s.screen_allowed && cfg.vision && (cfg.video || env("BLOODYAGENT_PERCEPTION")=="continuous") {

@@ -83,7 +83,7 @@ Visual tasks use a fresh observation per step, with an eight-step limit. Premium
 
 Sign in to OpenCode Go using `~/.opencode/bin/opencode`. In the notch, open the gear, turn on **MiMo video**, then start **Control** with Screen Recording allowed. Try changing tabs and asking “What changed?” The switch resets at launch. Practice never captures your screen.
 
-While listening, bloodyagent samples the main display locally. A visual request sends your task, recent context and up to two seconds of silent video with selected frames to MiMo V2.6 Flash through Go. During startup it can send just the latest frame. Keep sensitive windows out of view. This switch explicitly selects Go for visual requests even with a different default provider. See [capture details](docs/perception.md).
+While listening, bloodyagent samples the main display locally. A visual request sends your task and up to five ordered frames from the last two seconds to MiMo V2.6 Flash through Go. MiMo describes what changed and what is visible. DeepSeek V4.1 Flash then receives the last frame as the current screen, your task, recent context and MiMo's description, and chooses the next action. Each visual step makes two Go requests. During startup, before a clip is available, DeepSeek receives only the latest frame. If MiMo fails or times out, DeepSeek still receives the latest frame and a note that video interpretation was unavailable. Keep sensitive windows out of view. This switch explicitly selects Go for visual requests even with a different default provider. See [capture details](docs/perception.md).
 
 To ask about a file without granting desktop control, run
 
@@ -91,7 +91,7 @@ To ask about a file without granting desktop control, run
 bloody video demo.mp4 "What changed between the first and last frames?"
 ```
 
-This sends the entire MP4, including any audio, to MiMo through Go. Use a regular file up to 6 MiB. The command only prints an answer. Both video options use your Go allowance independently of the default provider marker.
+This sends the entire MP4, including any audio, to MiMo through Go. MiMo only answers; it does not choose desktop actions. Use a regular file up to 6 MiB. The command only prints an answer. Both video options use your Go allowance independently of the default provider marker.
 
 ## Optional SkyCUA server
 

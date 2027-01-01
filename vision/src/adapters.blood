@@ -50,7 +50,7 @@ fn common_headers() -> Vec<Header> {
     headers
 }
 
-fn build_chat_body(cfg: Config, system: str, user_text: str, data_url: str, has_image: bool, planning:bool, refs:Vec<str>) -> str {
+fn build_chat_body(cfg: Config, system: str, user_text: str, data_url: str, has_image: bool, refs:Vec<str>) -> str {
     let b = std.bytes.Bytes.new()
     b.push_str("{\"model\":")
     b.push_str(std.json.encode(cfg.model))
@@ -61,18 +61,14 @@ fn build_chat_body(cfg: Config, system: str, user_text: str, data_url: str, has_
         b.push_str("[{\"type\":\"text\",\"text\":")
         b.push_str(std.json.encode(user_text))
         if cfg.base_url == GO_BASE && cfg.model == GO_VIDEO_MODEL && data_url.starts_with("data:video/mp4;base64,") {
-            if planning {
-                b.push_str(r#"},{"type":"video_url","fps":3,"video_url":{"url":"#)
-            } else {
-                b.push_str(r#"},{"type":"video_url","video_url":{"url":"#)
-            }
+            b.push_str(r#"},{"type":"video_url","video_url":{"url":"#)
         } else {
             b.push_str("},{\"type\":\"image_url\",\"image_url\":{\"url\":")
         }
         b.push_str(std.json.encode(data_url))
         b.push_str("}}")
         if !refs.is_empty() {
-            b.push_str(r#",{"type":"text","text":"Ordered keyframes from this same clip follow. The final image is the current screen. Use it for all actions."}"#)
+            b.push_str(r#",{"type":"text","text":"Later frames follow in order. The final image is the current screen."}"#)
             for image in refs {
                 b.push_str(r#",{"type":"image_url","image_url":{"url":"#)
                 b.push_str(std.json.encode(image))
@@ -87,9 +83,6 @@ fn build_chat_body(cfg: Config, system: str, user_text: str, data_url: str, has_
     if cfg.base_url == GO_BASE && cfg.model == GO_MODEL { b.push_str(r#","reasoning_effort":"low""#) }
     if cfg.base_url == GO_BASE && cfg.model == GO_VIDEO_MODEL {
         b.push_str(r#","thinking":{"type":"disabled"},"max_tokens":512"#)
-        if planning {
-            b.push_str(r#","response_format":{"type":"json_object"}"#)
-        }
     }
     if !cfg.service_tier.is_empty() {
         b.push_str(",\"service_tier\":")
@@ -159,16 +152,16 @@ fn build_provider_request(
     provider_payload(cfg,system,user_text,data_url,image_b64,has_image)
 }
 
-fn chat_payload(cfg:Config,system:str,user_text:str,data_url:str,has_image:bool,planning:bool,refs:Vec<str>) -> Request {
+fn chat_payload(cfg:Config,system:str,user_text:str,data_url:str,has_image:bool,refs:Vec<str>) -> Request {
     let headers=common_headers()
     push_header(mut headers,"Authorization","Bearer ${cfg.api_key}")
-    let body=build_chat_body(cfg,system,user_text,data_url,has_image,planning,refs)
+    let body=build_chat_body(cfg,system,user_text,data_url,has_image,refs)
     Request { url:"${cfg.base_url}/chat/completions",headers,body,api:Api.Chat }
 }
 
 fn provider_payload(cfg:Config,system:str,user_text:str,data_url:str,image_b64:str,has_image:bool) -> Request {
     match cfg.api {
-        Api.Chat => chat_payload(cfg,system,user_text,data_url,has_image,false,[]),
+        Api.Chat => chat_payload(cfg,system,user_text,data_url,has_image,[]),
         Api.Responses => {
             let headers = common_headers()
             let auth = "Bearer "

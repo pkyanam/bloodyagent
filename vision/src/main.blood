@@ -2,14 +2,14 @@ namespace bagvision
 
 // Send credentials and the screenshot through an anonymous pipe. Never follow
 // redirects or read a local curlrc that might redirect or log the request.
-fn transport(req: Request, sky:bool) -> str needs { std.sys.Process } fails { std.sys.IoError, Failure } {
+fn transport(req: Request, sky:bool, max_time:u64) -> str needs { std.sys.Process } fails { std.sys.IoError, Failure } {
     let cfg = ""
     for h in req.headers {
         cfg.push("header = "); cfg.push(std.json.encode("${h.name}: ${h.value}")); cfg.push("\n")
     }
     cfg.push("data-binary = "); cfg.push(std.json.encode(req.body)); cfg.push("\n")
     let cmd = std.sys.command(if std.os.windows() { "curl.exe" } else { "/usr/bin/curl" })
-    for arg in ["-q","--silent","--globoff","--max-time","20","--max-filesize","8388608",
+    for arg in ["-q","--silent","--globoff","--max-time","${max_time}","--max-filesize","8388608",
                 "--write-out","\\n%{http_code}","--config","-","--url",req.url.clone()] {
         std.sys.arg(mut cmd,arg)
     }
@@ -43,27 +43,37 @@ pub fn invoke() needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Std
     let has_screen = image_path != "-"
     let image: Vec<u8> = if has_screen { std.sys.Fs.read(image_path)? } else { [] }
     let mode=args.get_cloned(7).unwrap_or("")
-    if mode=="mimo-video" || mode=="mimo-frame" {
-        if !has_screen { fail failure("MiMo requires a screen observation") }
+    if mode=="mimo-video" || mode=="go-frame" {
+        if !has_screen { fail failure("Video decision requires a screen observation") }
         let sid=std.num.parse_u64(args[4]) ?? 0
-        let cfg=go_config(GO_VIDEO_MODEL)?
-        let req=if mode=="mimo-video" {
+        let action_history=progress_history(history,args.get_cloned(5).unwrap_or("")=="stall")
+        validate_prompt_inputs(task,action_history)?
+        let action_cfg=go_config(GO_MODEL)?
+        let action_req=if mode=="mimo-video" {
             let sizes=std.json.decode<Vec<u64>>(args.get_cloned(8).unwrap_or("[]")) ?? fail failure("Invalid frame index")
-            let refs=video_refs(image.view_of(),sizes)?
-            video_request(cfg,image.view_of(),task,history,sid,true,refs)?
+            let frame=last_video_frame(image.view_of(),sizes)?
+            let obs_start=std.sys.Clock.now()
+            let obs_failed=false
+            let raw=try { observe_clip(action_cfg,image.view_of(),sizes,task,sid)? } catch {
+                Failure { .. } => { obs_failed=true; UNAVAILABLE_OBSERVATION }
+                std.sys.IoError { .. } => { obs_failed=true; UNAVAILABLE_OBSERVATION }
+            }
+            let elapsed=(std.sys.Clock.now()-obs_start)/1_000_000
+            let observations=if obs_failed { "" } else { sanitize_observation(raw) }
+            if obs_failed || observations.is_empty() {
+                std.sys.Stdio.eprintln("MiMo observation unavailable · ${elapsed} ms · continuing with current frame")
+            } else {
+                std.sys.Stdio.eprintln("MiMo saw · ${elapsed} ms")
+            }
+            action_request(action_cfg,frame,task,action_history,observations,sid)?
         } else {
             validate_jpeg(image.view_of())?
-            validate_prompt_inputs(task,history)?
-            let url="data:image/jpeg;base64,"
-            url.push(std.enc.base64_str(image.view_of(),std.enc.Base64.Standard))
-            let single=chat_payload(cfg,system_prompt(true),build_user_text_for(task,history,true),url,true,true,[])
-            video_headers(mut single,sid)
-            single
+            frame_request(action_cfg,image.view_of(),task,action_history,sid)?
         }
         let start=std.sys.Clock.now()
-        let text=transport(req,false)?
+        let text=transport(action_req,false,14)?
         let a=parse_action_object(text.trim())?
-        std.sys.Stdio.eprintln("MiMo · ${(std.sys.Clock.now()-start)/1_000_000} ms")
+        std.sys.Stdio.eprintln("DeepSeek chose · ${(std.sys.Clock.now()-start)/1_000_000} ms")
         std.sys.Stdio.write_out("${encode_action(a)}\n")?
         return
     }
@@ -83,7 +93,7 @@ pub fn invoke() needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Std
         req.headers.push(Header { name: "x-opencode-session", value: "bloodyagent-${sid}" })
     }
     let start = std.sys.Clock.now()
-    let text = transport(req,false)?
+    let text = transport(req,false,20)?
     let a = if has_screen { parse_action_object(text.trim())? } else { parse_action_object_no_screen(text.trim())? }
     std.sys.Stdio.eprintln("provider · ${(std.sys.Clock.now()-start)/1_000_000} ms")
     std.sys.Stdio.write_out("${encode_action(a)}\n")?
@@ -98,7 +108,7 @@ pub fn teammate(prompt:str) -> str needs { std.sys.Process, std.sys.Env, std.sys
         req.headers.push(Header { name:"User-Agent", value:"bloodyagent/0.2.2" })
         req.headers.push(Header { name:"x-opencode-session", value:"bloodyagent-team-${std.perf.now_ns()}" })
     }
-    let response=transport(req,false)?
+    let response=transport(req,false,20)?
     if response.len()>MAX_MODEL_TEXT_BYTES { fail failure("reply too long") }
     response
 }
