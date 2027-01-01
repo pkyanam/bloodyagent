@@ -162,6 +162,17 @@ uint64_t blood_ss_available(void) {
     if (!svc) return 0u;
     char collection[512];
     bool have = pick_collection(svc, collection, sizeof collection);
+    if (getenv("BLOODYAGENT_SS_DEBUG")) {
+        void *cols = g_ss.get_collections(svc);
+        unsigned int n = cols ? g_ss.list_length(cols) : 0u;
+        fprintf(stderr, "[ss] collections=%u have=%d picked=%s\n", n, (int)have, have ? collection : "-");
+        for (unsigned int i = 0u; i < n; i++) {
+            SecretCollection *c = (SecretCollection *)g_ss.list_nth(cols, i);
+            fprintf(stderr, "[ss]   col %u locked=%d path=%s\n", i, c ? g_ss.collection_locked(c) : -1,
+                    c ? (g_ss.proxy_path(c) ? g_ss.proxy_path(c) : "(null)") : "(null)");
+        }
+        if (cols) g_ss.list_free(cols);
+    }
     g_ss.object_unref(svc);
     return have ? 1u : 0u;
 }
