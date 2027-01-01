@@ -166,11 +166,16 @@ Details that differ from macOS:
 
 ## What has been run
 
-- **Ubuntu 24.04 x86_64 (Boat VM, default size)**: bundled `bloodyagent` window on
-  X11 (Xorg + openbox) and on Wayland (headless sway 1.9 with pixman), software
-  Vulkan (lavapipe). Workspace `blood test` 345/345, secureform 2/2,
-  secureform/linux 4/4, benchmarks, fake_monid, monid race pass. `ui-tests.sh`
-  25/25 (matrix below).
+- **Ubuntu 24.04 x86_64 (Boat VM, default size)**: the smallest pkg/ui window
+  (the 320×160 counter from pkg/ui's README) ran first, then the bundled
+  `bloodyagent` window on X11 (Xorg + openbox) and on Wayland (headless sway 1.9
+  with pixman), software Vulkan (lavapipe). Workspace `blood test` 345/345,
+  secureform 2/2, secureform/linux 4/4, benchmarks, fake_monid, monid race
+  pass. `ui-tests.sh` 25/25 (matrix below). System appearance was also checked
+  live without `--theme`: `gsettings set … color-scheme prefer-dark` gave a dark
+  window (mean pixel 0.148) and switching to `prefer-light` while it was open
+  turned it light (mean 0.919); the XDG portal Settings interface is absent in
+  the VM, so the portal path itself was not exercised.
 - **Arch Linux container (`archlinux:latest`, clang 23.1.7)**: `make linux`
   builds the bundle with Arch's clang and libraries; workspace `blood test`
   345/345 and secureform/linux 4/4 pass; the Arch-built bundle opens its
