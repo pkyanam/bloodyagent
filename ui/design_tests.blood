@@ -1,0 +1,100 @@
+namespace panel
+
+// Enforces the token boundary: no UI file outside tokens.blood and
+// components.blood may hold a raw colour, font, radius, stroke, shadow,
+// material or motion value. All styling must go through semantic components.
+
+fn design_comment_strip(line: str) -> str {
+    let cut = line.find("//") ?? line.len()
+    line[0..cut]
+}
+
+fn design_has_bare_call(line: str, name: str) -> bool {
+    let needle = "${name}("
+    let pos = 0u64
+    while pos < line.len() {
+        let found = line.find_from(needle, pos) ?? return false
+        if found == 0u64 { return true }
+        let prev = line.byte(found - 1u64)
+        let word = (prev >= 97u8 && prev <= 122u8) || (prev >= 65u8 && prev <= 90u8) || (prev >= 48u8 && prev <= 57u8) || prev == 95u8
+        if !word { return true }
+        pos = found + needle.len()
+    }
+    false
+}
+
+fn design_bad_line(file: str, number: u64, code: str) -> bool {
+    let raw = ["Mac.rgb", "Mac.cg(", "Mac.background(", "Mac.border_color(", "Mac.border_width(", "Mac.radius(", "Mac.shadow_color(", "Mac.shadow_size(", "Mac.shadow_alpha(", "Mac.font(", "Mac.mono_font(", "Mac.tint(", "Mac.icon_color(", "Mac.ink(", "Mac.progress_style(", "Mac.glass_style(", "Mac.set_spacing(", "Mac.set_material(", "Mac.blending_mode(", "type_style(", "TextStyle", "set_font(", "185_000_000"]
+    for token in raw {
+        if code.contains(token) { return true }
+    }
+    if design_has_bare_call(code, "ink") { return true }
+    if design_has_bare_call(code, "with_alpha") { return true }
+    if design_has_bare_call(code, "color") { return true }
+    if design_has_bare_call(code, "ink_id") { return true }
+    let _ = file
+    let _ = number
+    false
+}
+
+fn design_scan_file(file: str, name: str) -> str needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(file) ?? return ""
+    let out = ""
+    let number = 0u64
+    for line in text.lines() {
+        number += 1u64
+        let code = design_comment_strip(line)
+        if design_bad_line(file, number, code) {
+            out.push("${name}:${number} ")
+        }
+    }
+    out
+}
+
+test "design lint: styling lives only in tokens and components" {
+    provide { std.sys.Host } {
+        let entries = std.sys.Fs.list(".") ?? []
+        let out = ""
+        let scanned = 0u64
+        for entry in entries {
+            let name = entry.name.clone()
+            if !name.ends_with(".blood") { continue }
+            if name == "tokens.blood" || name == "components.blood" || name == "native.blood" || name == "design_tests.blood" { continue }
+            scanned += 1u64
+            out.push(design_scan_file(name.clone(), name))
+        }
+        assert scanned > 8u64
+        assert out.is_empty()
+    }
+}
+
+test "design tokens cover every required semantic group" {
+    let t = tokens_for(Variants { dark: false })
+    // Channel, surfaces, content, action, stroke, space, radius, elevation,
+    // motion and material all resolve from one token object.
+    assert t.palette.surface.canvas.r > 0.9
+    assert t.palette.content.secondary.r > t.palette.content.primary.r
+    assert t.palette.action.primary.a == 1.0
+    assert t.stroke.focus >= 2.0
+    assert t.space.xl == 16.0
+    assert t.radius.card == 16.0 && t.radius.pill == 26.0
+    assert t.elevation.sheet.enabled
+    assert t.motion.notch_ns == 185_000_000u64
+    assert t.material.kind == MaterialKind.glass
+    assert tokens_for(Variants { dark: false, force_fallback: true }).material.kind == MaterialKind.effect
+    assert tokens_for(Variants { dark: false, reduce_transparency: true }).material.kind == MaterialKind.solid
+    assert tokens_for(Variants { dark: false, reduce_motion: true }).motion.reduced
+}
+
+test "full access sample defaults to off for one hour with others excluded" {
+    let s = full_access_sample()
+    assert !s.on
+    assert s.duration == FullDuration.hour
+    assert !s.include_others
+    assert full_duration_label(s.duration) == "1 hour"
+    assert full_duration_label(FullDuration.until_quit) == "Until quit"
+    assert full_duration_label(FullDuration.until_off) == "Until off"
+    assert full_duration_index(FullDuration.hour) == 0u64
+    assert full_duration_index(FullDuration.until_quit) == 1u64
+    assert full_duration_index(FullDuration.until_off) == 2u64
+}

@@ -41,7 +41,7 @@ fn create_chat(app: Id, dark: bool) -> Chat needs { Mac } {
     let win = Mac.make_panel(Mac.alloc(Mac.window_class()), rect(0.0, 0.0, 1060.0, 720.0), 32783u64, 2u64, false)
     Mac.title(win, ns("bloodyagent"))
     Mac.opaque(win, false)
-    Mac.background(win, color(0.0, 0.0, 0.0, 0.0))
+    ui_clear_window_background(win)
     Mac.shadow(win, true)
     Mac.movable(win, true)
     Mac.hides(win, false)
@@ -54,8 +54,8 @@ fn create_chat(app: Id, dark: bool) -> Chat needs { Mac } {
     let root = view(Mac.view(), rect(0.0, 0.0, 1060.0, 720.0))
     Mac.content(win, root)
     Mac.wants_layer(root, true)
-    let t = theme_for(dark)
-    tstyle(root, 16.0, t.bg, t.divider, 1.0)
+    let t = tokens_for(Variants { dark })
+    ui_layer(root, t.radius.window, t.palette.surface.canvas, t.palette.border.divider, t.stroke.divider)
     let command_new = hidden_command_button(root, 2.0)
     let command_search = hidden_command_button(root, 4.0)
     let command_advanced = hidden_command_button(root, 6.0)
@@ -63,18 +63,16 @@ fn create_chat(app: Id, dark: bool) -> Chat needs { Mac } {
     let command_edit = hidden_command_button(root, 10.0)
     let page_holder = view(Mac.view(), rect(0.0, 0.0, 1060.0, 720.0))
     Mac.add(root, page_holder)
-    let scrim = trect(root, rect(0.0, 0.0, 1060.0, 720.0), 0.0, t.scrim)
+    let scrim = ui_rect(root, rect(0.0, 0.0, 1060.0, 720.0), 0.0, t.palette.surface.scrim)
     Mac.hidden(scrim, true)
-    let scrim_hit = thit(root, rect(0.0, 0.0, 1060.0, 720.0), "Close dialog")
+    let scrim_hit = ui_hit(root, rect(0.0, 0.0, 1060.0, 720.0), "Close dialog", 0.0)
     Mac.hidden(scrim_hit, true)
     let layer_cls = Mac.class_named(c"CALayer") ?? return Chat {
         window: win, root, page_holder, ring: root, scrim, scrim_hit
     }
     let ring = Mac.obj_init(Mac.alloc(layer_cls))
     Mac.frame(ring, rect(0.0, 0.0, 10.0, 10.0))
-    Mac.border_width(ring, 2.0)
-    Mac.border_color(ring, Mac.cg(ink_id(t.accent)))
-    Mac.radius(ring, 12.0)
+    ui_style_ring_layer(ring, t.radius.xl, t.palette.border.focus, t.stroke.focus)
     Mac.hidden(ring, true)
     Mac.sublayer(Mac.layer(root), ring)
     Chat {
@@ -222,7 +220,10 @@ fn pump_events(app: Id, chat: Chat, ui: UiState, wait_s: f64, mut actions: Vec<s
 pub fn chat_main() -> u8 needs { Mac, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let args = std.os.args()
     if (std.sys.Env.var("BLOODYAGENT_DEV").unwrap_or("") == "1") {
+        if has_flag(args.clone(), "--dev-bench") { return dev_bench(args) }
+        if has_flag(args.clone(), "--dev-panel-shot") { return dev_panel_shot(args) }
         if has_flag(args.clone(), "--dev-selftest") { return dev_selftest(args) }
+        if has_flag(args.clone(), "--dev-gallery") { return dev_gallery(args) }
         if is_dev_snapshot(args.clone()) { return dev_snapshot(args) }
     }
     let app = Mac.shared(Mac.app_class())
@@ -233,8 +234,9 @@ pub fn chat_main() -> u8 needs { Mac, std.sys.Process, std.sys.Env, std.sys.Fs, 
     let dark = is_system_dark(app)
     let advanced = load_prefs()
     let ui = default_ui(advanced, dark)
+    apply_variants(mut ui, read_variants(dark))
     ui.focus_key = "composer"
-    let chat = create_chat(app, dark)
+    let chat = create_chat(app, ui.dark)
     chat.menu_advanced = setup_menu(chat, app)
     if chat.menu_advanced is .Some(item) { Mac.set_state(item, if advanced { 1i64 } else { 0i64 }) }
     let jobs = CoreJobs {}
@@ -281,11 +283,12 @@ pub fn chat_main() -> u8 needs { Mac, std.sys.Process, std.sys.Env, std.sys.Fs, 
             resize_due = 0u64
             dirty = true
         }
-        // Theme follows the system; wait until a modal closes to restyle cleanly.
+        // Appearance and accessibility settings follow the system live; wait
+        // until a modal closes to restyle cleanly.
         if tick % 30u64 == 0u64 && !overlay_active(ui) {
-            let dark_now = is_system_dark(app)
-            if dark_now != ui.dark {
-                ui.dark = dark_now
+            let v = read_variants(is_system_dark(app))
+            if v.dark != ui.dark || v.increased_contrast != ui.contrast || v.reduce_transparency != ui.reduce_transparency || v.reduce_motion != ui.reduce_motion || v.glass_available != ui.glass_available || v.force_fallback != ui.force_fallback {
+                apply_variants(mut ui, v)
                 dirty = true
             }
         }
@@ -296,7 +299,7 @@ pub fn chat_main() -> u8 needs { Mac, std.sys.Process, std.sys.Env, std.sys.Fs, 
                 if q != ui.palette_query {
                     ui.palette_query = q
                     ui.palette_index = 0u64
-                    rebuild_palette(mut chat, mut ui, theme_for(ui.dark))
+                    rebuild_palette(mut chat, mut ui, ui_tokens(ui))
                     apply_focus(mut ui, chat)
                 }
             }
