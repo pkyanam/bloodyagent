@@ -129,8 +129,11 @@ The action request goes separately to DeepSeek V4.1 Flash through Go. It
 contains the task, history, the single last JPEG from the clip as the current
 screen, and MiMo's description inside a clearly delimited untrusted block. MiMo
 output is never parsed as an action. Only DeepSeek's reply is parsed and encoded
-as the action. The observation request has a 9 second limit and the action
-request has a 14 second limit inside the controller's 25 second decision limit.
+as the action. The observation request has a 16 second limit and the action
+request has a 14 second limit inside the controller's 32 second limit for clips.
+If every sampled frame is identical, the helper skips MiMo and states that
+nothing changed. DeepSeek runs without extended reasoning for screen actions,
+which gave more accurate click coordinates in synthetic tests.
 
 If the MiMo request fails, times out or returns no usable text, the action
 request still runs with the latest frame and a block stating that video
