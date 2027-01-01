@@ -10,7 +10,7 @@ The following font files are self-hosted under `assets/fonts/` and `demo/fonts/`
 
 | Family | Used for | Copyright | License |
 | --- | --- | --- | --- |
-| Bricolage Grotesque | site display and body | © 2022 The Bricolage Grotesque Project Authors | [OFL-Bricolage](assets/licenses/OFL-bricolagegrotesque.txt) |
+| Bricolage Grotesque | bundled in `assets/fonts/`, not loaded by current pages | © 2022 The Bricolage Grotesque Project Authors | [OFL-Bricolage](assets/licenses/OFL-bricolagegrotesque.txt) |
 | Instrument Serif | site and loop display italic | © 2022 The Instrument Serif Project Authors | [OFL-Instrument Serif](assets/licenses/OFL-instrumentserif.txt) |
 | DM Mono | site and loop labels, code | © 2020 The DM Mono Project Authors | [OFL-DM Mono](assets/licenses/OFL-dmmono.txt) |
 | Anton | wordmark, display type and films | © 2020 The Anton Project Authors | [OFL-Anton](assets/licenses/OFL-anton.txt) |

@@ -99,6 +99,17 @@ container:
 	docker build -t bloodyagent:local .
 
 
+DOCS_BLOODY ?= .build/tools/docs-bin/bloody
+.PHONY: docs
+docs:
+	@if [ ! -x "$(DOCS_BLOODY)" ]; then \
+	  echo "docs: Bloody 0.3.3 is not at $(DOCS_BLOODY)" >&2; \
+	  echo "Install it into .build/tools/docs-bin with:" >&2; \
+	  echo "  curl -fsSL https://bloodydocs.com/install.sh | sh -s -- --version 0.3.3 --to .build/tools/docs-bin" >&2; \
+	  echo "Or pass DOCS_BLOODY=/path/to/bloody." >&2; exit 1; fi
+	cd docs-site && "$(abspath $(DOCS_BLOODY))" build
+	bash docs-site/publish.sh docs-site/out site .build/docs-copied.txt
+
 .PHONY: metrics
 metrics: cli
 	cd benchmarks && mkdir -p .build && blood build --release -o .build/bench

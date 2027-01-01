@@ -1,0 +1,38 @@
+---
+title: Install
+description: Get the Mac app 0.2.2 or the standalone bloody CLI.
+icon: download
+---
+
+:::warning[Upgrade from 0.2.0]
+Releases since 0.2.0 correct scroll and click targeting. Update before using desktop control.
+:::
+
+## Mac app
+
+:::steps
+### Download and move it to Applications
+Get the signed and notarized 0.2.2 build for Apple silicon, macOS 15 or newer. It includes the Hex worker and the English Parakeet speech model. Move the extracted app to Applications.
+### Open it
+Open bloodyagent. The microphone stays off until you start control. [First five minutes](./first-five-minutes.md) covers permissions.
+:::
+
+[Download for Mac 0.2.2](https://github.com/pkyanam/bloodyagent/releases/download/v0.2.2/bloodyagent-macOS-arm64.zip) · [0.2.2 release notes](https://github.com/pkyanam/bloodyagent/releases/tag/v0.2.2)
+
+## CLI
+
+The standalone `bloody` runs teammates and the daemon. Download a binary, verify its SHA-256 against the release, and install it as `bloody` on your PATH. Model calls need curl.
+
+| Binary | Version | Download |
+| --- | --- | --- |
+| Mac arm64 | 0.2.2 | [bloody-macOS-arm64](https://github.com/pkyanam/bloodyagent/releases/download/v0.2.2/bloody-macOS-arm64) |
+| Linux x86_64 | 0.2.0 | [bloody-linux-x86_64](https://github.com/pkyanam/bloodyagent/releases/download/v0.2.0/bloody-linux-x86_64) |
+| Linux arm64 | 0.2.0 | [bloody-linux-arm64](https://github.com/pkyanam/bloodyagent/releases/download/v0.2.0/bloody-linux-arm64) |
+
+SHA-256: [0.2.2](https://github.com/pkyanam/bloodyagent/releases/download/v0.2.2/SHA256SUMS) · [0.2.0 for Linux](https://github.com/pkyanam/bloodyagent/releases/download/v0.2.0/SHA256SUMS). [Linux is headless only](./linux.md).
+
+From a source checkout, `make install-cli` builds `dist/bloody` and installs it to `~/.local/bin`, backing up an existing command. See [Build from source](./build.md).
+
+:::note[Two commands named bloody]
+The [Bloody](https://bloodydocs.com) docs framework also installs a command named `bloody` into `~/.local/bin`. Installing both CLIs there overwrites one. Keep them in different folders.
+:::

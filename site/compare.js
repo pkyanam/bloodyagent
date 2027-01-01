@@ -325,8 +325,8 @@
   for (let y = 0; y < IH; y++) for (let x = 0; x < IW; x++) {
     const k = 4 * (y * IW + x);
     if (!px[k + 3]) continue;
-    const tone = px[k] + 35 * (rand() - .5) > 16 * bayer[(x >> 1 & 3) + (y >> 1 & 3) * 4] + 11 ? 233 : 12;
-    px[k] = tone; px[k + 1] = tone - 2; px[k + 2] = tone - 4;
+    const tone = px[k] > 26 && px[k] + 35 * (rand() - .5) > 16 * bayer[(x >> 1 & 3) + (y >> 1 & 3) * 4] + 11 ? 233 : 12;
+    px[k] = tone; px[k + 1] = tone - 2; px[k + 2] = tone - 4; px[k + 3] = 255;
   }
   c.putImageData(plate, 0, 0);
 
@@ -401,12 +401,12 @@
   let gseed = 911;
   const grand = () => (gseed = gseed * 16807 % 2147483647) / 2147483647;
   const GROUND = Array.from({ length: 190 }, () => ({
-    x: 40 + grand() * 560, y: 410 + grand() * 4 - 2,
+    x: 40 + grand() * 552, y: 396 + grand() * 4 - 2,
     s: .8 + grand() * 1.7, a: .2 + grand() * .45
   }));
   const ARC_DOTS = [];
   for (let r = 0; r < 4; r++) {
-    const rad = 238 + r * 16, n = Math.round(rad * .86);
+    const rad = 146 + r * 13, n = Math.round(rad * .86);
     for (let i = 0; i < n; i++) {
       const a = -2.86 + (i / n) * 2.72;
       ARC_DOTS.push([320 + cos(a) * rad, 168 + sin(a) * rad * .8, i / n]);
@@ -452,8 +452,8 @@
     }
     g.globalAlpha = 1;
     g.strokeStyle = 'rgba(234,230,227,.22)'; g.lineWidth = 1;
-    for (const [x, y, sx, sy] of [[14, 14, 1, 1], [626, 14, -1, 1], [14, 406, 1, -1], [626, 406, -1, -1]]) {
-      g.beginPath(); g.moveTo(x + 12 * sx, y); g.lineTo(x, y); g.lineTo(x, y + 12 * sy); g.stroke();
+    for (const [x, y, sx, sy] of [[22, 21, 1, 1], [616, 21, -1, 1], [22, 396, 1, -1], [616, 396, -1, -1]]) {
+      g.beginPath(); g.moveTo(x + 10 * sx, y); g.lineTo(x, y); g.lineTo(x, y + 10 * sy); g.stroke();
       g.fillStyle = '#f42645'; g.fillRect(x - 1.5, y - 1.5, 3, 3);
     }
 
@@ -555,11 +555,10 @@
     }
   }
 
-  // ---------- page wiring: tabs, readout, motion toggle, pointer probe ----------
+  // ---------- page wiring: tabs, readout, pointer probe ----------
   const tabs = [...document.querySelectorAll('#traces button')];
   const tag = document.getElementById('probe-tag');
   const copy = document.getElementById('probe-text');
-  const motionBtn = document.getElementById('motion');
 
   function paintState() {
     const id = currentId(), T = TRACES[id];
@@ -607,18 +606,15 @@
 
   function setMotion(on) {
     state.motion = on;
-    if (motionBtn) {
-      motionBtn.setAttribute('aria-pressed', String(!on));
-      const label = motionBtn.querySelector('span');
-      if (label) label.textContent = on ? 'pause motion' : 'play motion';
-    }
-    document.body.classList.toggle('still', !on);
     if (on) kick(); else draw(state.tick);
   }
-  const reduced = matchMedia('(prefers-reduced-motion: reduce)');
-  if (motionBtn) motionBtn.addEventListener('click', () => setMotion(!state.motion));
-  setMotion(!reduced.matches);
-  if (reduced.addEventListener) reduced.addEventListener('change', e => setMotion(!e.matches));
+  // motion state is owned by /kit.js (html[data-motion]); follow it
+  const initialMotion = (document.documentElement.dataset.motion || (matchMedia('(prefers-reduced-motion: reduce)').matches ? 'off' : 'on')) === 'on';
+  setMotion(initialMotion);
+  document.addEventListener('motionchange', e => {
+    const m = (e.detail && e.detail.motion) || document.documentElement.dataset.motion;
+    setMotion(m === 'on');
+  });
 
   new IntersectionObserver(([e]) => {
     state.onScreen = e.isIntersecting;
