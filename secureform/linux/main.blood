@@ -50,6 +50,7 @@ struct SfState {
     error: str = "",
     want_submit: bool = false,
     want_cancel: bool = false,
+    focus_req: bool = false,
 }
 
 // ---- Arguments and environment ---------------------------------------------
@@ -220,8 +221,9 @@ fn sf_on(mut s: SfState, move msg: SfMsg, move cmds: ui.Cmds<SfMsg>) -> ui.Cmds<
             if n > 1u64 {
                 let cur = if s.focus < n { s.focus } else { 0u64 }
                 s.focus = if back { if cur == 0u64 { n - 1u64 } else { cur - 1u64 } } else { (cur + 1u64) % n }
-                // Move real keyboard focus so typed characters reach the new field.
-                cmds.focus(field_id(s.focus))
+                // The loop moves real keyboard focus so typed characters reach
+                // the new field (cmds effects are not drained by poll_inputs_with).
+                s.focus_req = true
             }
         }
         .Typed(text) => {
@@ -383,6 +385,11 @@ fn run() -> u8 needs { std.sys.Host, ui.WindowHost, std.sys.Env, std.sys.Fs, std
             if once && !state.active { exit_now = true }
         }
         if exit_now { break }
+        if state.focus_req && state.active {
+            state.focus_req = false
+            let fid = field_id(state.focus)
+            w.input_with(mut state, .Focus { id: fid }, sf_draw, sf_on)
+        }
         let wait_ms: u64 = if state.active { 30u64 } else { 40u64 }
         let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 16u64)
         let alive = sh.poll_inputs_with(wait_ms, mut into, mut w, mut state, text, sf_draw, sf_on)
