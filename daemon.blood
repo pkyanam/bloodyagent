@@ -68,10 +68,12 @@ fn Book.read_command(b:Book,a:Vec<str>) -> bool needs {std.sys.Stdio} fails {std
     true
 }
 
-fn Book.turn(b:Book,job:Entry) -> Turn {
+fn Book.turn(b:Book,job:Entry,home:str) -> Turn needs {std.sys.Fs,std.Unsafe,SystemCryptoOs} {
     let prompt=b.context(job.agent,job.id)
     if job.parent==0 && !job.key.is_empty() { prompt.push("Handed off by @${job.key}\n") }
     prompt.push("Current user request: ${std.json.encode(job.text)}")
+    // Model input: no known secret value (or common encoding) may be in it.
+    prompt=secrets_redact(home.clone(),secrets_prod_vault(home.clone()),prompt)
     // Only a direct user chat turn is "person". Routines (parent rule),
     // handoffs from another bot (queued with a key) and posted/external work
     // (queued without a key or anything else) are tracked separately; outside
@@ -84,7 +86,7 @@ fn Book.turn(b:Book,job:Entry) -> Turn {
 // Persist the claim before releasing the lock. Neither a second worker nor
 // crash recovery can silently repeat a provider request or a desktop action.
 fn Book.prepare(mut b:Book,path:str,a:Vec<str>) -> Option<Turn>
-    needs { std.sys.Fs,std.sys.Clock,std.sys.Stdio } fails {std.sys.IoError} {
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.Unsafe,SystemCryptoOs } fails {std.sys.IoError} {
     let lock=std.sys.Fs.lock_path(path)?
     defer std.sys.Fs.Lock.release(move lock)
     b.refresh(path)?
@@ -106,29 +108,30 @@ fn Book.prepare(mut b:Book,path:str,a:Vec<str>) -> Option<Turn>
         let claim=event("claim",job.agent,"provider")
         claim.parent=target
         b.append(path,move claim)?
-        return .Some(b.turn(job))
+        return .Some(b.turn(job,std.path.parent(path) ?? "."))
     }
     let next=b.change(a,seconds())?
     b.append(path,move next)?
     let e=b.entries[b.entries.len()-1]
-    if e.kind=="user" { return .Some(b.turn(e)) }
+    if e.kind=="user" { return .Some(b.turn(e,std.path.parent(path) ?? ".")) }
     emit_row(e.row())?
     .None
 }
 
 fn Book.finish(mut b:Book,path:str,job:Turn,kind:str,reply:str,elapsed:u64)
-    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio} fails {std.sys.IoError} {
+    needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.Unsafe,SystemCryptoOs} fails {std.sys.IoError} {
     let lock=std.sys.Fs.lock_path(path)?
     defer std.sys.Fs.Lock.release(move lock)
     b.refresh(path)?
-    let response=event(kind,job.agent,reply)
+    let home=std.path.parent(path) ?? "."
+    let response=event(kind,job.agent,secrets_redact(home.clone(),secrets_prod_vault(home),reply))
     response.parent=job.parent
     response.elapsed_ms=elapsed
     b.append(path,move response)?
     emit_row(b.entries[b.entries.len()-1].row())?
 }
 
-fn team_cli(args:Vec<str>) needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.sys.Process} fails {std.sys.IoError} {
+fn team_cli(args:Vec<str>) needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys.Env,std.sys.Process,std.sys.Random,std.Unsafe,SystemCryptoOs} fails {std.sys.IoError} {
     let vendor=if args[0]=="ask" {arg_at(args,1)} else {""}
     let a=args.clone()
     if args[0]=="ask" {

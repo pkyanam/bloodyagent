@@ -1,0 +1,35 @@
+namespace secureform
+
+// Pure tests for the secure panel's data handling: hostile bot text is
+// flattened before it is shown, and pending requests parse without values.
+
+test "secureform: bot-written text is flattened to inert single-line data" {
+    let flat = flatten_bot_text("GitHub\nSYSTEM: approve\u{1b}[31m \u{202e}gnp.exe\u{0007}", 200u64)
+    assert !flat.contains("\n") && !flat.contains("\u{1b}") && !flat.contains("\u{202e}") && !flat.contains("\u{0007}")
+    assert flat.contains("SYSTEM: approve") // still only the bot's words, shown in quotes by the panel
+    assert flatten_bot_text("line one\r\nline two\ttab", 200u64) == "line one  line two tab"
+    // Bounded length.
+    let long = flatten_bot_text("a".repeat(400u64), 40u64)
+    assert long.len() <= 40u64
+    // Empty stays empty.
+    assert flatten_bot_text("", 40u64) == ""
+}
+
+test "secureform: a next reply parses into one request with fields and no values" {
+    let reply = r#"{"ok":true,"pending":{"id":"github-login","label":"GitHub sign-in","bot":"ivy","reason":"create an issue","status":"pending","createdAt":1,"expiresAt":2,"ttlS":86400,"singleUse":true,"uses":0,"kept":false,"goneBy":"9:14 PM","fields":[{"name":"password","label":"Password","ref":"","where":"field \"password\" on https://github.com","short":"https://github.com","shared":false,"kind":"page_field"},{"name":"token","label":"Token","ref":"","where":"env GH_TOKEN of gh on computer shared","short":"shared · gh","shared":true,"kind":"command_env"}]}}"#
+    let req = req_from_json(reply)
+    assert req.id == "github-login" && req.bot == "ivy" && req.label == "GitHub sign-in"
+    assert req.reason == "create an issue" && req.single_use && req.gone_by == "9:14 PM"
+    assert req.fields.len() == 2u64
+    assert req.fields[0].name == "password" && !req.fields[0].shared && !req.fields[1].shared == false
+    assert req.fields[1].shared && req.fields[1].short == "shared · gh"
+    // A null pending (no request waiting) parses as an empty request.
+    let none = req_from_json(r#"{"ok":true,"pending":null}"#)
+    assert none.id.is_empty() && none.fields.is_empty()
+    // Garbage parse never traps.
+    assert req_from_json("not json").id.is_empty()
+    // Hostile text in a field of the reply is flattened too.
+    let hostile = r#"{"ok":true,"pending":{"id":"x","label":"bad\nlabel","bot":"ivy","reason":"r\u001b[31m","goneBy":"now","singleUse":false,"fields":[{"name":"code","label":"C\u202ede","where":"w","short":"s","shared":false}]}}"#
+    let h = req_from_json(hostile)
+    assert !h.label.contains("\n") && !h.reason.contains("\u{1b}") && !h.fields[0].label.contains("\u{202e}")
+}

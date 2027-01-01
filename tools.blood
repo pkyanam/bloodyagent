@@ -228,8 +228,8 @@ pub fn tools_computer_specs() -> Vec<bagvision.ToolSpec> {
     let out: Vec<bagvision.ToolSpec> = []
     out.push(bagvision.ToolSpec {
         name: "run_command",
-        description: "Run a shell command on the shared Linux computer. Runs in your working folder unless cwd is given. 30 s timeout.",
-        parameters_json: "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"Shell command to run\"},\"cwd\":{\"type\":\"string\",\"description\":\"Optional working directory relative to your working folder\"}},\"required\":[\"command\"]}",
+        description: "Run a shell command on the shared Linux computer. Runs in your working folder unless cwd is given. 30 s timeout. env and stdin accept a secret reference returned by request_secret; the value is filled in at the last moment. Never put a reference or a value in command text.",
+        parameters_json: "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"Shell command to run\"},\"cwd\":{\"type\":\"string\",\"description\":\"Optional working directory relative to your working folder\"},\"env\":{\"type\":\"object\",\"additionalProperties\":{\"type\":\"string\"},\"description\":\"Environment variables for this one command. A value may be a secret reference.\"},\"stdin\":{\"type\":\"string\",\"description\":\"Standard input for this one command. May be a secret reference.\"}},\"required\":[\"command\"]}",
     })
     out.push(bagvision.ToolSpec {
         name: "read_file",
@@ -542,6 +542,14 @@ fn tools_find_in(file: ToolsFile, tool_id: str) -> Option<ToolDef> {
         }
         return .None
     }
+    if tool_id.starts_with("secrets/") {
+        for t in secrets_tool_defs() {
+            if t.id == tool_id {
+                return .Some(t.clone())
+            }
+        }
+        return .None
+    }
     for s in file.sources {
         if !s.enabled {
             continue
@@ -564,6 +572,11 @@ fn tools_grant_level(file: ToolsFile, bot: str, source: str) -> Perm {
         return comp_perm_from_name(level)
     }
     if source == "computer" {
+        return .Full
+    }
+    // Asking a person for a secret through the secure form is always allowed:
+    // the form itself is the person's consent, never an approval or full access.
+    if source == "secrets" {
         return .Full
     }
     .Off
@@ -699,6 +712,10 @@ priv fn tools_visible_for(file: ToolsFile, bot: str, computer_ceiling: Perm) -> 
             }
         }
     }
+    // The three secret tools are built in for every bot.
+    for t in secrets_tool_defs() {
+        out.push(t.clone())
+    }
     let total = out.len()
     if total <= TOOLS_VISIBLE_LIMIT {
         return ToolsView { tools: out, needs_discovery: false, total }
@@ -726,6 +743,9 @@ priv fn tools_find(file: ToolsFile, bot: str, query: str, computer_ceiling: Perm
                     mut_out.push(t.clone())
                 }
             }
+        }
+        for t in secrets_tool_defs() {
+            mut_out.push(t.clone())
         }
         mut_out
     } else {
@@ -799,7 +819,7 @@ fn tools_poll_decision(home: str, req_id: u64) -> str needs { std.sys.Fs, std.sy
 // Appends a request event for an exact tool action and returns its journal id
 // (0 on failure). The caller waits with tools_poll_decision and re-checks the
 // tool fingerprint and permission before executing.
-fn tools_append_request(home: str, bot: str, computer: str, def: ToolDef, action_hash: str, canonical: str, human: str) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+fn tools_append_request(home: str, bot: str, computer: str, def: ToolDef, action_hash: str, canonical: str, human: str, cfg_in: VaultCfg = VaultCfg {}) -> u64 needs { std.sys.Fs, std.sys.Clock, std.Unsafe, SystemCryptoOs } {
     let path = try { journal_path(home)? } catch { std.sys.IoError { .. } => return 0u64 }
     let b = fresh_book()
     let lock = try { std.sys.Fs.lock_path(path)? } catch { std.sys.IoError { .. } => return 0u64 }
@@ -809,12 +829,14 @@ fn tools_append_request(home: str, bot: str, computer: str, def: ToolDef, action
         .Ok(_) => {}
         .Err(_) => return 0u64
     }
-    let e = event("request", bot.clone(), boat_sanitize_inline(human, 400))
+    let vcfg = secrets_effective_vault(home.clone(), cfg_in)
+    let redactor = secrets_redactor_load_with(vcfg.clone(), secrets_state_from_book(b.clone()))
+    let e = event("request", bot.clone(), boat_sanitize_inline(secrets_redact_with(human, redactor.clone()), 400))
     e.computer = computer.clone()
     e.tool = def.id.clone()
     e.action_hash = action_hash.clone()
     e.status = "pending"
-    let canonical_safe = boat_sanitize_inline(canonical, 400)
+    let canonical_safe = boat_sanitize_inline(secrets_redact_with(canonical, redactor.clone()), 400)
     e.description = "{\"tool\":${std.json.encode(def.id)},\"fingerprint\":${std.json.encode(def.fingerprint)},\"action\":${std.json.encode(canonical_safe)}}"
     let appended = try { b.append(path, e)? }
     match appended {
@@ -904,8 +926,9 @@ fn tools_journal(
     action_hash: str,
     fence: u64,
     computer: str,
-) -> bool needs { std.sys.Fs, std.sys.Clock } {
-    tools_journal_access(home, bot, parent, source, tool_id, status, text, command, description, elapsed_ms, action_hash, fence, computer, false)
+    vcfg: VaultCfg = VaultCfg {},
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.Unsafe, SystemCryptoOs } {
+    tools_journal_access(home, bot, parent, source, tool_id, status, text, command, description, elapsed_ms, action_hash, fence, computer, false, vcfg)
 }
 
 // Same journal event, marked `fullAccess: true` when the call was done while
@@ -925,7 +948,9 @@ fn tools_journal_access(
     fence: u64,
     computer: str,
     full_access: bool,
-) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    cfg_in: VaultCfg = VaultCfg {},
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.Unsafe, SystemCryptoOs } {
+    let vcfg = secrets_effective_vault(home.clone(), cfg_in)
     let path = try { journal_path(home)? } catch { std.sys.IoError { .. } => return false }
     let b = fresh_book()
     let lock = try { std.sys.Fs.lock_path(path)? } catch { std.sys.IoError { .. } => return false }
@@ -935,15 +960,16 @@ fn tools_journal_access(
         .Ok(_) => {}
         .Err(_) => return false
     }
-    let e = event("tool", bot.clone(), boat_sanitize_inline(text, 400))
+    let redactor = secrets_redactor_load_with(vcfg.clone(), secrets_state_from_book(b.clone()))
+    let e = event("tool", bot.clone(), boat_sanitize_inline(secrets_redact_with(text, redactor.clone()), 400))
     e.parent = parent
     e.key = tool_id.clone()
     e.computer = computer.clone()
     e.source = source.clone()
     e.tool = tool_id.clone()
-    e.command = boat_sanitize_inline(command, 500)
+    e.command = boat_sanitize_inline(secrets_redact_with(command, redactor.clone()), 500)
     e.status = status.clone()
-    e.description = boat_sanitize_inline(description, 500)
+    e.description = boat_sanitize_inline(secrets_redact_with(description, redactor.clone()), 500)
     e.elapsed_ms = elapsed_ms
     e.action_hash = action_hash.clone()
     e.fence = fence
@@ -966,11 +992,11 @@ test "tools registry: definitions, fingerprints and JSON round trip" {
     let h = src.tools[0].fingerprint
     assert h.len() == 16u64
     // Changing any visible field changes the fingerprint.
-    let a = tools_make_def("computer", "computer", "run_command", "Computer · run_command", "Run a shell command on the shared Linux computer. Runs in your working folder unless cwd is given. 30 s timeout.", src.tools[0].input_schema.clone(), "full", false, "1")?
+    let a = tools_make_def("computer", "computer", "run_command", "Computer · run_command", "Run a shell command on the shared Linux computer. Runs in your working folder unless cwd is given. 30 s timeout. env and stdin accept a secret reference returned by request_secret; the value is filled in at the last moment. Never put a reference or a value in command text.", src.tools[0].input_schema.clone(), "full", false, "1")?
     assert a.fingerprint == h
     let b = tools_make_def("computer", "computer", "run_command", "Computer · run_command", "A different description", src.tools[0].input_schema.clone(), "full", false, "1")?
     assert b.fingerprint != h
-    let c = tools_make_def("computer", "computer", "run_command", "Computer · run_command", "Run a shell command on the shared Linux computer. Runs in your working folder unless cwd is given. 30 s timeout.", "{\"type\":\"object\"}", "full", false, "1")?
+    let c = tools_make_def("computer", "computer", "run_command", "Computer · run_command", "Run a shell command on the shared Linux computer. Runs in your working folder unless cwd is given. 30 s timeout. env and stdin accept a secret reference returned by request_secret; the value is filled in at the last moment. Never put a reference or a value in command text.", "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}}}", "full", false, "1")?
     assert c.fingerprint != h
     // Invalid definitions are refused.
     assert (try { tools_make_def("Bad Source", "mcp", "t", "t", "d", "{}", "ask", false, "")? }).is_err()
@@ -1058,13 +1084,13 @@ test "tools registry: visibility limit, find and describe" {
         i += 1u64
     }
     file.sources.push(tools_make_source("mcp:many", "mcp", "Many", true, "v1", many)?)
-    // With no grant, only the 9 computer tools are visible: no discovery needed.
+    // With no grant, only the 9 computer tools and the 3 secret tools are visible: no discovery needed.
     let v0 = tools_visible_for(file.clone(), "ivy", .Full)
-    assert v0.total == 9u64 && !v0.needs_discovery && v0.tools.len() == 9u64
-    // Granting the 14-tool source makes 23 usable tools: discovery mode.
+    assert v0.total == 12u64 && !v0.needs_discovery && v0.tools.len() == 12u64
+    // Granting the 14-tool source makes 26 usable tools: discovery mode.
     file.grants.insert("ivy/mcp:many", "ask")
     let v1 = tools_visible_for(file.clone(), "ivy", .Full)
-    assert v1.total == 23u64 && v1.needs_discovery && v1.tools.is_empty()
+    assert v1.total == 26u64 && v1.needs_discovery && v1.tools.is_empty()
     let found = tools_find(file.clone(), "ivy", "thing 7", .Full)
     assert found.len() == 1u64 && found[0].id == "mcp:many/tool_7"
     assert tools_find(file.clone(), "ivy", "", .Full).len() == 10u64
@@ -1146,7 +1172,7 @@ priv fn tools_test_approve(home: str, req_id: u64) -> bool needs { std.sys.Fs, s
 }
 
 test "tools registry: grants persist and journal carries source, tool and fingerprint-bound hash" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.Unsafe, SystemCryptoOs } {
         let tmp = std.r#test.TempDir.with_prefix("bloodyagent-tools")?
         defer comp_test_cleanup(move tmp)
         let home = tmp.path()

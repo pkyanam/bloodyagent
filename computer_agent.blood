@@ -64,6 +64,9 @@ struct CompToolRequest {
     human: str = "",
     canonical: str = "",
     error: str = "",
+    env: Map<str, str> = Map.new<str, str>(),
+    stdin: str = "",
+    has_stdin: bool = false,
 }
 
 struct CompCallResult {
@@ -244,10 +247,71 @@ fn comp_parse_tool_call(agent: str, call: bagvision.ToolCall) -> CompToolRequest
         let raw_cwd = comp_doc_str(root, "cwd") ?? ""
         let cwd = comp_resolve_tool_cwd(agent, raw_cwd) ?? return comp_tool_text_error("cwd must be a relative path inside your working folder")
         req.cwd = cwd.clone()
+        // Optional env (for this one command) and stdin. A value may be a
+        // secret reference returned by request_secret; it is resolved only at
+        // execution time, after every approval, and never enters req.canonical.
+        let env_map = Map.new<str, str>()
+        let env_canon_names: Vec<str> = []
+        if root.get("env") is .Some(ev) {
+            if !ev.is_object() {
+                return comp_tool_text_error("run_command env must be an object of strings".clone())
+            }
+            env_map = try { comp_json_string_map(ev, "env")? } catch {
+                CompFailure { .. } => return comp_tool_text_error("run_command env must be an object of strings".clone())
+            }
+            if env_map.len() > 32u64 {
+                return comp_tool_text_error("run_command env may hold at most 32 variables".clone())
+            }
+            for name in env_map.keys_view() {
+                let ev_val = env_map.get(name) ?? ""
+                if !secrets_env_name_ok(name.clone()) {
+                    return comp_tool_text_error("run_command env names must be letters, digits or _ and not start with a digit".clone())
+                }
+                if ev_val.len() > 8192u64 || ev_val.contains("\x00") {
+                    return comp_tool_text_error("run_command env values must be under 8192 bytes without NUL".clone())
+                }
+                env_canon_names.push(name.clone())
+            }
+        }
+        let stdin_text = ""
+        if root.get("stdin") is .Some(sv) {
+            let st = match sv.as_str() {
+                .Some(x) => x
+                .None => return comp_tool_text_error("run_command stdin must be a string".clone())
+            }
+            if st.len() > 65_536u64 || st.contains("\x00") {
+                return comp_tool_text_error("run_command stdin must be under 65536 bytes without NUL".clone())
+            }
+            stdin_text = st.clone()
+            req.stdin = st.clone()
+            req.has_stdin = true
+        }
+        req.env = env_map
         req.subject = command.clone()
-        req.extra = "cwd=${cwd}".clone()
-        req.human = "run_command in /home/user/${cwd}: ${boat_sanitize_inline(command, 300)}".clone()
-        req.canonical = "{\"tool\":\"run_command\",\"command\":${std.json.encode(command)},\"cwd\":${std.json.encode(cwd)}}".clone()
+        req.extra = "cwd=${cwd};env=${std.text.join(env_canon_names.clone(), ",")};stdin=${stdin_text.len()}".clone()
+        req.human = "run_command in /home/user/${cwd}: ${boat_sanitize_inline(command, 300)}${if env_canon_names.is_empty() && stdin_text.is_empty() { "" } else { " (+${env_canon_names.len()} env, ${stdin_text.len()} stdin bytes)".clone() }}".clone()
+        // Canonical binds the exact env/stdin (references or literal text, never resolved values).
+        let canon = std.bytes.Bytes.new()
+        canon.push_str("{\"tool\":\"run_command\",\"command\":${std.json.encode(command)},\"cwd\":${std.json.encode(cwd)}")
+        if !env_canon_names.is_empty() {
+            canon.push_str(",\"env\":{")
+            let ci: u64 = 0u64
+            for name in env_canon_names {
+                if ci > 0u64 {
+                    canon.push_byte(44)
+                }
+                canon.push_str(std.json.encode(name.clone()))
+                canon.push_byte(58)
+                canon.push_str(std.json.encode(req.env.get(name) ?? ""))
+                ci += 1u64
+            }
+            canon.push_byte(125)
+        }
+        if req.has_stdin {
+            canon.push_str(",\"stdin\":${std.json.encode(req.stdin)}")
+        }
+        canon.push_byte(125)
+        req.canonical = canon.to_str() ?? ""
         return req
     }
     if req.name == "read_file" {
@@ -450,11 +514,11 @@ fn comp_note_tool(
     action_hash: str,
     fence: u64,
     full_access: bool,
-) needs { std.sys.Fs, std.sys.Clock } {
+) needs { std.sys.Fs, std.sys.Clock, std.Unsafe, SystemCryptoOs } {
     let _ = tools_journal_access(home, agent, parent, "computer", "computer/${tool}", status, text, command_text, desc, elapsed_ms, action_hash, fence, comp_id, full_access);
 }
 
-fn comp_note_simple(home: str, agent: str, parent: u64, comp_id: str, tool: str, status: str, text: str, desc: str) needs { std.sys.Fs, std.sys.Clock } {
+fn comp_note_simple(home: str, agent: str, parent: u64, comp_id: str, tool: str, status: str, text: str, desc: str) needs { std.sys.Fs, std.sys.Clock, std.Unsafe, SystemCryptoOs } {
     let tool_id = if tool == "limit" || tool == "cancel" { "computer/turn" } else { "computer/${tool}".clone() }
     let _ = tools_journal(home, agent, parent, "computer", tool_id, status, text, "", desc, 0u64, "", 0u64, comp_id);
 }
@@ -540,9 +604,20 @@ fn comp_format_outcome(outcome: CompRunOutcome) -> (str, str) {
     (b.to_str() ?? "", status)
 }
 
+// First word of a command: the program name the value is handed to.
+fn comp_first_word(command: str) -> str {
+    let t = command.trim()
+    for part in t.split(" ") {
+        if !part.is_empty() {
+            return part.clone()
+        }
+    }
+    "".clone()
+}
+
 // ---- Tool execution ----
 
-fn comp_tool_run_command(ref: ProviderRef, home: str, agent: str, req: CompToolRequest, deadline_ns: u64, turn_start_ns: u64) -> CompCallResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+fn comp_tool_run_command(ref: ProviderRef, home: str, agent: str, req: CompToolRequest, deadline_ns: u64, turn_start_ns: u64, env: Map<str, str>, stdin_text: str, has_stdin: bool) -> CompCallResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let now_ms = comp_now_ms()
     let now_ns = std.sys.Clock.now()
     let mut_remaining_ms = if deadline_ns > now_ns { (deadline_ns - now_ns) / 1_000_000u64 } else { 0u64 }
@@ -559,7 +634,7 @@ fn comp_tool_run_command(ref: ProviderRef, home: str, agent: str, req: CompToolR
     let _ = now_ms
     // Provider execution can fail as a whole (stopped machine, auth); turn that
     // into a tool result instead of aborting the turn.
-    let res = try { comp_provider_exec(ref, agent.clone(), req.command.clone(), req.cwd.clone(), timeout_ms, 32_768u64, deadline_ns, turn_start_ns)? }
+    let res = try { comp_provider_exec(ref, agent.clone(), req.command.clone(), req.cwd.clone(), timeout_ms, 32_768u64, deadline_ns, turn_start_ns, env, stdin_text, has_stdin)? }
     match res {
         .Ok(outcome) => {
             let pair = comp_format_outcome(outcome)
@@ -694,8 +769,9 @@ fn computer_agent_handles(home: str, agent: str) -> bool needs { std.sys.Fs } {
 
 // Runs the teammate turn for a bot with an assigned computer. Falls back to a
 // plain text reply when the computer is stopped, unavailable or Off.
-pub fn computer_agent_turn(home: str, turn: Turn) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { bagvision.Failure, std.sys.IoError } {
+pub fn computer_agent_turn(home: str, turn: Turn) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.Unsafe, SystemCryptoOs } fails { bagvision.Failure, std.sys.IoError } {
     let agent = turn.agent.clone()
+    let vcfg = secrets_prod_vault(home.clone())
     let origin = access_origin_normalize(turn.origin.clone())
     let direct = origin == "person"
     let reg = try { comp_registry_load(home)? } catch { CompFailure { message, .. } => fail comp_io_error("computer: ${message}") }
@@ -845,7 +921,21 @@ pub fn computer_agent_turn(home: str, turn: Turn) -> str needs { std.sys.Env, st
                 msgs.push(bagvision.AgentMsg { role: "tool", text: fit.0, call_id: call.id.clone(), name: tool_name.clone() })
                 continue
             }
-            let mut_req = comp_parse_tool_call(agent, call.clone())
+            if call.name == "request_secret" || call.name == "delete_secret" || call.name == "list_secrets" {
+                // Person-facing secret tools: the value goes form -> vault and
+                // never passes through the model. request_secret waits for the
+                // person (like an approval) and returns references only.
+                let tn = secrets_now()
+                let (sec_text, sec_ok) = secrets_tool_run(home.clone(), vcfg.clone(), agent.clone(), call.name.clone(), call.arguments.clone(), true, tn.wall, tn.mono)
+                let safe_text = secrets_redact(home.clone(), vcfg.clone(), sec_text.clone())
+                let sec_status = if sec_ok { "ok".clone() } else { "error".clone() }
+                let _ = tools_journal(home.clone(), agent.clone(), turn.parent, "secrets".clone(), "secrets/${call.name}".clone(), sec_status.clone(), safe_text.clone(), "", "", (std.sys.Clock.now() - call_started) / 1_000_000u64, "", 0u64, comp_id.clone(), vcfg.clone());
+                let fit = comp_fit_text(safe_text.clone(), budget)
+                budget -= fit.1
+                msgs.push(bagvision.AgentMsg { role: "tool".clone(), text: fit.0, call_id: call.id.clone(), name: tool_name })
+                continue
+            }
+            let mut_req = comp_parse_tool_call(agent.clone(), call.clone())
             if !mut_req.error.is_empty() {
                 let text = "Invalid tool call: ${mut_req.error}".clone()
                 comp_note_simple(home, agent, turn.parent, comp_id, boat_sanitize_inline(tool_name.clone(), 40), "error", text.clone(), "")
@@ -853,6 +943,21 @@ pub fn computer_agent_turn(home: str, turn: Turn) -> str needs { std.sys.Env, st
                 budget -= fit.1
                 msgs.push(bagvision.AgentMsg { role: "tool", text: fit.0, call_id: call.id.clone(), name: tool_name })
                 continue
+            }
+            // A secret reference may never appear in command text (argv / shell).
+            // Refuse the whole call, record who did it and tell the person.
+            if mut_req.name == "run_command" {
+                let cmd_refs = secrets_scan_refs(mut_req.command.clone())
+                if !cmd_refs.is_empty() {
+                    let r0 = cmd_refs[0].clone()
+                    secrets_record_refusal(home.clone(), agent.clone(), r0.text.clone(), "reference used in command text (argv) of run_command".clone())
+                    let text = "Refused: a secret reference cannot appear in command text or argv. Put the reference in an env value or in stdin of run_command instead; the person has been told.".clone()
+                    let _ = tools_journal(home.clone(), agent.clone(), turn.parent, "computer".clone(), "computer/run_command".clone(), "refused".clone(), text.clone(), boat_sanitize_inline(mut_req.command.clone(), 500), "", (std.sys.Clock.now() - call_started) / 1_000_000u64, mut_req.hash.clone(), 0u64, comp_id.clone(), vcfg.clone());
+                    let fit = comp_fit_text(text.clone(), budget)
+                    budget -= fit.1
+                    msgs.push(bagvision.AgentMsg { role: "tool".clone(), text: fit.0, call_id: call.id.clone(), name: tool_name })
+                    continue
+                }
             }
             // Screen inputs take (or renew) the fenced lease before approval, so
             // the approval hash binds the exact fence number that will be used.
@@ -1053,11 +1158,91 @@ pub fn computer_agent_turn(home: str, turn: Turn) -> str needs { std.sys.Env, st
                 continue
             }
 
+            // Resolve any secret references in env/stdin now, after every
+            // approval and immediately before the call: the last moment.
+            let mut_env = Map.new<str, str>()
+            let mut_stdin = ""
+            let mut_resolved_stdin = false
+            let mut_secret_denied = ""
+            if mut_req.name == "run_command" {
+                let first_word = comp_first_word(mut_req.command.clone())
+                for name in mut_req.env.keys_view() {
+                    if !mut_secret_denied.is_empty() {
+                        break
+                    }
+                    let ev_val = mut_req.env.get(name) ?? ""
+                    let refs = secrets_scan_refs(ev_val.clone())
+                    if refs.is_empty() {
+                        if ev_val.contains("secret:") {
+                            mut_secret_denied = "Refused: env ${name} contains a malformed secret reference; copy the reference exactly from request_secret.".clone()
+                            secrets_record_refusal(home.clone(), agent.clone(), "".clone(), "malformed secret reference in env ${name} of run_command".clone())
+                        } else {
+                            mut_env.insert(name.clone(), ev_val.clone())
+                        }
+                        continue
+                    }
+                    let r0 = refs[0].clone()
+                    if refs.len() != 1u64 || ev_val.trim() != r0.text {
+                        mut_secret_denied = "Refused: an env value may be one secret reference and nothing else.".clone()
+                        secrets_record_refusal(home.clone(), agent.clone(), r0.text.clone(), "secret reference mixed with other text in env ${name} of run_command".clone())
+                        continue
+                    }
+                    let tn = secrets_now()
+                    let use = SecretUse { kind: "command_env".clone(), computer: comp_id.clone(), program: first_word.clone(), env: name.clone() }
+                    let res = secrets_resolve(home.clone(), vcfg.clone(), agent.clone(), use, r0.text.clone(), tn.wall, tn.mono)
+                    if !res.ok {
+                        mut_secret_denied = "Refused: ${res.reason}".clone()
+                        continue
+                    }
+                    let vs = try { std.text.from_utf8(res.value.clone())? } catch {
+                        std.Malformed { .. } => { mut_secret_denied = "Refused: the value for env ${name} is not text and cannot be put in an environment variable.".clone(); continue }
+                    }
+                    mut_env.insert(name.clone(), vs.clone())
+                }
+                if mut_secret_denied.is_empty() && mut_req.has_stdin {
+                    let refs = secrets_scan_refs(mut_req.stdin.clone())
+                    if refs.is_empty() {
+                        if mut_req.stdin.contains("secret:") {
+                            mut_secret_denied = "Refused: stdin contains a malformed secret reference; copy the reference exactly from request_secret.".clone()
+                            secrets_record_refusal(home.clone(), agent.clone(), "".clone(), "malformed secret reference in stdin of run_command".clone())
+                        } else {
+                            mut_stdin = mut_req.stdin.clone()
+                            mut_resolved_stdin = true
+                        }
+                    } else {
+                        let r0 = refs[0].clone()
+                        if refs.len() != 1u64 || mut_req.stdin.trim() != r0.text {
+                            mut_secret_denied = "Refused: stdin may be one secret reference and nothing else.".clone()
+                            secrets_record_refusal(home.clone(), agent.clone(), r0.text.clone(), "secret reference mixed with other text in stdin of run_command".clone())
+                        } else {
+                            let tn = secrets_now()
+                            let use = SecretUse { kind: "command_stdin".clone(), computer: comp_id.clone(), program: first_word.clone() }
+                            let res = secrets_resolve(home.clone(), vcfg.clone(), agent.clone(), use, r0.text.clone(), tn.wall, tn.mono)
+                            if !res.ok {
+                                mut_secret_denied = "Refused: ${res.reason}".clone()
+                            } else {
+                                mut_stdin = try { std.text.from_utf8(res.value.clone())? } catch {
+                                    std.Malformed { .. } => { mut_secret_denied = "Refused: the value is not text and cannot be put on standard input.".clone(); continue }
+                                }
+                                mut_resolved_stdin = true
+                            }
+                        }
+                    }
+                }
+            }
+            if !mut_secret_denied.is_empty() {
+                let _ = tools_journal(home.clone(), agent.clone(), turn.parent, "computer".clone(), "computer/${mut_req.name}".clone(), "refused".clone(), mut_secret_denied.clone(), "", "", (std.sys.Clock.now() - call_started) / 1_000_000u64, mut_req.hash.clone(), mut_req.fence.clone(), comp_id.clone(), vcfg.clone());
+                let fit = comp_fit_text(mut_secret_denied.clone(), budget)
+                budget -= fit.1
+                msgs.push(bagvision.AgentMsg { role: "tool".clone(), text: fit.0, call_id: call.id.clone(), name: tool_name })
+                continue
+            }
+
             // Execute the exact action that was evaluated.
             let started_exec = std.sys.Clock.now()
             let mut_result = CompCallResult { text: "", status: "error" }
             if mut_req.name == "run_command" {
-                mut_result = comp_tool_run_command(ref, home, agent, mut_req.clone(), mut_deadline_ns, start_ns)
+                mut_result = comp_tool_run_command(ref.clone(), home.clone(), agent.clone(), mut_req.clone(), mut_deadline_ns, start_ns, mut_env, mut_stdin, mut_resolved_stdin)
             } else if mut_req.name == "read_file" {
                 mut_result = comp_tool_read_file(ref, mut_req.clone())
             } else if mut_req.name == "write_file" {
@@ -1131,6 +1316,9 @@ pub fn computer_agent_turn(home: str, turn: Turn) -> str needs { std.sys.Env, st
             }
             let elapsed_ms = (std.sys.Clock.now() - call_started) / 1_000_000u64
             let _ = started_exec
+            // Redact every known secret value and its common encodings from
+            // tool output before it reaches the journal or the model.
+            mut_result.text = secrets_redact(home.clone(), vcfg.clone(), mut_result.text.clone())
             // Journal: summary only, never raw output or image data.
             let summary = if mut_result.status == "ok" {
                 "${mut_req.name} ok · ${elapsed_ms} ms".clone()
