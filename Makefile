@@ -42,11 +42,26 @@ build: .build/bloodyagent.icns
 	cd notch && blood build --release -o "../$(NOTCH)/Contents/MacOS/bagnotch"
 	$(MAKE) sign
 
+# A hardened app gets silence from the microphone unless it says it needs it, and
+# nothing tells the person why. The three that lead to listening say so.
+MIC := --entitlements packaging/microphone.entitlements
 sign:
-	for exe in $(BIN)/bag*; do codesign --force $(SIGN_FLAGS) --sign "$(IDENTITY)" "$$exe" || exit 1; done
-	codesign --force $(SIGN_FLAGS) --sign "$(IDENTITY)" $(NOTCH)
-	codesign --force $(SIGN_FLAGS) --sign "$(IDENTITY)" $(APP)
+	for exe in $(BIN)/bag* $(BIN)/secureform; do \
+	  case "$$exe" in */bagvoice) mic="$(MIC)" ;; *) mic= ;; esac; \
+	  codesign --force $(SIGN_FLAGS) $$mic --sign "$(IDENTITY)" "$$exe" || exit 1; done
+	codesign --force $(SIGN_FLAGS) $(MIC) --sign "$(IDENTITY)" $(NOTCH)
+	codesign --force $(SIGN_FLAGS) $(MIC) --sign "$(IDENTITY)" $(APP)
 	codesign --verify --deep --strict $(APP)
+	$(MAKE) signed-right
+
+# Every program inside is hardened and ours (or Hex's own), and may listen where
+# it must. Apple refuses the first mistake; the second one it does not mention.
+.PHONY: signed-right
+signed-right:
+	@set -eu; for exe in $(BIN)/bagvoice $(NOTCH) $(APP); do \
+	  codesign -d --entitlements - --xml "$$exe" 2>/dev/null | grep -q audio-input || { echo "$$exe may not use the microphone"; exit 1; }; done; \
+	if [ "$(IDENTITY)" != "-" ] && [ -n "$(SIGN_FLAGS)" ]; then for exe in $(BIN)/* $(NOTCH)/Contents/MacOS/*; do \
+	  codesign -dv "$$exe" 2>&1 | grep -q 'flags=0x10000(runtime)' || { echo "$$exe is not signed for release"; exit 1; }; done; fi; echo "signed right"
 
 check:
 	for part in . voice desktop ui benchmarks secureform secureform/linux mascot mascot_cg mascot_draw design/tone notch design/kit design/studio tests/fake_monid; do (cd "$$part" && blood check && blood lint) || exit 1; done
