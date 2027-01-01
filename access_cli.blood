@@ -1,0 +1,341 @@
+namespace bloodyagent
+
+// `bloody access` — the only way to turn full access on or off and to change
+// its limits. Every command here is a direct local user command; nothing in
+// chat text, models, tools, routines or handoffs calls these setters.
+
+fn access_grant_json(g: AccessGrant, now: u64, run_id: str) -> str {
+    let active = access_grant_active(g.clone(), now, run_id.clone())
+    let remaining = access_grant_remaining(g.clone(), now, run_id)
+    "{\"full\":${comp_bool_text(g.full)},\"until\":${std.json.encode(g.until)},\"expiresAt\":${if g.expires_at == 0u64 { "null" } else { "${g.expires_at}" }},\"active\":${comp_bool_text(active)},\"remainingSeconds\":${remaining},\"includeOthers\":${comp_bool_text(g.include_others)},\"limits\":${access_encode_limits(g.limits.clone())}}"
+}
+
+fn access_limits_out_json(l: AccessLimits) -> str {
+    "{\"dailyDollars\":${comp_opt_str_json(l.daily)},\"computers\":${comp_opt_str_json(l.computers)},\"steps\":${comp_opt_str_json(l.steps)},\"turnSeconds\":${comp_opt_str_json(l.turn_seconds)},\"outputBytes\":${comp_opt_str_json(l.output_bytes)},\"callDollars\":${comp_opt_str_json(l.call_dollars)}}"
+}
+
+fn access_effective_json(e: AccessEffective) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"dailyDollars\":")
+    b.push_str(if e.daily_none { "null" } else { std.json.encode(comp_micros_decimal(e.daily_micros)) })
+    b.push_str(",\"computers\":")
+    b.push_str(if e.computers_none { "null" } else { "${e.computers_cap}" })
+    b.push_str(",\"steps\":")
+    b.push_str(if e.steps_none { "null" } else { "${e.steps}" })
+    b.push_str(",\"turnSeconds\":")
+    b.push_str(if e.seconds_none { "null" } else { "${e.turn_seconds}" })
+    b.push_str(",\"outputBytes\":")
+    b.push_str(if e.output_none { "null" } else { "${e.output_bytes}" })
+    b.push_str(",\"callDollars\":")
+    b.push_str(if e.call_none { "null" } else { std.json.encode(comp_micros_decimal(e.call_micros)) })
+    b.push_byte(125)
+    b.to_str() ?? ""
+}
+
+fn access_limits_text(e: AccessEffective) -> str {
+    "spend/day ${if e.daily_none { "none".clone() } else { comp_micros_display(e.daily_micros) }} · computers ${if e.computers_none { "none".clone() } else { "${e.computers_cap}" }} · steps/turn ${if e.steps_none { "none".clone() } else { "${e.steps}" }} · turn ${if e.seconds_none { "none".clone() } else { "${e.turn_seconds} s" }} · output/turn ${if e.output_none { "none".clone() } else { "${e.output_bytes} B" }} · per-call price ${if e.call_none { "none".clone() } else { comp_micros_display(e.call_micros) }}"
+}
+
+fn access_what_is_included(scope: str, bot: str, until: str, include_others: bool, reg: ComputerRegistry, limits: AccessEffective) -> str {
+    let who = if scope == "workspace" { "the whole workspace (every bot)".clone() } else { "@${bot}".clone() }
+    let when = if until == "hour" { "for 1 hour".clone() } else if until == "quit" { "until this app or daemon quits".clone() } else { "until you turn it off".clone() }
+    let b = std.bytes.Bytes.new()
+    b.push_str("Full access · no prompts for ${who} ${when}.\n")
+    b.push_str("Included: every computer and source the bot has been granted runs at Full — the shared computer, this Mac, paired nodes that allow it, MCP tools, connectors, Monid and skills. That includes clicks, typing, sending, deleting, buying within limits, adding a computer within limits, and opening ports.\n")
+    b.push_str("Limits stop instead of asking: ${access_limits_text(limits.clone())}.\n")
+    b.push_str("Outside work (messages or pages from outside): ${if include_others { "included (include work started by others)".clone() } else { "stays at the normal permission level".clone() }}.\n")
+    b.push_str("Always possible: you can take control or Stop everything; everything done with full access is marked in the journal.\n")
+    b.push_str("Never possible with full access: turning it on or off, raising limits, changing policy, pairing a device, reaching a source the bot was not granted.\n")
+    b.push_str("Active computers: ${reg.computers.len()} of ${reg.cap}. Nothing changed yet.")
+    b.to_str() ?? ""
+}
+
+fn access_parse_scope(args: Vec<str>) -> (str, str, Vec<str>) fails { CompFailure } {
+    // Returns (scope, bot, other flags).
+    let scope = ""
+    let bot = ""
+    let rest: Vec<str> = []
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--workspace" {
+            scope = "workspace".clone()
+            i += 1u64
+        } else if a == "--bot" && i + 1u64 < args.len() {
+            scope = "bot".clone()
+            bot = args[i + 1u64].clone()
+            i += 2u64
+        } else if a.starts_with("--bot=") {
+            scope = "bot".clone()
+            bot = a[6u64..].clone()
+            i += 1u64
+        } else {
+            rest.push(a.clone())
+            i += 1u64
+        }
+    }
+    if scope == "bot" && (!name_ok(bot.clone()) || bot == "shared") {
+        fail comp_fail("invalid bot name", 0, "usage")
+    }
+    (scope, bot, rest)
+}
+
+fn access_cmd_status(home: str, g_json: bool) needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, CompFailure } {
+    let state = access_load(home.clone())?
+    let reg = comp_registry_load(home.clone())?
+    let now = comp_unix_now()
+    let run_id = access_current_run_id(home.clone())
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"workspace\":${access_grant_json(state.workspace.clone(), now, run_id.clone())},\"bots\":{")
+    let i: u64 = 0u64
+    for bot in state.bots.keys_view() {
+        if i > 0u64 {
+            b.push_byte(44)
+        }
+        b.push_str(std.json.encode(bot))
+        b.push_byte(58)
+        b.push_str(access_grant_json(state.bots.get(bot) ?? AccessGrant {}, now, run_id.clone()))
+        i += 1u64
+    }
+    b.push_str("},\"runContext\":${comp_bool_text(!run_id.is_empty())},\"workspaceLimitsEffective\":${access_effective_json(access_limits_effective(state.clone(), reg.clone(), "".clone()))},\"defaultLimitsEffective\":${access_effective_json(access_limits_effective(state.clone(), reg.clone(), "atlas".clone()))},\"dailyDollars\":${std.json.encode(reg.daily_dollars)},\"computersCap\":${reg.cap},\"computers\":${reg.computers.len()},\"origins\":{\"covered\":[\"person\",\"routine\",\"handoff\"],\"normalLevel\":[\"outside\"]}}")
+    let text = std.bytes.Bytes.new()
+    let ws = state.workspace.clone()
+    text.push_str("Full access · ${if access_grant_active(ws.clone(), now, run_id.clone()) { "ON".clone() } else { "off".clone() }} for the workspace${if ws.full { " (${ws.until}${if ws.until == "hour" { ", ${access_grant_remaining(ws.clone(), now, run_id.clone())} s left".clone() } else { "".clone() }}${if ws.include_others { ", includes work started by others".clone() } else { "".clone() }})".clone() } else { "".clone() }}\n")
+    for bot in state.bots.keys_view() {
+        let g = state.bots.get(bot) ?? AccessGrant {}
+        if g.full {
+            text.push_str("Full access · ${if access_grant_active(g.clone(), now, run_id.clone()) { "ON".clone() } else { "expired".clone() }} for @${bot} (${g.until}${if g.until == "hour" { ", ${access_grant_remaining(g.clone(), now, run_id.clone())} s left".clone() } else { "".clone() }}${if g.include_others { ", includes work started by others".clone() } else { "".clone() }})\n")
+        }
+    }
+    if !state.workspace.full && state.bots.len() == 0u64 {
+        text.push_str("No bot or workspace has full access. Off by default.\n")
+    }
+    text.push_str("Limits now: ${access_limits_text(access_limits_effective(state.clone(), reg.clone(), "atlas".clone()))}\n")
+    text.push_str("Turn on: bloody access full --bot NAME|--workspace --until 1h|quit|off [--include-others] --confirm\n")
+    comp_emit(g_json, "access", b.to_str() ?? "", text.to_str() ?? "")?
+}
+
+fn access_cmd_full(home: str, args: Vec<str>, g_json: bool) needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, CompFailure } {
+    let until = ""
+    let confirm = false
+    let include_others = false
+    let (scope, bot, rest) = access_parse_scope(args)?
+    let flags: Vec<str> = []
+    let i: u64 = 0u64
+    while i < rest.len() {
+        let a = rest[i]
+        if a == "--confirm" || a == "--yes" {
+            confirm = true
+            i += 1u64
+        } else if a == "--include-others" {
+            include_others = true
+            i += 1u64
+        } else if a == "--until" && i + 1u64 < rest.len() {
+            until = rest[i + 1u64].clone()
+            i += 2u64
+        } else if a.starts_with("--until=") {
+            until = a[8u64..].clone()
+            i += 1u64
+        } else {
+            fail comp_fail("unknown access full flag: ${boat_sanitize_inline(a, 40)}", 0, "usage")
+        }
+    }
+    let _ = flags
+    if scope.is_empty() {
+        fail comp_fail("say who gets full access: --bot NAME or --workspace", 0, "usage")
+    }
+    let mut_until = std.text.ascii_lower_str(until.trim())
+    if mut_until == "1h" || mut_until == "hour" {
+        mut_until = "hour".clone()
+    } else if mut_until == "until-off" || mut_until == "until_off" || mut_until == "on" {
+        mut_until = "off".clone()
+    }
+    if until.is_empty() {
+        fail comp_fail("--until is required: 1h, quit or off (until turned off)", 0, "usage")
+    }
+    if !(mut_until == "hour" || mut_until == "quit" || mut_until == "off") {
+        fail comp_fail("--until must be 1h, quit or off", 0, "usage")
+    }
+    let state = access_load(home.clone())?
+    let reg = comp_registry_load(home.clone())?
+    let now = comp_unix_now()
+    let run_id = access_current_run_id(home.clone())
+    let limits = access_limits_effective(state.clone(), reg.clone(), if scope == "bot" { bot.clone() } else { "".clone() })
+    let who = if scope == "workspace" { "workspace".clone() } else { "@${bot}".clone() }
+    let scope_fields = if scope == "workspace" { "\"scope\":\"workspace\"".clone() } else { "\"scope\":\"bot\",\"bot\":${std.json.encode(bot.clone())}".clone() }
+    if !confirm {
+        let text = access_what_is_included(scope.clone(), bot.clone(), mut_until.clone(), include_others, reg.clone(), limits.clone())
+        let fields = "${scope_fields},\"confirmed\":false,\"enabled\":false,\"until\":${std.json.encode(mut_until.clone())},\"includeOthers\":${comp_bool_text(include_others)},\"limitsEffective\":${access_effective_json(limits.clone())},\"included\":[\"shared computer\",\"this Mac\",\"paired nodes that allow full access\",\"MCP tools\",\"connectors\",\"Monid\",\"skills\"],\"message\":\"Nothing changed. Re-run with --confirm to turn on full access.\""
+        comp_emit(g_json, "access", fields, text)?
+        return
+    }
+    if scope == "bot" {
+        let known = comp_known_bots(home.clone())
+        if !known.contains(bot.clone()) {
+            fail comp_fail("unknown teammate: ${bot} (add one with: bloody agent add ${bot} ROLE)", 0, "usage")
+        }
+    }
+    let updated = access_turn_on(state.clone(), scope.clone(), bot.clone(), mut_until.clone(), run_id.clone(), include_others, now)?
+    access_save(home.clone(), updated.clone())?
+    let text = "Full access is ON for ${who} (${mut_until}${if mut_until == "hour" { ", expires in ${ACCESS_HOUR_S} s".clone() } else { "".clone() }}${if include_others { ", includes work started by others".clone() } else { "" } }). No prompts on anything granted. Limits still stop: ${access_limits_text(limits.clone())}. Turn it off at once with: bloody access off ${if scope == "workspace" { "--workspace".clone() } else { "--bot ${bot}".clone() }}"
+    let fields = "${scope_fields},\"confirmed\":true,\"enabled\":true,\"until\":${std.json.encode(mut_until.clone())},\"expiresAt\":${if updated.workspace.until == "hour" && scope == "workspace" { "${updated.workspace.expires_at}" } else if scope == "bot" && mut_until == "hour" { "${(updated.bots.lookup(bot.clone()) ?? AccessGrant {}).expires_at}" } else { "null" }},\"includeOthers\":${comp_bool_text(include_others)},\"limitsEffective\":${access_effective_json(limits.clone())},\"journalMark\":\"fullAccess\""
+    comp_emit(g_json, "access", fields, text)?
+}
+
+fn access_cmd_off(home: str, args: Vec<str>, g_json: bool) needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, CompFailure } {
+    let (scope, bot, rest) = access_parse_scope(args)?
+    for a in rest {
+        fail comp_fail("unknown access off flag: ${boat_sanitize_inline(a, 40)}", 0, "usage")
+    }
+    if scope.is_empty() {
+        fail comp_fail("say what to turn off: --bot NAME or --workspace", 0, "usage")
+    }
+    let state = access_load(home.clone())?
+    let updated = access_turn_off(state.clone(), scope.clone(), bot.clone())?
+    access_save(home.clone(), updated)?
+    let who = if scope == "workspace" { "the workspace".clone() } else { "@${bot}".clone() }
+    let scope_fields = if scope == "workspace" { "\"scope\":\"workspace\"".clone() } else { "\"scope\":\"bot\",\"bot\":${std.json.encode(bot.clone())}".clone() }
+    comp_emit(g_json, "access", "${scope_fields},\"confirmed\":true,\"enabled\":false,\"off\":true", "Full access is OFF for ${who}. It takes effect before the next action: everything is back to the normal permission levels.")?
+}
+
+fn access_cmd_limits(home: str, args: Vec<str>, g_json: bool) needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, CompFailure } {
+    let (scope, bot, rest) = access_parse_scope(args)?
+    let set_scope = if scope.is_empty() { "workspace".clone() } else { scope.clone() }
+    let mut_state = access_load(home.clone())?
+    let reg = comp_registry_load(home.clone())?
+    let mut_changed = false
+    let i: u64 = 0u64
+    let flag_names = ["--daily-dollars", "--computers", "--steps", "--turn-seconds", "--output-bytes", "--call-dollars"]
+    let field_names = ["daily", "computers", "steps", "turnSeconds", "outputBytes", "callDollars"]
+    let mut_idx = 0u64
+    while mut_idx < 6u64 {
+        let flag = flag_names[mut_idx]
+        let field = field_names[mut_idx]
+        let prefix = "${flag}="
+        let mut_j = 0u64
+        while mut_j < rest.len() {
+            let a = rest[mut_j]
+            let mut_value = ""
+            let mut_found = false
+            if a == flag && mut_j + 1u64 < rest.len() {
+                mut_value = rest[mut_j + 1u64].clone()
+                mut_found = true
+            } else if a.starts_with(prefix.clone()) {
+                mut_value = a[prefix.len()..].clone()
+                mut_found = true
+            }
+            if mut_found {
+                mut_state = access_set_limit(mut_state.clone(), set_scope.clone(), bot.clone(), field.clone(), mut_value)?
+                mut_changed = true
+            }
+            mut_j += 1u64
+        }
+        mut_idx += 1u64
+    }
+    for a in rest {
+        if a.starts_with("-") {
+            let mut_known = false
+            for flag in flag_names {
+                if a == flag || a.starts_with("${flag}=".clone()) {
+                    mut_known = true
+                }
+            }
+            if !mut_known {
+                fail comp_fail("unknown access limits flag: ${boat_sanitize_inline(a.clone(), 40)} (flags: --daily-dollars --computers --steps --turn-seconds --output-bytes --call-dollars)", 0, "usage")
+            }
+        }
+    }
+    if mut_changed {
+        access_save(home.clone(), mut_state.clone())?
+        // Mirror workspace daily spend and computer cap into the computer
+        // registry so the existing spend guard and cap checks see them too.
+        if set_scope == "workspace" {
+            let lim = access_limits_effective(mut_state.clone(), reg.clone(), "".clone())
+            let fresh = comp_registry_load(home.clone())?
+            fresh.daily_dollars = if lim.daily_none { "off".clone() } else { comp_micros_decimal(lim.daily_micros) }
+            if lim.computers_none {
+                fresh.cap = COMP_MAX_CAP
+            } else if lim.computers_cap >= 1u64 && lim.computers_cap <= COMP_MAX_CAP {
+                fresh.cap = lim.computers_cap
+            }
+            let saved = try { comp_registry_save(home.clone(), fresh)? }
+            match saved {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+        }
+    }
+    let state = access_load(home.clone())?
+    let reg2 = comp_registry_load(home.clone())?
+    let now = comp_unix_now()
+    let run_id = access_current_run_id(home.clone())
+    let grant = if set_scope == "workspace" { state.workspace.clone() } else { state.bots.lookup(bot.clone()) ?? AccessGrant {} }
+    let eff_bot = if set_scope == "bot" { bot.clone() } else { "atlas".clone() }
+    let effective = access_limits_effective(state.clone(), reg2.clone(), eff_bot)
+    let scope_fields = if set_scope == "workspace" { "\"scope\":\"workspace\"".clone() } else { "\"scope\":\"bot\",\"bot\":${std.json.encode(bot.clone())}".clone() }
+    let fields = "${scope_fields},\"changed\":${comp_bool_text(mut_changed)},\"limits\":${access_limits_out_json(grant.limits.clone())},\"effective\":${access_effective_json(effective.clone())}"
+    let text = "Limits for ${if set_scope == "workspace" { "the workspace".clone() } else { "@${bot}".clone() }}${if mut_changed { " (saved)".clone() } else { "".clone() }}: ${access_limits_text(effective.clone())}\nSet: bloody access limits ${if set_scope == "workspace" { "--workspace".clone() } else { "--bot ${bot}".clone() }} --daily-dollars 2.00|off|inherit --computers 3|off --steps 8|off --turn-seconds 120|off --output-bytes 49152|off --call-dollars 0.25|off"
+    let _ = access_grant_json(grant, now, run_id)
+    comp_emit(g_json, "access", fields, text)?
+}
+
+pub fn access_cli(args: Vec<str>) needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let g_json = false
+    let g_api = ""
+    let g_org = ""
+    let words: Vec<str> = []
+    let mut_i: u64 = 1u64
+    while mut_i < args.len() {
+        let a = args[mut_i]
+        if a == "--json" {
+            g_json = true
+            mut_i += 1u64
+        } else if a == "--api-url" && mut_i + 1u64 < args.len() {
+            g_api = args[mut_i + 1u64].clone()
+            mut_i += 2u64
+        } else if a == "--org" && mut_i + 1u64 < args.len() {
+            g_org = args[mut_i + 1u64].clone()
+            mut_i += 2u64
+        } else {
+            words.push(a.clone())
+            mut_i += 1u64
+        }
+    }
+    let _ = g_api
+    let _ = g_org
+    let cmd = if words.is_empty() { "status".clone() } else { words[0].clone() }
+    let sub: Vec<str> = if words.len() > 1u64 { words[1..].to_vec() } else { Vec.new<str>() }
+    try {
+        let home = comp_team_home_ready()?
+        if cmd == "help" || cmd == "--help" || cmd == "-h" {
+            comp_emit(g_json, "access", "", "bloody access status | full (--bot NAME|--workspace) --until 1h|quit|off [--include-others] --confirm | off (--bot NAME|--workspace) | limits [--bot NAME|--workspace] [--daily-dollars V] [--computers V] [--steps V] [--turn-seconds V] [--output-bytes V] [--call-dollars V]")?
+        } else if cmd == "status" {
+            access_cmd_status(home, g_json)?
+        } else if cmd == "full" {
+            access_cmd_full(home, sub, g_json)?
+        } else if cmd == "off" {
+            access_cmd_off(home, sub, g_json)?
+        } else if cmd == "limits" {
+            access_cmd_limits(home, sub, g_json)?
+        } else {
+            fail comp_fail("unknown access command: ${boat_sanitize_inline(cmd.clone(), 40)} (use status, full, off or limits)", 0, "usage")
+        }
+    } catch {
+        CompFailure { message, .. } => {
+            if g_json {
+                std.sys.Stdio.write_out("{\"ok\":false,\"command\":\"access\",\"error\":{\"message\":${std.json.encode(boat_sanitize_inline(message, 600))}}}\n")?
+                std.sys.Process.exit(1)
+            }
+            std.sys.Stdio.eprintln("access: ${boat_sanitize_inline(message, 600)}")
+            std.sys.Process.exit(1)
+        }
+        std.sys.IoError { path, .. } => {
+            if g_json {
+                std.sys.Stdio.write_out("{\"ok\":false,\"command\":\"access\",\"error\":{\"message\":${std.json.encode(boat_sanitize_inline(path, 300))}}}\n")?
+                std.sys.Process.exit(1)
+            }
+            std.sys.Stdio.eprintln("access: ${boat_sanitize_inline(path, 300)}")
+            std.sys.Process.exit(1)
+        }
+    }
+}

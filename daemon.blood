@@ -1,6 +1,6 @@
 namespace bloodyagent
 
-struct Turn { parent:u64, agent:str, prompt:str }
+struct Turn { parent:u64, agent:str, prompt:str, direct:bool = true, origin:str = "outside" }
 
 fn emit_row(r:Row) needs {std.sys.Stdio} fails {std.sys.IoError} {
     std.sys.Stdio.write_out("${std.json.encode(r)}\n")?
@@ -70,7 +70,13 @@ fn Book.turn(b:Book,job:Entry) -> Turn {
     let prompt=b.context(job.agent,job.id)
     if job.parent==0 && !job.key.is_empty() { prompt.push("Handed off by @${job.key}\n") }
     prompt.push("Current user request: ${std.json.encode(job.text)}")
-    Turn {agent:job.agent.clone(),parent:job.id,prompt:move prompt}
+    // Only a direct user chat turn is "person". Routines (parent rule),
+    // handoffs from another bot (queued with a key) and posted/external work
+    // (queued without a key or anything else) are tracked separately; outside
+    // work stays at the normal permission level even under full access.
+    let direct=job.kind=="user" && job.parent==0 && job.key.is_empty()
+    let origin=if direct {"person".clone()} else if job.parent>0 {"routine".clone()} else if job.kind=="queued" && !job.key.is_empty() {"handoff".clone()} else {"outside".clone()}
+    Turn {agent:job.agent.clone(),parent:job.id,prompt:move prompt,direct,origin}
 }
 
 // Persist the claim before releasing the lock. Neither a second worker nor
@@ -136,13 +142,22 @@ fn team_cli(args:Vec<str>) needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys
     let once=args==["daemon","--once"]
     if daemon && !once && args.len()!=1 { fail team_error("Use daemon [--once]") }
     let path=journal_path(team_home()?)?
+    // A long-running daemon is a "run": full access granted "until quit" is
+    // bound to this run id and expires when the next run starts.
+    if daemon && !once {
+        let _=access_run_id_write(std.path.parent(path) ?? ".")
+    }
     let b=fresh_book()
     loop {
         let job=b.prepare(path,a)?
         if job is .Some(turn) {
             let start=std.sys.Clock.now()
             let result:Option<str> = try {
-                if vendor.is_empty() { bagvision.teammate(turn.prompt)? }
+                if vendor.is_empty() {
+                    let home=std.path.parent(path) ?? "."
+                    if computer_agent_handles(home.clone(),turn.agent.clone()) { computer_agent_turn(home.clone(),turn.clone())? }
+                    else { bagvision.teammate(turn.prompt)? }
+                }
                 else { vendor_reply(vendor,turn.prompt)? }
             }
             let elapsed=(std.sys.Clock.now()-start)/1_000_000
