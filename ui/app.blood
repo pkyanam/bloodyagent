@@ -47,6 +47,9 @@ struct App {
     /// When to ask again how this computer stands as a place to work.
     node_soon: u64 = 0u64
     welcomed: bool = false
+    /// The core has not answered for a while.
+    away: bool = false
+    woken: u64 = 0u64
     ready_at: u64 = 0u64
     /// What has to be read once more.
     again: Vec<str> = []
@@ -165,10 +168,14 @@ fn App.tick(mut a: App) -> bool needs { std.sys.Clock, std.sys.Process, std.sys.
         a.record.add(move e)
         a.dirty = true
     }
-    if was_up != a.feed.up() { a.dirty = true }
+    let away = !a.feed.up() && a.now > a.feed.seen + 3_000u64
+    if was_up != a.feed.up() || away != a.away { a.dirty = true }
+    a.away = away
     for d in a.jobs.done() { a.finish(d); a.dirty = true }
     if a.node_soon > 0u64 && a.now > a.node_soon { a.node_soon = 0u64; a.read("node") }
     a.keep_watch()
+    // Asking anything wakes a core that has gone away.
+    if !a.feed.up() && a.now > a.woken + 2_500u64 { a.woken = a.now; a.read("bots") }
     a.welcome()
     // A question runs out without any event.
     if old / 1000u64 != a.now / 1000u64 && a.asks() { a.dirty = true }
@@ -379,7 +386,7 @@ fn App.screen(a: App) -> kit.Screen {
         bots: move bots, open: a.open.clone(), role: if a.mate(a.open) is .Some(m) { m.role.clone() } else { "" }
         chat: a.chat(), working: busy || a.jobs.busy("say", a.open) && a.record.turn_of(a.open) == 0u64
         can_stop: busy, details: a.details(), running: running || a.watch.live()
-        offline: if a.feed.up() || a.now < a.feed.seen + 3_000u64 { "" } else { "Offline" }
+        offline: if a.away { "Offline" } else { "" }
     }
     if !a.page().is_empty() { s.page = .Some(a.dress(a.sheet(a.page()), a.page())) }
     if !a.side().is_empty() { s.inner = .Some(a.dress(a.sheet(a.side()), a.side())) }
