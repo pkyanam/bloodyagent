@@ -294,7 +294,7 @@ fn json_str(node: std.json.DocNode, key: str) -> str {
             return s.clone()
         }
     }
-    "".clone()
+    ""
 }
 
 fn json_bool(node: std.json.DocNode, key: str, fallback: bool) -> bool {
@@ -551,7 +551,7 @@ fn broker_call(home: str, line: str) -> Option<str> needs { std.sys.Fs, std.sys.
 fn field_text(f: Id) -> str needs { Fw } {
     let s = Fw.utf8(Fw.string_value(f))
     let v = try { s.to_str()? } catch {
-        std.Malformed { .. } => return "".clone()
+        std.Malformed { .. } => return ""
     }
     v.clone()
 }
@@ -562,12 +562,12 @@ fn json_escape(text: str) -> str {
 
 fn extract_error(reply: str) -> str {
     let doc = try { std.json.Doc.parse(reply.clone())? } catch {
-        std.json.Bad { .. } => return "The secret was not saved.".clone()
+        std.json.Bad { .. } => return "The secret was not saved."
     }
     let root = doc.root()
     let msg = json_str(root, "error")
     if msg.is_empty() {
-        "The secret was not saved.".clone()
+        "The secret was not saved."
     } else {
         flatten_bot_text(msg, 200u64)
     }
@@ -592,7 +592,7 @@ fn home_from_args(args: Vec<str>) -> str needs { std.sys.Env } {
     if std.os.macos() {
         "${home}/Library/Application Support/bloodyagent/team".clone()
     } else {
-        std.path.join(home.clone(), ".bloodyagent".clone())
+        std.path.join(home.clone(), ".bloodyagent")
     }
 }
 
@@ -632,7 +632,7 @@ pub fn main() {
             let do_cancel = false
             // 1. Poll the broker for the oldest pending request.
             if polls % 3u64 == 1u64 {
-                match broker_call(home.clone(), "{\"op\":\"next\"}".clone()) {
+                match broker_call(home, "{\"op\":\"next\"}") {
                     .Some(reply) => {
                         let req = req_from_json(reply)
                         if req.id.is_empty() {
@@ -759,17 +759,17 @@ pub fn main() {
                 match first_empty {
                     .Some(idx) => {
                         form_focus(mut mut_form, idx)
-                        form_set_error(mut_form, "Fill in every field before saving.".clone())
+                        form_set_error(mut_form, "Fill in every field before saving.")
                     }
                     .None => {
                         let payload = b.to_str() ?? ""
                         let keep_it = Fw.state(mut_form.keep) == 1i64
-                        match broker_call(home.clone(), payload.clone()) {
+                        match broker_call(home, payload.clone()) {
                             .Some(reply) => {
                                 if reply.contains("\"ok\":true") {
                                     let id = mut_form.req.id.clone()
                                     if keep_it {
-                                        let _ = broker_call(home.clone(), "{\"op\":\"keep\",\"id\":${json_escape(id.clone())}}".clone())
+                                        let _ = broker_call(home, "{\"op\":\"keep\",\"id\":${json_escape(id)}}".clone())
                                     }
                                     // Success: wipe the fields, undo history and close.
                                     clear_panel(mut mut_form)
@@ -780,14 +780,14 @@ pub fn main() {
                                     form_set_error(mut_form, extract_error(reply.clone()))
                                 }
                             }
-                            .None => form_set_error(mut_form, "Lost contact with bloodyagent. Nothing was saved.".clone()),
+                            .None => form_set_error(mut_form, "Lost contact with bloodyagent. Nothing was saved."),
                         }
                         let _ = payload
                     }
                 }
             }
             if do_cancel && mut_form.open {
-                let _ = broker_call(home.clone(), "{\"op\":\"cancel\",\"id\":${json_escape(mut_form.req.id.clone())}}".clone())
+                let _ = broker_call(home, "{\"op\":\"cancel\",\"id\":${json_escape(mut_form.req.id.clone())}}".clone())
                 clear_panel(mut mut_form)
                 if once {
                     return

@@ -31,6 +31,7 @@ build: .build/bloodyagent.icns
 	blood build --release -o $(BIN)/bagcore
 	cd ui && blood build --release -o ../$(BIN)/bloodyagent
 	for part in voice desktop; do (cd "$$part" && blood build --release -o "../$(BIN)/bag$$part") || exit 1; done
+	cd secureform && blood build --release -o "../$(BIN)/secureform"
 	$(MAKE) sign
 
 sign:
@@ -39,10 +40,10 @@ sign:
 	codesign --verify --deep --strict $(APP)
 
 check:
-	for part in . voice desktop ui benchmarks; do (cd "$$part" && blood check && blood lint) || exit 1; done
+	for part in . voice desktop ui benchmarks secureform; do (cd "$$part" && blood check && blood lint) || exit 1; done
 
 test:
-	for part in . voice desktop ui benchmarks; do (cd "$$part" && blood test) || exit 1; done
+	for part in . voice desktop ui benchmarks secureform; do (cd "$$part" && blood test) || exit 1; done
 
 bench:
 	blood run --release -- bench
