@@ -1,6 +1,6 @@
 namespace bloodyagent
 
-struct Turn { parent:u64, agent:str, prompt:str }
+struct Turn { parent:u64, agent:str, prompt:str, direct:bool = true }
 
 fn emit_row(r:Row) needs {std.sys.Stdio} fails {std.sys.IoError} {
     std.sys.Stdio.write_out("${std.json.encode(r)}\n")?
@@ -70,7 +70,10 @@ fn Book.turn(b:Book,job:Entry) -> Turn {
     let prompt=b.context(job.agent,job.id)
     if job.parent==0 && !job.key.is_empty() { prompt.push("Handed off by @${job.key}\n") }
     prompt.push("Current user request: ${std.json.encode(job.text)}")
-    Turn {agent:job.agent.clone(),parent:job.id,prompt:move prompt}
+    // Only a direct user chat turn is "direct". Routines, handoffs and
+    // queued/external jobs never use direct-only saved rules.
+    let direct=job.kind=="user" && job.parent==0 && job.key.is_empty()
+    Turn {agent:job.agent.clone(),parent:job.id,prompt:move prompt,direct}
 }
 
 // Persist the claim before releasing the lock. Neither a second worker nor
@@ -142,7 +145,11 @@ fn team_cli(args:Vec<str>) needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys
         if job is .Some(turn) {
             let start=std.sys.Clock.now()
             let result:Option<str> = try {
-                if vendor.is_empty() { bagvision.teammate(turn.prompt)? }
+                if vendor.is_empty() {
+                    let home=std.path.parent(path) ?? "."
+                    if computer_agent_handles(home.clone(),turn.agent.clone()) { computer_agent_turn(home.clone(),turn.clone())? }
+                    else { bagvision.teammate(turn.prompt)? }
+                }
                 else { vendor_reply(vendor,turn.prompt)? }
             }
             let elapsed=(std.sys.Clock.now()-start)/1_000_000

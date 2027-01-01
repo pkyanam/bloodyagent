@@ -1,0 +1,554 @@
+namespace bloodyagent
+
+// `bloody computer` CLI: multi-computer registry, lifecycle, screen leases,
+// permissions, limits and screen commands. Files, ports, links, snapshots and
+// network live in computer_files_cli.blood. Every command accepts --json,
+// --api-url URL, --org ORG and --computer ID (defaults to the shared default).
+
+struct CompGlobals {
+    json: bool = false,
+    api_url: str = "",
+    org: str = "",
+    computer: str = "",
+}
+
+struct CompParsed {
+    g: CompGlobals,
+    rest: Vec<str>,
+}
+
+struct CompCtx {
+    g: CompGlobals,
+    home: str,
+    reg: ComputerRegistry,
+    id: str,
+    entry: ComputerEntry,
+    dir: str,
+    ref: ProviderRef,
+}
+
+fn comp_emit(json: bool, command: str, fields: str, text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if json {
+        if fields.is_empty() {
+            std.sys.Stdio.write_out("{\"ok\":true,\"command\":${std.json.encode(command)}}\n")?
+        } else {
+            std.sys.Stdio.write_out("{\"ok\":true,\"command\":${std.json.encode(command)},${fields}}\n")?
+        }
+    } else if !text.is_empty() {
+        std.sys.Stdio.write_out("${text}\n")?
+    }
+}
+
+fn comp_cli_error(json: bool, command: str, message: str) needs { std.sys.Stdio, std.sys.Process } fails { std.sys.IoError } {
+    let clean = boat_sanitize_inline(message, 600)
+    if json {
+        std.sys.Stdio.write_out("{\"ok\":false,\"command\":${std.json.encode(command)},\"error\":{\"message\":${std.json.encode(clean)}}}\n")?
+    } else {
+        std.sys.Stdio.eprintln("computer: ${clean}")
+    }
+    std.sys.Process.exit(1)
+}
+
+fn comp_friendly_api_error(e: CompFailure) -> CompFailure {
+    if e.status == 409u16 && (e.code == "machine_not_running" || e.code == "sandbox_not_ready") {
+        return comp_fail("${e.message}; the computer is stopped or not running. Start it with: bloody computer start", e.status, e.code.clone())
+    }
+    if e.status == 404u16 {
+        return comp_fail("${e.message}; the sandbox no longer exists. Check bloody computer status and set it up again", e.status, e.code.clone())
+    }
+    CompFailure { message: e.message.clone(), status: e.status, code: e.code.clone() }
+}
+
+fn comp_env_opt(g: CompGlobals) -> Option<CompAuthEnv> needs { std.sys.Env, std.sys.Fs } {
+    let res = try { comp_auth_env(g.api_url.clone(), g.org.clone())? }
+    match res {
+        .Ok(env) => .Some(env),
+        .Err(_) => .None,
+    }
+}
+
+fn comp_extract_globals(args: Vec<str>) -> CompParsed fails { CompFailure } {
+    let g = CompGlobals {}
+    let rest: Vec<str> = []
+    let i: u64 = 1u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--json" {
+            g.json = true
+            i += 1u64
+        } else if a == "--api-url" || a == "--org" || a == "--computer" {
+            if i + 1u64 >= args.len() {
+                fail comp_fail("${a} needs a value", 0, "usage")
+            }
+            let v = args[i + 1u64].clone()
+            if a == "--api-url" {
+                g.api_url = v
+            } else if a == "--org" {
+                g.org = v
+            } else {
+                g.computer = v
+            }
+            i += 2u64
+        } else if a.starts_with("--api-url=") {
+            g.api_url = a[10u64..].clone()
+            i += 1u64
+        } else if a.starts_with("--org=") {
+            g.org = a[6u64..].clone()
+            i += 1u64
+        } else if a.starts_with("--computer=") {
+            g.computer = a[11u64..].clone()
+            i += 1u64
+        } else {
+            rest.push(a.clone())
+            i += 1u64
+        }
+    }
+    CompParsed { g, rest }
+}
+
+fn comp_ctx(g: CompGlobals, required: bool) -> CompCtx needs { std.sys.Env, std.sys.Fs } fails { CompFailure } {
+    let home = comp_team_home_ready()?
+    let reg = comp_registry_load(home.clone())?
+    let id = if required { comp_resolve_computer_arg(reg.clone(), g.computer.clone())? } else { "".clone() }
+    let entry = if id.is_empty() {
+        ComputerEntry { id: "".clone(), kind: "".clone(), name: "".clone() }
+    } else {
+        match comp_find_computer(reg.clone(), id.clone()) {
+            .Some(e) => e
+            .None => fail comp_fail("unknown computer: ${boat_sanitize_inline(id.clone(), 40)}", 0, "unknown_computer"),
+        }
+    }
+    let dir = if id.is_empty() { "".clone() } else { comp_computer_dir(home.clone(), id.clone()) }
+    let ref = ProviderRef { home: home.clone(), computer: entry.clone(), api_url: g.api_url.clone(), org: g.org.clone() }
+    CompCtx { g: g.clone(), home: home.clone(), reg, id, entry, dir, ref }
+}
+
+fn comp_require_boat(ctx: CompCtx) fails { CompFailure } {
+    if ctx.entry.kind != "boat" {
+        fail comp_fail("computer ${ctx.id} is a ${ctx.entry.kind} computer; this command currently supports Boat computers", 0, "provider_unavailable")
+    }
+}
+
+fn comp_ctx_client(ctx: CompCtx) -> CompClient needs { std.sys.Env, std.sys.Fs } fails { CompFailure } {
+    comp_ensure_dir(ctx.dir.clone())?
+    let env = comp_auth_env(ctx.g.api_url.clone(), ctx.g.org.clone())?
+    let auth = comp_require_auth(env)?
+    comp_client(env, auth, ctx.dir.clone())
+}
+
+fn comp_ctx_env(ctx: CompCtx) -> CompAuthEnv needs { std.sys.Env, std.sys.Fs } fails { CompFailure } {
+    comp_auth_env(ctx.g.api_url.clone(), ctx.g.org.clone())?
+}
+
+fn comp_ctx_sbx(ctx: CompCtx) -> str needs { std.sys.Fs } fails { CompFailure } {
+    let state = comp_load_state(ctx.dir.clone())?
+    match state {
+        .Some(s) => {
+            if !s.sandbox_id.is_empty() {
+                return s.sandbox_id.clone()
+            }
+            fail comp_fail("computer ${ctx.id} has no sandbox yet; run bloody computer setup ${ctx.id} --confirm", 0, "not_setup")
+        }
+        .None => fail comp_fail("computer ${ctx.id} has no sandbox yet; run bloody computer setup ${ctx.id} --confirm", 0, "not_setup"),
+    }
+}
+
+fn comp_workspace_label(home: str, comp_id: str) -> str {
+    "${comp_workspace_id(home)}-${comp_id}"
+}
+
+fn comp_known_bots(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = ["atlas".clone()]
+    let path = try { journal_path(home)? } catch { std.sys.IoError { .. } => return out }
+    let b = fresh_book()
+    let lock = try { std.sys.Fs.lock_path(path)? } catch { std.sys.IoError { .. } => return out }
+    defer std.sys.Fs.Lock.release(move lock)
+    let refreshed = try { b.refresh(path)? }
+    match refreshed {
+        .Ok(_) => {}
+        .Err(_) => return out
+    }
+    for name in b.agents.keys_view() {
+        if !out.contains(name.clone()) {
+            out.push(name.clone())
+        }
+    }
+    out
+}
+
+fn comp_bool_text(value: bool) -> str {
+    if value { "true".clone() } else { "false".clone() }
+}
+
+fn comp_entry_json(entry: ComputerEntry, shared: bool) -> str {
+    "{\"id\":${std.json.encode(entry.id)},\"kind\":${std.json.encode(entry.kind)},\"name\":${std.json.encode(entry.name)},\"shared\":${comp_bool_text(shared)}}"
+}
+
+fn comp_provider_status_json(status: ProviderStatus) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"state\":")
+    b.push_str(std.json.encode(status.state))
+    b.push_str(",\"detail\":")
+    b.push_str(std.json.encode(boat_sanitize_inline(status.detail, 300)))
+    b.push_str(",\"running\":")
+    b.push_str(comp_bool_text(status.running))
+    b.push_str("}")
+    b.to_str() ?? ""
+}
+
+// The safe sandbox object the app's Computer panel reads. Secret-bearing
+// fields (desktopUrl, URLs with tokens) are never part of it.
+fn comp_status_sandbox_json(status: ProviderStatus) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"id\":")
+    b.push_str(std.json.encode(status.sandbox_id))
+    b.push_str(",\"name\":")
+    b.push_str(comp_opt_str_json(status.name))
+    b.push_str(",\"state\":")
+    b.push_str(std.json.encode(if status.running { "ready".clone() } else { status.state.clone() }))
+    b.push_str(",\"type\":")
+    b.push_str(comp_opt_str_json(status.type_name))
+    b.push_str(",\"ip\":")
+    b.push_str(comp_opt_str_json(status.ip))
+    b.push_str(",\"sshEndpoint\":")
+    b.push_str(comp_opt_str_json(status.ssh_endpoint))
+    b.push_str(",\"archiveAfter\":")
+    b.push_str(comp_opt_str_json(status.archive_after))
+    b.push_str(",\"createdAt\":")
+    b.push_str(comp_opt_str_json(status.created_at))
+    b.push_str(",\"stoppedAt\":")
+    b.push_str(comp_opt_str_json(status.stopped_at))
+    b.push_str(",\"error\":")
+    b.push_str(comp_opt_str_json(status.error))
+    b.push_str(",\"health\":")
+    b.push_str(comp_opt_str_json(status.health))
+    b.push_str(",\"healthReason\":")
+    b.push_str(comp_opt_str_json(status.health_reason))
+    b.push_str(",\"desktopAvailable\":")
+    b.push_str(comp_bool_text(status.desktop_available))
+    b.push_str(",\"snapshotAvailable\":")
+    b.push_str(comp_bool_text(status.snapshot_available))
+    b.push_byte(125)
+    b.to_str() ?? ""
+}
+
+fn comp_boat_cfg_for(ctx: CompCtx) -> CompConfig needs { std.sys.Fs } fails { CompFailure } {
+    let loaded = comp_load_config(ctx.dir.clone())?
+    match loaded {
+        .Some(cfg) => cfg,
+        .None => comp_default_config(),
+    }
+}
+
+fn comp_boat_state_id(ctx: CompCtx) -> str needs { std.sys.Fs } fails { CompFailure } {
+    let state = comp_load_state(ctx.dir.clone())?
+    match state {
+        .Some(s) => s.sandbox_id.clone(),
+        .None => "".clone(),
+    }
+}
+
+// ---- list ----
+
+fn comp_cmd_list(g: CompGlobals) needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, CompFailure } {
+    let ctx = comp_ctx(g.clone(), false)?
+    let spend = comp_spend_status(ctx.home.clone(), ctx.reg.clone(), g.api_url.clone(), g.org.clone(), COMP_SPEND_CACHE_S)
+    let bots = comp_known_bots(ctx.home.clone())
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"computers\":[")
+    let text = std.bytes.Bytes.new()
+    if ctx.reg.computers.is_empty() {
+        text.push_str("No computers yet. Create the shared Boat computer with: bloody computer setup boat --confirm\n")
+    }
+    let i: u64 = 0u64
+    for entry in ctx.reg.computers {
+        if i > 0u64 {
+            b.push_byte(44)
+        }
+        let ref = ProviderRef { home: ctx.home.clone(), computer: entry.clone(), api_url: g.api_url.clone(), org: g.org.clone() }
+        let status_res = try { comp_provider_status(ref)? }
+        let status = match status_res {
+            .Ok(s) => s
+            .Err(e) => ProviderStatus { state: "error".clone(), detail: e.message, running: false },
+        }
+        let state = if status.state == "stopped" { "archived".clone() } else if status.state == "starting" { "provisioning".clone() } else { status.state.clone() }
+        b.push_str("{\"id\":${std.json.encode(entry.id)},\"kind\":${std.json.encode(entry.kind)},\"name\":${std.json.encode(entry.name)},\"shared\":${comp_bool_text(entry.id == ctx.reg.shared)},\"state\":${std.json.encode(state.clone())},\"detail\":${std.json.encode(boat_sanitize_inline(status.detail, 200))},\"sandboxId\":${comp_opt_str_json(status.sandbox_id)},\"type\":${comp_opt_str_json(status.type_name)},\"assigned\":[")
+        let first_bot = true
+        for bot in bots.clone() {
+            if comp_bot_computer_id(ctx.reg.clone(), bot.clone()) == entry.id {
+                if !first_bot {
+                    b.push_byte(44)
+                }
+                first_bot = false
+                b.push_str(std.json.encode(bot))
+            }
+        }
+        b.push_str("]}")
+        text.push_str("${entry.id}  ${entry.kind}  ${state}${if entry.id == ctx.reg.shared { "  shared".clone() } else { "".clone() }}  ${boat_sanitize_inline(entry.name, 40)}\n")
+        i += 1u64
+    }
+    b.push_str("]")
+    let fields = "\"shared\":${comp_opt_str_json(ctx.reg.shared)},\"cap\":${ctx.reg.cap},\"count\":${ctx.reg.computers.len()},\"policy\":${std.json.encode(ctx.reg.policy)},\"dailyDollars\":${std.json.encode(ctx.reg.daily_dollars)},\"assignments\":${comp_map_json(ctx.reg.assign, false)},\"spend\":${comp_spend_json(spend.clone())},\"computers\":${b.to_str() ?? "[]"}"
+    text.push_str("Assignments: ${if ctx.reg.assign.is_empty() { "every bot uses shared".clone() } else { comp_map_json(ctx.reg.assign, false) }}\n")
+    text.push_str("Daily spend: ${comp_micros_display(spend.dollars_micros)}${if spend.has_limit { " of ${comp_micros_display(spend.limit_micros)}".clone() } else { " (no limit)".clone() }} · computers ${ctx.reg.computers.len()}/${ctx.reg.cap}\n")
+    // `computers` must be the JSON array built above, so rebuild fields with it last.
+    let all_fields = "\"shared\":${comp_opt_str_json(ctx.reg.shared)},\"cap\":${ctx.reg.cap},\"count\":${ctx.reg.computers.len()},\"policy\":${std.json.encode(ctx.reg.policy)},\"dailyDollars\":${std.json.encode(ctx.reg.daily_dollars)},\"assignments\":${comp_map_json(ctx.reg.assign, false)},\"spend\":${comp_spend_json(spend.clone())},\"computers\":${b.to_str() ?? "[]"}"
+    let _ = fields
+    comp_emit(g.json, "list", all_fields, text.to_str() ?? "")?
+}
+
+// ---- status ----
+
+fn comp_cmd_status(g: CompGlobals) needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, CompFailure } {
+    let ctx = comp_ctx(g.clone(), false)?
+    let stop = comp_stop_read(ctx.home.clone())
+    let cancel_pending = comp_cancel_pending(ctx.dir.clone())
+    let stop_fields = "\"stop\":{\"epoch\":${stop.epoch},\"at\":${if stop.at == 0u64 { "null" } else { "${stop.at}" }}}"
+    if ctx.reg.computers.is_empty() || ctx.reg.shared.is_empty() {
+        let cfg = comp_default_config()
+        let price = comp_price(cfg.type_name.clone(), cfg.ttl_seconds)?
+        let fields = "\"configured\":false,\"signedIn\":false,\"credentialSource\":null,\"apiUrl\":${std.json.encode(g.api_url.clone())},\"org\":null,\"computer\":null,\"state\":\"unconfigured\",\"sandbox\":null,\"config\":${comp_config_public_json(cfg)},\"price\":${comp_price_json(price)},\"lease\":null,\"leaseText\":null,\"cancel\":${comp_state_cancel_json(cancel_pending)},\"spend\":null,\"botTools\":false,${stop_fields},\"message\":\"Run bloody computer setup boat --confirm to create the shared computer.\""
+        comp_emit(g.json, "status", fields, "Shared computer · unconfigured\nRun: bloody computer setup boat --confirm")?
+        return
+    }
+    let id = comp_resolve_computer_arg(ctx.reg.clone(), g.computer.clone())?
+    let entry = comp_find_computer(ctx.reg.clone(), id.clone()) ?? fail comp_fail("unknown computer", 0, "unknown_computer")
+    let ref = ProviderRef { home: ctx.home.clone(), computer: entry.clone(), api_url: g.api_url.clone(), org: g.org.clone() }
+    // Auth view without failing the status command.
+    let signed_in = false
+    let cred_source = "null".clone()
+    let api_base_view = if g.api_url.is_empty() { BOAT_DEFAULT_API.clone() } else { g.api_url.clone() }
+    let env_opt = comp_env_opt(g.clone())
+    if env_opt is .Some(env) {
+        api_base_view = env.api_base.clone()
+        if env.auth is .Some(a) {
+            signed_in = true
+            cred_source = std.json.encode(a.source.clone())
+        }
+    }
+    let status_res = try { comp_provider_status(ref.clone())? }
+    let status = match status_res {
+        .Ok(s) => s
+        .Err(e) => ProviderStatus { state: "error".clone(), detail: e.message, running: false },
+    }
+    let mut_state = if status.state == "stopped" { "archived".clone() } else if status.state == "starting" { "provisioning".clone() } else { status.state.clone() }
+    if entry.kind != "boat" && status.state == "unavailable" {
+        mut_state = "unavailable".clone()
+    }
+    let lease = comp_lease_peek(ctx.home.clone(), id.clone())
+    let lock_held = comp_lock_is_held(comp_computer_dir(ctx.home.clone(), id.clone()))
+    let _ = lock_held
+    let caps = comp_provider_caps(entry.kind.clone())
+    let bot_tools = caps.commands && status.running
+    let dir = comp_computer_dir(ctx.home.clone(), id.clone())
+    let cfg = if entry.kind == "boat" { comp_boat_cfg_for(CompCtx { g: g.clone(), home: ctx.home.clone(), reg: ctx.reg.clone(), id: id.clone(), entry: entry.clone(), dir: dir.clone(), ref: ref.clone() })? } else { comp_default_config() }
+    let price = comp_price(cfg.type_name.clone(), cfg.ttl_seconds)?
+    let spend = comp_spend_status(ctx.home.clone(), ctx.reg.clone(), g.api_url.clone(), g.org.clone(), COMP_SPEND_CACHE_S)
+    let sandbox = if entry.kind == "boat" && !status.sandbox_id.is_empty() && mut_state != "vanished" && status.state != "not_setup" && status.state != "offline" && status.state != "signedOut" {
+        comp_status_sandbox_json(status.clone())
+    } else {
+        "null".clone()
+    }
+    let message = if status.running {
+        "Shared computer is running. Assigned bots can use it one at a time on the screen; terminal and file work runs in parallel."
+    } else if mut_state == "archived" {
+        "The computer is stopped. Start it with: bloody computer start --confirm"
+    } else if mut_state == "not_setup" {
+        "The computer has no sandbox yet. Run: bloody computer setup ${id} --confirm"
+    } else if !signed_in {
+        "Not signed in to Boat. Set BOAT_API_KEY or run bloody boat login --key-stdin / --email ADDRESS."
+    } else {
+        boat_sanitize_inline(status.detail, 200)
+    }
+    let fields = "\"configured\":${comp_bool_text(mut_state != "not_setup")},\"signedIn\":${comp_bool_text(signed_in)},\"credentialSource\":${cred_source},\"apiUrl\":${std.json.encode(api_base_view.clone())},\"org\":${comp_opt_str_json(g.org.clone())},\"computer\":${comp_entry_json(entry.clone(), id == ctx.reg.shared)},\"state\":${std.json.encode(mut_state.clone())},\"sandbox\":${sandbox},\"config\":${comp_config_public_json(cfg.clone())},\"price\":${comp_price_json(price.clone())},\"lease\":${comp_lease_json(lease.clone())},\"leaseText\":${std.json.encode(comp_lease_describe(lease.clone()))},\"cancel\":${comp_state_cancel_json(cancel_pending)},\"spend\":${comp_spend_json(spend.clone())},\"botTools\":${comp_bool_text(bot_tools)},${stop_fields},\"message\":${std.json.encode(message.clone())}"
+    let text = std.bytes.Bytes.new()
+    text.push_str("Shared computer · ${id} (${entry.kind}) · ${mut_state}\n")
+    text.push_str("  name      ${entry.name}${if id == ctx.reg.shared { " · shared default".clone() } else { "".clone() }}\n")
+    if !status.sandbox_id.is_empty() {
+        text.push_str("  sandbox   ${status.sandbox_id}${if status.type_name.is_empty() { "".clone() } else { " · ${status.type_name}".clone() }}${if status.archive_after.is_empty() { "".clone() } else { " · auto-stop ${status.archive_after}".clone() }}\n")
+    }
+    text.push_str("  config    ${price.label} (${price.display}) · auto-stop ${comp_cfg_ttl_text(cfg.ttl_seconds)}${if cfg.ttl_seconds is .Some { " s".clone() } else { "".clone() }} · noEnv ${comp_bool_text(cfg.no_env)} · outbound ${cfg.network.mode} · inbound ${cfg.network.inbound}\n")
+    text.push_str("  lease     ${comp_lease_describe(lease.clone())}\n")
+    text.push_str("  spend     ${comp_micros_display(spend.dollars_micros)} today${if spend.has_limit { " of ${comp_micros_display(spend.limit_micros)}".clone() } else { " (no limit)".clone() }}\n")
+    text.push_str("  bots      ${if bot_tools { "tool loop enabled".clone() } else { "tool loop off".clone() }}\n")
+    text.push_str("  ${message}\n")
+    comp_emit(g.json, "status", fields, text.to_str() ?? "")?
+}
+
+// ---- price ----
+
+fn comp_cmd_price(g: CompGlobals, args: Vec<str>) needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, CompFailure } {
+    let words: Vec<str> = []
+    for a in args {
+        if a != "--json" {
+            words.push(a.clone())
+        }
+    }
+    if words.len() > 1u64 {
+        fail comp_fail("usage: bloody computer price [small|default|large|xlarge]", 0, "usage")
+    }
+    let home = comp_team_home_ready()?
+    let reg = comp_registry_load(home.clone())?
+    let cfg = comp_default_config()
+    if comp_find_computer(reg.clone(), reg.shared.clone()) is .Some(entry) {
+        let dir = comp_computer_dir(home.clone(), entry.id.clone())
+        let loaded = comp_load_config(dir)?
+        if loaded is .Some(c) {
+            cfg = c
+        }
+    }
+    let type_name = if words.len() == 1u64 { words[0].clone() } else { cfg.type_name.clone() }
+    let price = comp_price(type_name, cfg.ttl_seconds)?
+    let limits_json = "null".clone()
+    let env_opt = comp_env_opt(g.clone())
+    if env_opt is .Some(env) {
+        if env.auth is .Some(a) {
+            let tmp = comp_computers_root(home.clone())
+            comp_ensure_dir(tmp.clone())?
+            let c = comp_client(env, a, tmp)
+            let lim = try { comp_limits(c)? }
+            match lim {
+                .Ok(l) => limits_json = comp_limits_json(l),
+                .Err(_) => {}
+            }
+        }
+    }
+    let fields = "\"price\":${comp_price_json(price.clone())},\"limits\":${limits_json},\"snapshotNote\":${std.json.encode(COMP_SNAPSHOT_NOTE)}"
+    let text = std.bytes.Bytes.new()
+    text.push_str(comp_price_text(price.clone()))
+    text.push_str("Sizes: small $0.018/h · standard (default) $0.036/h · large $0.072/h · xlarge $0.20/h\n")
+    text.push_str("${COMP_SNAPSHOT_NOTE}\n")
+    comp_emit(g.json, "price", fields, text.to_str() ?? "")?
+}
+
+// ---- setup ----
+
+fn comp_cmd_setup(g: CompGlobals, args: Vec<str>) needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, CompFailure } {
+    let id = ""
+    let name = ""
+    let confirm = false
+    let make_shared = false
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--confirm" || a == "--yes" {
+            confirm = true
+            i += 1u64
+        } else if a == "--shared" {
+            make_shared = true
+            i += 1u64
+        } else if a == "--json" {
+            i += 1u64
+        } else if a == "--name" {
+            if i + 1u64 >= args.len() {
+                fail comp_fail("--name needs a value", 0, "usage")
+            }
+            name = args[i + 1u64].clone()
+            i += 2u64
+        } else if a.starts_with("--name=") {
+            name = a[7u64..].clone()
+            i += 1u64
+        } else if a == "--kind" || a.starts_with("--kind=") {
+            fail comp_fail("only Boat computers are created here (--kind boat is the default); nodes are paired with bloody node and this Mac uses its Control session", 0, "usage")
+        } else if a.starts_with("-") {
+            fail comp_fail("unknown setup flag: ${boat_sanitize_inline(a, 40)}", 0, "usage")
+        } else if id.is_empty() {
+            id = a.clone()
+            i += 1u64
+        } else {
+            fail comp_fail("usage: bloody computer setup [ID] [--name NAME] [--shared] [--confirm]", 0, "usage")
+        }
+    }
+    let home = comp_team_home_ready()?
+    let reg = comp_registry_load(home.clone())?
+    let mut_id = id.clone()
+    if mut_id.is_empty() {
+        if comp_find_computer(reg.clone(), "boat") is .None {
+            mut_id = "boat".clone()
+        } else {
+            fail comp_fail("give the new computer an id: bloody computer setup ID --confirm (see bloody computer list)", 0, "usage")
+        }
+    }
+    if !comp_valid_computer_id(mut_id) {
+        fail comp_fail("computer ids are 1-32 lowercase letters, digits, - or _ and cannot be \"shared\"", 0, "usage")
+    }
+    if comp_find_computer(reg.clone(), mut_id) is .Some {
+        fail comp_fail("computer ${mut_id} already exists; use bloody computer status --computer ${mut_id} or start it", 0, "exists")
+    }
+    if reg.computers.len() >= reg.cap {
+        fail comp_fail("computer cap reached (${reg.computers.len()} of ${reg.cap}). Raise it with: bloody computer limits --cap N, or delete a computer", 0, "cap")
+    }
+    let display = if !name.is_empty() {
+        name.clone()
+    } else if mut_id == "boat" {
+        "Shared Boat".clone()
+    } else {
+        "Boat ${mut_id}".clone()
+    }
+    if !comp_valid_computer_name(display) {
+        fail comp_fail("computer name must be 1-64 characters without control characters", 0, "usage")
+    }
+    let dir = comp_computer_dir(home.clone(), mut_id.clone())
+    let loaded = comp_load_config(dir.clone())?
+    let cfg = match loaded {
+        .Some(c) => c,
+        .None => comp_default_config(),
+    }
+    // New entries default to shared when no shared default exists yet.
+    let will_be_shared = make_shared || reg.shared.is_empty()
+    let price = comp_price(cfg.type_name.clone(), cfg.ttl_seconds)?
+    let env = comp_ctx_env(comp_ctx(g.clone(), false)?)?
+    let spend = comp_spend_status(home.clone(), reg.clone(), g.api_url.clone(), g.org.clone(), 0u64)
+    let worst = comp_worst_case_micros(cfg.type_name.clone(), cfg.ttl_seconds)
+    let budget = comp_budget_reason(spend.clone(), worst)
+    let entry = ComputerEntry { id: mut_id.clone(), kind: "boat".clone(), name: display.clone(), created_at: comp_unix_now() }
+    if !confirm {
+        let b = std.bytes.Bytes.new()
+        b.push_str(comp_price_text(price.clone()))
+        b.push_str("Computer: ${mut_id} · ${display}${if will_be_shared { " · shared default".clone() } else { " · own computer".clone() }}\n")
+        b.push_str("No account secrets: noEnv ${comp_bool_text(cfg.no_env)} (--no-env) · outbound ${cfg.network.mode}, inbound ${cfg.network.inbound}\n")
+        b.push_str("Worst case for one auto-stop period: ${comp_micros_display(worst)} · spent today ${comp_micros_display(spend.dollars_micros)}${if spend.has_limit { " of ${comp_micros_display(spend.limit_micros)}".clone() } else { "".clone() }}\n")
+        if !budget.is_empty() {
+            b.push_str("Blocked: ${budget}\n")
+        }
+        b.push_str("Nothing was created. Re-run with: bloody computer setup ${mut_id} --confirm\n")
+        let fields = "\"confirmed\":false,\"created\":false,\"computer\":${comp_entry_json(entry, will_be_shared)},\"price\":${comp_price_json(price.clone())},\"worstCaseDollars\":${std.json.encode(comp_micros_decimal(worst))},\"spend\":${comp_spend_json(spend.clone())},\"config\":${comp_config_public_json(cfg)},\"blocked\":${comp_opt_str_json(budget.clone())},\"message\":\"Nothing was created. Re-run with --confirm after reviewing the price.\""
+        comp_emit(g.json, "setup", fields, b.to_str() ?? "")?
+        return
+    }
+    if !budget.is_empty() {
+        fail comp_fail(budget, 0, "spend_limit")
+    }
+    if env.auth is .None {
+        fail comp_fail("not signed in to Boat; set BOAT_API_KEY or run bloody boat login --key-stdin / --email ADDRESS", 0, "not_signed_in")
+    }
+    // Persist the config (safe defaults if it did not exist yet).
+    comp_save_config(dir.clone(), cfg.clone())?
+    let label_value = comp_workspace_label(home.clone(), mut_id.clone())
+    let result = comp_setup_confirmed(env, dir.clone(), label_value, cfg.clone(), "".clone(), false, 180000u64, 1500u64)?
+    let mut_shared_now = reg.shared.clone()
+    let reg2 = reg.clone()
+    reg2.computers.push(entry.clone())
+    if will_be_shared {
+        reg2.shared = mut_id.clone()
+        mut_shared_now = mut_id.clone()
+    }
+    comp_registry_save(home.clone(), reg2.clone())?
+    let _ = mut_shared_now
+    let state = if result.action.status == "ready" || result.action.status == "idle" || result.action.status == "running" {
+        "running".clone()
+    } else {
+        result.action.status.clone()
+    }
+    let sandbox = match result.action.sandbox {
+        .Some(sb) => comp_sandbox_json(sb)
+        .None => "{\"id\":${std.json.encode(result.action.id)},\"state\":${std.json.encode(result.action.status)}}".clone(),
+    }
+    let text = "Created computer ${mut_id}${if will_be_shared { " (shared default)".clone() } else { "".clone() }} · sandbox ${result.action.id} · ${state}${if result.adopted { " (adopted existing sandbox)".clone() } else { "".clone() }}\nSpent today: ${comp_micros_display(spend.dollars_micros)} of ${if spend.has_limit { comp_micros_display(spend.limit_micros) } else { "no limit".clone() }}. Next: bloody computer start is not needed while it runs; assign bots with bloody computer assign BOT shared."
+    let fields = "\"confirmed\":true,\"created\":${comp_bool_text(result.created)},\"adopted\":${comp_bool_text(result.adopted)},\"pendingReused\":${comp_bool_text(result.pending_reused)},\"computer\":${comp_entry_json(entry, will_be_shared)},\"sandbox\":${sandbox},\"state\":${std.json.encode(state)},\"price\":${comp_price_json(price)},\"config\":${comp_config_public_json(cfg)},${comp_spend_fields(spend)}"
+    comp_emit(g.json, "setup", fields, text)?
+}
+
+fn comp_spend_fields(spend: SpendStatus) -> str {
+    "\"spend\":${comp_spend_json(spend)}"
+}

@@ -1,0 +1,272 @@
+namespace bloodyagent
+
+// Persistence and journaling for the screen lease engine. Each computer keeps
+// its own lease.json under <team home>/computers/<id>/; lease changes are
+// appended to the workspace journal as kind "lease" events so replay explains
+// who was driving. The pure engine stays in computer_lease.blood.
+
+const COMP_LEASE_FILE: str = "lease.json"
+const COMP_LEASE_LOCK: str = "lease.lock"
+
+fn comp_lease_path(dir: str) -> str {
+    std.path.join(dir, COMP_LEASE_FILE)
+}
+
+fn comp_lease_encode(state: LeaseState) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"version\":1,\"fence\":${state.fence},\"holder\":${std.json.encode(state.holder)},\"reason\":${std.json.encode(state.reason)},\"startedMs\":${state.started_ms},\"expiresMs\":${state.expires_ms},\"lastActiveMs\":${state.last_active_ms},\"renewedMs\":${state.renewed_ms},\"person\":${if state.person { "true" } else { "false" }},\"personSinceMs\":${state.person_since_ms},\"paused\":${comp_string_array_json(state.paused)},\"needsScreenshot\":${if state.needs_screenshot { "true" } else { "false" }},\"queue\":[")
+    let i: u64 = 0u64
+    for w in state.queue {
+        if i > 0u64 {
+            b.push_byte(44)
+        }
+        b.push_str("{\"bot\":${std.json.encode(w.bot)},\"reason\":${std.json.encode(w.reason)},\"sinceMs\":${w.since_ms}}")
+        i += 1u64
+    }
+    b.push_str("]}\n")
+    b.to_str() ?? ""
+}
+
+fn comp_lease_decode(text: str) -> LeaseState fails { CompFailure } {
+    let doc = try { std.json.Doc.parse(text)? } catch {
+        std.json.Bad { .. } => fail comp_fail("lease.json is not valid JSON", 0, "invalid_lease")
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        fail comp_fail("lease.json must be a JSON object", 0, "invalid_lease")
+    }
+    let state = LeaseState {}
+    state.fence = comp_doc_u64(root, "fence") ?? 0u64
+    state.holder = comp_doc_str(root, "holder") ?? ""
+    state.reason = comp_doc_str(root, "reason") ?? ""
+    state.started_ms = comp_doc_u64(root, "startedMs") ?? 0u64
+    state.expires_ms = comp_doc_u64(root, "expiresMs") ?? 0u64
+    state.last_active_ms = comp_doc_u64(root, "lastActiveMs") ?? 0u64
+    state.renewed_ms = comp_doc_u64(root, "renewedMs") ?? 0u64
+    state.person = comp_doc_bool(root, "person", false)
+    state.person_since_ms = comp_doc_u64(root, "personSinceMs") ?? 0u64
+    state.needs_screenshot = comp_doc_bool(root, "needsScreenshot", false)
+    if root.get("paused") is .Some(v) {
+        state.paused = comp_json_string_array(v, "paused")?
+    }
+    if root.get("queue") is .Some(list_node) {
+        if !list_node.is_array() {
+            fail comp_fail("lease.json queue must be an array", 0, "invalid_lease")
+        }
+        let elems = list_node.elems()
+        loop {
+            let next = elems.next(list_node)
+            if next is .Some(item) {
+                if !item.is_object() {
+                    fail comp_fail("lease.json queue entry must be an object", 0, "invalid_lease")
+                }
+                let bot = comp_doc_str(item, "bot") ?? ""
+                if !name_ok(bot) {
+                    fail comp_fail("lease.json queue entry has an invalid bot", 0, "invalid_lease")
+                }
+                state.queue.push(LeaseWaiter { bot, reason: comp_doc_str(item, "reason") ?? "", since_ms: comp_doc_u64(item, "sinceMs") ?? 0u64 })
+            } else {
+                break
+            }
+        }
+    }
+    if !state.holder.is_empty() && !name_ok(state.holder) {
+        fail comp_fail("lease.json has an invalid holder", 0, "invalid_lease")
+    }
+    if !lease_invariants(state) {
+        fail comp_fail("lease.json violates lease invariants", 0, "invalid_lease")
+    }
+    state
+}
+
+fn comp_lease_load(dir: str) -> LeaseState needs { std.sys.Fs } fails { CompFailure } {
+    let text = comp_read_text(comp_lease_path(dir))?
+    if text is .None {
+        return LeaseState {}
+    }
+    comp_lease_decode(text ?? "")?
+}
+
+fn comp_lease_save(dir: str, state: LeaseState) needs { std.sys.Fs } fails { CompFailure } {
+    comp_ensure_dir(dir)?
+    comp_write_private(comp_lease_path(dir), comp_lease_encode(state))?
+}
+
+fn comp_lease_json(state: LeaseState) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"fence\":${state.fence},\"holder\":")
+    b.push_str(if state.holder.is_empty() { "null" } else { std.json.encode(state.holder) })
+    b.push_str(",\"reason\":")
+    b.push_str(comp_opt_str_json(state.reason))
+    b.push_str(",\"startedMs\":")
+    b.push_str(if state.holder.is_empty() { "null" } else { "${state.started_ms}" })
+    b.push_str(",\"expiresMs\":")
+    b.push_str(if state.holder.is_empty() { "null" } else { "${state.expires_ms}" })
+    b.push_str(",\"lastActiveMs\":")
+    b.push_str(if state.holder.is_empty() { "null" } else { "${state.last_active_ms}" })
+    b.push_str(",\"person\":")
+    b.push_str(if state.person { "true" } else { "false" })
+    b.push_str(",\"personSinceMs\":")
+    b.push_str(if state.person { "${state.person_since_ms}" } else { "null" })
+    b.push_str(",\"paused\":")
+    b.push_str(comp_string_array_json(state.paused))
+    b.push_str(",\"needsScreenshot\":")
+    b.push_str(if state.needs_screenshot { "true" } else { "false" })
+    b.push_str(",\"queue\":[")
+    let i: u64 = 0u64
+    for w in state.queue {
+        if i > 0u64 {
+            b.push_byte(44)
+        }
+        b.push_str("{\"bot\":${std.json.encode(w.bot)},\"reason\":${std.json.encode(w.reason)},\"sinceMs\":${w.since_ms}}")
+        i += 1u64
+    }
+    b.push_str("]}")
+    b.to_str() ?? ""
+}
+
+fn comp_lease_describe(state: LeaseState) -> str {
+    let b = std.bytes.Bytes.new()
+    if state.person {
+        b.push_str("person has control")
+        if !state.paused.is_empty() {
+            b.push_str(" · paused: ${std.text.join(state.paused, ", ")}")
+        }
+    } else if state.holder.is_empty() {
+        b.push_str("free")
+    } else {
+        b.push_str("${state.holder} holds the screen (${state.reason})")
+        if state.needs_screenshot {
+            b.push_str(" · needs a fresh screenshot")
+        }
+        if !state.paused.is_empty() {
+            b.push_str(" · paused: ${std.text.join(state.paused, ", ")}")
+        }
+    }
+    if !state.queue.is_empty() {
+        let names: Vec<str> = []
+        for w in state.queue {
+            names.push(w.bot.clone())
+        }
+        b.push_str(" · queue: ${std.text.join(names, ", ")}")
+    }
+    b.push_str(" · fence ${state.fence}")
+    b.to_str() ?? ""
+}
+
+// Appends lease notes to the workspace journal under the journal lock.
+fn comp_journal_append_lease(home: str, computer_id: str, notes: Vec<LeaseNote>) needs { std.sys.Fs, std.sys.Clock } fails { CompFailure } {
+    if notes.is_empty() {
+        return
+    }
+    let path = try { journal_path(home)? } catch {
+        std.sys.IoError { .. } => fail comp_fail("cannot open the workspace journal", 0, "no_home")
+    }
+    let b = fresh_book()
+    let lock = try { std.sys.Fs.lock_path(path)? } catch {
+        std.sys.IoError { .. } => fail comp_fail("cannot lock the workspace journal", 0, "journal")
+    }
+    defer std.sys.Fs.Lock.release(move lock)
+    try { b.refresh(path)? } catch {
+        std.sys.IoError { path: p, .. } => fail comp_fail("cannot read the workspace journal: ${boat_sanitize_inline(p, 160)}", 0, "journal")
+    }
+    for note in notes {
+        let e = event("lease", if note.bot == "person" || note.bot.is_empty() { "user".clone() } else { note.bot.clone() }, boat_sanitize_inline(note.text, 400))
+        e.computer = computer_id.clone()
+        e.tool = "lease".clone()
+        e.status = note.kind.clone()
+        e.fence = note.fence
+        try { b.append(path, move e)? } catch {
+            std.sys.IoError { .. } => fail comp_fail("cannot append to the workspace journal", 0, "journal")
+        }
+    }
+}
+
+// Applies one lease event to a computer's persisted lease, then journals the
+// resulting notes. Short critical section; never holds a lock across a model
+// or network call.
+fn comp_lease_dispatch(home: str, computer_id: str, event: LeaseEvent, now_ms: u64) -> LeaseStep needs { std.sys.Fs, std.sys.Clock } fails { CompFailure } {
+    let dir = comp_computer_dir(home, computer_id)
+    comp_ensure_dir(dir)?
+    let lock = try {
+        std.sys.Fs.lock_path_within(std.path.join(dir, COMP_LEASE_LOCK), std.time.millis(5_000), .Exclusive)?
+    } catch {
+        std.sys.IoError { .. } => fail comp_fail("the screen lease is busy; try again", 0, "busy")
+    }
+    defer std.sys.Fs.Lock.release(move lock)
+    let before = comp_lease_load(dir)?
+    let step = lease_apply(before, event, now_ms)
+    comp_lease_save(dir, step.state.clone())?
+    comp_journal_append_lease(home, computer_id, step.notes)?
+    step
+}
+
+fn comp_now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000u64
+}
+
+fn comp_lease_peek(home: str, computer_id: str) -> LeaseState needs { std.sys.Fs } {
+    let dir = comp_computer_dir(home, computer_id)
+    let loaded = try { comp_lease_load(dir)? } catch { CompFailure { .. } => return LeaseState {} }
+    loaded
+}
+
+// Stop everything on the lease side: revoke every holder, clear every queue,
+// close the person's control and pause state, and bump the fencing number.
+fn comp_lease_stop_all(home: str, registry: ComputerRegistry, now_ms: u64) needs { std.sys.Fs, std.sys.Clock } fails { CompFailure } {
+    for entry in registry.computers {
+        let res = try { comp_lease_dispatch(home, entry.id, LeaseEvent.StopEverything, now_ms)? }
+        match res {
+            .Ok(step) => { let _ = step.accepted }
+            .Err(_) => {}
+        }
+    }
+}
+
+fn comp_test_cleanup(move tmp: std.r#test.TempDir) needs { std.sys.Fs } {
+    try { tmp.close()? } catch {
+        std.sys.IoError { .. } => {}
+    }
+}
+
+test "lease store: dispatch persists state and journals lease events" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodyagent-lease")?
+        defer comp_test_cleanup(move tmp)
+        let home = tmp.path()
+        let step = comp_lease_dispatch(home, "boat", LeaseEvent.Request { bot: "ivy".clone(), reason: "browser".clone() }, 1_000u64)?
+        assert step.accepted && step.state.holder == "ivy" && step.state.fence == 1u64
+        let peeked = comp_lease_peek(home, "boat")
+        assert peeked.holder == "ivy" && peeked.fence == 1u64 && peeked.expires_ms == 301_000u64
+        let taken = comp_lease_dispatch(home, "boat", LeaseEvent.PersonTake, 2_000u64)?
+        assert taken.state.person && taken.state.holder.is_empty() && taken.state.paused == ["ivy"]
+        let peeked2 = comp_lease_peek(home, "boat")
+        assert peeked2.person && peeked2.paused == ["ivy"]
+        let back = comp_lease_dispatch(home, "boat", LeaseEvent.PersonHandBack { bot: "".clone() }, 3_000u64)?
+        assert back.state.holder == "ivy" && back.state.needs_screenshot && back.state.fence == 3u64
+        // Journal has lease events explaining who was driving.
+        let path = journal_path(home)?
+        let b = fresh_book()
+        b.replay(std.sys.Fs.read_text(path)?)?
+        let lease_events: u64 = 0u64
+        let granted: u64 = 0u64
+        for e in b.entries {
+            if e.kind == "lease" && e.computer == "boat" && e.tool == "lease" {
+                lease_events += 1u64
+                if e.status == "granted" && e.agent == "ivy" {
+                    granted += 1u64
+                    assert e.fence >= 1u64
+                }
+            }
+        }
+        assert lease_events >= 4u64 && granted == 2u64
+        // Presentation never carries secrets.
+        let text = comp_lease_describe(peeked2)
+        assert text.contains("person has control") && text.contains("paused: ivy") && text.contains("fence 2")
+        let json = comp_lease_json(peeked2)
+        let doc = std.json.Doc.parse(json)?
+        assert doc.root().get("person") is .Some
+        assert comp_lease_decode(comp_lease_encode(peeked2))?.person
+        assert (try { comp_lease_decode(r#"{"holder":"ivy","person":true,"fence":1}"#)? }).is_err()
+    }
+}
