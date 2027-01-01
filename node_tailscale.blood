@@ -96,7 +96,8 @@ fn parse_whois(json_text: str) -> Option<PeerIdentity> {
     let v = node_parse_json_value(json_text) ?? return .None
     if !v.is_object() { return .None }
     let node = jfield(v.clone(), "Node")
-    let user = jfield(v, "User")
+    // `tailscale whois --json` answers with Node, UserProfile and CapMap.
+    let user = jfield(v, "UserProfile")
     let stable_id = jstr(node.clone(), "StableID")
     let node_name = jstr(node, "Name")
     let user_id = ju64(user.clone(), "ID")
@@ -269,14 +270,14 @@ test "tailscale status and whois parsing enforce tailnet identity" {
     assert parse_tailscale_status(r#"{"BackendState":"Stopped"}"#).is_none()
     assert parse_tailscale_status("not json").is_none()
 
-    let whois = r#"{"Node":{"StableID":"nExampleNodeCNTRL","Name":"adas-air.tail0a1b2c.ts.net."},"User":{"ID":1234567890123456,"LoginName":"ada@github"}}"#
+    let whois = r#"{"Node":{"StableID":"nExampleNodeCNTRL","Name":"adas-air.tail0a1b2c.ts.net."},"UserProfile":{"ID":1234567890123456,"LoginName":"ada@github"}}"#
     let peer = parse_whois(whois).unwrap_or(PeerIdentity {})
     assert peer.stable_id == "nExampleNodeCNTRL" && peer.login == "ada@github"
     assert identity_is_owner(peer, me)
-    let stranger = r#"{"Node":{"StableID":"nOtherNode"},"User":{"ID":42,"LoginName":"mallory@example.com"}}"#
+    let stranger = r#"{"Node":{"StableID":"nOtherNode"},"UserProfile":{"ID":42,"LoginName":"mallory@example.com"}}"#
     let other = parse_whois(stranger).unwrap_or(PeerIdentity {})
     assert !identity_is_owner(other, me)
-    assert parse_whois(r#"{"Node":{"StableID":""},"User":{"ID":1,"LoginName":"x"}}"#).is_none()
+    assert parse_whois(r#"{"Node":{"StableID":""},"UserProfile":{"ID":1,"LoginName":"x"}}"#).is_none()
 }
 
 test "Funnel on for the node port is refused" {

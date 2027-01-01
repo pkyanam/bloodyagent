@@ -1894,7 +1894,7 @@ fn comp_print_command_output(res: CompExecResult) needs { std.sys.Stdio } fails 
     }
 }
 
-fn comp_cmd_exec(g: CompGlobals, args: Vec<str>) needs {bloodyagent.NetworkNative,  std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, CompFailure } {
+fn comp_cmd_exec(g: CompGlobals, args: Vec<str>) needs {std.Unsafe, NodeCryptoDyn, std.sys.Random, bloodyagent.NetworkNative,  std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, CompFailure } {
     let cwd = ""
     let timeout_s: u64 = 30u64
     let stream = false
@@ -1966,6 +1966,10 @@ fn comp_cmd_exec(g: CompGlobals, args: Vec<str>) needs {bloodyagent.NetworkNativ
         fail comp_fail("--cwd must be a short relative path", 0, "usage")
     }
     let ctx = comp_ctx(g.clone(), true)?
+    if ctx.entry.kind == "node" && status_pid is .None && !stream && !words.is_empty() {
+        comp_exec_on_node(g, ctx, std.text.join(words, " "), cwd, timeout_s)?
+        return
+    }
     comp_require_boat(ctx.clone())?
     let sbx = comp_ctx_sbx(ctx.clone())?
     let c = comp_ctx_client(ctx.clone())?
@@ -2006,6 +2010,28 @@ fn comp_cmd_exec(g: CompGlobals, args: Vec<str>) needs {bloodyagent.NetworkNativ
     }
 }
 
+/// A paired computer asks its own person first, so this waits for an answer
+/// there on top of the time the command may take.
+const COMP_NODE_ANSWER_S: u64 = 180u64
+
+fn comp_exec_on_node(g: CompGlobals, ctx: CompCtx, command: str, cwd: str, timeout_s: u64) needs { std.Unsafe, NodeCryptoDyn, std.sys.Random, bloodyagent.NetworkNative, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, CompFailure } {
+    if command.len() > 8192u64 || command.contains("\x00") {
+        fail comp_fail("command is too long or contains NUL", 0, "usage")
+    }
+    let ref = ProviderRef { home: ctx.home.clone(), computer: ctx.entry.clone(), api_url: g.api_url.clone(), org: g.org.clone() }
+    if !g.json { std.sys.Stdio.eprintln("Waiting for ${boat_sanitize_inline(ctx.entry.name, 40u64)} to allow this, unless its rules already do.") }
+    let until = std.sys.Clock.now() + (timeout_s + COMP_NODE_ANSWER_S) * 1_000_000_000u64
+    let res = comp_provider_exec(ref, "person", command, cwd, timeout_s * 1_000u64, COMP_CLI_OUTPUT_MAX, until, 0u64, Map.new<str, str>(), "", false)?
+    let code = res.exit_code ?? 1i64
+    if g.json {
+        comp_emit(true, "exec", "\"computerId\":${std.json.encode(ctx.id)},\"streamed\":false,\"result\":{\"reason\":${std.json.encode(res.reason)},\"exitCode\":${code},\"stdout\":${std.json.encode(res.stdout)},\"truncated\":${comp_bool_text(res.truncated)},\"message\":${std.json.encode(res.message)}}", "")?
+    } else {
+        std.sys.Stdio.write_out(res.stdout)?
+        if !res.message.is_empty() { std.sys.Stdio.eprintln("computer exec: ${boat_sanitize_inline(res.message, 300u64)}") }
+    }
+    if code != 0i64 { std.sys.Process.exit(if code > 0i64 && code < 256i64 { code.to_u8() } else { 1u8 }) }
+}
+
 fn comp_exec_stream_cmd(g: CompGlobals, ctx: CompCtx, c: CompClient, sbx: str, command: str, cwd: str, timeout_s: u64) needs { bloodyagent.NetworkNative, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, CompFailure } {
     let req = CompCommandRequest { command: command.clone(), cwd: cwd.clone(), timeout_s }
     let body = comp_command_body(req, false, true)
@@ -2028,7 +2054,7 @@ fn comp_exec_stream_cmd(g: CompGlobals, ctx: CompCtx, c: CompClient, sbx: str, c
     }
 }
 
-fn comp_cmd_stream(g: CompGlobals, args: Vec<str>) needs {bloodyagent.NetworkNative,  std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, CompFailure } {
+fn comp_cmd_stream(g: CompGlobals, args: Vec<str>) needs {std.Unsafe, NodeCryptoDyn, std.sys.Random, bloodyagent.NetworkNative,  std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, CompFailure } {
     let new_args: Vec<str> = ["--stream"]
     for a in args {
         if a != "--stream" {
