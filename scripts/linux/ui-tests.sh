@@ -266,9 +266,15 @@ else
     wtype "hello from wayland" 2>/dev/null
     sleep 1.0
     grim "$OUT/wayland-typing.png" 2>/dev/null
-    wtype -M ctrl a -m ctrl 2>/dev/null; sleep 0.8
-    wtype -M ctrl c -m ctrl 2>/dev/null; sleep 0.8
-    clip=$(timeout 2 env WAYLAND_DISPLAY="$WAYLAND_DISPLAY" wl-paste --no-newline 2>/dev/null || true)
+    # Copy under sway/wtype is timing-sensitive: retry select-all + copy until
+    # the clipboard carries the typed text (at most four attempts).
+    clip=""
+    for _attempt in 1 2 3 4; do
+      wtype -M ctrl a -m ctrl 2>/dev/null; sleep 0.7
+      wtype -M ctrl c -m ctrl 2>/dev/null; sleep 0.9
+      clip=$(timeout 2 env WAYLAND_DISPLAY="$WAYLAND_DISPLAY" wl-paste --no-newline 2>/dev/null || true)
+      [ "$clip" = "hello from wayland" ] && break
+    done
     if [ "$clip" = "hello from wayland" ]; then ok "Wayland typing reached the composer and Ctrl+A/C copied it (wl-paste)"; else bad "Wayland clipboard after copy was '$clip'"; fi
     swaymsg '[app_id="bloodyagent"] kill' >/dev/null 2>&1
     wait_pid_exit "$pid" 60 || kill -9 "$pid" 2>/dev/null
