@@ -337,7 +337,7 @@ fn core_conn_compact(mut conn: CoreConn) {
 // Returns false when the socket is gone.
 fn core_conn_flush(mut conn: CoreConn) -> bool needs { std.os.Libc } {
     while conn.out_off < conn.outbuf.len() {
-        let w = try { std.os.Libc.write(conn.raw, conn.outbuf.view_of()[conn.out_off..])? } catch {
+        let w = try { core_sock_send(conn.raw, conn.outbuf.view_of()[conn.out_off..])? } catch {
             std.os.Errno { code } => {
                 if code == std.os.EAGAIN || code == std.os.EINTR {
                     return true
@@ -345,10 +345,10 @@ fn core_conn_flush(mut conn: CoreConn) -> bool needs { std.os.Libc } {
                 return false
             }
         }
-        if w <= 0i64 {
+        if w == 0u64 {
             return false
         }
-        conn.out_off += w.to_u64()
+        conn.out_off += w
     }
     core_conn_compact(mut conn)
     true
@@ -1581,7 +1581,7 @@ fn core_accept_pending(mut srv: CoreSrv, my_uid: u32) needs { std.sys.Unix, std.
                 if !same {
                     let deny = "{\"ok\":false,\"error\":\"not the same user\"}\n"
                     let bytes = std.bytes.of_str(deny)
-                    let _ = try { std.os.Libc.write(raw, bytes.view_of())? } catch { std.os.Errno { .. } => 0i64 }
+                    let _ = try { core_sock_send(raw, bytes.view_of())? } catch { std.os.Errno { .. } => 0u64 }
                     std.os.close_quiet(std.os.from_raw(raw))
                     continue
                 }

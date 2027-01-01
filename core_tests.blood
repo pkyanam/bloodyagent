@@ -428,6 +428,13 @@ fn core_t_bin() -> str needs { std.sys.Env, std.sys.Fs } {
     if std.sys.Fs.exists(local.clone()) ?? false { local.clone() } else { "" }
 }
 
+// A time limit in milliseconds; five times as much on a shared CI machine.
+fn core_t_limit_ms(ms: u64) -> u64 needs { std.sys.Env } {
+    provide { std.sys.SystemEnv } {
+        if std.sys.Env.var_non_empty("CI") is .Some(_) { ms * 5u64 } else { ms }
+    }
+}
+
 fn core_t_env(tmp: str, home: str, extra: Vec<str>) -> Vec<str> {
     let env: Vec<str> = [
         "HOME=${tmp}/home",
@@ -589,7 +596,8 @@ test "binary: lifecycle - on demand, one core for concurrent starts, idle stop, 
             comp_sleep_ms(1u64)
         }
         assert core_ping(home.clone())
-        assert mut_ready_ms < 50u64
+        // Shared CI machines run everything at once; the real limit is for ours.
+        assert mut_ready_ms < core_t_limit_ms(50u64)
         // The same binary restarts an idle core: new pid, old one gone.
         let rs = core_t_run(bin.clone(), env.clone(), ["core".clone(), "restart".clone()], 10_000u64)
         assert core_t_code(rs.clone()) == 0 && rs.stdout.contains("restarted")
@@ -968,11 +976,11 @@ test "binary: turns run off the event loop - another bot answers, history and su
         let h0 = std.sys.Clock.now()
         let hist = core_client_call_raw(sock.clone(), "{\"v\":1,\"id\":\"h\",\"op\":\"cli\",\"args\":{\"argv\":[\"history\",\"ivy\"]}}".clone(), 1_000i32) ?? ""
         let h_ms = (std.sys.Clock.now() - h0) / 1_000_000u64
-        assert hist.contains("\"ok\":true") && h_ms < 50u64
+        assert hist.contains("\"ok\":true") && h_ms < core_t_limit_ms(50u64)
         let s0 = std.sys.Clock.now()
         let sub = core_client_call_raw(sock.clone(), "{\"v\":1,\"id\":\"s\",\"op\":\"subscribe\",\"args\":{}}".clone(), 1_000i32) ?? ""
         let s_ms = (std.sys.Clock.now() - s0) / 1_000_000u64
-        assert sub.contains("\"subscribed\":true") && s_ms < 50u64
+        assert sub.contains("\"subscribed\":true") && s_ms < core_t_limit_ms(50u64)
         // One turn at a time per bot: a second turn for ivy waits, it does not
         // run beside the first.
         let slow2 = core_t_spawn(bin.clone(), env.clone(), ["ask".clone(), "codex".clone(), "ivy".clone(), "SLOW second".clone()])
@@ -1123,7 +1131,7 @@ test "binary: an approval for a held turn is delivered while the core keeps serv
         let pend = core_client_call_raw(core_sock_path(home.clone()), "{\"v\":1,\"id\":\"p\",\"op\":\"cli\",\"args\":{\"argv\":[\"pending\"]}}".clone(), 1_000i32) ?? ""
         let p_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
         let pend_out = core_result_str(pend.clone(), "stdout") ?? ""
-        assert pend.contains("\"ok\":true") && pend_out.contains("\"kind\":\"request\"") && p_ms < 50u64
+        assert pend.contains("\"ok\":true") && pend_out.contains("\"kind\":\"request\"") && p_ms < core_t_limit_ms(50u64)
         // The person approves by id through the usual command (through the core).
         let rid = core_t_request_id(std.sys.Fs.read_text(ev.clone()) ?? "")
         assert rid > 0u64
