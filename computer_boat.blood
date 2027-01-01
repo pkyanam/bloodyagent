@@ -1,0 +1,933 @@
+namespace bloodyagent
+
+// Boat API v1 sandbox, command, process, deletion and limit operations for the
+// shared computer. Every path, body field and response field comes from the
+// documented OpenAPI file (https://docs.boat.dev/openapi/boat-v1.yaml).
+// Secret-bearing response fields (desktopUrl, hosted-port URLs, terminal
+// ticket) are only returned by the explicit functions for user-run link
+// commands; nothing here logs them.
+
+struct CompAuthEnv {
+    api_base: str,
+    org: str,
+    auth: Option<BoatAuth>,
+}
+
+struct CompAction {
+    id: str,
+    status: str,
+    sandbox: Option<BoatSandbox>,
+}
+
+struct CompDeletion {
+    id: str,
+    kind: str,
+    target_id: str,
+    status: str,
+    stage: str,
+    attempt_count: u64,
+    requested_at: str,
+    completed_at: str,
+}
+
+struct CompLimits {
+    can_start: bool,
+    next_start_dollars: str,
+    active_sandboxes: u64,
+    max_active_sandboxes: u64,
+    plan_key: str,
+}
+
+struct CompCommandRequest {
+    command: str,
+    cwd: str = "",
+    timeout_s: u64 = 30u64,
+    env: Map<str, str> = Map.new<str, str>(),
+    stdin: str = "",
+    has_stdin: bool = false,
+    user: str = "",
+}
+
+struct CompExecResult {
+    success: bool,
+    command_id: str,
+    exit_code: Option<i64>,
+    signal: str,
+    timed_out: bool,
+    oom_killed: bool,
+    stdout: str,
+    stderr: str,
+    stdout_truncated: bool,
+    stderr_truncated: bool,
+}
+
+struct CompStarted {
+    process_id: u64,
+    command_id: str,
+    pid: u64,
+}
+
+struct CompProcessStatus {
+    success: bool,
+    process_id: u64,
+    status: str,
+    running: bool,
+    exit_code: Option<i64>,
+    signal: str,
+    oom_killed: bool,
+    stdout: str,
+    stderr: str,
+    stdout_next: u64,
+    stderr_next: u64,
+    stdout_truncated: bool,
+    stderr_truncated: bool,
+    more: bool,
+}
+
+struct CompCommandRecord {
+    command_id: str,
+    command: str,
+    mode: str,
+    status: str,
+    exit_code: Option<i64>,
+    signal: str,
+    stdout_bytes: u64,
+    stderr_bytes: u64,
+    output_truncated: bool,
+    started_at: str,
+    finished_at: str,
+    process_id: Option<u64>,
+}
+
+struct CompHistoryPage {
+    commands: Vec<CompCommandRecord>,
+    next_cursor: str,
+}
+
+struct CompLogPage {
+    data: str,
+    offset: u64,
+    next_offset: u64,
+    size: u64,
+    done: bool,
+}
+
+struct CompProcessInfo {
+    pid: u64,
+    user: str,
+    cpu: str,
+    memory_mb: str,
+    command: str,
+}
+
+struct CompProcessList {
+    live: bool,
+    total: u64,
+    sampled_at: str,
+    processes: Vec<CompProcessInfo>,
+}
+
+fn comp_wrap_boat_failure(e: BoatFailure) -> CompFailure {
+    CompFailure { message: e.message.clone(), status: 0, code: "" }
+}
+
+fn comp_auth_env(api_url_flag: str, org_flag: str) -> CompAuthEnv needs { std.sys.Env, std.sys.Fs } fails { CompFailure, std.sys.IoError } {
+    let globals = BoatGlobals { api_url: api_url_flag.clone(), org: org_flag.clone(), json: false }
+    let api_base = try { boat_resolve_api_base(globals)? } catch {
+        BoatFailure { .. } => fail comp_fail("Boat API URL is invalid; check --api-url or BOAT_API_URL", 0, "invalid_api_url")
+    }
+    let org = try { boat_resolve_org(globals)? } catch {
+        BoatFailure { message } => fail comp_fail(message, 0, "invalid_org")
+    }
+    let auth = try { boat_resolve_auth(api_base)? } catch {
+        BoatFailure { message } => fail comp_fail(message, 0, "auth")
+    }
+    CompAuthEnv { api_base, org, auth }
+}
+
+fn comp_require_auth(env: CompAuthEnv) -> BoatAuth fails { CompFailure } {
+    match env.auth {
+        .Some(a) => a.clone(),
+        .None => fail comp_fail("not signed in to Boat; set BOAT_API_KEY or run bloody boat login --key-stdin / --email ADDRESS", 0, "not_signed_in"),
+    }
+}
+
+fn comp_client(env: CompAuthEnv, auth: BoatAuth, tmp_dir: str) -> CompClient {
+    CompClient { api_base: env.api_base.clone(), token: auth.token.clone(), tmp_dir: tmp_dir.clone(), org: env.org.clone() }
+}
+
+fn comp_ok_doc(what: str, resp: CompHttpResponse) -> std.json.Doc fails { CompFailure } {
+    let doc = try { std.json.Doc.parse(resp.body)? } catch {
+        std.json.Bad { .. } => fail comp_fail("${what} returned invalid JSON", resp.status, "bad_response")
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        fail comp_fail("${what} returned an invalid response", resp.status, "bad_response")
+    }
+    if root.get("ok") is .Some(v) {
+        if v.as_bool() is .Some(b) {
+            if !b {
+                fail comp_fail("${what} returned ok:false", resp.status, "bad_response")
+            }
+        }
+    }
+    doc
+}
+
+fn comp_doc_i64(node: std.json.DocNode, key: str) -> Option<i64> {
+    if node.get(key) is .Some(v) {
+        v.as_i64()
+    } else {
+        .None
+    }
+}
+
+fn comp_doc_bool(node: std.json.DocNode, key: str, fallback: bool) -> bool {
+    if node.get(key) is .Some(v) {
+        if v.as_bool() is .Some(b) {
+            return b
+        }
+    }
+    fallback
+}
+
+fn comp_doc_u64_or(node: std.json.DocNode, key: str, fallback: u64) -> u64 {
+    if node.get(key) is .Some(v) {
+        if v.as_u64() is .Some(n) {
+            return n
+        }
+    }
+    fallback
+}
+
+fn comp_parse_sandbox(node: std.json.DocNode) -> BoatSandbox fails { CompFailure } {
+    try { boat_parse_sandbox(node)? } catch {
+        BoatFailure { message } => fail CompFailure { message: message.clone(), status: 0, code: "bad_response" }
+    }
+}
+
+fn comp_sandbox_json(sandbox: BoatSandbox) -> str {
+    let b = std.bytes.Bytes.new()
+    boat_sandbox_json(mut b, sandbox)
+    b.to_str() ?? ""
+}
+
+fn comp_sandbox_text(sandbox: BoatSandbox) -> str {
+    boat_sandbox_text(sandbox)
+}
+
+fn comp_get_sandbox(c: CompClient, id: str) -> BoatSandbox needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { CompFailure } {
+    let resp = comp_api(c, CompCall {
+        path: "/sandboxes/${id}",
+        what: "Boat sandbox status",
+        idempotent: true,
+        attempts: 3u64,
+        max_wait_s: 6u64,
+    })?
+    let doc = comp_ok_doc("Boat sandbox status", resp)?
+    let node = doc.root().get("sandbox") ?? fail comp_fail("Boat sandbox status is missing sandbox", resp.status, "bad_response")
+    comp_parse_sandbox(node)?
+}
+
+struct CompSandboxList {
+    sandboxes: Vec<BoatSandbox>,
+    next_cursor: str,
+    has_more: bool,
+}
+
+fn comp_list_sandboxes_page(c: CompClient, query: str) -> CompSandboxList needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { CompFailure } {
+    let path = if query.is_empty() { "/sandboxes" } else { "/sandboxes?${query}" }
+    let with_org = comp_with_org(path, c.org)
+    let resp = comp_api(c, CompCall {
+        path: with_org,
+        what: "Boat sandbox list",
+        idempotent: true,
+        attempts: 3u64,
+        max_wait_s: 6u64,
+    })?
+    let doc = comp_ok_doc("Boat sandbox list", resp)?
+    let root = doc.root()
+    let list_node = root.get("sandboxes") ?? fail comp_fail("Boat sandbox list is missing sandboxes", resp.status, "bad_response")
+    if !list_node.is_array() {
+        fail comp_fail("Boat sandbox list returned invalid sandboxes", resp.status, "bad_response")
+    }
+    let out: Vec<BoatSandbox> = []
+    let elems = list_node.elems()
+    loop {
+        let next = elems.next(list_node)
+        if next is .Some(item) {
+            out.push(comp_parse_sandbox(item)?)
+        } else {
+            break
+        }
+    }
+    let next_cursor = ""
+    let has_more = false
+    if root.get("pageInfo") is .Some(page_info) {
+        if page_info.is_object() {
+            has_more = comp_doc_bool(page_info, "hasMore", false)
+            next_cursor = comp_doc_str(page_info, "nextCursor") ?? ""
+            if has_more && next_cursor.is_empty() {
+                fail comp_fail("Boat sandbox list pageInfo is missing nextCursor", resp.status, "bad_response")
+            }
+        }
+    }
+    CompSandboxList { sandboxes: out, next_cursor, has_more }
+}
+
+// Finds the first sandbox with the workspace label, following every page.
+// Active sandboxes win over archived ones; error and cancelled ones are skipped.
+fn comp_find_workspace_sandbox(c: CompClient, label_value: str) -> Option<BoatSandbox> needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { CompFailure } {
+    let cursor = ""
+    let pages: u64 = 0
+    let archived: Option<BoatSandbox> = .None
+    let label_query = boat_percent_encode("${COMP_LABEL_WORKSPACE}=${label_value}")
+    while true {
+        pages += 1
+        if pages > 100u64 {
+            fail comp_fail("Boat sandbox list exceeded the pagination safety limit", 0, "bad_response")
+        }
+        let query = "limit=200&label=${label_query}"
+        let full = if cursor.is_empty() { query } else { "${query}&cursor=${boat_percent_encode(cursor)}" }
+        let page = comp_list_sandboxes_page(c, full)?
+        for sandbox in page.sandboxes {
+            if sandbox.state == "error" || sandbox.state == "cancelled" {
+                continue
+            }
+            if sandbox.state != "archived" {
+                return .Some(sandbox.clone())
+            }
+            if archived is .None {
+                archived = .Some(sandbox.clone())
+            }
+        }
+        if !page.has_more {
+            break
+        }
+        if page.next_cursor == cursor {
+            fail comp_fail("Boat sandbox list repeated a pagination cursor", 0, "bad_response")
+        }
+        cursor = page.next_cursor.clone()
+    }
+    archived
+}
+
+fn comp_parse_action(what: str, resp: CompHttpResponse, status: u16) -> CompAction fails { CompFailure } {
+    let doc = comp_ok_doc(what, resp)?
+    let root = doc.root()
+    let sandbox: Option<BoatSandbox> = .None
+    if root.get("sandbox") is .Some(node) {
+        if node.is_object() {
+            sandbox = .Some(comp_parse_sandbox(node)?)
+        }
+    }
+    let id = comp_doc_str(root, "id") ?? ""
+    if id.is_empty() {
+        if sandbox is .Some(sb) {
+            id = sb.id.clone()
+        }
+    }
+    if id.is_empty() {
+        fail comp_fail("${what} did not return a sandbox id", resp.status, "bad_response")
+    }
+    try { boat_validate_sandbox_id(id)? } catch {
+        BoatFailure { .. } => fail comp_fail("${what} returned an invalid sandbox id", resp.status, "bad_response")
+    }
+    let action_status = comp_doc_str(root, "status") ?? ""
+    CompAction { id, status: action_status, sandbox }
+}
+
+fn comp_create_sandbox(c: CompClient, body: str, idempotency_key: str) -> CompAction needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { CompFailure } {
+    let headers = Vec.new<CompHeader>()
+    comp_add_header(mut headers, "Idempotency-Key", idempotency_key)
+    let path = comp_with_org("/sandboxes", c.org)
+    let resp = comp_api(c, CompCall {
+        method: "POST",
+        path,
+        what: "Boat sandbox create",
+        body: body.clone(),
+        has_body: true,
+        headers,
+        idempotent: true,
+        attempts: COMP_API_MAX_ATTEMPTS,
+        max_wait_s: COMP_API_MAX_WAIT_S,
+    })?
+    comp_parse_action("Boat sandbox create", resp, resp.status)?
+}
+
+fn comp_stop_sandbox(c: CompClient, id: str, body: str) -> CompAction needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { CompFailure } {
+    let resp = comp_api(c, CompCall {
+        method: "POST",
+        path: "/sandboxes/${id}/stop",
+        what: "Boat sandbox stop",
+        body: body.clone(),
+        has_body: true,
+        attempts: 3u64,
+        max_wait_s: 8u64,
+    })?
+    comp_parse_action("Boat sandbox stop", resp, resp.status)?
+}
+
+fn comp_resume_sandbox(c: CompClient, id: str, body: str) -> CompAction needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { CompFailure } {
+    let resp = comp_api(c, CompCall {
+        method: "POST",
+        path: "/sandboxes/${id}/resume",
+        what: "Boat sandbox resume",
+        body: body.clone(),
+        has_body: true,
+        attempts: 3u64,
+        max_wait_s: 8u64,
+    })?
+    comp_parse_action("Boat sandbox resume", resp, resp.status)?
+}
+
+fn comp_fork_sandbox(c: CompClient, id: str, body: str, idempotency_key: str) -> CompAction needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { CompFailure } {
+    let headers = Vec.new<CompHeader>()
+    comp_add_header(mut headers, "Idempotency-Key", idempotency_key)
+    let resp = comp_api(c, CompCall {
+        method: "POST",
+        path: "/sandboxes/${id}/fork",
+        what: "Boat sandbox fork",
+        body: body.clone(),
+        has_body: true,
+        headers,
+        idempotent: true,
+        attempts: COMP_API_MAX_ATTEMPTS,
+        max_wait_s: COMP_API_MAX_WAIT_S,
+    })?
+    comp_parse_action("Boat sandbox fork", resp, resp.status)?
+}
+
+fn comp_update_sandbox(c: CompClient, id: str, body: str) -> BoatSandbox needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { CompFailure } {
+    let resp = comp_api(c, CompCall {
+        method: "PATCH",
+        path: "/sandboxes/${id}",
+        what: "Boat sandbox update",
+        body: body.clone(),
+        has_body: true,
+        attempts: 2u64,
+        max_wait_s: 4u64,
+    })?
+    let doc = comp_ok_doc("Boat sandbox update", resp)?
+    let node = doc.root().get("sandbox") ?? fail comp_fail("Boat sandbox update is missing sandbox", resp.status, "bad_response")
+    comp_parse_sandbox(node)?
+}
+
+fn comp_parse_deletion(what: str, resp: CompHttpResponse) -> CompDeletion fails { CompFailure } {
+    let doc = comp_ok_doc(what, resp)?
+    let op = doc.root().get("operation") ?? fail comp_fail("${what} is missing operation", resp.status, "bad_response")
+    if !op.is_object() {
+        fail comp_fail("${what} returned an invalid operation", resp.status, "bad_response")
+    }
+    CompDeletion {
+        id: comp_doc_str(op, "id") ?? "",
+        kind: comp_doc_str(op, "kind") ?? "",
+        target_id: comp_doc_str(op, "targetId") ?? "",
+        status: comp_doc_str(op, "status") ?? "",
+        stage: comp_doc_str(op, "stage") ?? "",
+        attempt_count: comp_doc_u64_or(op, "attemptCount", 0),
+        requested_at: comp_doc_str(op, "requestedAt") ?? "",
+        completed_at: comp_doc_str(op, "completedAt") ?? "",
+    }
+}
+
+fn comp_delete_sandbox(c: CompClient, id: str) -> CompDeletion needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { CompFailure } {
+    let headers = Vec.new<CompHeader>()
+    comp_add_header(mut headers, "X-Ascii-Confirm-Delete", id)
+    let resp = comp_api(c, CompCall {
+        method: "DELETE",
+        path: "/sandboxes/${id}",
+        what: "Boat sandbox delete",
+        headers,
+        idempotent: true,
+        attempts: 2u64,
+        max_wait_s: 4u64,
+    })?
+    comp_parse_deletion("Boat sandbox delete", resp)?
+}
+
+fn comp_get_deletion(c: CompClient, op_id: str) -> CompDeletion needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { CompFailure } {
+    let resp = comp_api(c, CompCall {
+        path: "/deletion-operations/${op_id}",
+        what: "Boat deletion status",
+        idempotent: true,
+        attempts: 3u64,
+        max_wait_s: 6u64,
+    })?
+    comp_parse_deletion("Boat deletion status", resp)?
+}
+
+fn comp_limits(c: CompClient) -> CompLimits needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { CompFailure } {
+    let path = comp_with_org("/limits", c.org)
+    let resp = comp_api(c, CompCall {
+        path,
+        what: "Boat limits",
+        idempotent: true,
+        attempts: 2u64,
+        max_wait_s: 4u64,
+    })?
+    let doc = comp_ok_doc("Boat limits", resp)?
+    let root = doc.root()
+    let next_start = "null"
+    if root.get("nextStartDollars") is .Some(v) {
+        if v.is_number() {
+            next_start = std.text.from_utf8_slice(v.raw_bytes()) ?? "null"
+        }
+    }
+    CompLimits {
+        can_start: comp_doc_bool(root, "canStart", true),
+        next_start_dollars: next_start,
+        active_sandboxes: comp_doc_u64_or(root, "activeSandboxes", 0),
+        max_active_sandboxes: comp_doc_u64_or(root, "maxActiveSandboxes", 0),
+        plan_key: comp_doc_str(root, "sandboxPlanKey") ?? "",
+    }
+}
+
+fn comp_limits_json(limits: CompLimits) -> str {
+    "{\"canStart\":${if limits.can_start { "true" } else { "false" }},\"nextStartDollars\":${limits.next_start_dollars},\"activeSandboxes\":${limits.active_sandboxes},\"maxActiveSandboxes\":${limits.max_active_sandboxes},\"plan\":${std.json.encode(limits.plan_key)}}"
+}
+
+// ---- Commands ----
+
+fn comp_command_body(req: CompCommandRequest, detached: bool, stream: bool) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"command\":")
+    b.push_str(std.json.encode(req.command))
+    if !req.cwd.is_empty() {
+        b.push_str(",\"cwd\":")
+        b.push_str(std.json.encode(req.cwd))
+    }
+    if detached {
+        b.push_str(",\"detached\":true")
+    } else {
+        b.push_str(",\"timeoutSeconds\":")
+        b.push_u64(req.timeout_s)
+        if stream {
+            b.push_str(",\"stream\":true")
+        }
+    }
+    if !req.env.is_empty() {
+        b.push_str(",\"env\":")
+        b.push_str(comp_map_json(req.env, false))
+    }
+    if req.has_stdin {
+        b.push_str(",\"stdin\":")
+        b.push_str(std.json.encode(req.stdin))
+    }
+    if !req.user.is_empty() {
+        b.push_str(",\"user\":")
+        b.push_str(std.json.encode(req.user))
+    }
+    b.push_str("}")
+    b.to_str() ?? ""
+}
+
+fn comp_parse_exec_result(resp: CompHttpResponse) -> CompExecResult fails { CompFailure } {
+    let doc = comp_ok_doc("Boat command", resp)?
+    let root = doc.root()
+    if (comp_doc_str(root, "type") ?? "") == "command.started" {
+        fail comp_fail("Boat command started in the background unexpectedly", resp.status, "bad_response")
+    }
+    let signal = comp_doc_str(root, "signal") ?? ""
+    CompExecResult {
+        success: comp_doc_bool(root, "success", false),
+        command_id: comp_doc_str(root, "commandId") ?? "",
+        exit_code: comp_doc_i64(root, "exitCode"),
+        signal,
+        timed_out: comp_doc_bool(root, "timedOut", false),
+        oom_killed: comp_doc_bool(root, "oomKilled", false),
+        stdout: comp_doc_str(root, "stdout") ?? "",
+        stderr: comp_doc_str(root, "stderr") ?? "",
+        stdout_truncated: comp_doc_bool(root, "stdoutTruncated", false),
+        stderr_truncated: comp_doc_bool(root, "stderrTruncated", false),
+    }
+}
+
+fn comp_exec_sync(c: CompClient, id: str, req: CompCommandRequest) -> CompExecResult needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { CompFailure } {
+    let body = comp_command_body(req, false, false)
+    let timeout = if req.timeout_s > 600u64 { 600u64 } else { req.timeout_s }
+    let resp = comp_api(c, CompCall {
+        method: "POST",
+        path: "/sandboxes/${id}/commands",
+        what: "Boat command",
+        body: body.clone(),
+        has_body: true,
+        timeout_ms: (timeout + 20u64) * 1000u64,
+        attempts: 3u64,
+        max_wait_s: 8u64,
+    })?
+    comp_parse_exec_result(resp)?
+}
+
+fn comp_command_detach(c: CompClient, id: str, command: str, cwd: str) -> CompStarted needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { CompFailure } {
+    let req = CompCommandRequest { command: command.clone(), cwd: cwd.clone(), timeout_s: 30u64 }
+    let body = comp_command_body(req, true, false)
+    let resp = comp_api(c, CompCall {
+        method: "POST",
+        path: "/sandboxes/${id}/commands",
+        what: "Boat command start",
+        body: body.clone(),
+        has_body: true,
+        attempts: 3u64,
+        max_wait_s: 8u64,
+    })?
+    let doc = comp_ok_doc("Boat command start", resp)?
+    let root = doc.root()
+    let process_id = comp_doc_u64_or(root, "processId", 0)
+    if process_id == 0 {
+        fail comp_fail("Boat command start did not return a processId", resp.status, "bad_response")
+    }
+    CompStarted {
+        process_id,
+        command_id: comp_doc_str(root, "commandId") ?? "",
+        pid: comp_doc_u64_or(root, "pid", 0),
+    }
+}
+
+fn comp_parse_status(what: str, resp: CompHttpResponse) -> CompProcessStatus fails { CompFailure } {
+    let doc = comp_ok_doc(what, resp)?
+    let root = doc.root()
+    let signal = comp_doc_str(root, "signal") ?? ""
+    CompProcessStatus {
+        success: comp_doc_bool(root, "success", false),
+        process_id: comp_doc_u64_or(root, "processId", 0),
+        status: comp_doc_str(root, "status") ?? "",
+        running: comp_doc_bool(root, "running", false),
+        exit_code: comp_doc_i64(root, "exitCode"),
+        signal,
+        oom_killed: comp_doc_bool(root, "oomKilled", false),
+        stdout: comp_doc_str(root, "stdout") ?? "",
+        stderr: comp_doc_str(root, "stderr") ?? "",
+        stdout_next: comp_doc_u64_or(root, "stdoutNextOffset", 0),
+        stderr_next: comp_doc_u64_or(root, "stderrNextOffset", 0),
+        stdout_truncated: comp_doc_bool(root, "stdoutTruncated", false),
+        stderr_truncated: comp_doc_bool(root, "stderrTruncated", false),
+        more: comp_doc_bool(root, "more", false),
+    }
+}
+
+fn comp_command_status(c: CompClient, id: str, process_id: u64) -> CompProcessStatus needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { CompFailure } {
+    let resp = comp_api(c, CompCall {
+        path: "/sandboxes/${id}/commands/${process_id}?tailBytes=16",
+        what: "Boat command status",
+        idempotent: true,
+        attempts: 3u64,
+        max_wait_s: 6u64,
+    })?
+    comp_parse_status("Boat command status", resp)?
+}
+
+fn comp_command_progress(c: CompClient, id: str, process_id: u64, stdout_offset: u64, stderr_offset: u64) -> CompProcessStatus needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { CompFailure } {
+    let resp = comp_api(c, CompCall {
+        path: "/sandboxes/${id}/commands/${process_id}?stdoutOffset=${stdout_offset}&stderrOffset=${stderr_offset}",
+        what: "Boat command status",
+        idempotent: true,
+        attempts: 3u64,
+        max_wait_s: 6u64,
+    })?
+    comp_parse_status("Boat command status", resp)?
+}
+
+fn comp_command_kill(c: CompClient, id: str, process_id: u64) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { CompFailure } {
+    let resp = comp_api(c, CompCall {
+        method: "DELETE",
+        path: "/sandboxes/${id}/commands/${process_id}",
+        what: "Boat command stop",
+        idempotent: true,
+        attempts: 2u64,
+        max_wait_s: 4u64,
+    })?
+    let doc = comp_ok_doc("Boat command stop", resp)?
+    comp_doc_bool(doc.root(), "signaled", false)
+}
+
+fn comp_parse_command_record(node: std.json.DocNode) -> CompCommandRecord fails { CompFailure } {
+    let signal = comp_doc_str(node, "signal") ?? ""
+    let process_id: Option<u64> = .None
+    if node.get("processId") is .Some(v) {
+        if v.as_u64() is .Some(n) {
+            process_id = .Some(n)
+        }
+    }
+    CompCommandRecord {
+        command_id: comp_doc_str(node, "commandId") ?? "",
+        command: comp_doc_str(node, "command") ?? "",
+        mode: comp_doc_str(node, "mode") ?? "",
+        status: comp_doc_str(node, "status") ?? "",
+        exit_code: comp_doc_i64(node, "exitCode"),
+        signal,
+        stdout_bytes: comp_doc_u64_or(node, "stdoutBytes", 0),
+        stderr_bytes: comp_doc_u64_or(node, "stderrBytes", 0),
+        output_truncated: comp_doc_bool(node, "outputTruncated", false),
+        started_at: comp_doc_str(node, "startedAt") ?? "",
+        finished_at: comp_doc_str(node, "finishedAt") ?? "",
+        process_id,
+    }
+}
+
+fn comp_command_history(c: CompClient, id: str, limit: u64, cursor: str, mode: str, q: str) -> CompHistoryPage needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { CompFailure } {
+    let path = "/sandboxes/${id}/command-history?limit=${limit}"
+    if !cursor.is_empty() {
+        path = "${path}&cursor=${boat_percent_encode(cursor)}"
+    }
+    if !mode.is_empty() {
+        path = "${path}&mode=${boat_percent_encode(mode)}"
+    }
+    if !q.is_empty() {
+        path = "${path}&q=${boat_percent_encode(q)}"
+    }
+    let resp = comp_api(c, CompCall {
+        path,
+        what: "Boat command history",
+        idempotent: true,
+        attempts: 3u64,
+        max_wait_s: 6u64,
+    })?
+    let doc = comp_ok_doc("Boat command history", resp)?
+    let root = doc.root()
+    let list_node = root.get("commands") ?? fail comp_fail("Boat command history is missing commands", resp.status, "bad_response")
+    if !list_node.is_array() {
+        fail comp_fail("Boat command history returned invalid commands", resp.status, "bad_response")
+    }
+    let out: Vec<CompCommandRecord> = []
+    let elems = list_node.elems()
+    loop {
+        let next = elems.next(list_node)
+        if next is .Some(item) {
+            out.push(comp_parse_command_record(item)?)
+        } else {
+            break
+        }
+    }
+    let next_cursor = ""
+    if root.get("nextCursor") is .Some(v) {
+        if v.as_str() is .Some(s) {
+            next_cursor = s.clone()
+        }
+    }
+    CompHistoryPage { commands: out, next_cursor }
+}
+
+fn comp_command_logs(c: CompClient, id: str, command_id: str, stream: str, offset: u64, limit: u64) -> CompLogPage needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { CompFailure } {
+    let resp = comp_api(c, CompCall {
+        path: "/sandboxes/${id}/command-history/${command_id}/logs?stream=${stream}&offset=${offset}&limit=${limit}",
+        what: "Boat command logs",
+        idempotent: true,
+        attempts: 3u64,
+        max_wait_s: 6u64,
+    })?
+    let doc = comp_ok_doc("Boat command logs", resp)?
+    let root = doc.root()
+    CompLogPage {
+        data: comp_doc_str(root, "data") ?? "",
+        offset: comp_doc_u64_or(root, "offset", 0),
+        next_offset: comp_doc_u64_or(root, "nextOffset", 0),
+        size: comp_doc_u64_or(root, "size", 0),
+        done: comp_doc_bool(root, "done", false),
+    }
+}
+
+fn comp_processes(c: CompClient, id: str) -> CompProcessList needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { CompFailure } {
+    let resp = comp_api(c, CompCall {
+        path: "/sandboxes/${id}/processes",
+        what: "Boat processes",
+        idempotent: true,
+        attempts: 3u64,
+        max_wait_s: 6u64,
+    })?
+    let doc = comp_ok_doc("Boat processes", resp)?
+    let root = doc.root()
+    let out: Vec<CompProcessInfo> = []
+    if root.get("processes") is .Some(list_node) {
+        if list_node.is_array() {
+            let elems = list_node.elems()
+            loop {
+                let next = elems.next(list_node)
+                if next is .Some(item) {
+                    let cpu = comp_number_text_or(item, "cpuPercent", "0")
+                    let mem = comp_number_text_or(item, "memoryMB", "0")
+                    out.push(CompProcessInfo {
+                        pid: comp_doc_u64_or(item, "pid", 0),
+                        user: comp_doc_str(item, "user") ?? "",
+                        cpu,
+                        memory_mb: mem,
+                        command: comp_doc_str(item, "command") ?? "",
+                    })
+                } else {
+                    break
+                }
+            }
+        }
+    }
+    CompProcessList {
+        live: comp_doc_bool(root, "live", false),
+        total: comp_doc_u64_or(root, "total", 0),
+        sampled_at: comp_doc_str(root, "sampledAt") ?? "",
+        processes: out,
+    }
+}
+
+fn comp_number_text_or(node: std.json.DocNode, key: str, fallback: str) -> str {
+    if node.get(key) is .Some(v) {
+        if v.is_number() {
+            return std.text.from_utf8_slice(v.raw_bytes()) ?? fallback.clone()
+        }
+    }
+    fallback.clone()
+}
+
+// ---- JSON projections for the CLI ----
+
+fn comp_opt_i64_json(value: Option<i64>) -> str {
+    match value {
+        .Some(n) => "${n}"
+        .None => "null"
+    }
+}
+
+fn comp_opt_u64_json(value: Option<u64>) -> str {
+    match value {
+        .Some(n) => "${n}"
+        .None => "null"
+    }
+}
+
+fn comp_opt_str_json(value: str) -> str {
+    if value.is_empty() {
+        "null"
+    } else {
+        std.json.encode(value)
+    }
+}
+
+fn comp_exec_json(result: CompExecResult) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"success\":")
+    b.push_str(if result.success { "true" } else { "false" })
+    b.push_str(",\"commandId\":")
+    b.push_str(comp_opt_str_json(result.command_id))
+    b.push_str(",\"exitCode\":")
+    b.push_str(comp_opt_i64_json(result.exit_code))
+    b.push_str(",\"signal\":")
+    b.push_str(comp_opt_str_json(result.signal))
+    b.push_str(",\"timedOut\":")
+    b.push_str(if result.timed_out { "true" } else { "false" })
+    b.push_str(",\"oomKilled\":")
+    b.push_str(if result.oom_killed { "true" } else { "false" })
+    b.push_str(",\"stdout\":")
+    b.push_str(std.json.encode(result.stdout))
+    b.push_str(",\"stderr\":")
+    b.push_str(std.json.encode(result.stderr))
+    b.push_str(",\"stdoutTruncated\":")
+    b.push_str(if result.stdout_truncated { "true" } else { "false" })
+    b.push_str(",\"stderrTruncated\":")
+    b.push_str(if result.stderr_truncated { "true" } else { "false" })
+    b.push_str("}")
+    b.to_str() ?? ""
+}
+
+fn comp_status_json(status: CompProcessStatus) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"processId\":${status.process_id},\"status\":")
+    b.push_str(std.json.encode(status.status))
+    b.push_str(",\"running\":")
+    b.push_str(if status.running { "true" } else { "false" })
+    b.push_str(",\"exitCode\":")
+    b.push_str(comp_opt_i64_json(status.exit_code))
+    b.push_str(",\"signal\":")
+    b.push_str(comp_opt_str_json(status.signal))
+    b.push_str(",\"stdout\":")
+    b.push_str(std.json.encode(status.stdout))
+    b.push_str(",\"stderr\":")
+    b.push_str(std.json.encode(status.stderr))
+    b.push_str(",\"stdoutTruncated\":")
+    b.push_str(if status.stdout_truncated { "true" } else { "false" })
+    b.push_str(",\"stderrTruncated\":")
+    b.push_str(if status.stderr_truncated { "true" } else { "false" })
+    b.push_str("}")
+    b.to_str() ?? ""
+}
+
+fn comp_command_record_json(record: CompCommandRecord) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"commandId\":")
+    b.push_str(std.json.encode(record.command_id))
+    b.push_str(",\"command\":")
+    b.push_str(std.json.encode(boat_sanitize_inline(record.command, 1000)))
+    b.push_str(",\"mode\":")
+    b.push_str(std.json.encode(record.mode))
+    b.push_str(",\"status\":")
+    b.push_str(std.json.encode(record.status))
+    b.push_str(",\"exitCode\":")
+    b.push_str(comp_opt_i64_json(record.exit_code))
+    b.push_str(",\"signal\":")
+    b.push_str(comp_opt_str_json(record.signal))
+    b.push_str(",\"stdoutBytes\":${record.stdout_bytes},\"stderrBytes\":${record.stderr_bytes}")
+    b.push_str(",\"outputTruncated\":")
+    b.push_str(if record.output_truncated { "true" } else { "false" })
+    b.push_str(",\"startedAt\":")
+    b.push_str(std.json.encode(record.started_at))
+    b.push_str(",\"finishedAt\":")
+    b.push_str(comp_opt_str_json(record.finished_at))
+    b.push_str(",\"processId\":")
+    b.push_str(comp_opt_u64_json(record.process_id))
+    b.push_str("}")
+    b.to_str() ?? ""
+}
+
+fn comp_records_json(records: Vec<CompCommandRecord>) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(91)
+    let i: u64 = 0
+    for record in records {
+        if i > 0 {
+            b.push_byte(44)
+        }
+        b.push_str(comp_command_record_json(record))
+        i += 1
+    }
+    b.push_byte(93)
+    b.to_str() ?? ""
+}
+
+fn comp_processes_json(list: CompProcessList) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"live\":")
+    b.push_str(if list.live { "true" } else { "false" })
+    b.push_str(",\"total\":${list.total},\"sampledAt\":")
+    b.push_str(comp_opt_str_json(list.sampled_at))
+    b.push_str(",\"processes\":[")
+    let i: u64 = 0
+    for p in list.processes {
+        if i > 0 {
+            b.push_byte(44)
+        }
+        b.push_str("{\"pid\":${p.pid},\"user\":")
+        b.push_str(comp_opt_str_json(p.user))
+        b.push_str(",\"cpuPercent\":${p.cpu},\"memoryMB\":${p.memory_mb},\"command\":")
+        b.push_str(std.json.encode(boat_sanitize_inline(p.command, 500)))
+        b.push_str("}")
+        i += 1
+    }
+    b.push_str("]}")
+    b.to_str() ?? ""
+}
+
+fn comp_deletion_json(op: CompDeletion) -> str {
+    "{\"id\":${std.json.encode(op.id)},\"kind\":${std.json.encode(op.kind)},\"targetId\":${std.json.encode(op.target_id)},\"status\":${std.json.encode(op.status)},\"stage\":${std.json.encode(op.stage)},\"attemptCount\":${op.attempt_count},\"requestedAt\":${std.json.encode(op.requested_at)},\"completedAt\":${comp_opt_str_json(op.completed_at)}}"
+}
+
+fn comp_action_json(action: CompAction) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"id\":")
+    b.push_str(std.json.encode(action.id))
+    b.push_str(",\"status\":")
+    b.push_str(std.json.encode(action.status))
+    b.push_str(",\"sandbox\":")
+    match action.sandbox {
+        .Some(sb) => b.push_str(comp_sandbox_json(sb))
+        .None => b.push_str("null")
+    }
+    b.push_byte(125)
+    b.to_str() ?? ""
+}

@@ -1,0 +1,557 @@
+namespace bloodyagent
+
+// Shared operations for the CLI and the teammate tool loop: locking, cancel
+// markers, detached command runs with polling, setup/delete flows and waiting
+// for sandbox states. Everything here uses only documented Boat endpoints.
+
+const COMP_LOCK_WAIT_MS: u64 = 150_000u64
+const COMP_CANCEL_STALE_S: u64 = 120u64
+const COMP_DEFAULT_CAPTURE: u64 = 65_536u64
+
+struct CompSetupResult {
+    action: CompAction,
+    created: bool,
+    adopted: bool,
+    pending_reused: bool,
+    idempotency_key: str,
+}
+
+struct CompDeleteResult {
+    operation: Option<CompDeletion>,
+    gone: bool,
+    already_gone: bool,
+    operation_polls: u64,
+    sandbox_id: str,
+}
+
+struct CompRunOptions {
+    agent: str = "user",
+    cwd: str = "",
+    timeout_ms: u64 = 30_000u64,
+    capture_bytes: u64 = 65_536u64,
+    deadline_ns: u64 = 0u64,
+    cancel_from_ns: u64 = 0u64,
+    poll_ms: u64 = 150u64,
+    tool: str = "run_command",
+}
+
+struct CompRunOutcome {
+    reason: str,
+    exit_code: Option<i64> = .None,
+    signal: str = "",
+    stdout: str = "",
+    stderr: str = "",
+    stdout_bytes: u64 = 0u64,
+    stderr_bytes: u64 = 0u64,
+    truncated: bool = false,
+    duration_ms: u64 = 0u64,
+    process_id: u64 = 0u64,
+    command_id: str = "",
+    message: str = "",
+    oom_killed: bool = false,
+}
+
+fn comp_lock_acquire(dir: str, agent: str, tool: str) -> std.sys.Fs.Lock needs { std.sys.Fs, std.sys.Clock } fails { CompFailure } {
+    comp_ensure_dir(dir)?
+    let lock = try {
+        std.sys.Fs.lock_path_within(comp_lock_path(dir), std.time.millis(COMP_LOCK_WAIT_MS.to_i64()), .Exclusive)?
+    } catch {
+        std.sys.IoError { .. } => fail comp_fail("computer busy: another command holds the shared computer lock; try again", 0, "busy")
+    }
+    comp_save_holder(dir, CompHolder { agent: agent.clone(), tool: tool.clone(), since: comp_unix_now() })
+    lock
+}
+
+fn comp_clear_holder(dir: str) needs { std.sys.Fs } {
+    comp_remove_if_exists(comp_holder_path(dir)) ?? ()
+}
+
+fn comp_lock_is_held(dir: str) -> bool needs { std.sys.Fs } {
+    let path = comp_lock_path(dir)
+    if !(std.sys.Fs.exists(path) ?? false) {
+        return false
+    }
+    let probe = try { std.sys.Fs.try_lock_path(path, .Exclusive)? } catch {
+        std.sys.IoError { .. } => return false
+    }
+    match probe {
+        .Some(lock) => {
+            std.sys.Fs.Lock.release(move lock)
+            false
+        }
+        .None => true
+    }
+}
+
+fn comp_cancel_matches(dir: str, agent: str, since_ns: u64) -> bool needs { std.sys.Fs } {
+    if since_ns == 0u64 {
+        return false
+    }
+    let cancel = comp_load_cancel(dir) ?? return false
+    if cancel.ns < since_ns {
+        return false
+    }
+    cancel.agent == "*" || cancel.agent == agent
+}
+
+fn comp_clear_cancel_for(dir: str, agent: str) needs { std.sys.Fs } {
+    let cancel = comp_load_cancel(dir) ?? return
+    if cancel.agent == agent {
+        comp_clear_cancel(dir)
+    }
+}
+
+fn comp_cancel_pending(dir: str) -> Option<CompCancel> needs { std.sys.Fs, std.sys.Clock } {
+    let cancel = comp_load_cancel(dir) ?? return .None
+    let now = comp_unix_now()
+    if cancel.at == 0u64 || now > cancel.at + COMP_CANCEL_STALE_S {
+        return .None
+    }
+    .Some(cancel)
+}
+
+fn comp_state_record(dir: str, workspace: str, sandbox_id: str, last_state: str) needs { std.sys.Fs, std.sys.Clock } fails { CompFailure } {
+    comp_save_state(dir, CompState {
+        version: 1u64,
+        sandbox_id: sandbox_id.clone(),
+        workspace: workspace.clone(),
+        last_state: last_state.clone(),
+        last_seen: comp_unix_now(),
+    })?
+}
+
+fn comp_append_capped(mut buf: std.bytes.Bytes, data: str, remaining: u64) -> u64 {
+    if data.len() <= remaining {
+        buf.push_str(data)
+        return 0u64
+    }
+    let cut = std.text.floor_char_boundary(data, remaining)
+    if cut > 0u64 {
+        buf.push_str(data[0..cut])
+    }
+    1u64
+}
+
+fn comp_empty_status(process_id: u64) -> CompProcessStatus {
+    CompProcessStatus {
+        success: false,
+        process_id,
+        status: "",
+        running: false,
+        exit_code: .None,
+        signal: "",
+        oom_killed: false,
+        stdout: "",
+        stderr: "",
+        stdout_next: 0u64,
+        stderr_next: 0u64,
+        stdout_truncated: false,
+        stderr_truncated: false,
+        more: false,
+    }
+}
+
+// Runs a command as a detached Boat command and polls its status. Honors the
+// per-command timeout, an optional turn deadline and the workspace cancel
+// marker, killing the remote process through DELETE /commands/{processId}.
+// Returns an outcome instead of failing so the caller can report it.
+fn comp_run_detached(c: CompClient, dir: str, sandbox_id: str, command: str, opts: CompRunOptions) -> CompRunOutcome needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    comp_ensure_dir(dir) ?? ()
+    let locked = try { comp_lock_acquire(dir, opts.agent.clone(), opts.tool.clone())? } catch {
+        CompFailure { message, .. } => return CompRunOutcome { reason: "busy", message }
+    }
+    defer std.sys.Fs.Lock.release(move locked)
+    defer comp_clear_holder(dir)
+
+    let start = std.sys.Clock.now()
+    if comp_cancel_matches(dir, opts.agent, opts.cancel_from_ns) {
+        return CompRunOutcome { reason: "cancelled", message: "cancelled before the command started", duration_ms: 0u64 }
+    }
+    let started = try { comp_command_detach(c, sandbox_id, command, opts.cwd)? } catch {
+        CompFailure { message, .. } => return CompRunOutcome { reason: "failed", message, duration_ms: (std.sys.Clock.now() - start) / 1_000_000u64 }
+    }
+    let process_id = started.process_id
+    let deadline = start + opts.timeout_ms * 1_000_000u64
+    if opts.deadline_ns > 0u64 && opts.deadline_ns < deadline {
+        deadline = opts.deadline_ns
+    }
+    let cap = if opts.capture_bytes < 256u64 { 256u64 } else { opts.capture_bytes }
+    let stdout_buf = std.bytes.Bytes.new()
+    let stderr_buf = std.bytes.Bytes.new()
+    let stdout_seen: u64 = 0u64
+    let stderr_seen: u64 = 0u64
+    let stdout_total: u64 = 0u64
+    let stderr_total: u64 = 0u64
+    let truncated = false
+
+    loop {
+        let poll_failed = false
+        let poll_message = ""
+        let status = if truncated {
+            try { comp_command_status(c, sandbox_id, process_id)? } catch {
+                CompFailure { message, .. } => { poll_failed = true; poll_message = message; comp_empty_status(process_id) }
+            }
+        } else {
+            try { comp_command_progress(c, sandbox_id, process_id, stdout_seen, stderr_seen)? } catch {
+                CompFailure { message, .. } => { poll_failed = true; poll_message = message; comp_empty_status(process_id) }
+            }
+        }
+        let duration = (std.sys.Clock.now() - start) / 1_000_000u64
+        if poll_failed {
+            try { let _ = comp_command_kill(c, sandbox_id, process_id)? } catch { CompFailure { .. } => {} }
+            return CompRunOutcome {
+                reason: "failed",
+                process_id,
+                command_id: started.command_id.clone(),
+                stdout: stdout_buf.to_str() ?? "",
+                stderr: stderr_buf.to_str() ?? "",
+                stdout_bytes: stdout_total,
+                stderr_bytes: stderr_total,
+                truncated,
+                duration_ms: duration,
+                message: "lost contact with the computer while the command was running: ${poll_message}",
+            }
+        }
+        if !truncated {
+            let remaining = cap - stdout_buf.len() - stderr_buf.len()
+            if remaining == 0u64 {
+                if !status.stdout.is_empty() || !status.stderr.is_empty() {
+                    truncated = true
+                }
+            } else {
+                if !status.stdout.is_empty() {
+                    if comp_append_capped(mut stdout_buf, status.stdout, remaining) != 0u64 {
+                        truncated = true
+                    }
+                }
+                if !status.stderr.is_empty() && !truncated {
+                    let left = cap - stdout_buf.len() - stderr_buf.len()
+                    if left == 0u64 || comp_append_capped(mut stderr_buf, status.stderr, left) != 0u64 {
+                        truncated = true
+                    }
+                }
+            }
+            if status.stdout_next > stdout_seen {
+                stdout_seen = status.stdout_next
+            }
+            if status.stderr_next > stderr_seen {
+                stderr_seen = status.stderr_next
+            }
+            if status.stdout_next > stdout_total {
+                stdout_total = status.stdout_next
+            }
+            if status.stderr_next > stderr_total {
+                stderr_total = status.stderr_next
+            }
+        }
+        if !status.running {
+            let reason = if status.status == "lost" { "lost".clone() } else { "exited".clone() }
+            let message = if reason == "lost" { "the sandbox agent lost track of the process; output comes from its on-disk logs".clone() } else { "".clone() }
+            return CompRunOutcome {
+                reason,
+                exit_code: status.exit_code,
+                signal: status.signal.clone(),
+                stdout: stdout_buf.to_str() ?? "",
+                stderr: stderr_buf.to_str() ?? "",
+                stdout_bytes: stdout_total,
+                stderr_bytes: stderr_total,
+                truncated,
+                duration_ms: duration,
+                process_id,
+                command_id: started.command_id.clone(),
+                message,
+                oom_killed: status.oom_killed,
+            }
+        }
+        let now = std.sys.Clock.now()
+        if comp_cancel_matches(dir, opts.agent, opts.cancel_from_ns) {
+            try { let _ = comp_command_kill(c, sandbox_id, process_id)? } catch { CompFailure { .. } => {} }
+            comp_clear_cancel_for(dir, opts.agent)
+            return CompRunOutcome {
+                reason: "cancelled",
+                process_id,
+                command_id: started.command_id.clone(),
+                stdout: stdout_buf.to_str() ?? "",
+                stderr: stderr_buf.to_str() ?? "",
+                stdout_bytes: stdout_total,
+                stderr_bytes: stderr_total,
+                truncated,
+                duration_ms: duration,
+                message: "cancelled; the remote process was stopped",
+                oom_killed: status.oom_killed,
+            }
+        }
+        if now >= deadline {
+            try { let _ = comp_command_kill(c, sandbox_id, process_id)? } catch { CompFailure { .. } => {} }
+            return CompRunOutcome {
+                reason: "timeout",
+                process_id,
+                command_id: started.command_id.clone(),
+                stdout: stdout_buf.to_str() ?? "",
+                stderr: stderr_buf.to_str() ?? "",
+                stdout_bytes: stdout_total,
+                stderr_bytes: stderr_total,
+                truncated,
+                duration_ms: duration,
+                message: "timed out after ${duration} ms; the remote process was stopped",
+                oom_killed: status.oom_killed,
+            }
+        }
+        let wait_ms = if opts.poll_ms < 10u64 { 10u64 } else { opts.poll_ms }
+        comp_sleep_ms(wait_ms)
+    }
+    CompRunOutcome { reason: "failed", process_id, message: "unreachable poll state" }
+}
+
+fn comp_wait_running_soft(c: CompClient, id: str, timeout_ms: u64, poll_ms: u64) -> BoatSandbox needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { CompFailure } {
+    let start = std.sys.Clock.now()
+    let last = comp_get_sandbox(c, id)?
+    loop {
+        if last.state == "ready" || last.state == "idle" || last.state == "running" || last.state == "error" || last.state == "cancelled" || last.state == "archived" {
+            return last
+        }
+        if (std.sys.Clock.now() - start) / 1_000_000u64 >= timeout_ms {
+            return last
+        }
+        comp_sleep_ms(poll_ms)
+        last = comp_get_sandbox(c, id)?
+    }
+    last
+}
+
+fn comp_wait_running(c: CompClient, id: str, timeout_ms: u64, poll_ms: u64) -> BoatSandbox needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { CompFailure } {
+    let sandbox = comp_wait_running_soft(c, id, timeout_ms, poll_ms)?
+    if sandbox.state == "ready" || sandbox.state == "idle" || sandbox.state == "running" {
+        return sandbox
+    }
+    if sandbox.state == "error" || sandbox.state == "cancelled" {
+        let detail = if sandbox.error.is_empty() { "".clone() } else { ": ${boat_sanitize_inline(sandbox.error, 200)}".clone() }
+        fail comp_fail("the computer entered state ${sandbox.state}${detail}", 0, sandbox.state)
+    }
+    fail comp_fail("the computer is still ${sandbox.state} after ${timeout_ms / 1000} s; check bloody computer status", 0, sandbox.state)
+}
+
+fn comp_wait_stopped(c: CompClient, id: str, timeout_ms: u64, poll_ms: u64) -> BoatSandbox needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { CompFailure } {
+    let start = std.sys.Clock.now()
+    let last = comp_get_sandbox(c, id)?
+    loop {
+        if last.state == "archived" || last.state == "error" || last.state == "cancelled" {
+            return last
+        }
+        if (std.sys.Clock.now() - start) / 1_000_000u64 >= timeout_ms {
+            fail comp_fail("the computer is still ${last.state} after ${timeout_ms / 1000} s", 0, last.state)
+        }
+        comp_sleep_ms(poll_ms)
+        last = comp_get_sandbox(c, id)?
+    }
+    last
+}
+
+// Creates the workspace sandbox after the user confirmed the price. With
+// replace_existing false, an existing recorded sandbox or a workspace-labelled
+// sandbox is adopted instead of creating another one. The Idempotency-Key and
+// exact request body are saved before the POST and reused on every retry, so a
+// lost response or a crash between create and state save never creates twice.
+fn comp_setup_confirmed(
+    env: CompAuthEnv,
+    dir: str,
+    workspace: str,
+    cfg: CompConfig,
+    from_override: str,
+    replace_existing: bool,
+    wait_ms: u64,
+    poll_ms: u64,
+) -> CompSetupResult needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { CompFailure } {
+    let auth = comp_require_auth(env)?
+    comp_ensure_dir(dir)?
+    let c = comp_client(env, auth, dir)
+    if !replace_existing {
+        let state = comp_load_state(dir)?
+        if state is .Some(existing) && !existing.sandbox_id.is_empty() {
+            let found = try { comp_get_sandbox(c, existing.sandbox_id)? }
+            match found {
+                .Ok(sb) => {
+                    return CompSetupResult {
+                        action: CompAction { id: sb.id.clone(), status: sb.state.clone(), sandbox: .Some(sb) },
+                        created: false,
+                        adopted: true,
+                        pending_reused: false,
+                        idempotency_key: "",
+                    }
+                }
+                .Err(e) => {
+                    if e.status != 404u16 {
+                        fail e
+                    }
+                    comp_clear_state(dir)?
+                }
+            }
+        }
+        let labeled = comp_find_workspace_sandbox(c, workspace)?
+        if labeled is .Some(sb) {
+            comp_state_record(dir, workspace, sb.id, sb.state)?
+            comp_clear_pending(dir)?
+            return CompSetupResult {
+                action: CompAction { id: sb.id.clone(), status: sb.state.clone(), sandbox: .Some(sb) },
+                created: false,
+                adopted: true,
+                pending_reused: false,
+                idempotency_key: "",
+            }
+        }
+    }
+    let pending_reused = false
+    let key = ""
+    let body = ""
+    let pending = comp_load_pending(dir)?
+    if pending is .Some(p) {
+        key = p.key.clone()
+        body = p.body.clone()
+        pending_reused = true
+    } else {
+        key = comp_new_key("bloodyagent-computer")
+        body = comp_create_body(cfg, workspace, from_override)
+        comp_save_pending(dir, CompPending { version: 1u64, key: key.clone(), body: body.clone(), created_at: comp_unix_now() })?
+    }
+    let created = try { comp_create_sandbox(c, body, key)? } catch {
+        CompFailure { message, status, code } => {
+            // Keep the pending request when the outcome is uncertain so the next
+            // attempt reuses the same key. Drop it on definitive refusals.
+            if status == 400u16 || status == 401u16 || status == 402u16 || status == 403u16 || status == 404u16 || (status == 409u16 && code != "idempotency_in_progress") {
+                comp_clear_pending(dir)?
+            }
+            fail CompFailure { message, status, code }
+        }
+    }
+    comp_clear_pending(dir)?
+    comp_state_record(dir, workspace, created.id, created.status)?
+    let action = CompAction { id: created.id.clone(), status: created.status.clone(), sandbox: created.sandbox.clone() }
+    if wait_ms > 0u64 {
+        let latest = comp_wait_running_soft(c, created.id, wait_ms, poll_ms)?
+        action.status = latest.state.clone()
+        action.sandbox = .Some(latest.clone())
+        comp_state_record(dir, workspace, created.id, latest.state)?
+    }
+    CompSetupResult {
+        action,
+        created: true,
+        adopted: false,
+        pending_reused,
+        idempotency_key: key.clone(),
+    }
+}
+
+fn comp_delete_confirmed(c: CompClient, dir: str, workspace: str, id: str, op_wait_ms: u64, poll_ms: u64) -> CompDeleteResult needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { CompFailure } {
+    let deleted = try { comp_delete_sandbox(c, id)? } catch {
+        CompFailure { message, status, code } => {
+            if status == 404u16 {
+                comp_clear_state(dir)?
+                comp_clear_pending(dir)?
+                return CompDeleteResult { operation: .None, gone: true, already_gone: true, operation_polls: 0u64, sandbox_id: id.clone() }
+            }
+            fail CompFailure { message, status, code }
+        }
+    }
+    let polls: u64 = 0u64
+    let start = std.sys.Clock.now()
+    let op = deleted.clone()
+    loop {
+        polls += 1u64
+        if op.status == "completed" {
+            break
+        }
+        if (std.sys.Clock.now() - start) / 1_000_000u64 >= op_wait_ms {
+            fail comp_fail("delete operation ${op.id} is still ${op.status} after ${op_wait_ms / 1000} s; run bloody computer status later", 0, "deleting")
+        }
+        comp_sleep_ms(poll_ms)
+        op = comp_get_deletion(c, op.id.clone())?
+    }
+    // Confirm the sandbox is gone (GET answers 404), allowing a few polls.
+    let gone = false
+    let checks: u64 = 0u64
+    while checks < 5u64 {
+        checks += 1u64
+        let check = try { comp_get_sandbox(c, id)? }
+        match check {
+            .Ok(_) => { comp_sleep_ms(poll_ms) }
+            .Err(e) => {
+                if e.status == 404u16 {
+                    gone = true
+                    break
+                }
+                fail e
+            }
+        }
+    }
+    if !gone {
+        fail comp_fail("delete operation ${op.id} completed but sandbox ${id} still answers; check bloody computer status", 0, "not_deleted")
+    }
+    comp_clear_state(dir)?
+    comp_clear_pending(dir)?
+    CompDeleteResult { operation: .Some(op), gone: true, already_gone: false, operation_polls: polls, sandbox_id: id.clone() }
+}
+
+fn comp_read_all_logs(c: CompClient, id: str, command_id: str, stream: str, max_bytes: u64) -> StringBuf needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { CompFailure } {
+    let buf = std.bytes.Bytes.new()
+    let offset: u64 = 0u64
+    let pages: u64 = 0u64
+    loop {
+        pages += 1u64
+        let page = comp_command_logs(c, id, command_id, stream, offset, 1_048_576u64)?
+        if !page.data.is_empty() {
+            if buf.len() + page.data.len() > max_bytes + 4u64 {
+                let left = max_bytes - buf.len()
+                let cut = std.text.floor_char_boundary(page.data, left)
+                if cut > 0u64 {
+                    buf.push_str(page.data[0..cut])
+                }
+                return StringBuf { text: buf.to_str() ?? "", truncated: true, bytes: page.size }
+            }
+            buf.push_str(page.data)
+        }
+        if page.done || page.next_offset <= offset || pages > 500u64 {
+            return StringBuf { text: buf.to_str() ?? "", truncated: page.size > buf.len(), bytes: page.size }
+        }
+        offset = page.next_offset
+    }
+    StringBuf { text: buf.to_str() ?? "", truncated: false, bytes: buf.len() }
+}
+
+struct StringBuf {
+    text: str,
+    truncated: bool,
+    bytes: u64,
+}
+
+fn comp_history_pages(c: CompClient, id: str, limit: u64, mode: str, all: bool, max_pages: u64) -> CompHistoryAll needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { CompFailure } {
+    let records: Vec<CompCommandRecord> = []
+    let cursor = ""
+    let pages: u64 = 0u64
+    let next_cursor = ""
+    loop {
+        pages += 1u64
+        let page = comp_command_history(c, id, limit, cursor, mode, "")?
+        for record in page.commands {
+            records.push(record.clone())
+        }
+        next_cursor = page.next_cursor.clone()
+        if !all || next_cursor.is_empty() || pages >= max_pages {
+            break
+        }
+        if next_cursor == cursor {
+            fail comp_fail("Boat command history repeated a pagination cursor", 0, "bad_response")
+        }
+        cursor = next_cursor.clone()
+    }
+    CompHistoryAll { records, next_cursor, pages }
+}
+
+struct CompHistoryAll {
+    records: Vec<CompCommandRecord>,
+    next_cursor: str,
+    pages: u64,
+}
+
+fn comp_parse_wait_state(state: str) -> bool {
+    state == "ready" || state == "idle" || state == "running"
+}

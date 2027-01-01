@@ -1,0 +1,718 @@
+namespace bloodyagent
+
+// CLI handlers for files, hosted ports, desktop/browser/terminal links,
+// saved snapshots and network policy. All of them are direct user commands.
+
+const COMP_CLI_OUTPUT_MAX: u64 = 1_048_576u64
+
+fn comp_team_home_safe() -> str fails { CompFailure } {
+    try { team_home()? } catch {
+        std.sys.IoError { .. } => fail comp_fail("cannot locate the workspace home; set BLOODYAGENT_HOME", 0, "no_home")
+    }
+}
+
+struct CompAuthed {
+    env: CompAuthEnv,
+    c: CompClient,
+    auth: BoatAuth,
+    home: str,
+    dir: str,
+    workspace: str,
+}
+
+fn comp_authed(globals: BoatGlobals) -> CompAuthed needs { std.sys.Env, std.sys.Fs } fails { CompFailure } {
+    let home = comp_team_home_safe()?
+    let dir = comp_dir_in(home)
+    comp_ensure_dir(dir)?
+    let env = comp_auth_env(globals.api_url, globals.org)?
+    let auth = comp_require_auth(env)?
+    let c = comp_client(env.clone(), auth.clone(), dir.clone())
+    CompAuthed { env, c, auth, home, dir, workspace: comp_workspace_id(home) }
+}
+
+fn comp_require_state_id(dir: str) -> str needs { std.sys.Fs } fails { CompFailure } {
+    let state = comp_load_state(dir)?
+    if state is .Some(s) {
+        if !s.sandbox_id.is_empty() {
+            return s.sandbox_id.clone()
+        }
+    }
+    fail comp_fail("no shared computer is set up; run bloody computer setup --confirm", 0, "not_setup")
+}
+
+fn comp_friendly_api_error(e: CompFailure) -> CompFailure {
+    if e.status == 409u16 && (e.code == "machine_not_running" || e.code == "sandbox_not_ready") {
+        return comp_fail("${e.message}; the computer is stopped or not running. Start it with: bloody computer start", e.status, e.code)
+    }
+    if e.status == 404u16 {
+        return comp_fail("${e.message}; the sandbox no longer exists. Check bloody computer status and set it up again", e.status, e.code)
+    }
+    e
+}
+
+// ---- Files CLI ----
+
+fn comp_cmd_files(globals: BoatGlobals, args: Vec<str>) -> () needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, CompFailure } {
+    if args.is_empty() || args[0] == "help" || args[0] == "--help" {
+        comp_emit(globals.json, "files", "", "Usage: bloody computer files ls|get|put|rm|mkdir|mv|info|chmod|replace|search|find|url ...")
+        return
+    }
+    let op = args[0].clone()
+    let rest: Vec<str> = []
+    let i: u64 = 1
+    while i < args.len() {
+        rest.push(args[i].clone())
+        i += 1
+    }
+    if op == "ls" {
+        var_store_default_path(globals, rest, "ls")
+        return
+    }
+    if op == "get" {
+        comp_files_get(globals, rest)?
+        return
+    }
+    if op == "put" {
+        comp_files_put(globals, rest)?
+        return
+    }
+    if op == "rm" || op == "mkdir" || op == "mv" || op == "info" || op == "chmod" || op == "replace" || op == "search" || op == "find" || op == "url" {
+        comp_files_mutate(globals, op, rest)?
+        return
+    }
+    fail comp_fail("unknown files command: ${boat_sanitize_inline(op, 40)} (run bloody computer files help)", 0, "usage")
+}
+
+fn var_store_default_path(globals: BoatGlobals, rest: Vec<str>, op: str) -> () needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, CompFailure } {
+    let path = "/home/user"
+    let n = rest.len()
+    let i: u64 = 0
+    while i < n {
+        let a = rest[i]
+        if a == "--json" {
+            i += 1
+        } else if a.starts_with("-") {
+            fail comp_fail("unknown files ls flag: ${boat_sanitize_inline(a, 60)}", 0, "usage")
+        } else {
+            path = a.clone()
+            i += 1
+        }
+    }
+    let ctx = comp_authed(globals)?
+    let id = comp_require_state_id(ctx.dir)?
+    let list = comp_file_list(ctx.c, id, path).catch_friendly()?
+    let fields = "\"sandboxId\":${std.json.encode(id)},\"path\":${std.json.encode(list.path)},\"truncated\":${if list.truncated { "true" } else { "false" }},\"files\":${comp_file_list_files_json(list)}"
+    let b = std.bytes.Bytes.new()
+    for entry in list.files {
+        b.push_str("${if entry.is_dir { "d" } else if entry.is_symlink { "l" } else { "-" }} ${entry.mode} ${entry.size} ${entry.path}\n")
+    }
+    if list.truncated {
+        b.push_str("(truncated: the folder holds more than 10,000 entries)\n")
+    }
+    comp_emit(globals.json, "files", fields, b.to_str() ?? "")?
+}
+
+fn comp_file_list_files_json(list: CompFileList) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(91)
+    let i: u64 = 0
+    for entry in list.files {
+        if i > 0 {
+            b.push_byte(44)
+        }
+        b.push_str(comp_file_entry_json(entry))
+        i += 1
+    }
+    b.push_byte(93)
+    b.to_str() ?? ""
+}
+
+fn comp_files_get(globals: BoatGlobals, rest: Vec<str>) throws_unused() {
+}
+
+fn comp_b64_decode(text: str) -> Vec<u8> {
+    try { std.enc.base64_decode_vec(text, std.enc.Base64.Standard)? } catch {
+        std.Malformed { .. } => []
+    }
+}
+
+fn comp_files_get(globals: BoatGlobals, rest: Vec<str>) -> () needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, CompFailure } {
+    let path = ""
+    let local = ""
+    let raw_b64 = false
+    let i: u64 = 0
+    while i < rest.len() {
+        let a = rest[i]
+        if a == "--base64" {
+            raw_b64 = true
+            i += 1
+        } else if a == "--json" {
+            i += 1
+        } else if a.starts_with("-") && a != "-" {
+            fail comp_fail("unknown files get flag: ${boat_sanitize_inline(a, 60)}", 0, "usage")
+        } else if path.is_empty() {
+            path = a.clone()
+            i += 1
+        } else if local.is_empty() {
+            local = a.clone()
+            i += 1
+        } else {
+            fail comp_fail("usage: bloody computer files get PATH [LOCAL] [--base64]", 0, "usage")
+        }
+    }
+    if path.is_empty() {
+        fail comp_fail("usage: bloody computer files get PATH [LOCAL] [--base64]", 0, "usage")
+    }
+    let ctx = comp_authed(globals)?
+    let id = comp_require_state_id(ctx.dir)?
+    let read = comp_file_read(ctx.c, id, path, "base64").catch_friendly()?
+    let bytes = comp_b64_decode(read.content)
+    if !local.is_empty() {
+        std.sys.Fs.write(local, bytes)?
+        let fields = "\"sandboxId\":${std.json.encode(id)},\"path\":${std.json.encode(read.path)},\"local\":${std.json.encode(local)},\"size\":${bytes.len()},\"encoding\":\"base64\""
+        comp_emit(globals.json, "files", fields, "Saved ${boat_sanitize_inline(read.path, 200)} -> ${boat_sanitize_inline(local, 200)} (${bytes.len()} bytes)")?
+        return
+    }
+    if raw_b64 {
+        let fields = "\"sandboxId\":${std.json.encode(id)},\"path\":${std.json.encode(read.path)},\"size\":${bytes.len()},\"encoding\":\"base64\",\"data\":${std.json.encode(read.content)}"
+        comp_emit(globals.json, "files", fields, read.content)?
+        return
+    }
+    if globals.json {
+        let as_text = std.text.from_utf8(bytes.view_of())
+        if as_text is .Some(text) {
+            let fields = "\"sandboxId\":${std.json.encode(id)},\"path\":${std.json.encode(read.path)},\"size\":${bytes.len()},\"encoding\":\"utf8\",\"data\":${std.json.encode(text)}"
+            comp_emit(true, "files", fields, "")?
+        } else {
+            let fields = "\"sandboxId\":${std.json.encode(id)},\"path\":${std.json.encode(read.path)},\"size\":${bytes.len()},\"encoding\":\"base64\",\"data\":${std.json.encode(read.content)}"
+            comp_emit(true, "files", fields, "")?
+        }
+        return
+    }
+    std.sys.Stdio.write_out(bytes.view_of())?
+}
+
+fn comp_files_put(globals: BoatGlobals, rest: Vec<str>) -> () needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, CompFailure } {
+    let words: Vec<str> = []
+    for a in rest {
+        if a != "--json" {
+            words.push(a.clone())
+        }
+    }
+    if words.len() != 2u64 {
+        fail comp_fail("usage: bloody computer files put LOCAL|- REMOTE", 0, "usage")
+    }
+    let local = words[0].clone()
+    let remote = words[1].clone()
+    let bytes: Vec<u8> = if local == "-" {
+        let raw = try { std.sys.Stdio.read_all_bytes(5_300_000u64)? } catch {
+            std.sys.IoError { .. } => fail comp_fail("could not read standard input (5 MB limit)", 0, "too_large")
+        }
+        raw
+    } else {
+        try { std.sys.Fs.read(local)? } catch {
+            std.sys.IoError { .. } => fail comp_fail("could not read local file: ${boat_sanitize_inline(local, 200)}", 0, "io")
+        }
+    }
+    if bytes.len() > 5_242_880u64 {
+        fail comp_fail("files put accepts at most 5 MiB through the JSON file API; use bloody computer files url upload for larger files", 0, "too_large")
+    }
+    let ctx = comp_authed(globals)?
+    let id = comp_require_state_id(ctx.dir)?
+    let encoded = std.enc.base64_str(bytes.view_of(), std.enc.Base64.Standard)
+    let written = comp_file_write(ctx.c, id, remote, encoded, "base64").catch_friendly()?
+    let fields = "\"sandboxId\":${std.json.encode(id)},\"path\":${std.json.encode(written.path)},\"size\":${bytes.len()},\"source\":${std.json.encode(if local == "-" { "stdin".clone() } else { local.clone() })}"
+    comp_emit(globals.json, "files", fields, "Wrote ${boat_sanitize_inline(written.path, 200)} (${bytes.len()} bytes)")?
+}
+
+fn comp_files_mutate(globals: BoatGlobals, op: str, rest: Vec<str>) -> () needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, CompFailure } {
+    let words: Vec<str> = []
+    let flags: Vec<str> = []
+    for a in rest {
+        if a == "--json" {
+            continue
+        }
+        if a == "--recursive" || a == "--overwrite" || a == "--regex" {
+            flags.push(a.clone())
+            continue
+        }
+        if a.starts_with("--mode=") || a.starts_with("--ttl=") {
+            flags.push(a.clone())
+            continue
+        }
+        if a == "--mode" || a == "--ttl" {
+            flags.push(a.clone())
+            continue
+        }
+        words.push(a.clone())
+    }
+    // Re-join option values that were split by the simple pass above.
+    let clean: Vec<str> = []
+    let idx: u64 = 0
+    while idx < words.len() {
+        let w = words[idx]
+        if flags.contains(w) && (w == "--mode" || w == "--ttl") && idx + 1u64 < words.len() {
+            clean.push("${w}=${words[idx + 1u64]}".clone())
+            idx += 2u64
+        } else {
+            clean.push(w.clone())
+            idx += 1u64
+        }
+    }
+    let positional: Vec<str> = []
+    for w in clean {
+        if !w.starts_with("--") {
+            positional.push(w.clone())
+        }
+    }
+    let recursive = flags.contains("--recursive")
+    let overwrite = flags.contains("--overwrite")
+    let regex = flags.contains("--regex")
+    let ctx = comp_authed(globals)?
+    let id = comp_require_state_id(ctx.dir)?
+    if op == "rm" {
+        if positional.len() != 1u64 {
+            fail comp_fail("usage: bloody computer files rm PATH [--recursive]", 0, "usage")
+        }
+        let removed = comp_file_delete(ctx.c, id, positional[0].clone(), recursive).catch_friendly()?
+        comp_emit(globals.json, "files", "\"sandboxId\":${std.json.encode(id)},\"deleted\":true,\"path\":${std.json.encode(removed)}", "Deleted ${boat_sanitize_inline(removed, 200)}")?
+        return
+    }
+    if op == "mkdir" {
+        if positional.len() != 1u64 {
+            fail comp_fail("usage: bloody computer files mkdir PATH [--mode 755]", 0, "usage")
+        }
+        let mode = comp_flag_value(clean, "--mode")
+        let dir_path = comp_file_folder(ctx.c, id, positional[0].clone(), mode).catch_friendly()?
+        comp_emit(globals.json, "files", "\"sandboxId\":${std.json.encode(id)},\"created\":true,\"path\":${std.json.encode(dir_path)}", "Created folder ${boat_sanitize_inline(dir_path, 200)}")?
+        return
+    }
+    if op == "mv" {
+        if positional.len() != 2u64 {
+            fail comp_fail("usage: bloody computer files mv SRC DST [--overwrite]", 0, "usage")
+        }
+        let moved = comp_file_move(ctx.c, id, positional[0].clone(), positional[1].clone(), overwrite).catch_friendly()?
+        comp_emit(globals.json, "files", "\"sandboxId\":${std.json.encode(id)},\"path\":${std.json.encode(moved.path)},\"destination\":${std.json.encode(moved.destination)}", "Moved ${boat_sanitize_inline(moved.path, 200)} -> ${boat_sanitize_inline(moved.destination, 200)}")?
+        return
+    }
+    if op == "info" {
+        if positional.len() != 1u64 {
+            fail comp_fail("usage: bloody computer files info PATH", 0, "usage")
+        }
+        let entry = comp_file_info(ctx.c, id, positional[0].clone()).catch_friendly()?
+        comp_emit(globals.json, "files", "\"sandboxId\":${std.json.encode(id)},\"entry\":${comp_file_entry_json(entry.clone())}", "${entry.path}\n  type ${if entry.is_dir { "directory" } else if entry.is_symlink { "symlink" } else { "file" }} · mode ${entry.mode} · ${entry.size} bytes · modified ${entry.modified_at}")?
+        return
+    }
+    if op == "chmod" {
+        if positional.len() != 2u64 {
+            fail comp_fail("usage: bloody computer files chmod PATH MODE", 0, "usage")
+        }
+        let changed = comp_file_permissions(ctx.c, id, positional[0].clone(), positional[1].clone()).catch_friendly()?
+        comp_emit(globals.json, "files", "\"sandboxId\":${std.json.encode(id)},\"path\":${std.json.encode(changed)},\"mode\":${std.json.encode(positional[1].clone())}", "Set ${positional[1]} on ${boat_sanitize_inline(changed, 200)}")?
+        return
+    }
+    if op == "replace" {
+        if positional.len() < 3u64 {
+            fail comp_fail("usage: bloody computer files replace PATTERN NEW PATH...", 0, "usage")
+        }
+        let pattern = positional[0].clone()
+        let new_value = positional[1].clone()
+        let paths: Vec<str> = []
+        let j: u64 = 2u64
+        while j < positional.len() {
+            paths.push(positional[j].clone())
+            j += 1u64
+        }
+        let results = comp_file_replace(ctx.c, id, paths, pattern, new_value).catch_friendly()?
+        let b = std.bytes.Bytes.new()
+        var_store_replace_text(mut b, results)
+        comp_emit(globals.json, "files", "\"sandboxId\":${std.json.encode(id)},\"replace\":${comp_replace_json(results)}", b.to_str() ?? "")?
+        return
+    }
+    if op == "search" {
+        if positional.len() != 2u64 {
+            fail comp_fail("usage: bloody computer files search PATH PATTERN", 0, "usage")
+        }
+        let found = comp_file_search(ctx.c, id, positional[0].clone(), positional[1].clone()).catch_friendly()?
+        let text = std.text.join(found.files, "\n")
+        comp_emit(globals.json, "files", "\"sandboxId\":${std.json.encode(id)},\"search\":${comp_search_json(found.clone())}", text)?
+        return
+    }
+    if op == "find" {
+        if positional.len() != 2u64 {
+            fail comp_fail("usage: bloody computer files find PATH PATTERN [--regex]", 0, "usage")
+        }
+        let found = comp_file_find(ctx.c, id, positional[0].clone(), positional[1].clone(), regex).catch_friendly()?
+        let b = std.bytes.Bytes.new()
+        for m in found.matches {
+            b.push_str("${m.file}:${m.line}: ${m.content}\n")
+        }
+        comp_emit(globals.json, "files", "\"sandboxId\":${std.json.encode(id)},\"find\":${comp_find_json(found)}", b.to_str() ?? "")?
+        return
+    }
+    if op == "url" {
+        if positional.len() != 2u64 {
+            fail comp_fail("usage: bloody computer files url upload|download PATH [--ttl SECS]", 0, "usage")
+        }
+        let kind = positional[0].clone()
+        if kind != "upload" && kind != "download" {
+            fail comp_fail("files url needs upload or download", 0, "usage")
+        }
+        let ttl_text = comp_flag_value(clean, "--ttl")
+        let ttl: u64 = if ttl_text.is_empty() { 900u64 } else { std.num.parse_u64(ttl_text) ?? 0u64 }
+        let url = comp_file_url(ctx.c, id, positional[1].clone(), ttl, kind == "upload").catch_friendly()?
+        let fields = "\"sandboxId\":${std.json.encode(id)},\"method\":${std.json.encode(url.method)},\"path\":${std.json.encode(url.path)},\"url\":${std.json.encode(url.url)},\"expiresAt\":${std.json.encode(url.expires_at)}"
+        comp_emit(globals.json, "files", fields, "${url.method} ${url.path}\n${url.url}\nexpires ${url.expires_at} · the signed URL is a secret; anyone with it can reach this file until it expires")?
+        return
+    }
+    fail comp_fail("unknown files command", 0, "usage")
+}
+
+fn var_store_replace_text(mut b: std.bytes.Bytes, results: Vec<CompReplaceItem>) {
+    for item in results {
+        if item.success {
+            b.push_str("${item.file}: ${item.replacements} replaced\n")
+        } else {
+            b.push_str("${item.file}: failed ${item.error}\n")
+        }
+    }
+}
+
+fn comp_flag_value(items: Vec<str>, flag: str) -> str {
+    let prefix = "${flag}="
+    for w in items {
+        if w.starts_with(prefix) {
+            return w[prefix.len()..].clone()
+        }
+    }
+    ""
+}
+
+// ---- Ports and links CLI ----
+
+fn comp_cmd_ports(globals: BoatGlobals, args: Vec<str>) -> () needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, CompFailure } {
+    if !args.is_empty() {
+        fail comp_fail("usage: bloody computer ports", 0, "usage")
+    }
+    let ctx = comp_authed(globals)?
+    let id = comp_require_state_id(ctx.dir)?
+    let ports = comp_list_ports(ctx.c, id).catch_friendly()?
+    let b = std.bytes.Bytes.new()
+    for p in ports {
+        b.push_str("${p.port}  ${p.url}  ${if p.is_protected { "token" } else { "public" }}${if p.localhost { " localhost" } else { "" }}${if p.title.is_empty() { "".clone() } else { " · ${p.title}".clone() }}\n")
+    }
+    if ports.is_empty() {
+        b.push_str("No hosted ports.\n")
+    }
+    comp_emit(globals.json, "ports", "\"sandboxId\":${std.json.encode(id)},\"ports\":${comp_ports_json(ports)}", b.to_str() ?? "")?
+}
+
+fn comp_cmd_port(globals: BoatGlobals, args: Vec<str>) -> () needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, CompFailure } {
+    if args.len() < 2u64 {
+        fail comp_fail("usage: bloody computer port open PORT [--public] [--localhost] [--title T] | port close PORT", 0, "usage")
+    }
+    let op = args[0].clone()
+    let port_text = args[1].clone()
+    let port = std.num.parse_u64(port_text) ?? 0u64
+    if port < 1u64 || port > 65535u64 {
+        fail comp_fail("port must be 1-65535", 0, "usage")
+    }
+    let ctx = comp_authed(globals)?
+    let id = comp_require_state_id(ctx.dir)?
+    if op == "open" {
+        let is_public = false
+        let localhost = false
+        let title = ""
+        let i: u64 = 2u64
+        while i < args.len() {
+            let a = args[i]
+            if a == "--public" {
+                is_public = true
+                i += 1u64
+            } else if a == "--localhost" {
+                localhost = true
+                i += 1u64
+            } else if a == "--title" && i + 1u64 < args.len() {
+                title = args[i + 1u64].clone()
+                i += 2u64
+            } else if a.starts_with("--title=") {
+                title = a[8..].clone()
+                i += 1u64
+            } else if a == "--json" {
+                i += 1u64
+            } else {
+                fail comp_fail("unknown port open argument: ${boat_sanitize_inline(a, 60)}", 0, "usage")
+            }
+        }
+        let link = comp_host_port(ctx.c, id, port, is_public, localhost, title).catch_friendly()?
+        if link.url.is_empty() {
+            fail comp_fail("Boat did not return a URL for port ${port}", 0, "bad_response")
+        }
+        let fields = "\"sandboxId\":${std.json.encode(id)},\"port\":${link.port},\"url\":${std.json.encode(link.url)},\"isProtected\":${if link.is_protected { "true" } else { "false" }},\"access\":${std.json.encode(link.access)},\"localhost\":${if link.localhost { "true" } else { "false" }},\"public\":${if is_public { "true" } else { "false" }}"
+        let note = if is_public { "Public: anyone with the URL can open it." } else { "Token-gated: anyone with the full URL can open it." }
+        comp_emit(globals.json, "port", fields, "Hosted port ${link.port}:\n${link.url}\n${note} Close it with: bloody computer port close ${link.port}")?
+        return
+    }
+    if op == "close" {
+        let closed = comp_unhost_port(ctx.c, id, port).catch_friendly()?
+        comp_emit(globals.json, "port", "\"sandboxId\":${std.json.encode(id)},\"port\":${closed},\"closed\":true", "Stopped hosting port ${closed}")?
+        return
+    }
+    fail comp_fail("usage: bloody computer port open PORT [--public] [--localhost] [--title T] | port close PORT", 0, "usage")
+}
+
+fn comp_cmd_link(globals: BoatGlobals, args: Vec<str>) -> () needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, CompFailure } {
+    let words: Vec<str> = []
+    for a in args {
+        if a != "--json" {
+            words.push(a.clone())
+        }
+    }
+    if words.len() != 1u64 {
+        fail comp_fail("usage: bloody computer link desktop|vnc|browser|terminal", 0, "usage")
+    }
+    let kind = words[0].clone()
+    let ctx = comp_authed(globals)?
+    let id = comp_require_state_id(ctx.dir)?
+    if kind == "desktop" || kind == "vnc" {
+        let desktop = comp_desktop(ctx.c, id, true).catch_friendly()?
+        var_link_desktop=desktop
+        let tries: u64 = 1u64
+        while desktop.url.is_empty() && desktop.provisioning && tries < 10u64 {
+            comp_sleep_ms(1000u64)
+            desktop = comp_desktop(ctx.c, id, true).catch_friendly()?
+            tries += 1u64
+        }
+        if desktop.url.is_empty() {
+            let why = if desktop.message.is_empty() { "the desktop is not ready yet; try again shortly".clone() } else { boat_sanitize_inline(desktop.message, 200) }
+            fail comp_fail("desktop URL unavailable: ${why}", 0, "not_ready")
+        }
+        let fields = "\"sandboxId\":${std.json.encode(id)},\"kind\":\"desktop\",\"url\":${std.json.encode(desktop.url)},\"mode\":${std.json.encode(desktop.mode)}"
+        comp_emit(globals.json, "link", fields, "${desktop.url}\nSecret desktop link: anyone with the full URL can use this desktop for up to 10 minutes. It is not saved to the journal.")?
+        return
+    }
+    if kind == "browser" {
+        let url = comp_browser(ctx.c, id).catch_friendly()?
+        let fields = "\"sandboxId\":${std.json.encode(id)},\"kind\":\"browser\",\"url\":${std.json.encode(url)}"
+        comp_emit(globals.json, "link", fields, "${url}\nSecret browser link: anyone with the full URL can see and use Chrome in the sandbox. It is not saved to the journal.")?
+        return
+    }
+    if kind == "terminal" {
+        let term = comp_terminal(ctx.c, id).catch_friendly()?
+        let fields = "\"sandboxId\":${std.json.encode(id)},\"kind\":\"terminal\",\"sessionId\":${std.json.encode(term.session_id)},\"url\":${std.json.encode(term.url)},\"ticket\":${std.json.encode(term.ticket)},\"expiresAt\":${std.json.encode(term.expires_at)}"
+        comp_emit(globals.json, "link", fields, "Terminal session ${term.session_id}\nWebSocket: ${term.url}\nTicket (send as the first message; secret, one use, 60 s): ${term.ticket}\nExpires: ${term.expires_at}")?
+        return
+    }
+    fail comp_fail("usage: bloody computer link desktop|vnc|browser|terminal", 0, "usage")
+}
+
+// ---- Saved snapshots CLI ----
+
+fn comp_cmd_snapshot(globals: BoatGlobals, args: Vec<str>) -> () needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, CompFailure } {
+    if args.is_empty() || args[0] == "help" {
+        fail comp_fail("usage: bloody computer snapshot save NAME [--exact] [--no-wait] | list | show NAME | rm NAME", 0, "usage")
+    }
+    let op = args[0].clone()
+    let ctx = comp_authed(globals)?
+    if op == "list" {
+        let list = comp_list_saved(ctx.c).catch_friendly()?
+        let b = std.bytes.Bytes.new()
+        for s in list.snapshots {
+            b.push_str("${s.name}  ${s.status}  ${s.type_name}  ${s.snapshot_id}  ${s.created_at}${if s.error.is_empty() { "".clone() } else { "  error=${boat_sanitize_inline(s.error, 120)}".clone() }}\n")
+        }
+        if list.snapshots.is_empty() {
+            b.push_str("No saved snapshots.\n")
+        }
+        if list.has_allowance {
+            b.push_str("Saved snapshots: ${list.allowance_used} used, ${list.allowance_included} included, ${list.allowance_extra} extra.\n")
+        }
+        b.push_str("${COMP_SNAPSHOT_NOTE}\n")
+        var_store_emit(globals.json, "snapshot", "\"snapshots\":${comp_saved_list_json(list).without_first()}", b.to_str() ?? "")?
+        return
+    }
+    if op == "show" || op == "rm" {
+        if args.len() != 2u64 {
+            fail comp_fail("usage: bloody computer snapshot ${op} NAME", 0, "usage")
+        }
+        let name = args[1].clone()
+        if !comp_valid_snapshot_name(name) {
+            fail comp_fail("snapshot names use 1-63 lowercase letters, digits or dashes and cannot be a reserved word", 0, "usage")
+        }
+        if op == "show" {
+            let snap = comp_get_saved(ctx.c, name).catch_friendly()?
+            comp_emit(globals.json, "snapshot", "\"snapshot\":${comp_saved_json(snap.clone())}", "${snap.name}  ${snap.status}  ${snap.type_name}  ${snap.snapshot_id}  ${snap.created_at}${if snap.error.is_empty() { "".clone() } else { "  error=${boat_sanitize_inline(snap.error, 120)}".clone() }}")?
+            return
+        }
+        let status = comp_delete_saved(ctx.c, name).catch_friendly()?
+        comp_emit(globals.json, "snapshot", "\"name\":${std.json.encode(name)},\"status\":${std.json.encode(status)}", "Removed saved snapshot ${name}")?
+        return
+    }
+    if op == "save" {
+        let name = ""
+        let exact = false
+        let no_wait = false
+        let i: u64 = 1u64
+        while i < args.len() {
+            let a = args[i]
+            if a == "--exact" {
+                exact = true
+                i += 1u64
+            } else if a == "--no-wait" {
+                no_wait = true
+                i += 1u64
+            } else if a == "--json" {
+                i += 1u64
+            } else if a.starts_with("-") || !name.is_empty() {
+                fail comp_fail("usage: bloody computer snapshot save NAME [--exact] [--no-wait]", 0, "usage")
+            } else {
+                name = a.clone()
+                i += 1u64
+            }
+        }
+        if !comp_valid_snapshot_name(name) {
+            fail comp_fail("snapshot names use 1-63 lowercase letters, digits or dashes and cannot be a reserved word", 0, "usage")
+        }
+        let id = comp_require_state_id(ctx.dir)?
+        let snap = comp_save_snapshot(ctx.c, id, name, exact).catch_friendly()?
+        let final = snap.clone()
+        let tries: u64 = 0u64
+        while !no_wait && final.status == "saving" && tries < 90u64 {
+            comp_sleep_ms(2000u64)
+            final = comp_get_saved(ctx.c, name).catch_friendly()?
+            tries += 1u64
+        }
+        if final.status == "failed" {
+            fail comp_fail("saved snapshot ${name} failed: ${boat_sanitize_inline(final.error, 200)}", 0, "snapshot_failed")
+        }
+        let note = "Saved snapshots beyond the included count cost $0.0448/day each. ${COMP_SNAPSHOT_NOTE}"
+        let fields = "\"sandboxId\":${std.json.encode(id)},\"snapshot\":${comp_saved_json(final.clone())},\"pricing\":${std.json.encode(note)}"
+        var_store_emit(globals.json, "snapshot", fields, "Saved snapshot ${final.name} · ${final.status}${if final.snapshot_id.is_empty() { "".clone() } else { " · ${final.snapshot_id}".clone() }}\n${note}")?
+        return
+    }
+    fail comp_fail("unknown snapshot command: ${boat_sanitize_inline(op, 40)} (run bloody computer snapshot help)", 0, "usage")
+}
+
+// ---- Network policy CLI ----
+
+fn comp_cmd_network(globals: BoatGlobals, args: Vec<str>) -> () needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, CompFailure } {
+    if args.is_empty() || args[0] == "help" {
+        fail comp_fail("usage: bloody computer network get | network set [--mode open|deny|allow|environment] [--allow ENTRY]... [--inbound open|boat-only] [--allow-from ENTRY]... [--add-allow-from ENTRY]... [--https-allow ENTRY]... [--clear-https-allow]", 0, "usage")
+    }
+    let op = args[0].clone()
+    let ctx = comp_authed(globals)?
+    let id = comp_require_state_id(ctx.dir)?
+    if op == "get" {
+        let policy = comp_get_network(ctx.c, id).catch_friendly()?
+        comp_emit(globals.json, "network", "\"sandboxId\":${std.json.encode(id)},\"network\":${comp_network_policy_json(policy.clone())}", "mode ${policy.mode} (${policy.status}) · inbound ${policy.inbound}${if policy.allow.is_empty() { "".clone() } else { " · allow ${std.text.join(policy.allow, ", ")}".clone() }}${if policy.inbound_allow.is_empty() { "".clone() } else { " · inboundAllow ${std.text.join(policy.inbound_allow, ", ")}".clone() }}${if policy.https_allow.is_empty() { "".clone() } else { " · httpsAllow ${std.text.join(policy.https_allow, ", ")}".clone() }}")?
+        return
+    }
+    if op == "set" {
+        let mode = ""
+        let inbound = ""
+        let allow: Vec<str> = []
+        let allow_from: Vec<str> = []
+        let add_allow_from: Vec<str> = []
+        let https_allow: Vec<str> = []
+        let clear_https = false
+        let i: u64 = 1u64
+        while i < args.len() {
+            let a = args[i]
+            if a == "--json" {
+                i += 1u64
+            } else if a == "--clear-https-allow" {
+                clear_https = true
+                i += 1u64
+            } else if a == "--mode" || a == "--inbound" || a == "--allow" || a == "--allow-from" || a == "--add-allow-from" || a == "--https-allow" {
+                if i + 1u64 >= args.len() {
+                    fail comp_fail("${a} needs a value", 0, "usage")
+                }
+                let value = args[i + 1u64].clone()
+                if a == "--mode" {
+                    mode = value
+                } else if a == "--inbound" {
+                    inbound = value
+                } else if a == "--allow" {
+                    allow.push(value)
+                } else if a == "--allow-from" {
+                    allow_from.push(value)
+                } else if a == "--add-allow-from" {
+                    add_allow_from.push(value)
+                } else {
+                    https_allow.push(value)
+                }
+                i += 2u64
+            } else {
+                fail comp_fail("unknown network set argument: ${boat_sanitize_inline(a, 60)}", 0, "usage")
+            }
+        }
+        let b = std.bytes.Bytes.new()
+        b.push_byte(123)
+        let first = true
+        if !mode.is_empty() {
+            if !(mode == "open" || mode == "deny" || mode == "allow" || mode == "environment") {
+                fail comp_fail("--mode must be open, deny, allow or environment", 0, "usage")
+            }
+            b.push_str("\"mode\":${std.json.encode(mode)}")
+            first = false
+            if mode == "allow" {
+                if allow.is_empty() || allow.len() > 100u64 {
+                    fail comp_fail("--mode allow needs 1-100 --allow entries", 0, "usage")
+                }
+            } else if !allow.is_empty() {
+                fail comp_fail("--allow is only valid with --mode allow", 0, "usage")
+            }
+            if mode == "allow" {
+                b.push_str(",\"allow\":${comp_string_array_json(allow)}")
+            }
+        } else if !allow.is_empty() {
+            fail comp_fail("--allow needs --mode allow", 0, "usage")
+        }
+        if !inbound.is_empty() && !(inbound == "open" || inbound == "boat-only") {
+            fail comp_fail("--inbound must be open or boat-only", 0, "usage")
+        }
+        if !allow_from.is_empty() && !add_allow_from.is_empty() {
+            fail comp_fail("use either --allow-from or --add-allow-from, not both", 0, "usage")
+        }
+        if !allow_from.is_empty() || !add_allow_from.is_empty() {
+            if inbound == "open" {
+                fail comp_fail("--allow-from needs inbound boat-only", 0, "usage")
+            }
+            inbound = "boat-only".clone()
+        }
+        if !inbound.is_empty() {
+            if !first {
+                b.push_byte(44)
+            }
+            b.push_str("\"inbound\":${std.json.encode(inbound)}")
+            first = false
+            if !allow_from.is_empty() {
+                comp_check_cidr_list(allow_from, "--allow-from", 50u64)?
+                b.push_str(",\"inboundAllow\":${comp_string_array_json(allow_from)}")
+            } else if !add_allow_from.is_empty() {
+                comp_check_cidr_list(add_allow_from, "--add-allow-from", 50u64)?
+                b.push_str(",\"inboundAllowAdd\":${comp_string_array_json(add_allow_from)}")
+            } else {
+                b.push_str(",\"inboundAllow\":[]")
+            }
+        }
+        if clear_https && !https_allow.is_empty() {
+            fail comp_fail("use either --https-allow or --clear-https-allow, not both", 0, "usage")
+        }
+        if !https_allow.is_empty() {
+            comp_check_cidr_list(https_allow, "--https-allow", 50u64)?
+            b.push_str(",\"httpsAllow\":${comp_string_array_json(https_allow)}")
+        } else if clear_https {
+            b.push_str(",\"httpsAllow\":[]")
+        }
+        b.push_byte(125)
+        let body = b.to_str() ?? ""
+        if body == "{}" {
+            fail comp_fail("network set needs at least one change", 0, "usage")
+        }
+        let policy = comp_set_network(ctx.c, id, body).catch_friendly()?
+        let fields = "\"sandboxId\":${std.json.encode(id)},\"network\":${comp_network_policy_json(policy.clone())}"
+        comp_emit(globals.json, "network", fields, "Network policy updated: mode ${policy.mode} (${policy.status}) · inbound ${policy.inbound}")?
+        return
+    }
+    fail comp_fail("usage: bloody computer network get | network set ...", 0, "usage")
+}
