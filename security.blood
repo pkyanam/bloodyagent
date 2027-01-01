@@ -216,7 +216,7 @@ fn security_rows(services: Vec<SecurityService>, ssh: SecuritySsh, crypto_error:
     let linux = std.os.target() is .Linux
 
     let transport_ready: Readiness = if reachable == total && tls13 == total && allowed_cipher == total {
-        if mac { Readiness.Partly } else if linux { Readiness.Ready } else { Readiness.Partly }
+        if linux && openssl_at_least_3_5() { Readiness.Ready } else { Readiness.Partly }
     } else if reachable == 0u64 {
         Readiness.NotReady
     } else {
@@ -227,7 +227,7 @@ fn security_rows(services: Vec<SecurityService>, ssh: SecuritySsh, crypto_error:
         if mac {
             "${reachable}/${total} services answered with TLS 1.3 and AES-256-GCM/ChaCha20-Poly1305; key exchange: ${mac_kex}"
         } else {
-            "${reachable}/${total} services answered with TLS 1.3 and an allowed cipher; curl/OpenSSL group list is enforced"
+            "${reachable}/${total} services answered with TLS 1.3 and an allowed cipher; ${if openssl_at_least_3_5() { "a post-quantum exchange is tried first and a classical one is recorded" } else { "this OpenSSL is older than 3.5 and has no post-quantum exchange; update it" }}"
         }
     } else if reachable == total && tls13 == total {
         if mac {
@@ -242,7 +242,7 @@ fn security_rows(services: Vec<SecurityService>, ssh: SecuritySsh, crypto_error:
     }
     rows.push(SecurityRow {
         purpose: "Key exchange",
-        algorithm: "${KEX_MLKEM1024} / ${KEX_HYBRID} never classical alone",
+        algorithm: "${KEX_MLKEM1024} / ${KEX_HYBRID}, classical only when the other side has nothing newer",
         readiness: transport_ready,
         detail: transport_detail.clone(),
     })

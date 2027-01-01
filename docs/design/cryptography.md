@@ -33,7 +33,7 @@ Combining old and new is deliberate: an attacker must break both. The new part a
 | Path | Today | Next release |
 | --- | --- | --- |
 | Models, Boat, MCP, Monid on a Mac | `network.blood`: NSURLSession system TLS, TLS 1.3 minimum. Key exchange is offered and preferred; macOS does not let us confirm or require it | The same system stack, recorded as offered and preferred until Apple exposes group selection |
-| The same on Linux | `network.blood`: curl backend built with OpenSSL 3.5 or newer, explicit post-quantum group list; older builds are reported as not ready | Same, with live streaming through `network_open`/`network_next` |
+| The same on Linux | `network.blood`: curl with OpenSSL. 3.5 or newer tries post-quantum groups alone first, then the classical ones if the server has nothing else, and records which. An older OpenSSL is reported as not ready | Same, with live streaming through `network_open`/`network_next` |
 | `bloody node` | not shipped | Inside OpenSSH: `mlkem768x25519-sha256` only. Device keys `ssh-mldsa44-ed25519` where both sides have it, and shown as "sign-in not yet ready" where not |
 | Over Tailscale | WireGuard uses X25519 | The OpenSSH layer inside is what protects it. Tailscale is the route, not the lock |
 | App to core | local socket, owner only | No network, so no exchange |

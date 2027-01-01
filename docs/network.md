@@ -128,12 +128,14 @@ path, or a future system API.
 
 ## Linux
 
-Linux uses **curl built against OpenSSL 3.5 or newer** (`curl --version` is
-checked on every call before connecting; an older build, a non-OpenSSL TLS
-backend, or a missing `OpenSSL/` version fails with
-`NetworkErrorKind.Unsupported` and the reported build line). It never lowers
-silently. `network.blood` writes a private OpenSSL config in a `0700` temp
-folder:
+Linux uses **curl with OpenSSL**. With OpenSSL 3.5 or newer, `network.blood`
+first offers post-quantum groups and nothing else. A server without one ends the
+handshake before the request is sent, so the same request is then tried once
+with the classical groups, and `key_exchange` says which of the two was used.
+With an older OpenSSL (Ubuntu 24.04 has 3.0) only the classical exchange exists:
+it is used, recorded as "not post-quantum", and `bloody security` asks for an
+update. `require_post_quantum = true` refuses in both cases. The policy is a
+private OpenSSL config in a `0700` temp folder:
 
 ```
 [system_default_sect]
@@ -145,8 +147,8 @@ MaxProtocol = TLSv1.3
 and passes it via `OPENSSL_CONF` to curl, with curl options `-q`, `--silent`,
 `--globoff`, `--proto =https,http`, `--tlsv1.3 --tls-max 1.3`, `--no-buffer`,
 `--max-time`, `--connect-timeout`, `--max-filesize`, and config on stdin.
-The group list contains only hybrid/post-quantum groups (hybrid first), so a
-successful TLS 1.3 handshake cannot be a classical-only exchange. `protocol` is
+When the first try succeeds the exchange was post-quantum, because nothing else
+was offered. The request body travels in a file in the same private folder. `protocol` is
 parsed from the response status line; `key_exchange` reports the required group
 list. Older builds are reported by `bloody security` as not ready.
 

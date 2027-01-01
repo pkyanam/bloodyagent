@@ -6,6 +6,12 @@ export BLOODYAGENT_HOME="${RUNNER_TEMP:-/tmp}/bloodyagent-ci-home" BLOOD_JOBS="$
 mkdir -p "$BLOODYAGENT_HOME"
 out="${GITHUB_STEP_SUMMARY:-/dev/stdout}"; logs="${RUNNER_TEMP:-/tmp}/ci-logs"; mkdir -p "$logs"
 root="$PWD"; failed=0
+# The root also tests its workspace members. Keep only the packages this system
+# can link, or Linux would try the Mac-only ones. Only on a throwaway CI checkout.
+if [ -n "${CI:-}" ] && [ -f workspace.blood ]; then
+  keep=; for p in "$@"; do grep -q "\"$p\"" workspace.blood && keep="$keep${keep:+, }\"$p\""; done
+  sed -i.bak -E "s#members: \[[^]]*\]#members: [$keep]#" workspace.blood && rm -f workspace.blood.bak
+fi
 printf '| Package | Check | Lint | Tests | First problem |\n| --- | --- | --- | --- | --- |\n' >> "$out"
 for p in "$@"; do
   [ -f "$root/$p/package.blood" ] || continue

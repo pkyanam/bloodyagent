@@ -143,8 +143,8 @@ refused if another `--api-url` is requested. The provider CLI's own
 - **No custom CA setting.** The official CLI's `BOAT_CA_CERTIFICATE` knob is
   not implemented; the system trust store is used on macOS and libcrypto's
   default trust store on Linux.
-- **Transport host.** macOS uses `NSURLSession`; Linux requires curl built with
-  OpenSSL 3.5 or newer (older builds are reported as not ready and refused).
+- **Transport host.** macOS uses `NSURLSession`; Linux uses curl with OpenSSL;
+  3.5 or newer gives a post-quantum exchange, an older one is reported as not ready.
 
 All endpoints and fields above were checked against the live Boat docs
 (`docs.boat.dev`, including `api/v1.md`, `agent-auth.md`, `ai-credentials.md`,

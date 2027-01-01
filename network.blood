@@ -14,6 +14,8 @@ const NET_MAX_REDIRECTS: u32 = 5u32
 const NET_TLS_1_3: u16 = 0x0304u16
 const NET_TLS_1_2: u16 = 0x0303u16
 const NET_GROUPS_LINUX: str = "X25519MLKEM768:SecP384r1MLKEM1024:MLKEM1024"
+// Only for a server that has no post-quantum exchange, or an OpenSSL before 3.5.
+const NET_GROUPS_CLASSICAL: str = "X25519:secp384r1"
 const NET_MAX_HEADER_VALUE: u64 = 65_536u64
 
 // Explicit exception list for hosts that may use TLS 1.2 or a classical
@@ -1417,19 +1419,14 @@ fn linux_has_openssl_3_5(version_line: str) -> bool {
     major > 3u64 || (major == 3u64 && minor >= 5u64)
 }
 
-fn linux_curl_policy_line() -> (bool, str) needs { std.sys.Process } {
+// (usable, offers a post-quantum exchange, version line)
+fn linux_curl_policy() -> (bool, bool, str) needs { std.sys.Process } {
     let line = linux_curl_version()
-    if line.is_empty() {
-        return (false, "curl is not installed")
-    }
-    if !linux_has_openssl_3_5(line) {
-        return (false, "curl is not built with OpenSSL 3.5 or newer (${line})")
-    }
-    (true, line)
+    (!line.is_empty(), linux_has_openssl_3_5(line), line)
 }
 
-fn linux_write_openssl_conf(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
-    let conf = "openssl_conf = openssl_init\n[openssl_init]\nssl_conf = ssl_sect\n[ssl_sect]\nsystem_default = system_default_sect\n[system_default_sect]\nGroups = ${NET_GROUPS_LINUX}\nMinProtocol = TLSv1.3\nMaxProtocol = TLSv1.3\n"
+fn linux_write_openssl_conf(dir: str, groups: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let conf = "openssl_conf = openssl_init\n[openssl_init]\nssl_conf = ssl_sect\n[ssl_sect]\nsystem_default = system_default_sect\n[system_default_sect]\nGroups = ${groups}\nMinProtocol = TLSv1.3\nMaxProtocol = TLSv1.3\n"
     let path = "${dir}/openssl.cnf"
     std.sys.Fs.write_atomic(path, std.bytes.of_str(conf))?
     path
@@ -1591,7 +1588,18 @@ fn linux_exit_failure(code: i32) -> NetworkFailure {
     if code == 63i32 {
         return net_failure(.TooLarge, "response exceeded the size limit")
     }
-    net_failure_code(.Transport, "network request failed (curl exit ${code})", code.to_i64())
+    let kind: NetworkErrorKind = if code == 60i32 || code == 51i32 || code == 77i32 || code == 83i32 {
+        .Certificate
+    } else if code == 35i32 || code == 53i32 || code == 59i32 {
+        .Tls
+    } else if code == 6i32 {
+        .Dns
+    } else if code == 7i32 {
+        .Connection
+    } else {
+        .Transport
+    }
+    net_failure_code(kind, "network request failed (curl exit ${code})", code.to_i64())
 }
 
 fn linux_kill_pid(pid: u32) needs { std.sys.Process } {
@@ -1608,18 +1616,37 @@ fn linux_cleanup_dir(dir: str) needs { std.sys.Fs } {
     std.sys.Fs.remove_tree(dir) ?? ()
 }
 
-fn linux_open_live(req: NetworkRequest) -> NetworkStream
+// Tries a post-quantum exchange alone first. A server without one ends the
+// handshake before anything is sent, so a second try with the older exchange
+// repeats nothing, and we know and record which of the two was agreed.
+fn linux_open(req: NetworkRequest) -> NetworkStream
     needs { std.sys.Process, std.sys.Fs, std.sys.Clock }
     fails { NetworkFailure } {
-    let ok_line = linux_curl_policy_line()
-    if !ok_line.0 {
-        fail net_failure(.Unsupported, ok_line.1)
+    let (usable, post_quantum, line) = linux_curl_policy()
+    if !usable { fail net_failure(.Unsupported, "curl is not installed") }
+    if req.url.starts_with("http://") { return linux_open_live(req, NET_GROUPS_CLASSICAL)? }
+    if req.require_post_quantum && !post_quantum {
+        fail net_failure(.Unsupported, "curl is not built with OpenSSL 3.5 or newer, so it has no post-quantum exchange (${line})")
     }
+    if !post_quantum { return linux_open_live(req, NET_GROUPS_CLASSICAL)? }
+    let first: Result<NetworkStream, NetworkFailure> = try { linux_open_live(req, NET_GROUPS_LINUX)? }
+    match move first {
+        .Ok(stream) => stream
+        .Err(e) => {
+            if e.kind != .Tls || req.require_post_quantum { fail e }
+            linux_open_live(req, NET_GROUPS_CLASSICAL)?
+        }
+    }
+}
+
+fn linux_open_live(req: NetworkRequest, groups: str) -> NetworkStream
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock }
+    fails { NetworkFailure } {
     let dir = linux_temp_dir()
     if dir.is_empty() {
         fail net_failure(.Io, "could not create network temp directory")
     }
-    let conf_path = try { linux_write_openssl_conf(dir)? } catch {
+    let conf_path = try { linux_write_openssl_conf(dir, groups)? } catch {
         std.sys.IoError { .. } => {
             linux_cleanup_dir(dir)
             fail net_failure(.Io, "could not write TLS policy")
@@ -1746,7 +1773,7 @@ fn linux_open_live(req: NetworkRequest) -> NetworkStream
         protocol: protocol.clone(),
         tls_version: if req.url.starts_with("https://") { NET_TLS_1_3 } else { 0u16 },
         tls_cipher: 0u16,
-        key_exchange: if req.url.starts_with("https://") { "${NET_GROUPS_LINUX} (required group list)".clone() } else { "none".clone() },
+        key_exchange: if req.url.starts_with("https://") { if groups == NET_GROUPS_CLASSICAL { "classical (${groups}); not post-quantum" } else { "post-quantum (${groups})" } } else { "none".clone() },
         remote: "".clone(),
         redirects: Vec.new<NetworkRedirect>(),
         max_bytes: req.max_bytes,
@@ -1833,7 +1860,7 @@ pub fn network_open(req: NetworkRequest) -> NetworkStream
         let stream = if std.os.target() is .MacOs {
             mac_start_once(current)?
         } else if std.os.target() is .Linux {
-            linux_open_live(current)?
+            linux_open(current)?
         } else {
             fail net_failure(.Unsupported, "network transport is unavailable on this platform")
         }

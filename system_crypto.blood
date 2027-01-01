@@ -466,7 +466,8 @@ fn crypt_hmac_bytes(which: u16, key: [u8], data: [u8]) -> Vec<u8> needs { System
         let md = SystemCryptoOs.openssl_evp_md(md_fn)
         if key.len() > 2_147_483_647u64 || data.len() > 2_147_483_647u64 { fail crypt_fail("HMAC input too large") }
         let out_len: u32 = 0u32
-        let _ = SystemCryptoOs.openssl_hmac(hmac_fp, md, k, key.len().to_i32(), d, data.len(), mut slice, mut out_len)
+        let made = SystemCryptoOs.openssl_hmac(hmac_fp, md, k, key.len().to_i32(), d, data.len(), mut slice, mut out_len)
+        if made == 0u64 || out_len.to_u64() != size { fail crypt_fail("HMAC failed") }
         return out.into_vec()
     }
     fail crypt_fail("HMAC is unavailable on this platform")
@@ -552,10 +553,8 @@ pub fn aes256_gcm_seal(key: [u8], nonce: [u8], aad: [u8], plaintext: [u8]) -> Ve
     if ctx == 0u64 { fail crypt_fail("EVP context allocation failed") }
     defer SystemCryptoOs.evp_ctx_free(ctx_free, ctx)
     let cipher = SystemCryptoOs.evp_aes_256_gcm(aes)
-    let empty: [u8; 1] = [0u8; 1]
-    let e0 = empty[0..0]
-    if SystemCryptoOs.evp_enc_init(enc_init, ctx, cipher, 0u64, e0, e0) != 1i32 { fail crypt_fail("AES-GCM init failed") }
-    if SystemCryptoOs.evp_ctrl_ivlen(ctrl, ctx, 0x9i32, 12i32) != 1i32 { fail crypt_fail("AES-GCM IV length failed") }
+    // One call with the key and nonce: 12 bytes is the nonce length GCM starts
+    // with, and libcrypto reads a full key from any pointer that is not null.
     if SystemCryptoOs.evp_enc_init(enc_init, ctx, cipher, 0u64, key, nonce) != 1i32 { fail crypt_fail("AES-GCM key init failed") }
     if !aad.is_empty() {
         if aad.len() > 2_147_483_647u64 { fail crypt_fail("AES-GCM AAD too large") }
@@ -607,10 +606,8 @@ pub fn aes256_gcm_open(key: [u8], nonce: [u8], aad: [u8], sealed: [u8]) -> Vec<u
     if ctx == 0u64 { fail crypt_fail("EVP context allocation failed") }
     defer SystemCryptoOs.evp_ctx_free(ctx_free, ctx)
     let cipher = SystemCryptoOs.evp_aes_256_gcm(aes)
-    let empty: [u8; 1] = [0u8; 1]
-    let e0 = empty[0..0]
-    if SystemCryptoOs.evp_dec_init(dec_init, ctx, cipher, 0u64, e0, e0) != 1i32 { fail crypt_fail("AES-GCM init failed") }
-    if SystemCryptoOs.evp_ctrl_ivlen(ctrl, ctx, 0x9i32, 12i32) != 1i32 { fail crypt_fail("AES-GCM IV length failed") }
+    // One call with the key and nonce: 12 bytes is the nonce length GCM starts
+    // with, and libcrypto reads a full key from any pointer that is not null.
     if SystemCryptoOs.evp_dec_init(dec_init, ctx, cipher, 0u64, key, nonce) != 1i32 { fail crypt_fail("AES-GCM key init failed") }
     if !aad.is_empty() {
         if aad.len() > 2_147_483_647u64 { fail crypt_fail("AES-GCM AAD too large") }
@@ -627,7 +624,7 @@ pub fn aes256_gcm_open(key: [u8], nonce: [u8], aad: [u8], sealed: [u8]) -> Vec<u
             fail crypt_fail("AES-GCM authentication failed")
         }
     }
-    let tag = std.bytes.Bytes.zeroed(16u64)
+    let tag = std.bytes.Bytes.with_capacity(16u64)
     tag.push_bytes(tag_in)
     let tag_slice = tag.slice_mut(0u64, 16u64)
     if SystemCryptoOs.evp_ctrl4(ctrl, ctx, 0x11i32, 16i32, tag_slice) != 1i32 {
