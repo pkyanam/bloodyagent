@@ -1,0 +1,166 @@
+namespace bloodyagent
+
+// Cost today and the daily spend limit from documented Boat data only.
+// GET /sandboxes/{id}/usage?since=<today 00:00 UTC> returns `dollars` and
+// `seconds` for that window (deleted sandboxes answer for 30 days). The sum
+// across the workspace's Boat computers is cached for a few seconds in
+// <home>/computers/spend.json. Money is integer micro-dollars.
+
+const COMP_SPEND_FILE: str = "spend.json"
+const COMP_SPEND_CACHE_S: u64 = 10u64
+
+struct SpendStatus {
+    day: u64 = 0u64,
+    dollars_micros: u64 = 0u64,
+    limit_micros: u64 = 0u64,
+    has_limit: bool = false,
+    ok: bool = false,
+    cached: bool = false,
+    detail: str = "",
+    updated_at: u64 = 0u64,
+    per_computer: Vec<ComputerSpend> = [],
+}
+
+struct ComputerSpend {
+    id: str,
+    sandbox_id: str = "",
+    dollars_micros: u64 = 0u64,
+    seconds: u64 = 0u64,
+    ok: bool = false,
+}
+
+fn comp_day_start_epoch(now_epoch: u64) -> u64 {
+    (now_epoch / 86_400u64) * 86_400u64
+}
+
+fn comp_spend_path(home: str) -> str {
+    std.path.join(comp_computers_root(home), COMP_SPEND_FILE)
+}
+
+fn comp_spend_decode(text: str) -> SpendStatus {
+    let out = SpendStatus {}
+    match (try { std.json.Doc.parse(text)? }) {
+        .Err(_) => { return out }
+        .Ok(doc) => {
+            let root = doc.root()
+            if root.is_object() {
+                out.day = comp_doc_u64(root, "day") ?? 0u64
+                out.dollars_micros = comp_doc_u64(root, "dollarsMicros") ?? 0u64
+                out.updated_at = comp_doc_u64(root, "updatedAt") ?? 0u64
+                out.ok = true
+            }
+        }
+    }
+    out
+}
+
+fn comp_spend_encode(spend: SpendStatus) -> str {
+    "{\"day\":${spend.day},\"dollarsMicros\":${spend.dollars_micros},\"updatedAt\":${spend.updated_at}}\n"
+}
+
+// Refreshes cost today across the registry's Boat computers. `max_age_s` = 0
+// forces a fresh read. Never fails: ok=false with a detail when Boat usage
+// could not be read.
+fn comp_spend_status(home: str, reg: ComputerRegistry, api_url: str, org: str, max_age_s: u64) -> SpendStatus needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let now = comp_unix_now()
+    let day = comp_day_start_epoch(now)
+    let limit = comp_daily_limit(reg)
+    let out = SpendStatus { day, updated_at: now, ok: true }
+    if limit is .Some(value) {
+        out.has_limit = true
+        out.limit_micros = value
+    }
+    if max_age_s > 0u64 {
+        let cached = try { comp_read_text(comp_spend_path(home))? } catch { CompFailure { .. } => .None }
+        if cached is .Some(text) {
+            let got = comp_spend_decode(text)
+            if got.day == day && now >= got.updated_at && now - got.updated_at < max_age_s {
+                out.dollars_micros = got.dollars_micros
+                out.cached = true
+                return out
+            }
+        }
+    }
+    let total: u64 = 0u64
+    let any_ok = false
+    let any_fail = false
+    let last_detail = ""
+    for entry in reg.computers {
+        if entry.kind != "boat" {
+            continue
+        }
+        let cs = ComputerSpend { id: entry.id.clone() }
+        let ref = ProviderRef { home: home.clone(), computer: entry.clone(), api_url: api_url.clone(), org: org.clone() }
+        let sample_res = try { comp_provider_cost_today(ref, day.clone())? }
+        let sample = match sample_res {
+            .Ok(value) => value
+            .Err(e) => CostSample { ok: false, detail: e.message }
+        }
+        cs.ok = sample.ok
+        if sample.ok {
+            cs.dollars_micros = sample.dollars_micros
+            cs.seconds = sample.seconds
+            total += sample.dollars_micros
+            any_ok = true
+        } else {
+            any_fail = true
+            last_detail = sample.detail.clone()
+        }
+        cs.sandbox_id = try { comp_boat_ref_optional_sandbox_id(ref.clone())? } catch { CompFailure { .. } => "".clone() }
+        out.per_computer.push(cs)
+    }
+    out.dollars_micros = total
+    out.ok = !any_fail
+    out.detail = last_detail
+    if any_fail && !any_ok {
+        out.ok = false
+    }
+    // Cache only a complete, successful sum.
+    if out.ok {
+        let saved = try { comp_ensure_dir(comp_computers_root(home))?; comp_write_private(comp_spend_path(home), comp_spend_encode(out.clone()))? }
+        match saved {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+    }
+    out
+}
+
+// Returns a human reason when adding `add_micros` would exceed the daily
+// limit, or "" when the action fits.
+fn comp_budget_reason(spend: SpendStatus, add_micros: u64) -> str {
+    if !spend.has_limit {
+        return ""
+    }
+    if spend.dollars_micros + add_micros > spend.limit_micros {
+        return "daily spend limit reached: ${comp_micros_display(spend.dollars_micros)} spent today of ${comp_micros_display(spend.limit_micros)}; this would add up to ${comp_micros_display(add_micros)}. Raise it with: bloody computer limits --daily-dollars AMOUNT (or off)".clone()
+    }
+    ""
+}
+
+// Worst-case cost of one run: documented hourly rate x auto-stop TTL. With
+// auto-stop off, estimate one hour as the minimum commitment unit.
+fn comp_worst_case_micros(type_name: str, ttl_seconds: Option<u64>) -> u64 {
+    let price = try { comp_price(type_name.clone(), .Some(3600u64))? } catch { CompFailure { .. } => return 0u64 }
+    let ttl = match ttl_seconds {
+        .Some(value) => value,
+        .None => 3600u64,
+    }
+    price.mills_per_hour * ttl / 36u64
+}
+
+fn comp_spend_json(spend: SpendStatus) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"day\":${spend.day},\"spentTodayMicros\":${spend.dollars_micros},\"spentToday\":${std.json.encode(comp_micros_display(spend.dollars_micros))},\"limitMicros\":${if spend.has_limit { "${spend.limit_micros}" } else { "null" }},\"limit\":${if spend.has_limit { std.json.encode(comp_micros_display(spend.limit_micros)) } else { "null" }},\"remaining\":")
+    if spend.has_limit {
+        if spend.dollars_micros >= spend.limit_micros {
+            b.push_str("\"${comp_micros_display(0u64)}\"")
+        } else {
+            b.push_str(std.json.encode(comp_micros_display(spend.limit_micros - spend.dollars_micros)))
+        }
+    } else {
+        b.push_str("null")
+    }
+    b.push_str(",\"ok\":${if spend.ok { "true" } else { "false" }},\"cached\":${if spend.cached { "true" } else { "false" }},\"updatedAt\":${spend.updated_at},\"detail\":${comp_opt_str_json(spend.detail)}}")
+    b.to_str() ?? ""
+}
