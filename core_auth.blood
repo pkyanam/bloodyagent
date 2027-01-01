@@ -1,0 +1,354 @@
+namespace bloodyagent
+
+// Proving it is you. Calls that raise power (full access or wider, limits up,
+// policy, pairing, a server on this Mac, granting a source, re-enabling
+// something that changed, keeping or revealing a secret) go through the
+// CoreApprover: the core itself asks the operating system for Touch ID or the
+// login password (LocalAuthentication), bound to the exact request, once, for
+// a few seconds. Bots cannot ask; the config files that raise power carry an
+// HMAC seal the core checks, so editing them directly is void.
+//
+// Tests use CoreApprover.Fake / CoreSealKeys.File and never touch the system
+// prompt or the user's Keychain.
+
+struct CoreApproval {
+    ok: bool = false,
+    code: str = "",
+    method: str = "",
+}
+
+service CoreApprover {
+    fn approve(reason: str, digest: str) -> CoreApproval
+}
+
+// Test double. It records every digest it was asked about in a file so tests
+// can assert exactly which requests reached the person prompt.
+layer CoreApprover.Fake(move allow: bool, move log_path: str): CoreApprover needs { std.sys.Fs, std.sys.Env } {
+    fn approve(reason: str, digest: str) -> CoreApproval {
+        let _ = reason
+        // An empty path means the test names it in BLOODYAGENT_TEST_APPROVAL_LOG.
+        let path = if log_path.is_empty() { std.sys.Env.var_non_empty("BLOODYAGENT_TEST_APPROVAL_LOG") ?? "" } else { log_path.clone() }
+        if !path.is_empty() {
+            let old = try { std.sys.Fs.read_text(path.clone())? } catch {
+                std.sys.IoError { .. } => "",
+                std.Malformed { .. } => "",
+            }
+            let _ = try { std.sys.write_text(path.clone(), "${old}${digest}\n".clone())? } catch { std.sys.IoError { .. } => () }
+        }
+        if allow {
+            return CoreApproval { ok: true, method: "fake".clone() }
+        }
+        CoreApproval { ok: false, code: "denied".clone(), method: "fake".clone() }
+    }
+}
+
+// No person interface here (headless core, no window server, Linux console).
+layer CoreApprover.Unavailable: CoreApprover {
+    fn approve(reason: str, digest: str) -> CoreApproval {
+        let _ = reason
+        let _ = digest
+        CoreApproval { ok: false, code: "approval_unavailable".clone(), method: "" }
+    }
+}
+
+// --- Seal keys -----------------------------------------------------------
+
+service CoreSealKeys {
+    fn key() -> Option<str>
+}
+
+// Real key: 256 bits of OS randomness in an owner-only file outside the
+// workspace (never synced, never readable by the sandbox). The seal protects
+// against workspace edits and accidents; it is not a defence against code
+// already running as this account (stated in the docs).
+fn core_seal_key_in(dir: str) -> Option<str> needs { std.sys.Fs, std.sys.Random } {
+    let path = std.path.join(dir.clone(), "core.seal.key")
+    if std.sys.Fs.exists(path.clone()) ?? false {
+        let text = try { std.sys.Fs.read_text(path.clone())? } catch {
+            std.sys.IoError { .. } => return .None,
+            std.Malformed { .. } => return .None,
+        }
+        let k = text.trim().clone()
+        if k.len() == 64u64 {
+            return .Some(k)
+        }
+        return .None
+    }
+    let made = try { std.sys.Fs.make_dir_all(dir.clone())? } catch { std.sys.IoError { .. } => return .None }
+    let _ = made
+    let bytes = std.sys.Random.bytes(32u64) ?? return .None
+    let k = std.enc.hex_str(bytes.view_of())
+    let file = std.sys.AtomicFile.create(path.clone(), 384u32) ?? return .None
+    let wrote = try { file.write_all(k.clone())? } catch {
+        std.sys.IoError { .. } => { file.abort(); return .None }
+    }
+    let _ = wrote
+    let done = try { file.commit_durable(.Stable)? } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    let _ = done
+    .Some(k)
+}
+
+layer CoreSealKeys.Live: CoreSealKeys needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
+    fn key() -> Option<str> {
+        let home = std.sys.Env.var_non_empty("HOME") ?? return .None
+        if std.os.macos() {
+            return core_seal_key_in("${home}/Library/Application Support/bloodyagent")
+        }
+        let xdg = std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? "${home}/.config"
+        core_seal_key_in("${xdg}/bloodyagent")
+    }
+}
+
+// Test / isolated key directory. Never used by the shipped CLI.
+layer CoreSealKeys.File(move dir: str): CoreSealKeys needs { std.sys.Fs, std.sys.Env, std.sys.Random } {
+    fn key() -> Option<str> {
+        // An empty dir means the test names it in BLOODYAGENT_TEST_SEAL_DIR.
+        let d = if dir.is_empty() { std.sys.Env.var_non_empty("BLOODYAGENT_TEST_SEAL_DIR") ?? "" } else { dir.clone() }
+        if d.is_empty() {
+            return .None
+        }
+        core_seal_key_in(d)
+    }
+}
+
+// --- Seal (HMAC-SHA-256 over the exact file bytes) ------------------------
+
+fn core_seal_mac_hex(key_hex: str, file_name: str, content: [u8]) -> Option<str> needs { SystemCrypto } {
+    let kb = std.bytes.Bytes.new()
+    let decoded = try { kb.push_hex_decoded(key_hex.clone())? } catch {
+        std.Malformed { .. } => return .None,
+    }
+    if decoded != 32u64 || key_hex.len() != 64u64 {
+        return .None
+    }
+    let key = kb.view_of()
+    let ipad = Vec.filled<u8>(64u64, 0u8)
+    let opad = Vec.filled<u8>(64u64, 0u8)
+    let i = 0u64
+    while i < 64u64 {
+        let kb_i: u8 = if i < 32u64 { key[i] } else { 0u8 }
+        ipad[i] = kb_i ^ 0x36u8
+        opad[i] = kb_i ^ 0x5Cu8
+        i += 1u64
+    }
+    let inner = std.bytes.Bytes.new()
+    inner.push_bytes(ipad.view_of())
+    inner.push_bytes(std.bytes.of_str("bloodyagent-seal-v1\n${file_name}\n".clone()).view_of())
+    inner.push_bytes(content)
+    let ih = try { SystemCrypto.sha256(inner.view_of())? } catch { CryptFailure { .. } => return .None }
+    let outer = std.bytes.Bytes.new()
+    outer.push_bytes(opad.view_of())
+    outer.push_bytes(ih)
+    let oh = try { SystemCrypto.sha256(outer.view_of())? } catch { CryptFailure { .. } => return .None }
+    .Some(std.enc.hex_str(oh))
+}
+
+fn core_seal_path(home: str, file_name: str) -> str {
+    std.path.join(home.clone(), "${file_name}.seal")
+}
+
+fn core_seal_text(home: str, file_name: str, content: str) -> Option<str> needs { CoreSealKeys, SystemCrypto, std.sys.Fs } {
+    let key = CoreSealKeys.key() ?? return .None
+    let bytes = std.bytes.of_str(content.clone())
+    let mac = core_seal_mac_hex(key, file_name.clone(), bytes.view_of()) ?? return .None
+    .Some("{\"v\":1,\"alg\":\"hmac-sha256\",\"file\":${std.json.encode(file_name)},\"mac\":${std.json.encode(mac)}}\n".clone())
+}
+
+// Writes the config and its seal. The seal is written first for the new
+// content, then the content replaces the old file atomically; a crash between
+// the two leaves a mismatch, which verifies as "not sealed" (fail closed).
+fn core_seal_write(home: str, file_name: str, content: str) -> bool needs { std.sys.Fs, SystemCrypto, CoreSealKeys } {
+    let seal = match core_seal_text(home.clone(), file_name.clone(), content.clone()) {
+        .Some(s) => s,
+        .None => return false,
+    }
+    let path = std.path.join(home.clone(), file_name.clone())
+    let f1 = std.sys.AtomicFile.create(path.clone(), 384u32) ?? return false
+    let w1 = try { f1.write_all(content.clone())? } catch { std.sys.IoError { .. } => { f1.abort(); return false } }
+    let _ = w1
+    let d1 = try { f1.commit_durable(.Stable)? } catch { std.sys.IoError { .. } => return false }
+    let _ = d1
+    let f2 = std.sys.AtomicFile.create(core_seal_path(home.clone(), file_name.clone()), 384u32) ?? return false
+    let w2 = try { f2.write_all(seal.clone())? } catch { std.sys.IoError { .. } => { f2.abort(); return false } }
+    let _ = w2
+    let d2 = try { f2.commit_durable(.Stable)? } catch { std.sys.IoError { .. } => return false }
+    let _ = d2
+    true
+}
+
+fn core_seal_verify(home: str, file_name: str) -> bool needs { std.sys.Fs, SystemCrypto, CoreSealKeys } {
+    let path = std.path.join(home.clone(), file_name.clone())
+    if !(std.sys.Fs.exists(path.clone()) ?? false) {
+        return false
+    }
+    let seal_path = core_seal_path(home.clone(), file_name.clone())
+    let seal_text = try { std.sys.Fs.read_text(seal_path)? } catch {
+        std.sys.IoError { .. } => return false,
+        std.Malformed { .. } => return false,
+    }
+    let doc = try { std.json.Doc.parse(seal_text)? } catch { std.json.Bad { .. } => return false }
+    let root = doc.root()
+    if (comp_doc_u64(root, "v") ?? 0u64) != 1u64 {
+        return false
+    }
+    if (comp_doc_str(root, "alg") ?? "").clone() != "hmac-sha256" {
+        return false
+    }
+    if (comp_doc_str(root, "file") ?? "").clone() != file_name {
+        return false
+    }
+    let claimed = comp_doc_str(root, "mac") ?? ""
+    let content = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return false }
+    let key = CoreSealKeys.key() ?? return false
+    let actual = core_seal_mac_hex(key, file_name, content.view_of()) ?? return false
+    // Constant-time compare over equal-length hex strings.
+    if claimed.len() != actual.len() || claimed.len() != 64u64 {
+        return false
+    }
+    let diff = 0u8
+    let i = 0u64
+    while i < claimed.len() {
+        diff = diff | (claimed.byte(i) ^ actual.byte(i))
+        i += 1u64
+    }
+    diff == 0u8
+}
+
+// --- LocalAuthentication (macOS) ------------------------------------------
+
+extern service CoreSys {
+    fn pipe(mut fds: [i32]) -> i32 = "pipe";
+    fn dup2(old: i32, new: i32) -> i32 = "dup2";
+    fn close_fd(fd: i32) -> i32 = "close";
+    fn malloc(n: u64) -> u64 = "malloc";
+}
+
+extern service CorePrompt {
+    @c_symbol("bloody_core_prompt_done")
+    fn done_fn() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>;
+}
+
+shareable extern service CoreObjc {
+    @indirect fn get_class(fp: u64, name: std.ffi.CStr) -> u64;
+    @indirect fn sel(fp: u64, name: std.ffi.CStr) -> u64;
+    @indirect fn msg0(fp: u64, obj: u64, sel: u64) -> u64;
+    @indirect fn msg1(fp: u64, obj: u64, sel: u64, a: u64) -> u64;
+    @indirect fn msg2(fp: u64, obj: u64, sel: u64, a: u64, b: u64) -> u64;
+    @indirect fn msg3(fp: u64, obj: u64, sel: u64, a: u64, b: u64, c: u64) -> u64;
+    @indirect fn msg4(fp: u64, obj: u64, sel: u64, a: u64, b: u64, c: u64, d: u64) -> u64;
+}
+
+const CORE_PROMPT_READ_FD: i32 = 196i32
+const CORE_PROMPT_WRITE_FD: i32 = 197i32
+
+// Block invoke function for the LocalAuthentication reply block. It has no
+// captures (a global block): it writes one byte to the reserved wake fd. The
+// core is single-threaded and asks one person prompt at a time.
+@export("bloody_core_prompt_done")
+pub fn core_prompt_done(block: u64, success: u64, error: u64) {
+    let _ = block
+    let _ = error
+    let byte: [u8] = [if success != 0u64 { 1u8 } else { 0u8 }]
+    provide { std.os.Libc } {
+        let _ = try { std.os.Libc.write(CORE_PROMPT_WRITE_FD, byte)? } catch { std.os.Errno { .. } => 0i64 }
+    }
+}
+
+// Builds the global block literal in heap memory (isa, BLOCK_IS_GLOBAL,
+// reserved, invoke, descriptor). Leaked on purpose: one prompt at a time.
+fn core_prompt_block(isa: u64) -> u64 needs { std.Unsafe, CoreSys, CorePrompt } {
+    let raw = CoreSys.malloc(64u64)
+    if raw == 0u64 {
+        return 0u64
+    }
+    let m = std.ffi.MutPtr<u64>.from_raw(raw)
+    m.write_at(0u64, isa)
+    m.write_at(1u64, 0x1000_0000u64)
+    m.write_at(2u64, 0u64)
+    m.write_at(3u64, CorePrompt.done_fn().raw())
+    m.write_at(4u64, 0u64)
+    raw
+}
+
+// Live approver. On macOS it asks LocalAuthentication (Touch ID, or the login
+// password as fallback). Off macOS there is no window server to ask from a
+// background core: raising calls are refused and a person must use a terminal
+// as the account owner (or run bots as a separate user).
+layer CoreApprover.Live: CoreApprover needs { SystemCryptoOs, std.Unsafe, std.os.Libc, CoreSys, CorePrompt, CoreObjc } {
+    fn approve(reason: str, digest: str) -> CoreApproval {
+        let _ = reason
+        let _ = digest
+        if !std.os.macos() {
+            return CoreApproval { ok: false, code: "approval_unavailable".clone(), method: "" }
+        }
+        let objc = SystemCryptoOs.dlopen(c"/usr/lib/libobjc.A.dylib", 2i32)
+        let la = SystemCryptoOs.dlopen(c"/System/Library/Frameworks/LocalAuthentication.framework/LocalAuthentication", 2i32)
+        if objc == 0u64 || la == 0u64 {
+            if objc != 0u64 { let _ = SystemCryptoOs.dlclose(objc) }
+            if la != 0u64 { let _ = SystemCryptoOs.dlclose(la) }
+            return CoreApproval { ok: false, code: "approval_unavailable".clone(), method: "" }
+        }
+        defer SystemCryptoOs.dlclose(la)
+        defer SystemCryptoOs.dlclose(objc)
+        let f_class = SystemCryptoOs.dlsym(objc, c"objc_getClass")
+        let f_sel = SystemCryptoOs.dlsym(objc, c"sel_registerName")
+        let f_msg = SystemCryptoOs.dlsym(objc, c"objc_msgSend")
+        if f_class == 0u64 || f_sel == 0u64 || f_msg == 0u64 {
+            return CoreApproval { ok: false, code: "approval_unavailable".clone(), method: "" }
+        }
+        let la_cls = CoreObjc.get_class(f_class, c"LAContext")
+        if la_cls == 0u64 {
+            return CoreApproval { ok: false, code: "approval_unavailable".clone(), method: "" }
+        }
+        let s_alloc = CoreObjc.sel(f_sel, c"alloc")
+        let s_init = CoreObjc.sel(f_sel, c"init")
+        let s_can = CoreObjc.sel(f_sel, c"canEvaluatePolicy:error:")
+        let s_eval = CoreObjc.sel(f_sel, c"evaluatePolicy:localizedReason:reply:")
+        let ctx = CoreObjc.msg0(f_msg, CoreObjc.msg0(f_msg, la_cls, s_alloc), s_init)
+        if ctx == 0u64 {
+            return CoreApproval { ok: false, code: "approval_unavailable".clone(), method: "" }
+        }
+        // LAPolicyDeviceOwnerAuthentication (1): Touch ID, or the login password.
+        let can = CoreObjc.msg2(f_msg, ctx, s_can, 1u64, 0u64)
+        if can == 0u64 {
+            return CoreApproval { ok: false, code: "approval_unavailable".clone(), method: "" }
+        }
+        let isa = SystemCryptoOs.dlsym(objc, c"_NSConcreteGlobalBlock")
+        if isa == 0u64 {
+            let libsystem = SystemCryptoOs.dlopen(c"/usr/lib/libSystem.B.dylib", 2i32)
+            if libsystem != 0u64 {
+                isa = SystemCryptoOs.dlsym(libsystem, c"_NSConcreteGlobalBlock")
+                let _ = SystemCryptoOs.dlclose(libsystem)
+            }
+        }
+        if isa == 0u64 {
+            return CoreApproval { ok: false, code: "approval_unavailable".clone(), method: "" }
+        }
+        let block = core_prompt_block(isa)
+        if block == 0u64 {
+            return CoreApproval { ok: false, code: "approval_unavailable".clone(), method: "" }
+        }
+        let fds = Vec.filled<i32>(2u64, 0i32)
+        if CoreSys.pipe(mut fds.slice_mut(0u64, 2u64)) != 0i32 {
+            return CoreApproval { ok: false, code: "approval_unavailable".clone(), method: "" }
+        }
+        let rfd = fds[0]
+        let wfd = fds[1]
+        let _ = CoreSys.dup2(wfd, CORE_PROMPT_WRITE_FD)
+        let _ = CoreSys.close_fd(wfd)
+        let s_reason = CoreObjc.sel(f_sel, c"stringWithUTF8String:")
+        let ns_cls = CoreObjc.get_class(f_class, c"NSString")
+        let ns_reason = CoreObjc.msg1(f_msg, ns_cls, s_reason, std.ffi.CStr.as_ptr(c"Confirm this change in bloodyagent"))
+        // evaluatePolicy:localizedReason:reply: — the block invokes core_prompt_done.
+        let _ = CoreObjc.msg3(f_msg, ctx, s_eval, 1u64, ns_reason, block)
+        let byte = Vec.filled<u8>(1u64, 0u8)
+        let n = try { std.os.Libc.read(CORE_PROMPT_READ_FD, mut byte.slice_mut(0u64, 1u64))? } catch { std.os.Errno { .. } => -1i64 }
+        let _ = CoreSys.close_fd(rfd)
+        if n == 1i64 && byte[0] == 1u8 {
+            return CoreApproval { ok: true, method: "local-authentication".clone() }
+        }
+        CoreApproval { ok: false, code: "denied".clone(), method: "local-authentication".clone() }
+    }
+}

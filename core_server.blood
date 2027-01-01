@@ -40,6 +40,10 @@ struct CoreSrv {
     requests: u64 = 0u64
     dropped: u64 = 0u64
     now_ms: u64 = 0u64
+    last_approval_digest: str = ""
+    last_approval_until_ms: u64 = 0u64
+    approval_used: bool = true
+    approval_calls: u64 = 0u64
 }
 
 struct CoreCliOut {
@@ -417,7 +421,7 @@ fn core_run_turn(mut srv: CoreSrv, work_in: Turn, vendor: str) -> CoreCliOut nee
 
 // Runs one team/journal command in the core. Returns the exact stdout rows and
 // exit code the old standalone command produced, so clients print them as-is.
-fn core_cli_dispatch(mut srv: CoreSrv, argv: Vec<str>, stdin_text: str) -> CoreCliOut needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random, std.Unsafe, SystemCryptoOs } {
+fn core_cli_dispatch(mut srv: CoreSrv, argv: Vec<str>, stdin_text: str) -> CoreCliOut needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random, std.Unsafe, SystemCryptoOs, SystemCrypto, CoreSealKeys } {
     let _ = stdin_text
     if argv.is_empty() {
         return core_error_row("Unknown command or wrong arguments. Use --help.")
@@ -437,6 +441,7 @@ fn core_cli_dispatch(mut srv: CoreSrv, argv: Vec<str>, stdin_text: str) -> CoreC
         return CoreCliOut { out: line, code: 0u64 }
     }
     core_refresh(mut srv)
+    core_access_seal_guard(mut srv)
     if core_team_read(srv, a.clone()) is .Some(r) {
         return r
     }
@@ -520,7 +525,47 @@ fn core_status_json(srv: CoreSrv) -> str needs { std.sys.Fs, std.sys.Clock } {
 
 // --- Legacy secret socket folded in -------------------------------------
 
-fn core_legacy_secret(mut srv: CoreSrv, conn_idx: u64, line: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.Unsafe, SystemCryptoOs } {
+// Reads args.argv (array of strings) from a parsed request root.
+fn core_doc_argv_root(root: std.json.DocNode) -> Vec<str> {
+    let argv: Vec<str> = []
+    let args = match root.get("args") { .Some(a) => a, .None => return argv }
+    let arr = match args.get("argv") { .Some(v) => v, .None => return argv }
+    if arr.is_array() {
+        let elems = arr.elems()
+        loop {
+            let next = elems.next(arr)
+            if next is .Some(item) {
+                if item.as_str() is .Some(s) {
+                    argv.push(s)
+                }
+            } else {
+                break
+            }
+        }
+    }
+    argv
+}
+
+fn core_legacy_secret(mut srv: CoreSrv, conn_idx: u64, line: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Stdio, std.Unsafe, SystemCryptoOs, SystemCrypto, CoreSealKeys, CoreApprover } {
+    let parsed = try { std.json.Doc.parse(line.clone())? } catch { std.json.Bad { .. } => return }
+    let root = parsed.root()
+    let op = comp_doc_str(root, "op") ?? ""
+    let id = comp_doc_str(root, "id") ?? ""
+    // Keeping a secret raises power: a person confirms with Touch ID or the
+    // login password through the core, once, for this exact id.
+    if op == "keep" {
+        if srv.conns[conn_idx].is_bot {
+            let _ = core_conn_send(mut srv.conns[conn_idx], "{\"ok\":false,\"error\":\"A bot-started process cannot keep a secret. A person has to do this.\"}\n")
+            return
+        }
+        let out = core_power_execute(mut srv, "secret.keep".clone(), ["secret".clone(), "keep".clone(), id.clone()], id.clone())
+        if out.ok {
+            let _ = core_conn_send(mut srv.conns[conn_idx], out.stdout.clone())
+        } else {
+            let _ = core_conn_send(mut srv.conns[conn_idx], "{\"ok\":false,\"error\":${std.json.encode(out.message)}}\n")
+        }
+        return
+    }
     let cfg = secrets_prod_vault(srv.home.clone())
     let t = secrets_now()
     let reply = secrets_link_handle(srv.home.clone(), cfg, line, t.wall, t.mono)
@@ -529,7 +574,7 @@ fn core_legacy_secret(mut srv: CoreSrv, conn_idx: u64, line: str) needs { std.sy
 
 // --- Dispatch ------------------------------------------------------------
 
-fn core_dispatch(mut srv: CoreSrv, idx: u64, line: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, std.Unsafe, std.sys.Unix, std.os.Libc, SystemCryptoOs } {
+fn core_dispatch(mut srv: CoreSrv, idx: u64, line: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.Stdio, std.Unsafe, std.sys.Unix, std.os.Libc, SystemCryptoOs, SystemCrypto, CoreSealKeys, CoreApprover } {
     let now = core_now_ms()
     srv.now_ms = now
     srv.conns[idx].requests += 1u64
@@ -559,8 +604,11 @@ fn core_dispatch(mut srv: CoreSrv, idx: u64, line: str) needs { std.sys.Fs, std.
     if marked {
         srv.conns[idx].is_bot = true
     }
-    // Folded secret.sock protocol: no version, no id, one of the old ops.
-    if root.get("v") is .None && root.get("id") is .None && core_legacy_secret_op(op) {
+    // Folded secret.sock protocol: no version and no args envelope, one of
+    // the old ops. A versioned ping with an id is a normal (incomplete v1)
+    // request and gets the clear missing-version answer below.
+    let legacy_ping = op == "ping" && root.get("id") is .Some
+    if root.get("v") is .None && root.get("args") is .None && core_legacy_secret_op(op) && !legacy_ping {
         core_legacy_secret(mut srv, idx, line.clone())
         return
     }
@@ -579,7 +627,7 @@ fn core_dispatch(mut srv: CoreSrv, idx: u64, line: str) needs { std.sys.Fs, std.
         return
     }
     if op == "hello" {
-        let _ = core_conn_send(mut srv.conns[idx], core_result_line(id_raw, "{\"core\":\"bloody core\",\"protocol\":${CORE_PROTO_VERSION},\"minProtocol\":${CORE_PROTO_MIN},\"pid\":${srv.pid},\"startedAt\":${srv.started_ms},\"ops\":[\"ping\",\"hello\",\"status\",\"subscribe\",\"unsubscribe\",\"cli\",\"daemon.start\",\"daemon.stop\",\"lease\",\"stop\"],\"raisesPower\":[\"power.access\",\"power.policy\",\"power.pair\",\"power.server\",\"power.source\",\"power.secret\"]}"))
+        let _ = core_conn_send(mut srv.conns[idx], core_result_line(id_raw, "{\"core\":\"bloody core\",\"protocol\":${CORE_PROTO_VERSION},\"minProtocol\":${CORE_PROTO_MIN},\"pid\":${srv.pid},\"startedAt\":${srv.started_ms},\"ops\":[\"ping\",\"hello\",\"status\",\"subscribe\",\"unsubscribe\",\"cli\",\"daemon.start\",\"daemon.stop\",\"lease\",\"hold\",\"stop\"],\"raisesPower\":[\"power.access\",\"power.policy\",\"power.pair\",\"power.server\",\"power.source\",\"power.secret\"]}"))
         return
     }
     if op == "status" {
@@ -609,6 +657,10 @@ fn core_dispatch(mut srv: CoreSrv, idx: u64, line: str) needs { std.sys.Fs, std.
     if op == "unsubscribe" {
         srv.conns[idx].subscribed = false
         let _ = core_conn_send(mut srv.conns[idx], core_result_line(id_raw, "{\"subscribed\":false}"))
+        return
+    }
+    if op == "hold" {
+        let _ = core_conn_send(mut srv.conns[idx], core_result_line(id_raw, "{\"held\":true}"))
         return
     }
     if op == "stop" {
@@ -687,18 +739,32 @@ fn core_dispatch(mut srv: CoreSrv, idx: u64, line: str) needs { std.sys.Fs, std.
         let _ = core_conn_send(mut srv.conns[idx], core_result_line(id_raw, "{\"expired\":${n}}"))
         return
     }
-    if op.starts_with("power.") {
+    if op == "power" || op.starts_with("power.") {
         let refused = core_power_refusal(marked)
         if !refused.is_empty() {
             let _ = core_conn_send(mut srv.conns[idx], core_error_line(id_raw, "forbidden", refused))
             return
         }
         let action = match args { .Some(a) => comp_doc_str(a, "action") ?? "", .None => "" }
-        if !core_power_action_known(action) {
-            let _ = core_conn_send(mut srv.conns[idx], core_error_line(id_raw, "bad_request", "Unknown power action."))
-            return
+        let argv = core_doc_argv_root(root)
+        if action == "access.policy" || action.starts_with("access.") {
+            // The action must match the command line exactly; a mismatched
+            // label is refused before any prompt.
+            let from_argv = core_power_action_of_argv(argv.clone())
+            if argv.len() < 2u64 || argv[0] != "access" || from_argv != action {
+                let _ = core_conn_send(mut srv.conns[idx], core_error_line(id_raw, "bad_request", "The power action does not match the command it would run."))
+                return
+            }
         }
-        let _ = core_conn_send(mut srv.conns[idx], core_error_line(id_raw, "approval_unavailable", "Raising power needs a person to confirm with Touch ID or the login password, and no approval interface is available in this core."))
+        let secret_id = match args { .Some(a) => comp_doc_str(a, "id") ?? "", .None => "" }
+        let out = core_power_execute(mut srv, action.clone(), argv, secret_id)
+        if out.ok {
+            let result = "{\"stdout\":${std.json.encode(out.stdout)},\"stderr\":${std.json.encode(out.stderr)},\"exit\":${out.exit}}"
+            let _ = core_conn_send(mut srv.conns[idx], core_result_line(id_raw, result))
+        } else {
+            let code = if out.code.is_empty() { "error".clone() } else { out.code.clone() }
+            let _ = core_conn_send(mut srv.conns[idx], core_error_line(id_raw, code, out.message))
+        }
         return
     }
     if !core_op_known(op) {
@@ -790,6 +856,17 @@ fn core_lease_sweep(mut srv: CoreSrv) needs { std.sys.Fs, std.sys.Clock } {
     }
 }
 
+fn core_has_live_leases(home: str) -> bool needs { std.sys.Fs } {
+    let ids = core_lease_ids(home.clone())
+    for id in ids {
+        let st = comp_lease_peek(home.clone(), id)
+        if !st.holder.is_empty() {
+            return true
+        }
+    }
+    false
+}
+
 // --- Connection plumbing -------------------------------------------------
 
 fn core_conn_compact_in(mut conn: CoreConn) {
@@ -833,7 +910,7 @@ fn core_conn_read(mut conn: CoreConn) needs { std.os.Libc } {
 
 // Reads complete lines from one connection and dispatches up to a bounded
 // number per tick, so a flooding client cannot starve the others.
-fn core_conn_lines(mut srv: CoreSrv, idx: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, std.Unsafe, std.sys.Unix, std.os.Libc, SystemCryptoOs } {
+fn core_conn_lines(mut srv: CoreSrv, idx: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.Stdio, std.Unsafe, std.sys.Unix, std.os.Libc, SystemCryptoOs, SystemCrypto, CoreSealKeys, CoreApprover } {
     let processed = 0u64
     while processed < CORE_LINES_PER_TICK && !srv.conns[idx].closing {
         let start = srv.conns[idx].in_off
@@ -905,7 +982,7 @@ fn core_daemon_clients(srv: CoreSrv) -> u64 {
     n
 }
 
-fn core_tick_timers(mut srv: CoreSrv) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random, std.Unsafe, std.sys.Unix, std.os.Libc, SystemCryptoOs } {
+fn core_tick_timers(mut srv: CoreSrv) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Stdio, std.Unsafe, std.sys.Unix, std.os.Libc, SystemCryptoOs, SystemCrypto, CoreSealKeys, CoreApprover } {
     let now = srv.now_ms
     if now < srv.last_timer_ms || now - srv.last_timer_ms < CORE_TIMER_MS {
         return
@@ -976,7 +1053,7 @@ fn core_cleanup(home: str, sock: str, listener_raw: i32) needs { std.sys.Fs, std
     let _ = secrets_try_remove(core_state_path(home))
 }
 
-pub fn core_serve(home: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Stdio, std.Unsafe, std.sys.Unix, std.os.Libc, SystemCryptoOs } {
+pub fn core_serve(home: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Stdio, std.Unsafe, std.sys.Unix, std.os.Libc, SystemCryptoOs, SystemCrypto, CoreSealKeys, CoreApprover } {
     let path = match (try { journal_path(home.clone())? }) {
         .Ok(p) => p,
         .Err(_) => return 1u8,
@@ -1009,6 +1086,7 @@ pub fn core_serve(home: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.En
         book
     }
     core_recover_claims(mut mut_srv)
+    core_access_seal_guard(mut mut_srv)
     // Start-only critical section: check for a live socket and bind under a
     // lock so two simultaneous starts cannot both unlink and bind.
     let lock_path = std.path.join(home.clone(), "core.lock")
@@ -1097,9 +1175,11 @@ pub fn core_serve(home: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.En
                 break
             }
         }
-        // Idle exit: nothing open, running, queued or scheduled, and keeping
-        // the core alive after clients leave is off.
-        let scheduled = mut_srv.book.schedules.len() > 0u64
+        // Idle exit: nothing open, running or scheduled. Scheduled means the
+        // core itself still owes a timer (a live screen lease that must
+        // expire/hand over); routines are driven by an attached daemon client,
+        // which already counts as open.
+        let scheduled = core_has_live_leases(mut_srv.home.clone())
         let busy = mut_srv.conns.len() > 0u64 || mut_srv.running > 0u64 || scheduled || mut_srv.keep_alive || core_daemon_clients(mut_srv) > 0u64
         if busy {
             mut_srv.idle_since_ms = 0u64

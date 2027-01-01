@@ -1,0 +1,399 @@
+namespace bloodyagent
+
+// Tests for the core. The first group drives the real dispatch logic in
+// process (approval behind CoreApprover.Fake, seals behind CoreSealKeys.File
+// so no test ever triggers Touch ID or touches the user's real workspace).
+// The second group drives the built `bloody` binary over its real socket when
+// BLOODYAGENT_TEST_BIN (or .build/core-dev/bloody) is available.
+
+fn core_t_cleanup(move tmp: std.r#test.TempDir) needs { std.sys.Fs } {
+    let res = try { tmp.close()? }
+    match res {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+}
+
+fn core_t_srv(home: str) -> CoreSrv needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let path = journal_path(home.clone())?
+    let text = try { std.sys.Fs.read_text(path.clone())? } catch {
+        std.sys.IoError { .. } => "".clone(),
+        std.Malformed { .. } => "".clone(),
+    }
+    let b = fresh_book()
+    b.replay(text)?
+    let now = core_now_ms()
+    CoreSrv { home: home.clone(), path, sock: core_sock_path(home), book: b, started_ms: now, now_ms: now, pid: 1u32, listener_raw: -1i32 }
+}
+
+fn core_t_add_conn(mut srv: CoreSrv) -> u64 {
+    srv.conns.push_linear(CoreConn { raw: -1i32, opened_ms: srv.now_ms })
+    srv.conns.len() - 1u64
+}
+
+fn core_t_dispatch(mut srv: CoreSrv, idx: u64, line: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Process, std.sys.Stdio, std.Unsafe, std.sys.Unix, std.os.Libc, SystemCryptoOs, SystemCrypto, CoreSealKeys, CoreApprover } {
+    let before = srv.conns[idx].outbuf.len()
+    core_dispatch(mut srv, idx, line.clone())
+    let all = srv.conns[idx].outbuf.to_str() ?? ""
+    all[before..].clone()
+}
+
+fn core_t_log_lines(path: str) -> u64 needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text(path.clone())? } catch {
+        std.sys.IoError { .. } => return 0u64,
+        std.Malformed { .. } => return 0u64,
+    }
+    let n = 0u64
+    for line in text.lines() {
+        if !line.trim().is_empty() {
+            n += 1u64
+        }
+    }
+    n
+}
+
+fn core_t_power_line(id: str, action: str, argv_json: str, caller: str) -> str {
+    let call_part = if caller.is_empty() { "" } else { ",\"caller\":${std.json.encode(caller)}" }
+    "{\"v\":1,\"id\":${std.json.encode(id)},\"op\":\"power\",\"args\":{\"action\":${std.json.encode(action)},\"argv\":${argv_json}}${call_part}}\n".clone()
+}
+
+test "core subscriptions resume from a position and drop slow readers cleanly" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Signals.Live, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Tty.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.Unsafe, std.os.Libc, SystemCryptoOs, SystemCrypto.Live, CoreApprover.Fake(true, ""), CoreSealKeys.File("") } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodyagent-core")?
+        defer core_t_cleanup(move tmp)
+        let home = "${tmp.path()}/home"
+        std.sys.Env.Test.set("HOME", "${tmp.path()}/fakehome")
+        std.sys.Env.Test.set("BLOODYAGENT_HOME", home.clone())
+        std.sys.Env.Test.set("BLOODYAGENT_TEST_SEAL_DIR", "${tmp.path()}/sealkeys")
+        let srv = core_t_srv(home)?
+        let c0 = core_t_add_conn(mut srv)
+        let r0 = core_t_dispatch(mut srv, c0, "{\"v\":1,\"id\":\"s0\",\"op\":\"subscribe\",\"args\":{\"from\":0}}")
+        assert r0.contains("\"subscribed\":true") && r0.contains("\"from\":0") && r0.contains("\"latest\":0")
+        let r1 = core_t_dispatch(mut srv, c0, "{\"v\":1,\"id\":\"a\",\"op\":\"cli\",\"args\":{\"argv\":[\"agent\",\"add\",\"ivy\",\"Designer\"]}}")
+        let r1_out = core_result_str(r1.clone(), "stdout") ?? ""
+        assert r1.contains("\"ok\":true") && r1_out.contains("\"kind\":\"agent\"") && r1_out.contains("\"agent\":\"ivy\"")
+        let r2 = core_t_dispatch(mut srv, c0, "{\"v\":1,\"id\":\"b\",\"op\":\"cli\",\"args\":{\"argv\":[\"memory\",\"set\",\"ivy\",\"color\",\"blue\"]}}")
+        assert r2.contains("\"ok\":true")
+        core_conn_pump(mut srv, c0)
+        let out0 = srv.conns[c0].outbuf.to_str() ?? ""
+        assert out0.contains("\"event\":\"journal\"") && out0.contains("\"seq\":1") && out0.contains("\"seq\":2")
+        assert srv.conns[c0].cursor == 2u64
+        // A second client resumes from 1 and receives only seq 2 onwards.
+        let c1 = core_t_add_conn(mut srv)
+        let r3 = core_t_dispatch(mut srv, c1, "{\"v\":1,\"id\":\"s1\",\"op\":\"subscribe\",\"args\":{\"from\":1}}")
+        assert r3.contains("\"subscribed\":true") && r3.contains("\"from\":1")
+        let mark = srv.conns[c1].outbuf.len()
+        core_conn_pump(mut srv, c1)
+        let out1 = srv.conns[c1].outbuf.to_str() ?? ""
+        let events1 = out1[mark..].clone()
+        assert events1.contains("\"seq\":2") && !events1.contains("\"seq\":1")
+        assert srv.conns[c1].cursor == 2u64
+        // A reader that never drains its buffer is refused more data and closed.
+        let c2 = core_t_add_conn(mut srv)
+        let chunk = std.bytes.Bytes.new()
+        let j = 0u64
+        while j < 128u64 {
+            chunk.push_str("0123456789abcdef")
+            j += 1u64
+        }
+        let chunk_s = chunk.to_str() ?? ""
+        let k = 0u64
+        while k < 9000u64 {
+            srv.conns[c2].outbuf.push_str(chunk_s.clone())
+            k += 1u64
+        }
+        assert core_conn_pending(srv.conns[c2]) > CORE_MAX_OUTBUF
+        let sent = core_conn_send(mut srv.conns[c2], "{\"event\":\"journal\"}\n")
+        assert !sent && srv.conns[c2].closing
+        // compacting keeps a partially flushed buffer intact
+        srv.conns[c2].out_off = 65_536u64
+        core_conn_compact(mut srv.conns[c2])
+        assert srv.conns[c2].out_off == 0u64 && srv.conns[c2].outbuf.len() > 1_000_000u64
+    }
+}
+
+test "core answers missing, older and newer protocol versions and unknown ops clearly" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Signals.Live, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Tty.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.Unsafe, std.os.Libc, SystemCryptoOs, SystemCrypto.Live, CoreApprover.Fake(true, ""), CoreSealKeys.File("") } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodyagent-core")?
+        defer core_t_cleanup(move tmp)
+        let home = "${tmp.path()}/home"
+        std.sys.Env.Test.set("HOME", "${tmp.path()}/fakehome")
+        std.sys.Env.Test.set("BLOODYAGENT_HOME", home.clone())
+        std.sys.Env.Test.set("BLOODYAGENT_TEST_SEAL_DIR", "${tmp.path()}/sealkeys")
+        let srv = core_t_srv(home)?
+        let c0 = core_t_add_conn(mut srv)
+        let missing = core_t_dispatch(mut srv, c0, "{\"id\":\"m\",\"op\":\"ping\"}")
+        assert missing.contains("\"ok\":false") && missing.contains("unsupported_version") && missing.contains("Missing protocol version") && missing.contains("\"max\":1")
+        let newer = core_t_dispatch(mut srv, c0, "{\"v\":2,\"id\":\"n\",\"op\":\"ping\"}")
+        assert newer.contains("\"code\":\"unsupported_version\"") && newer.contains("protocol v2, newer than this core (v1)") && newer.contains("bloody core restart")
+        let older = core_t_dispatch(mut srv, c0, "{\"v\":0,\"id\":\"o\",\"op\":\"ping\"}")
+        assert older.contains("\"code\":\"unsupported_version\"") && older.contains("protocol v0, older than this core (v1)") && older.contains("Update the bloody command or app")
+        let unknown = core_t_dispatch(mut srv, c0, "{\"v\":1,\"id\":\"u\",\"op\":\"frobnicate\"}")
+        assert unknown.contains("\"code\":\"unknown_op\"") && unknown.contains("frobnicate")
+        let pong = core_t_dispatch(mut srv, c0, "{\"v\":1,\"id\":\"p\",\"op\":\"ping\"}")
+        assert pong.contains("\"ok\":true") && pong.contains("\"pong\":true") && pong.contains("\"id\":\"p\"")
+        let legacy = core_t_dispatch(mut srv, c0, "{\"op\":\"ping\"}")
+        assert legacy.contains("\"service\":\"bloodyagent-secrets\"") && legacy.contains("\"ok\":true")
+        let legacy_next = core_t_dispatch(mut srv, c0, "{\"op\":\"next\"}")
+        assert legacy_next.contains("\"pending\":null")
+        let bad_json = core_t_dispatch(mut srv, c0, "{not json")
+        assert bad_json.contains("\"code\":\"bad_json\"")
+        let bad_shape = core_t_dispatch(mut srv, c0, "[1,2,3]")
+        assert bad_shape.contains("\"code\":\"bad_request\"")
+        let no_op = core_t_dispatch(mut srv, c0, "{\"v\":1,\"id\":\"z\"}")
+        assert no_op.contains("Missing op")
+        let status = core_t_dispatch(mut srv, c0, "{\"v\":1,\"id\":\"f\",\"op\":\"status\"}")
+        assert status.contains("\"ok\":true") && status.contains("\"running\":true") && status.contains("\"protocol\":1")
+    }
+}
+
+test "raising access needs the person's approval once, is bound to the exact request, and the core seals access.json" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Signals.Live, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Tty.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.Unsafe, std.os.Libc, SystemCryptoOs, SystemCrypto.Live, CoreApprover.Fake(true, ""), CoreSealKeys.File("") } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodyagent-core")?
+        defer core_t_cleanup(move tmp)
+        let home = "${tmp.path()}/home"
+        let log = "${tmp.path()}/approvals.log"
+        std.sys.Env.Test.set("HOME", "${tmp.path()}/fakehome")
+        std.sys.Env.Test.set("BLOODYAGENT_HOME", home.clone())
+        std.sys.Env.Test.set("BLOODYAGENT_TEST_APPROVAL_LOG", log.clone())
+        std.sys.Env.Test.set("BLOODYAGENT_TEST_SEAL_DIR", "${tmp.path()}/sealkeys")
+        let srv = core_t_srv(home.clone())?
+        let c0 = core_t_add_conn(mut srv)
+        let c1 = core_t_add_conn(mut srv)
+        let argv_json = "[\"access\",\"full\",\"--workspace\",\"--until\",\"off\",\"--confirm\",\"--json\"]"
+        let line = core_t_power_line("p1", "access.full", argv_json, "")
+        let r1 = core_t_dispatch(mut srv, c0, line.clone())
+        let r1_out = core_result_str(r1.clone(), "stdout") ?? ""
+        assert r1.contains("\"ok\":true") && r1_out.contains("\"enabled\":true") && r1_out.contains("\"confirmed\":true")
+        assert access_load(home.clone())?.workspace.full
+        assert core_t_log_lines(log.clone()) == 1u64
+        assert srv.approval_calls == 1u64
+        assert srv.last_approval_digest.len() == 64u64
+        assert core_seal_verify(home.clone(), "access.json".clone())
+        assert std.sys.Fs.exists(std.path.join(home.clone(), "access.json.seal")) ?? false
+        // Replaying the exact same message is a fresh request: new nonce, new
+        // approval, never an inherited grant.
+        let r2 = core_t_dispatch(mut srv, c0, line.clone())
+        assert r2.contains("\"ok\":true")
+        assert core_t_log_lines(log.clone()) == 2u64
+        assert srv.approval_calls == 2u64
+        let log_text = std.sys.Fs.read_text(log.clone())?
+        let lines = log_text.lines()
+        assert lines.len() == 2u64 && lines[0] != lines[1]
+        // A bot-marked caller never reaches the prompt, even for a request
+        // that was approved a moment ago from another connection.
+        let c2 = core_t_add_conn(mut srv)
+        let r3 = core_t_dispatch(mut srv, c2, core_t_power_line("p3", "access.full", argv_json, "bot:ivy"))
+        assert r3.contains("\"ok\":false") && r3.contains("\"code\":\"forbidden\"") && r3.contains("bot-started")
+        assert core_t_log_lines(log.clone()) == 2u64 && srv.approval_calls == 2u64
+        // Once marked, the same connection stays marked for later requests.
+        let c3 = core_t_add_conn(mut srv)
+        let _ = core_t_dispatch(mut srv, c3, "{\"v\":1,\"id\":\"hi\",\"op\":\"ping\",\"caller\":\"bot:ivy\"}")
+        let r4 = core_t_dispatch(mut srv, c3, core_t_power_line("p4", "access.full", argv_json, ""))
+        assert r4.contains("\"code\":\"forbidden\"") && core_t_log_lines(log.clone()) == 2u64
+        // A request that is only a preview or a read is ordinary: no approval.
+        let _ = core_t_dispatch(mut srv, c1, "{\"v\":1,\"id\":\"pv\",\"op\":\"cli\",\"args\":{\"argv\":[\"access\",\"status\",\"--json\"]}}")
+        assert core_t_log_lines(log.clone()) == 2u64
+        // Seal guard: a workspace edit that claims full access is void. The
+        // core keeps the file for inspection, resets and seals the default.
+        let raw = "{\"version\":1,\"workspace\":{\"full\":true,\"until\":\"off\",\"expiresAt\":0,\"includeOthers\":false,\"limits\":{\"daily\":null,\"computers\":null,\"steps\":null,\"turnSeconds\":null,\"outputBytes\":null,\"callDollars\":null}},\"bots\":{}}"
+        std.sys.write_text(std.path.join(home.clone(), "access.json"), raw.clone())?
+        assert !core_seal_verify(home.clone(), "access.json".clone())
+        core_access_seal_guard(mut srv)
+        assert !access_load(home.clone())?.workspace.full
+        assert core_seal_verify(home.clone(), "access.json".clone())
+        assert std.sys.Fs.exists(std.path.join(home.clone(), "access.json.unsealed")) ?? false
+        let last = srv.book.entries[srv.book.entries.len() - 1u64]
+        assert last.kind == "error" && last.text.contains("no valid seal")
+        // Tampering with a sealed file is also caught.
+        let good = std.sys.Fs.read_text(std.path.join(home.clone(), "access.json"))?
+        std.sys.write_text(std.path.join(home.clone(), "access.json"), good.replace("\"full\":false", "\"full\":true"))?
+        core_access_seal_guard(mut srv)
+        assert !access_load(home.clone())?.workspace.full && core_seal_verify(home.clone(), "access.json".clone())
+    }
+}
+
+test "denied approval changes nothing and a bot-marked process never reaches the prompt" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Signals.Live, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Tty.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.Unsafe, std.os.Libc, SystemCryptoOs, SystemCrypto.Live, CoreApprover.Fake(false, ""), CoreSealKeys.File("") } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodyagent-core")?
+        defer core_t_cleanup(move tmp)
+        let home = "${tmp.path()}/home"
+        let log = "${tmp.path()}/approvals.log"
+        std.sys.Env.Test.set("HOME", "${tmp.path()}/fakehome")
+        std.sys.Env.Test.set("BLOODYAGENT_HOME", home.clone())
+        std.sys.Env.Test.set("BLOODYAGENT_TEST_APPROVAL_LOG", log.clone())
+        std.sys.Env.Test.set("BLOODYAGENT_TEST_SEAL_DIR", "${tmp.path()}/sealkeys")
+        let srv = core_t_srv(home.clone())?
+        let c0 = core_t_add_conn(mut srv)
+        let argv_json = "[\"access\",\"full\",\"--workspace\",\"--until\",\"off\",\"--confirm\",\"--json\"]"
+        let cbot = core_t_add_conn(mut srv)
+        let r = core_t_dispatch(mut srv, cbot, core_t_power_line("d1", "access.full", argv_json, "bot:ivy"))
+        assert r.contains("\"code\":\"forbidden\"") && core_t_log_lines(log.clone()) == 0u64
+        let r2 = core_t_dispatch(mut srv, c0, core_t_power_line("d2", "access.full", argv_json, ""))
+        assert r2.contains("\"ok\":false") && r2.contains("\"code\":\"denied\"") && r2.contains("did not approve")
+        assert core_t_log_lines(log.clone()) == 1u64
+        assert !access_load(home.clone())?.workspace.full
+        assert !(std.sys.Fs.exists(std.path.join(home.clone(), "access.json")) ?? false)
+        // A label that does not match the command it would run is refused before any prompt.
+        let bad = "{\"v\":1,\"id\":\"x\",\"op\":\"power\",\"args\":{\"action\":\"access.off\",\"argv\":[\"access\",\"full\",\"--workspace\",\"--until\",\"off\",\"--confirm\"]}}"
+        let r3 = core_t_dispatch(mut srv, c0, bad)
+        assert r3.contains("\"code\":\"bad_request\"") && core_t_log_lines(log.clone()) == 1u64
+        // Revealing a saved secret is refused; there is no command that prints a value.
+        let reveal = "{\"v\":1,\"id\":\"rv\",\"op\":\"power\",\"args\":{\"action\":\"secret.reveal\"}}"
+        let r4 = core_t_dispatch(mut srv, c0, reveal)
+        assert r4.contains("\"code\":\"forbidden\"") && r4.contains("no command that reveals") && core_t_log_lines(log.clone()) == 1u64
+    }
+}
+
+test "the folded secret socket keeps a saved secret only after the person approves" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Signals.Live, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Tty.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.Unsafe, std.os.Libc, SystemCryptoOs, SystemCrypto.Live, CoreApprover.Fake(true, ""), CoreSealKeys.File("") } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodyagent-core")?
+        defer core_t_cleanup(move tmp)
+        let home = "${tmp.path()}/home"
+        let log = "${tmp.path()}/approvals.log"
+        std.sys.Env.Test.set("HOME", "${tmp.path()}/fakehome")
+        std.sys.Env.Test.set("BLOODYAGENT_HOME", home.clone())
+        std.sys.Env.Test.set("BLOODYAGENT_TEST_APPROVAL_LOG", log.clone())
+        std.sys.Env.Test.set("BLOODYAGENT_TEST_SEAL_DIR", "${tmp.path()}/sealkeys")
+        let cfg = secrets_prod_vault(home.clone())
+        let t = secrets_now()
+        let req = st_request("ivy", "gh", "GitHub token", "token", st_header_dest("api.github.com"), 3600u64, "false", t.wall, t.mono)
+        let made = secrets_request(home.clone(), req, t.wall, t.mono)
+        assert made.ok
+        let srv = core_t_srv(home.clone())?
+        let c0 = core_t_add_conn(mut srv)
+        let legacy_next = core_t_dispatch(mut srv, c0, "{\"op\":\"next\"}")
+        assert legacy_next.contains("\"pending\":{") && legacy_next.contains("\"label\":\"GitHub token\"")
+        let sub = secrets_submit(home.clone(), cfg.clone(), made.record.id.clone(), st_values("token", "s3cret-value"), t.wall, t.mono)
+        assert sub.ok
+        // Keep through the old form op: approved once, value never printed.
+        let kept = core_t_dispatch(mut srv, c0, "{\"op\":\"keep\",\"id\":\"gh\"}")
+        assert kept.contains("\"ok\":true") && kept.contains("\"kept\":\"gh\"") && core_t_log_lines(log.clone()) == 1u64
+        assert !kept.contains("s3cret-value")
+        let st = secrets_find(secrets_state(home.clone()), "gh".clone())
+        match st {
+            .Some(pair) => assert pair.1.status == "kept",
+            .None => assert false,
+        }
+        // A bot-marked connection is refused before the prompt.
+        let c1 = core_t_add_conn(mut srv)
+        let _ = core_t_dispatch(mut srv, c1, "{\"v\":1,\"id\":\"hi\",\"op\":\"ping\",\"caller\":\"bot:ivy\"}")
+        let refused = core_t_dispatch(mut srv, c1, "{\"op\":\"keep\",\"id\":\"gh\"}")
+        assert refused.contains("\"ok\":false") && refused.contains("bot-started") && core_t_log_lines(log.clone()) == 1u64
+    }
+}
+
+test "core leases: fenced ops through the core journal notes, expiry is swept, wrong fences are refused" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Signals.Live, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Tty.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.Unsafe, std.os.Libc, SystemCryptoOs, SystemCrypto.Live, CoreApprover.Fake(true, ""), CoreSealKeys.File("") } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodyagent-core")?
+        defer core_t_cleanup(move tmp)
+        let home = "${tmp.path()}/home"
+        std.sys.Env.Test.set("HOME", "${tmp.path()}/fakehome")
+        std.sys.Env.Test.set("BLOODYAGENT_HOME", home.clone())
+        std.sys.Env.Test.set("BLOODYAGENT_TEST_SEAL_DIR", "${tmp.path()}/sealkeys")
+        let srv = core_t_srv(home.clone())?
+        let c0 = core_t_add_conn(mut srv)
+        let req = core_t_dispatch(mut srv, c0, "{\"v\":1,\"id\":\"l1\",\"op\":\"lease\",\"args\":{\"computer\":\"boat\",\"event\":\"request\",\"bot\":\"ivy\",\"reason\":\"screen\"}}")
+        assert req.contains("\"accepted\":true") && req.contains("\"code\":\"granted\"") && req.contains("\"holder\":\"ivy\"") && req.contains("\"fence\":1")
+        let hold = core_t_dispatch(mut srv, c0, "{\"v\":1,\"id\":\"l2\",\"op\":\"lease\",\"args\":{\"computer\":\"boat\",\"event\":\"input\",\"bot\":\"ivy\",\"fence\":1}}")
+        assert hold.contains("\"accepted\":true")
+        let stale = core_t_dispatch(mut srv, c0, "{\"v\":1,\"id\":\"l3\",\"op\":\"lease\",\"args\":{\"computer\":\"boat\",\"event\":\"input\",\"bot\":\"atlas\",\"fence\":1}}")
+        assert stale.contains("\"accepted\":false")
+        let bad = core_t_dispatch(mut srv, c0, "{\"v\":1,\"id\":\"l4\",\"op\":\"lease\",\"args\":{\"computer\":\"../x\",\"event\":\"tick\"}}")
+        assert bad.contains("\"code\":\"bad_request\"")
+        core_refresh(mut srv)
+        let mut_lease_events = 0u64
+        for e in srv.book.entries {
+            if e.kind == "lease" && e.computer == "boat" {
+                mut_lease_events += 1u64
+            }
+        }
+        assert mut_lease_events >= 2u64
+        assert core_has_live_leases(home.clone())
+        // A lease whose time has passed is gone on the next sweep (and a
+        // fresh core start sweeps before serving anyone).
+        comp_lease_save(comp_computer_dir(home.clone(), "boat".clone()), LeaseState { fence: 7u64, holder: "ivy".clone(), reason: "old".clone(), started_ms: 1u64, expires_ms: 2u64, last_active_ms: 1u64, renewed_ms: 1u64 })?
+        core_lease_sweep(mut srv)
+        let after = comp_lease_peek(home.clone(), "boat".clone())
+        assert after.holder.is_empty()
+        assert !core_has_live_leases(home.clone())
+        let mut_expired_notes = 0u64
+        for e in srv.book.entries {
+            if e.kind == "lease" && e.status == "expired" {
+                mut_expired_notes += 1u64
+            }
+        }
+        assert mut_expired_notes >= 1u64
+    }
+}
+
+test "crash recovery: torn journal tail repaired, old workspace copied once, unfinished claims become unknown once" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Signals.Live, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Tty.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.Unsafe, std.os.Libc, SystemCryptoOs, SystemCrypto.Live, CoreApprover.Fake(true, ""), CoreSealKeys.File("") } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodyagent-core")?
+        defer core_t_cleanup(move tmp)
+        let home = "${tmp.path()}/home"
+        std.sys.Env.Test.set("HOME", "${tmp.path()}/fakehome")
+        std.sys.Env.Test.set("BLOODYAGENT_HOME", home.clone())
+        std.sys.Env.Test.set("BLOODYAGENT_TEST_SEAL_DIR", "${tmp.path()}/sealkeys")
+        let path = journal_path(home.clone())?
+        // Old workspace: no core marker yet. A complete entry, then a write cut
+        // in half by a kill.
+        let e1 = event("agent", "ivy", "Designer")
+        e1.id = 1u64
+        e1.at = 100u64
+        let e2 = event("user", "ivy", "hello")
+        e2.id = 2u64
+        e2.at = 101u64
+        let good = "${std.json.encode(e1)}\n${std.json.encode(e2)}\n"
+        let torn = "${good}{\"id\":3,\"kind\":\"claim\",\"agent\":\"ivy\""
+        std.sys.write_text(path.clone(), torn.clone())?
+        core_upgrade_once(home.clone(), path.clone())
+        let copy = std.sys.Fs.read_text(std.path.join(home.clone(), "events.jsonl.pre-core"))?
+        assert copy == torn
+        assert core_repair_journal(home.clone(), path.clone())
+        let repaired = std.sys.Fs.read_text(path.clone())?
+        assert repaired == good && repaired.ends_with("\n")
+        assert (std.sys.Fs.read_text(std.path.join(home.clone(), "events.jsonl.torn"))?).contains("\"kind\":\"claim\"")
+        // Repair is idempotent and a second upgrade never overwrites the copy.
+        assert core_repair_journal(home.clone(), path.clone())
+        std.sys.write_text(path.clone(), good.replace("Designer", "Design lead"))?
+        core_upgrade_once(home.clone(), path.clone())
+        assert (std.sys.Fs.read_text(std.path.join(home.clone(), "events.jsonl.pre-core"))?) == torn
+        // Claims: id 3 was claimed for job 2 and never finished; id 5 was
+        // claimed for job 4 and did finish.
+        let lines_text = std.sys.Fs.read_text(path.clone())?
+        lines_text = lines_text.replace("Design lead", "Designer")
+        std.sys.write_text(path.clone(), lines_text.clone())?
+        let mut_term = "{\"id\":3,\"kind\":\"claim\",\"agent\":\"ivy\",\"text\":\"provider\",\"parent\":2,\"at\":102}"
+        let dont = "{\"id\":4,\"kind\":\"queued\",\"agent\":\"ivy\",\"text\":\"other job\",\"at\":103}"
+        let c2 = "{\"id\":5,\"kind\":\"claim\",\"agent\":\"ivy\",\"text\":\"provider\",\"parent\":4,\"at\":104}"
+        let done = "{\"id\":6,\"kind\":\"reply\",\"agent\":\"ivy\",\"text\":\"ok\",\"parent\":4,\"at\":105}"
+        std.sys.write_text(path.clone(), "${std.sys.Fs.read_text(path.clone())?}${mut_term}\n${dont}\n${c2}\n${done}\n")?
+        let srv = core_t_srv(home.clone())?
+        core_recover_claims(mut srv)
+        core_recover_claims(mut srv)
+        let n = srv.book.entries.len()
+        assert n == 7u64
+        let last = srv.book.entries[n - 1u64]
+        assert last.kind == "unknown" && last.parent == 2u64 && last.agent == "ivy" && last.text.contains("Outcome unknown")
+        let mut_unknown = 0u64
+        for e in srv.book.entries {
+            if e.kind == "unknown" {
+                mut_unknown += 1u64
+            }
+        }
+        assert mut_unknown == 1u64
+        // The finished job got no unknown mark.
+        let mut_replies = 0u64
+        for e in srv.book.entries {
+            if e.kind == "reply" && e.parent == 4u64 {
+                mut_replies += 1u64
+            }
+        }
+        assert mut_replies == 1u64
+        // The repaired journal reloads as a whole.
+        let again = core_t_srv(home.clone())?
+        core_recover_claims(mut again)
+        assert again.book.entries.len() == 7u64
+    }
+}

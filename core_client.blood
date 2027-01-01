@@ -348,3 +348,29 @@ fn core_sub_close(raw: i32) needs { std.os.Libc } {
         std.os.close_quiet(std.os.from_raw(raw))
     }
 }
+
+// Holds a connection open so the core stays alive while a person-facing form
+// (or a wait for one) is attached. Returns the raw descriptor, or -1.
+fn core_hold_open(home: str) -> i32 needs { std.sys.Fs, std.sys.Unix, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio, std.os.Libc } {
+    let _ = core_ensure_running(home.clone(), 2_000u64)
+    let sock = core_sock_path(home)
+    if !(std.sys.Fs.exists(sock.clone()) ?? false) {
+        return -1i32
+    }
+    let fd = match (try { std.sys.Unix.connect(sock.clone())? }) {
+        .Ok(f) => f,
+        .Err(_) => return -1i32,
+    }
+    let raw = std.os.into_raw(move fd)
+    let line = "{\"v\":1,\"id\":\"hold\",\"op\":\"hold\"}\n"
+    if !core_client_write_raw(raw, line) {
+        std.os.close_quiet(std.os.from_raw(raw))
+        return -1i32
+    }
+    let ack = core_client_read_raw(raw, CORE_MAX_LINE, 1_000i32)
+    if ack.is_empty() || !ack.contains("\"held\":true") {
+        std.os.close_quiet(std.os.from_raw(raw))
+        return -1i32
+    }
+    raw
+}

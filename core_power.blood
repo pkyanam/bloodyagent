@@ -1,0 +1,265 @@
+namespace bloodyagent
+
+// Raising power, end to end: bind the request, ask the person through
+// CoreApprover, use the approval once, then do the thing and seal the file it
+// changed. Everything here runs inside the core only.
+
+struct CorePowerOut {
+    ok: bool = false,
+    stdout: str = "",
+    stderr: str = "",
+    exit: u64 = 0u64,
+    code: str = "",
+    message: str = "",
+}
+
+fn core_sha256_hex(text: str) -> Option<str> needs { SystemCrypto } {
+    let bytes = std.bytes.of_str(text.clone())
+    let h = try { SystemCrypto.sha256(bytes.view_of())? } catch { CryptFailure { .. } => return .None }
+    .Some(std.enc.hex_str(h))
+}
+
+fn core_random_nonce() -> str needs { std.sys.Random } {
+    let bytes = std.sys.Random.bytes(16u64) ?? return ""
+    std.enc.hex_str(bytes.view_of())
+}
+
+// The digest a person's approval is bound to: the exact action, its exact
+// arguments, this request's nonce and its short expiry.
+fn core_power_digest(action: str, argv: Vec<str>, nonce: str, expires_ms: u64) -> str needs { SystemCrypto } {
+    let body = "bloodyagent-power-v1\n${action}\n${core_join_argv(argv)}\n${nonce}\n${expires_ms}"
+    core_sha256_hex(body) ?? ""
+}
+
+fn core_power_action_of_argv(argv: Vec<str>) -> str {
+    if argv.is_empty() {
+        return "access.status".clone()
+    }
+    if argv[0] != "access" {
+        return ""
+    }
+    let sub = argv.get_cloned(1u64).unwrap_or("status")
+    if sub == "full" {
+        return "access.full".clone()
+    }
+    if sub == "off" {
+        return "access.off".clone()
+    }
+    if sub == "limits" {
+        return "access.limits".clone()
+    }
+    if sub == "policy" {
+        return "access.policy".clone()
+    }
+    "access.status".clone()
+}
+
+fn core_argv_has_flag(argv: Vec<str>, flag: str) -> bool {
+    for a in argv {
+        if a == flag || a.starts_with("${flag}=") {
+            return true
+        }
+    }
+    false
+}
+
+// `access full` only changes something with --confirm, `access limits` only
+// with a limit flag, `access off` always. Reads and previews stay ordinary.
+fn core_access_needs_power(argv: Vec<str>) -> bool {
+    if argv.len() < 2u64 || argv[0] != "access" {
+        return false
+    }
+    let sub = argv[1]
+    if sub == "off" {
+        return true
+    }
+    if sub == "full" {
+        return core_argv_has_flag(argv, "--confirm") || core_argv_has_flag(argv, "--yes")
+    }
+    if sub == "limits" {
+        for flag in ["--daily-dollars", "--computers", "--steps", "--turn-seconds", "--output-bytes", "--call-dollars"] {
+            if core_argv_has_flag(argv, flag) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+// Runs the real access command and captures its stdout/stderr without ever
+// letting its error path reach Process.exit.
+fn core_access_capture(home: str, argv: Vec<str>, g_json: bool) -> CorePowerOut needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let cleaned: Vec<str> = []
+    for a in argv {
+        if a != "--json" {
+            cleaned.push(a.clone())
+        }
+    }
+    let sub = cleaned.get_cloned(1u64).unwrap_or("status")
+    let sub_args: Vec<str> = if cleaned.len() > 2u64 { cleaned[2..].to_vec() } else { Vec.new<str>() }
+    provide { std.sys.Stdio.Capture } {
+        let failed = ""
+        try {
+            if sub == "full" {
+                access_cmd_full(home.clone(), sub_args.clone(), g_json)?
+            } else if sub == "off" {
+                access_cmd_off(home.clone(), sub_args.clone(), g_json)?
+            } else if sub == "limits" {
+                access_cmd_limits(home.clone(), sub_args.clone(), g_json)?
+            } else {
+                fail comp_fail("unknown access command", 0, "usage")
+            }
+        } catch {
+            CompFailure { message } => { failed = message }
+            std.sys.IoError { path, .. } => { failed = path }
+        }
+        let so = try { std.sys.Stdio.Capture.stdout_text()? } catch { std.Malformed { .. } => "" }
+        let se = try { std.sys.Stdio.Capture.stderr_text()? } catch { std.Malformed { .. } => "" }
+        if !failed.is_empty() {
+            if g_json {
+                CorePowerOut { ok: false, stdout: "{\"ok\":false,\"command\":\"access\",\"error\":{\"message\":${std.json.encode(boat_sanitize_inline(failed, 600))}}}\n", stderr: se, exit: 1u64, code: "command_failed", message: failed }
+            } else {
+                CorePowerOut { ok: false, stdout: so, stderr: "${se}access: ${boat_sanitize_inline(failed, 600)}\n", exit: 1u64, code: "command_failed", message: failed }
+            }
+        } else {
+            CorePowerOut { ok: true, stdout: so, stderr: se, exit: 0u64 }
+        }
+    }
+}
+
+fn core_access_sealed_after_save(home: str) -> bool needs { std.sys.Fs, SystemCrypto, CoreSealKeys } {
+    let path = access_path(home.clone())
+    if !(std.sys.Fs.exists(path.clone()) ?? false) {
+        return false
+    }
+    let content = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => return false,
+        std.Malformed { .. } => return false,
+    }
+    core_seal_write(home.clone(), "access.json".clone(), content)
+}
+
+// The seal check. access.json is a config file that raises power, so a copy
+// the core did not seal is not trusted: it is kept for inspection, replaced
+// with the safe default, sealed, and the person is told in the journal.
+fn core_access_seal_guard(mut srv: CoreSrv) needs { std.sys.Fs, std.sys.Clock, SystemCrypto, CoreSealKeys } {
+    let path = access_path(srv.home.clone())
+    if !(std.sys.Fs.exists(path.clone()) ?? false) {
+        return
+    }
+    if core_seal_verify(srv.home.clone(), "access.json".clone()) {
+        return
+    }
+    let old = try { std.sys.Fs.read(path.clone())? } catch { std.sys.IoError { .. } => Vec.new<u8>() }
+    let _ = core_private_write(std.path.join(srv.home.clone(), "access.json.unsealed"), old.to_str() ?? "")
+    let _ = secrets_try_remove(path.clone())
+    let saved = try { access_save(srv.home.clone(), access_default())? } catch { CompFailure { .. } => return }
+    let _ = saved
+    let _ = core_access_sealed_after_save(srv.home.clone());
+    let text = "Access settings had no valid seal (edited outside bloody core). They were reset: full access is off and limits are the defaults. The previous file is kept as access.json.unsealed."
+    let e = event("error", "workspace", text.clone())
+    try { srv.book.append(srv.path.clone(), move e)? } catch { std.sys.IoError { .. } => {} }
+    core_refresh(mut srv)
+}
+
+// Executes one raising call inside the core: approval first, then the action.
+fn core_power_execute(mut srv: CoreSrv, action: str, argv: Vec<str>, id_in: str) -> CorePowerOut needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Random, std.Unsafe, SystemCryptoOs, SystemCrypto, CoreSealKeys, CoreApprover } {
+    if !core_power_action_known(action) {
+        return CorePowerOut { code: "bad_request".clone(), message: "Unknown power action." }
+    }
+    let mut_argv = argv.clone()
+    if action == "access.policy" {
+        return CorePowerOut { code: "not_implemented".clone(), message: "Policy changes are not wired through the core yet; nothing was asked or changed." }
+    }
+    if action == "pair.device" || action == "server.local" || action == "source.grant" || action == "source.reenable" {
+        return CorePowerOut { code: "not_implemented".clone(), message: "This setting is not wired through the core yet; nothing was asked or changed." }
+    }
+    if action == "secret.reveal" || action == "secret.read" {
+        return CorePowerOut { code: "forbidden".clone(), message: "There is no command that reveals a saved secret. The value stays in the vault." }
+    }
+    let now = core_now_ms()
+    let expires_ms = now + CORE_APPROVAL_TTL_MS
+    let nonce = core_random_nonce()
+    if nonce.is_empty() {
+        return CorePowerOut { code: "approval_unavailable".clone(), message: "Could not make a one-time request nonce." }
+    }
+    let digest = core_power_digest(action.clone(), mut_argv.clone(), nonce.clone(), expires_ms)
+    if digest.is_empty() {
+        return CorePowerOut { code: "approval_unavailable".clone(), message: "Could not bind the request for approval." }
+    }
+    let tense = if action == "secret.keep" { "keep this secret" } else { "raise access" }
+    let approval = CoreApprover.approve("Confirm this change in bloodyagent: ${tense}".clone(), digest.clone())
+    srv.approval_calls += 1u64
+    srv.last_approval_digest = digest.clone()
+    srv.last_approval_until_ms = expires_ms
+    srv.approval_used = true
+    if !approval.ok {
+        let code = if approval.code.is_empty() { "denied".clone() } else { approval.code.clone() }
+        let msg = if code == "approval_unavailable" {
+            "No person approval is available here. On macOS this needs Touch ID or the login password; without a screen, ask the account owner at their terminal (Linux) or run bots as a separate user. Nothing changed."
+        } else {
+            "The person did not approve. Nothing changed."
+        }
+        return CorePowerOut { code, message: msg }
+    }
+    // The person just approved this exact digest. It is unused until the check
+    // below, and whether or not it passes it can never be used a second time.
+    srv.approval_used = false
+    if !core_approval_usable(srv.last_approval_digest.clone(), digest.clone(), srv.last_approval_until_ms, srv.approval_used, core_now_ms()) {
+        srv.approval_used = true
+        return CorePowerOut { code: "approval_expired".clone(), message: "The approval expired before it was used. Nothing changed." }
+    }
+    srv.approval_used = true
+    if action == "secret.keep" {
+        let res = secrets_keep(srv.home.clone(), id_in.clone())
+        if !res.ok {
+            return CorePowerOut { code: "not_kept".clone(), message: res.message }
+        }
+        let refs = secrets_refs_of(secrets_prod_vault(srv.home.clone()), res.record.clone(), core_wall_s())
+        return CorePowerOut { ok: true, stdout: "{\"ok\":true,\"kept\":${std.json.encode(res.record.id)},\"refs\":${refs}}\n".clone() }
+    }
+    if !action.starts_with("access.") {
+        return CorePowerOut { code: "not_implemented".clone(), message: "This setting is not wired through the core yet; nothing changed." }
+    }
+    let g_json = core_argv_has_flag(mut_argv.clone(), "--json")
+    let out = core_access_capture(srv.home.clone(), mut_argv.clone(), g_json)
+    if out.ok {
+        let _ = core_access_sealed_after_save(srv.home.clone())
+    }
+    out
+}
+
+// approval is valid when it is unused, not expired, and bound to this digest.
+fn core_approval_usable(bound_digest: str, digest: str, expires_ms: u64, used: bool, now_ms: u64) -> bool {
+    if used || bound_digest.is_empty() || bound_digest != digest {
+        return false
+    }
+    now_ms <= expires_ms
+}
+
+test "approval is single use, bound to the digest and only valid for seconds" {
+    let d = "abc123"
+    assert core_approval_usable(d, d, 1_000u64, false, 999u64)
+    assert core_approval_usable(d, d, 1_000u64, false, 1_000u64)
+    assert !core_approval_usable(d, d, 1_000u64, false, 1_001u64)
+    assert !core_approval_usable(d, d, 1_000u64, true, 999u64)
+    assert !core_approval_usable(d, "other", 1_000u64, false, 999u64)
+    assert !core_approval_usable("", d, 1_000u64, false, 999u64)
+    assert CORE_APPROVAL_TTL_MS > 0u64 && CORE_APPROVAL_TTL_MS <= 30_000u64
+}
+
+test "access calls split into ordinary previews and raising changes" {
+    assert !core_access_needs_power(["access", "status"])
+    assert !core_access_needs_power(["access", "full", "--workspace", "--until", "1h"])
+    assert core_access_needs_power(["access", "full", "--workspace", "--until", "1h", "--confirm"])
+    assert core_access_needs_power(["access", "full", "--workspace", "--until", "1h", "--confirm", "--json"])
+    assert core_access_needs_power(["access", "off", "--workspace"])
+    assert !core_access_needs_power(["access", "limits", "--workspace"])
+    assert core_access_needs_power(["access", "limits", "--workspace", "--steps", "5"])
+    assert core_access_needs_power(["access", "limits", "--steps=5"])
+    assert !core_access_needs_power(["agent", "list"])
+    assert core_power_action_of_argv(["access", "full", "--confirm"]) == "access.full"
+    assert core_power_action_of_argv(["access", "off", "--workspace"]) == "access.off"
+    assert core_power_action_of_argv(["access", "limits", "--steps", "5"]) == "access.limits"
+    assert core_power_action_of_argv(["agent", "list"]) == ""
+}
