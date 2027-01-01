@@ -1,10 +1,11 @@
 namespace bloodyagent
 
-// Boat HTTP transport for the shared computer client. Like boat_http.blood,
-// curl reads its URL, headers, body and credential from a stdin config file;
-// argv never carries a token. This transport adds arbitrary methods, timeouts,
-// response size caps, Retry-After headers and bounded retries for documented
-// retryable failures.
+// Boat HTTP transport for the shared computer client. Drop-in replacement
+// for computer_http.blood on the COMPUTER branch: the public types and helper
+// functions stay the same, while all transport goes through network.blood
+// (system TLS/NSURLSession on macOS, curl+OpenSSL 3.5+ on Linux). Credentials
+// stay in memory and never enter argv, logs or errors. No redirects, cookies,
+// cache or proxies. Retry-After headers and bounded retries are preserved.
 
 const COMP_USER_AGENT: str = "bloodyagent/0.3.0"
 const COMP_HTTP_TIMEOUT_MS: u64 = 30_000u64
@@ -104,71 +105,12 @@ fn comp_pad3(n: u64) -> str {
     }
 }
 
-// curl --max-time accepts fractional seconds. Keep a 100 ms floor.
-fn comp_seconds_arg(ms: u64) -> str {
-    let value = if ms < 100u64 { 100u64 } else { ms }
-    "${value / 1000}.${comp_pad3(value % 1000)}"
-}
-
 fn comp_sleep_ms(ms: u64) needs { std.sys.Clock } {
     let value = if ms > 0u64 { ms } else { 1u64 }
     std.sys.Clock.sleep(std.time.millis(value.to_i64()))
 }
 
-fn comp_build_curl_config(req: CompRequestSpec, header_path: str) -> str {
-    let b = std.bytes.Bytes.new()
-    b.push_str("url = ")
-    b.push_str(std.json.encode(req.url))
-    b.push_byte(10)
-    b.push_str("request = ")
-    b.push_str(std.json.encode(req.method))
-    b.push_byte(10)
-    for h in req.headers {
-        b.push_str("header = ")
-        b.push_str(std.json.encode("${h.name}: ${h.value}"))
-        b.push_byte(10)
-    }
-    if req.has_body {
-        b.push_str("data-binary = ")
-        b.push_str(std.json.encode(req.body))
-        b.push_byte(10)
-    }
-    b.push_str("dump-header = ")
-    b.push_str(std.json.encode(header_path))
-    b.push_byte(10)
-    b.to_str() ?? ""
-}
 
-fn comp_parse_retry_after(headers_text: str) -> u64 {
-    for line in headers_text.lines() {
-        let clean = line.trim()
-        let lower = std.text.ascii_lower_str(clean)
-        if lower.starts_with("retry-after:") {
-            let value = clean[12..].trim()
-            let seconds = std.num.parse_u64(value) ?? 0
-            if seconds > 0 && seconds <= 86_400 {
-                return seconds
-            }
-        }
-    }
-    0
-}
-
-fn comp_parse_framed_response(stdout: str, max_bytes: u64) -> CompHttpResponse fails { CompFailure } {
-    if stdout.len() > max_bytes + 64 {
-        fail comp_fail("Boat response exceeded the size limit", 0, "too_large")
-    }
-    let split = std.text.rfind(stdout, "\n") ?? fail comp_fail("Boat response was not framed", 0, "transport")
-    let body = stdout[0..split].clone()
-    if body.len() > max_bytes {
-        fail comp_fail("Boat response exceeded the size limit", 0, "too_large")
-    }
-    let code = std.num.parse_u64(stdout[split + 1..]) ?? fail comp_fail("Boat response had an invalid HTTP status", 0, "transport")
-    if code < 100 || code > 599 {
-        fail comp_fail("Boat response had an invalid HTTP status", 0, "transport")
-    }
-    CompHttpResponse { status: code.to_u16(), body, retry_after: 0 }
-}
 
 fn comp_check_url(url: str) fails { CompFailure } {
     if !url.starts_with("https://") && !url.starts_with("http://") {
@@ -205,50 +147,69 @@ fn comp_check_headers(headers: Vec<CompHeader>) fails { CompFailure } {
     }
 }
 
-fn comp_http_once(req: CompRequestSpec, tmp_dir: str) -> CompHttpResponse needs { std.sys.Process, std.sys.Fs } fails { CompFailure } {
+fn comp_parse_retry_after_headers(headers: Vec<NetworkHeader>) -> u64 {
+    for h in headers {
+        if std.text.eq_ignore_ascii_case(h.name, "Retry-After") {
+            let value = h.value.trim()
+            let seconds = std.num.parse_u64(value) ?? 0
+            if seconds > 0 && seconds <= 86_400 {
+                return seconds
+            }
+        }
+    }
+    0
+}
+
+fn comp_network_request(req: CompRequestSpec) -> NetworkRequest {
+    let headers: Vec<NetworkHeader> = []
+    for h in req.headers {
+        headers.push(NetworkHeader { name: h.name.clone(), value: h.value.clone() })
+    }
+    let body = if req.has_body { std.bytes.of_str(req.body) } else { Vec.new<u8>() }
+    NetworkRequest {
+        method: req.method.clone(),
+        url: req.url.clone(),
+        headers,
+        body,
+        upload_file: "",
+        timeout_ms: req.timeout_ms,
+        max_bytes: req.max_bytes,
+        follow_redirects: 0u32,
+        allow_plain_http_local: req.url.starts_with("http://"),
+    }
+}
+
+fn comp_http_once(req: CompRequestSpec, tmp_dir: str) -> CompHttpResponse
+    needs {std.sys.Clock,  NetworkNative, std.sys.Process, std.sys.Fs }
+    fails { CompFailure } {
+    let _ = tmp_dir
     comp_check_url(req.url)?
     comp_check_headers(req.headers)?
-    let header_path = "${tmp_dir}/hdr-${comp_hex_u64(std.perf.now_ns())}.tmp"
-    let cfg = comp_build_curl_config(req, header_path)
-    let cmd = std.sys.command("/usr/bin/curl")
-    for arg in ["-q", "--silent", "--globoff", "--max-time", comp_seconds_arg(req.timeout_ms), "--connect-timeout", "10",
-                "--max-filesize", "${req.max_bytes}", "--proto", "=https,http", "--write-out", "\\n%{http_code}", "--config", "-"] {
-        std.sys.arg(mut cmd, arg)
-    }
-    let pipe = try { std.sys.spawn_stdin(cmd)? } catch {
-        std.sys.IoError { .. } => fail comp_fail("could not start /usr/bin/curl", 0, "transport")
-    }
-    try { pipe.write_all(cfg)? } catch {
-        std.sys.IoError { .. } => {
-            pipe.abort()
-            fail comp_fail("could not send the Boat request", 0, "transport")
+    let nr = comp_network_request(req)
+    let response = try { network_send(nr)? } catch {
+        NetworkFailure { kind, .. } => {
+            if kind == .Timeout {
+                fail comp_fail("Boat request timed out after ${req.timeout_ms} ms", 0, "timeout")
+            } else if kind == .TooLarge {
+                fail comp_fail("Boat response exceeded the size limit", 0, "too_large")
+            } else if kind == .InvalidUrl {
+                fail comp_fail("Boat request URL is not HTTP(S)", 0, "invalid")
+            } else if kind == .InvalidHeader {
+                fail comp_fail("Boat request has an invalid header name", 0, "invalid")
+            }
+            fail comp_fail("Boat request transport failed", 0, "transport")
         }
-    }
-    pipe.close_stdin()
-    let out = try { pipe.close()? } catch {
         std.sys.IoError { .. } => fail comp_fail("Boat request transport failed", 0, "transport")
     }
-    let headers_text = ""
-    if std.sys.Fs.exists(header_path) ?? false {
-        headers_text = std.sys.Fs.read_text(header_path) ?? ""
-        std.sys.Fs.remove(header_path) ?? ()
+    if response.body.len() > req.max_bytes {
+        fail comp_fail("Boat response exceeded the size limit", 0, "too_large")
     }
-    if out.status != (std.sys.Exit.Code { code: 0 }) {
-        let exit_code = match out.status {
-            .Code { code } => code
-            .Signal { number } => number
-            .Unknown => 255
-        }
-        if exit_code == 28 {
-            fail comp_fail("Boat request timed out after ${req.timeout_ms} ms", 0, "timeout")
-        }
-        if exit_code == 63 {
-            fail comp_fail("Boat response exceeded the size limit", 0, "too_large")
-        }
-        fail comp_fail("Boat request transport failed (curl exit ${exit_code})", 0, "transport")
+    let retry_after = comp_parse_retry_after_headers(response.headers)
+    CompHttpResponse {
+        status: response.status,
+        body: response.body.into_str_lossy(),
+        retry_after,
     }
-    let parsed = comp_parse_framed_response(out.stdout, req.max_bytes)?
-    CompHttpResponse { status: parsed.status, body: parsed.body, retry_after: comp_parse_retry_after(headers_text) }
 }
 
 fn comp_parse_api_error(body: str) -> CompApiError {
@@ -365,7 +326,7 @@ fn comp_with_org(path: str, org: str) -> str {
     boat_with_org(path, org)
 }
 
-fn comp_api(c: CompClient, call: CompCall) -> CompHttpResponse needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { CompFailure } {
+fn comp_api(c: CompClient, call: CompCall) -> CompHttpResponse needs { NetworkNative, std.sys.Process, std.sys.Clock, std.sys.Fs } fails { CompFailure } {
     let headers = comp_header_list()
     comp_add_header(mut headers, "Accept", "application/json")
     comp_add_header(mut headers, "Authorization", "Bearer ${c.token}")
@@ -443,7 +404,7 @@ fn comp_api(c: CompClient, call: CompCall) -> CompHttpResponse needs { std.sys.P
     fail comp_fail("${call.what} failed after retries (last wait ${last_wait}s)", 0, "retry")
 }
 
-test "computer curl config keeps credentials out of argv and adds headers" {
+test "computer requests keep credentials out of URLs and argv" {
     let headers = comp_header_list()
     comp_add_header(mut headers, "Authorization", "Bearer boat_dummy")
     comp_add_header(mut headers, "Idempotency-Key", "key-1")
@@ -456,25 +417,20 @@ test "computer curl config keeps credentials out of argv and adds headers" {
         timeout_ms: 1500,
         max_bytes: 1024,
     }
-    let cfg = comp_build_curl_config(req, "/tmp/hdr.tmp")
-    assert cfg.contains("url = \"https://boat.dev/api/v1/sandboxes\"")
-    assert cfg.contains("request = \"POST\"")
-    assert cfg.contains("header = \"Authorization: Bearer boat_dummy\"")
-    assert cfg.contains("header = \"Idempotency-Key: key-1\"")
-    assert cfg.contains("data-binary = \"{\\\"type\\\":\\\"default\\\"}\"")
-    assert cfg.contains("dump-header = \"/tmp/hdr.tmp\"")
-    assert comp_seconds_arg(1500) == "1.500"
-    assert comp_seconds_arg(30_000) == "30.000"
-    assert comp_seconds_arg(10) == "0.100"
+    let nr = comp_network_request(req)
+    assert nr.url == "https://boat.dev/api/v1/sandboxes"
+    assert nr.method == "POST"
+    assert nr.headers[0].name == "Authorization" && nr.headers[0].value == "Bearer boat_dummy"
+    assert nr.headers[1].name == "Idempotency-Key" && nr.headers[1].value == "key-1"
+    assert std.text.from_utf8(nr.body)? == "{\"type\":\"default\"}"
+    assert nr.timeout_ms == 1500u64 && nr.max_bytes == 1024u64
+    assert nr.follow_redirects == 0u32
+    let fake: Vec<NetworkHeader> = []
+    fake.push(NetworkHeader { name: "Retry-After", value: "7" })
+    assert comp_parse_retry_after_headers(fake) == 7u64
 }
 
 test "computer transport parses retry-after, frames and error envelopes" {
-    assert comp_parse_retry_after("HTTP/1.1 429 Too Many\r\nRetry-After: 7\r\nX: y\r\n") == 7
-    assert comp_parse_retry_after("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n") == 0
-    let resp = comp_parse_framed_response("{\"ok\":true}\n200", 1024)?
-    assert resp.status == 200 && resp.body == "{\"ok\":true}"
-    assert (try { comp_parse_framed_response("body\nnot-a-status", 1024)? }).is_err()
-    assert (try { comp_parse_framed_response("xx\n200", 1)? }).is_err()
     let err = comp_parse_api_error("{\"ok\":false,\"code\":\"rate_limited\",\"message\":\"slow\\nnow\",\"error\":{\"details\":{\"retryAfter\":3}}}")
     assert err.code == "rate_limited"
     assert comp_body_retry_seconds("{\"ok\":false,\"error\":{\"details\":{\"retryAfter\":3}}}") == 3

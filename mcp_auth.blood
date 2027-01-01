@@ -193,7 +193,7 @@ fn mcp_discover_auth_server(
     issuer: str,
     timeout_ms: u64,
     allow: McpNetPolicy,
-) -> McpAuthMetadata needs { std.sys.Process, std.sys.Clock, std.sys.Dns } fails { McpFailure } {
+) -> McpAuthMetadata needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Fs, NetworkNative, SystemCrypto } fails { McpFailure } {
     if !mcp_url_issuer_ok(issuer) {
         fail mcp_failure("authorization server issuer is not a valid HTTPS issuer")
     }
@@ -320,7 +320,7 @@ fn mcp_discover_protected_resource(
     www: McpWwwAuthenticate,
     timeout_ms: u64,
     allow: McpNetPolicy,
-) -> McpProtectedResource needs { std.sys.Process, std.sys.Clock, std.sys.Dns } fails { McpFailure } {
+) -> McpProtectedResource needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Fs, NetworkNative, SystemCrypto } fails { McpFailure } {
     let resource = mcp_canonical_resource(server_url)?
     let headers = Vec.new<McpHeader>()
     headers.push(mcp_header("Accept", "application/json"))
@@ -416,7 +416,7 @@ fn mcp_register_client(
     redirect_uri: str,
     timeout_ms: u64,
     allow: McpNetPolicy,
-) -> McpClientIdentity needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Fs, McpSecrets } fails { McpFailure } {
+) -> McpClientIdentity needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Fs, McpSecrets, NetworkNative, SystemCrypto } fails { McpFailure } {
     if server.client_id.is_empty() || server.client_id == MCP_CLIENT_ID {
         if server.client_id == MCP_CLIENT_ID || meta.cimd_supported {
             return McpClientIdentity {
@@ -574,7 +574,7 @@ fn mcp_token_request(
     identity: McpClientIdentity,
     timeout_ms: u64,
     allow: McpNetPolicy,
-) -> McpTokenResponse needs { std.sys.Process, std.sys.Clock, std.sys.Dns, SystemCrypto } fails { McpFailure } {
+) -> McpTokenResponse needs { std.sys.Process, std.sys.Clock, std.sys.Dns, SystemCrypto, std.sys.Fs, NetworkNative } fails { McpFailure } {
     let form_pairs = Vec.new<(str, str)>()
     for p in pairs { form_pairs.push((p.0.clone(), p.1.clone())) }
     let headers = Vec.new<McpHeader>()
@@ -781,7 +781,7 @@ fn mcp_oauth_refresh_token(
     server: McpServer,
     root: str,
     failed_access: str,
-) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Fs, McpSecrets, SystemCrypto } fails { McpFailure } {
+) -> str needs { NetworkNative, std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Fs, McpSecrets, SystemCrypto } fails { McpFailure } {
     let lock_dir = mcp_locks_dir(root)
     mcp_private_dir(lock_dir)?
     let path = mcp_refresh_lock_path(root, server.id)
@@ -831,7 +831,7 @@ fn mcp_oauth_refresh_token(
 fn mcp_oauth_ensure_token(
     server: McpServer,
     root: str,
-) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Fs, McpSecrets, SystemCrypto } fails { McpFailure } {
+) -> str needs { NetworkNative, std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Fs, McpSecrets, SystemCrypto } fails { McpFailure } {
     if server.auth == "client_credentials" {
         let meta = mcp_load_token_meta(root, server.id)?
         let current = mcp_secret_get(server.id, "access_token")? ?? ""
@@ -855,7 +855,7 @@ fn mcp_oauth_ensure_token(
 
 // ---- Client credentials ----------------------------------------------------
 
-fn mcp_client_credentials_token(server: McpServer, root: str) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Fs, McpSecrets, SystemCrypto } fails { McpFailure } {
+fn mcp_client_credentials_token(server: McpServer, root: str) -> str needs { NetworkNative, std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Fs, McpSecrets, SystemCrypto } fails { McpFailure } {
     let lock_dir = mcp_locks_dir(root)
     mcp_private_dir(lock_dir)?
     let lock = try { std.sys.Fs.lock_path_within("${lock_dir}/${server.id}.refresh.lock", std.time.seconds(10))? } catch {
@@ -1038,7 +1038,7 @@ fn mcp_exchange_authorization_code(
     root: str,
     flow: McpLoginFlow,
     code: str,
-) -> McpTokenMeta needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Fs, McpSecrets, SystemCrypto } fails { McpFailure } {
+) -> McpTokenMeta needs { NetworkNative, std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Fs, McpSecrets, SystemCrypto } fails { McpFailure } {
     let meta_token = McpClientIdentity {
         client_id: flow.client_id.clone(),
         client_secret: flow.client_secret.clone(),
@@ -1071,7 +1071,7 @@ fn mcp_oauth_login(
     server: McpServer,
     root: str,
     timeout_ms: u64,
-) -> McpTokenMeta needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Fs, McpSecrets, std.sys.Net, std.sys.Stdio, SystemCrypto } fails { McpFailure } {
+) -> McpTokenMeta needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Fs, McpSecrets, std.sys.Net, std.sys.Stdio, SystemCrypto, NetworkNative } fails { McpFailure } {
     let prm = mcp_discover_protected_resource(server.url, McpWwwAuthenticate {}, server.timeout_ms, mcp_net_policy_for_server(server.clone()))?
     let issuer = if !server.issuer.is_empty() { server.issuer.clone() } else { prm.authorization_servers[0].clone() }
     let as_meta = mcp_discover_auth_server(issuer, server.timeout_ms, mcp_net_policy_for_server(server.clone()))?
@@ -1144,7 +1144,7 @@ fn mcp_device_request_code(
     server: McpServer,
     root: str,
     timeout_ms: u64,
-) -> McpDeviceCode needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Fs, McpSecrets } fails { McpFailure } {
+) -> McpDeviceCode needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Fs, McpSecrets, NetworkNative, SystemCrypto } fails { McpFailure } {
     let prm = mcp_discover_protected_resource(server.url, McpWwwAuthenticate {}, server.timeout_ms, mcp_net_policy_for_server(server.clone()))?
     let issuer = if !server.issuer.is_empty() { server.issuer.clone() } else { prm.authorization_servers[0].clone() }
     let as_meta = mcp_discover_auth_server(issuer, server.timeout_ms, mcp_net_policy_for_server(server.clone()))?
@@ -1191,7 +1191,7 @@ fn mcp_device_poll_once(
     server: McpServer,
     root: str,
     device: McpDeviceCode,
-) -> Option<McpTokenMeta> needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Fs, McpSecrets, SystemCrypto } fails { McpFailure } {
+) -> Option<McpTokenMeta> needs { NetworkNative, std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Fs, McpSecrets, SystemCrypto } fails { McpFailure } {
     let identity = McpClientIdentity {
         client_id: device.client_id.clone(),
         client_secret: device.client_secret.clone(),
@@ -1233,7 +1233,7 @@ fn mcp_enterprise_exchange(
     idp_identity: McpClientIdentity,
     subject_token: str,
     subject_token_type: str,
-) -> McpTokenMeta needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Fs, McpSecrets, SystemCrypto } fails { McpFailure } {
+) -> McpTokenMeta needs { NetworkNative, std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Fs, McpSecrets, SystemCrypto } fails { McpFailure } {
     let resource = mcp_canonical_resource(server.url)?
     // 1. Token exchange at the enterprise IdP for an ID-JAG.
     let exchange_pairs = Vec.new<(str, str)>()
@@ -1267,14 +1267,14 @@ fn mcp_enterprise_token_exchange(
     identity: McpClientIdentity,
     timeout_ms: u64,
     allow: McpNetPolicy,
-) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Dns, SystemCrypto } fails { McpFailure } {
+) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Dns, SystemCrypto, std.sys.Fs, NetworkNative } fails { McpFailure } {
     let result = mcp_token_request(token_endpoint, pairs, identity.client_id.clone(), identity, timeout_ms, allow)?
     if result.access_token.is_empty() { fail mcp_failure("enterprise token exchange returned no assertion") }
     result.access_token
 }
 
 test "MCP PKCE S256 and PKCE verification" {
-    provide { SystemCrypto.Live, SystemCryptoOs, std.Unsafe } {
+    provide { SystemCrypto.Live, SystemCryptoOs, std.Unsafe, NetworkNative} {
     let p = mcp_pkce_new()?
     assert p.verifier.len() == 43
     assert mcp_pkce_challenge(p.verifier)? == p.challenge
@@ -1309,7 +1309,7 @@ test "MCP issuer callback rules follow RFC 9207" {
 }
 
 test "MCP private_key_jwt assertion uses OS signing and issuer audience" {
-    provide { SystemCrypto.Live, SystemCryptoOs, std.Unsafe, std.sys.Clock.Fixed } {
+    provide { SystemCrypto.Live, SystemCryptoOs, std.Unsafe, std.sys.Clock.Fixed, NetworkNative} {
     let (secret_key, pub_key) = SystemCrypto.keygen()?
     let jwt = mcp_jwt_assertion("client-1", "https://auth.example", secret_key, "auto")?
     let segs = jwt.split(".")
@@ -1348,7 +1348,7 @@ fn mcp_enterprise_login(
     server: McpServer,
     root: str,
     timeout_ms: u64,
-) -> McpTokenMeta needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Fs, McpSecrets, std.sys.Net, std.sys.Stdio, SystemCrypto } fails { McpFailure } {
+) -> McpTokenMeta needs { NetworkNative, std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Fs, McpSecrets, std.sys.Net, std.sys.Stdio, SystemCrypto } fails { McpFailure } {
     let idp_issuer = if !server.idp_issuer.is_empty() { server.idp_issuer.clone() } else { server.issuer.clone() }
     if idp_issuer.is_empty() { fail mcp_failure("enterprise auth needs --idp-issuer") }
     let idp_meta = mcp_discover_auth_server(idp_issuer.clone(), server.timeout_ms, mcp_net_policy_for_server(server.clone()))?

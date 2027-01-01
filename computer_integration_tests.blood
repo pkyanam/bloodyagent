@@ -53,7 +53,7 @@ fn it_ref(home: str, comp_id: str) -> ProviderRef {
     ProviderRef { home: home.clone(), computer: entry, api_url: "", org: "" }
 }
 
-fn it_setup_workspace(home: str, boat: str, comp_id: str) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { CompFailure } {
+fn it_setup_workspace(home: str, boat: str, comp_id: str) -> () needs {bloodyagent.NetworkNative,  std.sys.Fs, std.sys.Clock, std.sys.Process } fails { CompFailure } {
     // Writes registry + boat sandbox state using the fake API directly.
     let reg = comp_registry_default()
     reg.shared = comp_id.clone()
@@ -67,7 +67,7 @@ fn it_setup_workspace(home: str, boat: str, comp_id: str) -> () needs { std.sys.
     comp_state_record(dir, comp_workspace_label(home.clone(), comp_id.clone()), created.id.clone(), "ready")?
 }
 
-fn it_turn(home: str, agent: str, origin: str, prompt: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.Unsafe, SystemCryptoOs } {
+fn it_turn(home: str, agent: str, origin: str, prompt: str) -> str needs {bloodyagent.NetworkNative,  std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.Unsafe, SystemCryptoOs } {
     let turn = Turn { parent: 7u64, agent: agent.clone(), prompt: prompt.clone(), direct: origin == "person", origin: origin.clone() }
     try { computer_agent_turn(home.clone(), turn)? } catch {
         bagvision.Failure { message } => "FAIL: ${message}".clone()
@@ -75,7 +75,7 @@ fn it_turn(home: str, agent: str, origin: str, prompt: str) -> str needs { std.s
     }
 }
 
-fn it_turn_allowed(home: str, agent: str, origin: str, prompt: str, allowed_ids: Vec<str>) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.Unsafe, SystemCryptoOs } {
+fn it_turn_allowed(home: str, agent: str, origin: str, prompt: str, allowed_ids: Vec<str>) -> str needs {bloodyagent.NetworkNative,  std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.Unsafe, SystemCryptoOs } {
     let turn = Turn { parent: 7u64, agent: agent.clone(), prompt: prompt.clone(), direct: origin == "person", origin: origin.clone(), allowed_tool_ids: allowed_ids.clone() }
     try { computer_agent_turn(home.clone(), turn)? } catch {
         bagvision.Failure { message } => "FAIL: ${message}".clone()
@@ -83,14 +83,14 @@ fn it_turn_allowed(home: str, agent: str, origin: str, prompt: str, allowed_ids:
     }
 }
 
-fn it_model_requests_text(model_url: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+fn it_model_requests_text(model_url: str) -> str needs { bloodyagent.NetworkNative, std.sys.Process, std.sys.Fs, std.sys.Clock } {
     let origin = if model_url.ends_with("/v1") { model_url[0..model_url.len() - 3u64].clone() } else { model_url.clone() }
     let c = CompClient { api_base: origin, token: "", tmp_dir: "/tmp", org: "" }
     let res = comp_api(c, CompCall { path: "/__model/requests", what: "fake model requests", idempotent: true, attempts: 1u64 }) ?? return ""
     res.body.clone()
 }
 
-fn it_model_reset(model_url: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+fn it_model_reset(model_url: str) needs { bloodyagent.NetworkNative, std.sys.Process, std.sys.Fs, std.sys.Clock } {
     let origin = if model_url.ends_with("/v1") { model_url[0..model_url.len() - 3u64].clone() } else { model_url.clone() }
     let c = CompClient { api_base: origin, token: "", tmp_dir: "/tmp", org: "" }
     let res = try { comp_api(c, CompCall { method: "POST", path: "/__model/reset", what: "fake model reset", body: "{}", has_body: true, attempts: 1u64 })? }
@@ -122,7 +122,7 @@ fn it_count_requests(home: str, kind: str) -> u64 needs { std.sys.Fs, std.sys.Cl
     n
 }
 
-fn it_success_body(tmp_path: str) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Env.TestControl, std.sys.Stdio, std.sys.Random, std.sys.Net } fails { CompFailure, std.sys.IoError, std.Malformed, bagvision.Failure } {
+fn it_success_body(tmp_path: str) -> () needs {bloodyagent.NetworkNative,  std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Env.TestControl, std.sys.Stdio, std.sys.Random, std.sys.Net } fails { CompFailure, std.sys.IoError, std.Malformed, bagvision.Failure } {
     let tmp = std.r#test.TempDir.with_prefix("bloodyagent-it")?
     defer comp_test_cleanup(move tmp)
     let home = "${tmp.path()}/home"
@@ -211,7 +211,7 @@ fn it_success_body(tmp_path: str) -> () needs { std.sys.Fs, std.sys.Clock, std.s
 }
 
 test "fake Boat success: setup adopted once, exec, files, ports, network, snapshots, viewer, screen, stop/start, fork, delete" {
-    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Signals.Live, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Tty.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.Unsafe, SystemCryptoOs } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Signals.Live, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Tty.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.Unsafe, SystemCryptoOs, NetworkNative} {
         let tmp = std.r#test.TempDir.with_prefix("bloodyagent-it")?
         defer comp_test_cleanup(move tmp)
         try {
@@ -227,7 +227,7 @@ test "fake Boat success: setup adopted once, exec, files, ports, network, snapsh
 }
 
 test "fake Boat failures: 401, 429 retry, timeout retry, 504 create retry and lost create response create once" {
-    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Signals.Live, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Tty.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.Unsafe, SystemCryptoOs } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Signals.Live, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Tty.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.Unsafe, SystemCryptoOs, NetworkNative} {
         let tmp = std.r#test.TempDir.with_prefix("bloodyagent-it")?
         defer comp_test_cleanup(move tmp)
         let home = "${tmp.path()}/home"
@@ -286,7 +286,7 @@ test "fake Boat failures: 401, 429 retry, timeout retry, 504 create retry and lo
 }
 
 test "fake Boat: paging, huge output, cancel before start, vanished sandbox, injection text stays inert data" {
-    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Signals.Live, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Tty.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.Unsafe, SystemCryptoOs } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Signals.Live, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Tty.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.Unsafe, SystemCryptoOs, NetworkNative} {
         let tmp = std.r#test.TempDir.with_prefix("bloodyagent-it")?
         defer comp_test_cleanup(move tmp)
         let home = "${tmp.path()}/home"
@@ -346,7 +346,7 @@ test "fake Boat: paging, huge output, cancel before start, vanished sandbox, inj
 }
 
 test "tool loop: exec, per-bot files, journal events, no approvals under Full, injection output is inert" {
-    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Signals.Live, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Tty.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.Unsafe, SystemCryptoOs } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Signals.Live, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Tty.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.Unsafe, SystemCryptoOs, NetworkNative} {
         let tmp = std.r#test.TempDir.with_prefix("bloodyagent-it")?
         defer comp_test_cleanup(move tmp)
         let home = "${tmp.path()}/home"
@@ -421,7 +421,7 @@ test "tool loop: exec, per-bot files, journal events, no approvals under Full, i
 }
 
 test "full access: no request is created, limits stop, outside stays normal, off applies before the next action" {
-    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Signals.Live, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Tty.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.Unsafe, SystemCryptoOs } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Signals.Live, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Tty.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.Unsafe, SystemCryptoOs, NetworkNative} {
         let tmp = std.r#test.TempDir.with_prefix("bloodyagent-it")?
         defer comp_test_cleanup(move tmp)
         let home = "${tmp.path()}/home"
@@ -538,7 +538,7 @@ test "full access: no request is created, limits stop, outside stays normal, off
 
 // ---- Screen lease, cancellation and CLI integration tests ----
 
-fn it_model_count(model_url: str) -> u64 needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+fn it_model_count(model_url: str) -> u64 needs {bloodyagent.NetworkNative,  std.sys.Process, std.sys.Fs, std.sys.Clock } {
     let text = it_model_requests_text(model_url.clone())
     let doc = try { std.json.Doc.parse(text)? } catch { std.json.Bad { .. } => return 0u64 }
     let node = match doc.root().get("requests") {
@@ -562,7 +562,7 @@ fn it_model_count(model_url: str) -> u64 needs { std.sys.Process, std.sys.Fs, st
     n
 }
 
-fn it_model_tools_text(model_url: str, index: u64) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+fn it_model_tools_text(model_url: str, index: u64) -> str needs {bloodyagent.NetworkNative,  std.sys.Process, std.sys.Fs, std.sys.Clock } {
     let text = it_model_requests_text(model_url.clone())
     let doc = try { std.json.Doc.parse(text)? } catch { std.json.Bad { .. } => return "" }
     let reqs = match doc.root().get("requests") {
@@ -627,7 +627,7 @@ fn it_trigger_cancel(home: str, dir: str, agent: str, mode: str) -> bool needs {
 }
 
 test "screen lease: screenshot, fenced click, person pause, hand-back needs fresh screenshot, cancel before the next model call" {
-    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Signals.Live, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Tty.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.Unsafe, SystemCryptoOs } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Signals.Live, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Tty.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.Unsafe, SystemCryptoOs, NetworkNative} {
         let tmp = std.r#test.TempDir.with_prefix("bloodyagent-it")?
         defer comp_test_cleanup(move tmp)
         let home = "${tmp.path()}/home"
@@ -821,7 +821,7 @@ test "screen lease: screenshot, fenced click, person pause, hand-back needs fres
 }
 
 test "cancel: mid-command cancel and Stop everything stop the remote process and the turn before the next model call" {
-    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Signals.Live, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Tty.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.tasks.PoolTasks, std.Unsafe, SystemCryptoOs } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Signals.Live, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Tty.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.tasks.PoolTasks, std.Unsafe, SystemCryptoOs, NetworkNative} {
         let tmp = std.r#test.TempDir.with_prefix("bloodyagent-it")?
         defer comp_test_cleanup(move tmp)
         let home = "${tmp.path()}/home"
@@ -902,7 +902,7 @@ test "cancel: mid-command cancel and Stop everything stop the remote process and
 }
 
 test "CLI JSON: status, view redaction and secret pipe, screenshot, lease take and hand-back" {
-    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Signals.Live, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Tty.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.Unsafe, SystemCryptoOs } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Signals.Live, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Tty.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.Unsafe, SystemCryptoOs, NetworkNative} {
         let tmp = std.r#test.TempDir.with_prefix("bloodyagent-it")?
         defer comp_test_cleanup(move tmp)
         let home = "${tmp.path()}/home"
@@ -997,7 +997,7 @@ test "CLI JSON: status, view redaction and secret pipe, screenshot, lease take a
 
 
 test "skill allowed-tools hook: offered tools are narrowed and a hidden call is refused even under Full access" {
-    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Signals.Live, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Tty.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.Unsafe, SystemCryptoOs } {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Dns.Live, std.sys.Poll.Live, std.sys.Signals.Live, std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Tty.Live, std.sys.Random.Live, std.sys.TlsRoots.Live, std.Unsafe, SystemCryptoOs, NetworkNative} {
         let tmp = std.r#test.TempDir.with_prefix("bloodyagent-it")?
         defer comp_test_cleanup(move tmp)
         let home = "${tmp.path()}/home"

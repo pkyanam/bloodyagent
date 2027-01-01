@@ -919,7 +919,7 @@ struct FakeConnAction {
     new_sse_raw: i32 = -1,
 }
 
-fn fake_process_conn(conn: std.os.Fd, req: FakeRequest, scenario: str, state_dir: str, extra: str, sse_raw: i32) -> FakeConnAction needs { std.sys.Net, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+fn fake_process_conn(conn: std.os.Fd, req: FakeRequest, scenario: str, state_dir: str, extra: str, sse_raw: i32) -> FakeConnAction needs { std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let body_cut: u64 = if req.body.len() < 700u64 { req.body.len() } else { 700u64 }
     fake_state_append(state_dir.clone(), "requests.log", "${req.method} ${req.path} hver=${fake_req_header(req.clone(), "MCP-Protocol-Version") ?? "none"} hm=${fake_req_header(req.clone(), "Mcp-Method") ?? "none"} body=${req.body[0..body_cut]}")
     // Old HTTP+SSE: GET /mcp opens the stream and sends the endpoint event.
@@ -983,7 +983,7 @@ fn fake_process_conn(conn: std.os.Fd, req: FakeRequest, scenario: str, state_dir
     FakeConnAction { close_conn: true, new_sse_raw: sse_raw }
 }
 
-fn fake_conn_loop(listener: std.os.Fd, scenario: str, state_dir: str, extra: str) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+fn fake_conn_loop(listener: std.os.Fd, scenario: str, state_dir: str, extra: str) needs { std.os.Libc, std.sys.Net, std.sys.Fs, std.sys.Clock } {
     let sse_raw: i32 = -1;
     while true {
         let conn = try { std.sys.Net.accept(listener)? } catch {
@@ -1015,7 +1015,7 @@ fn fake_conn_loop(listener: std.os.Fd, scenario: str, state_dir: str, extra: str
 }
 
 test "MCP fake server foundation speaks a modern session" {
-    provide { std.sys.Host, McpSecrets.Memory, SystemCrypto.Live, SystemCryptoOs, std.Unsafe, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.os.Libc, NetworkNative, McpSecrets.Memory, SystemCrypto.Live, SystemCryptoOs, std.Unsafe, std.tasks.PoolTasks } {
         let tmp = std.test.TempDir.with_prefix("mcp-fake")?
         defer std.test.TempDir.close_quiet(move tmp)
         let state_dir = std.test.TempDir.path(tmp)

@@ -80,7 +80,7 @@ fn probe(cfg: Setup, path: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clo
     log("Processed ${sent} frames offline. No desktop input.")
 }
 
-fn cli() needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Dns, std.sys.Net, McpSecrets, SystemCrypto, std.sys.Tty, std.sys.Random, std.sys.Unix, std.os.Libc, std.Unsafe, SystemCryptoOs } fails { std.sys.IoError } {
+fn cli() needs { std.sys.Poll, NetworkNative, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Dns, std.sys.Net, McpSecrets, SystemCrypto, std.sys.Tty, std.sys.Random, std.sys.Unix, std.os.Libc, std.Unsafe, SystemCryptoOs } fails { std.sys.IoError } {
     let args = std.os.args()
     // Expiry safety net: every bloody command sweeps expired secrets first.
     let _ = secrets_startup_sweep()
@@ -93,6 +93,16 @@ fn cli() needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std
     if mode=="--help" || mode=="help" || mode=="-h" { std.sys.Stdio.write_out(TEAM_HELP)?; return }
     if mode=="mcp" { mcp_cli(args)?; return }
     if mode=="boat" { boat_cli(args)?; return }
+    if mode=="security" {
+        let code = security_command(args)?
+        std.sys.Process.exit(code)
+        return
+    }
+    if mode=="verify" {
+        let code = verify_command(args)?
+        std.sys.Process.exit(code)
+        return
+    }
     if mode=="computer" { computer_cli(args)?; return }
     if mode=="access" { access_cli(args)?; return }
     if mode=="secret" || mode=="secrets" { secret_cli(args)?; return }
@@ -159,7 +169,7 @@ fn cli() needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std
 }
 
 pub fn main() {
-    provide { std.sys.Host, std.os.Libc, std.Unsafe, SystemCryptoOs, SystemCrypto.Live, SystemSecrets.Live, McpSecrets.Live } {
+    provide { std.sys.Host, std.os.Libc, std.Unsafe, SystemCryptoOs, SystemCrypto.Live, SystemSecrets.Live, McpSecrets.Live, NetworkNative } {
         try { cli()? } catch {
             std.sys.IoError { kind, path } => {
                 log("bloodyagent could not continue · ${path} · ${std.text.show(kind)}")

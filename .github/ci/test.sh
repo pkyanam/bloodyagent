@@ -12,7 +12,10 @@ for p in "$@"; do
   name="${p//\//-}"; [ "$p" = . ] && name=core
   cd "$root/$p" || exit 1; check=ok; lint=ok; tests=-; why=
   [ "$p" = tests/fake_monid ] && blood build -o fake-monid > "$logs/$name-build.txt" 2>&1
-  for step in check lint test; do
+  # Testing the root also tests every package listed in workspace.blood.
+  steps="check lint test"
+  if [ "$p" != . ] && grep -q "\"$p\"" "$root/workspace.blood" 2>/dev/null; then steps="check lint"; tests="with core"; fi
+  for step in $steps; do
     log="$logs/$name-$step.txt"
     echo "::group::$name $step"; blood "$step" > "$log" 2>&1; rc=$?; tail -n 60 "$log"; echo "::endgroup::"
     [ "$step" = test ] && tests=$(tr -d '\r' < "$log" | grep -oE 'passed=[0-9]+ failed=[0-9]+' | tail -1)

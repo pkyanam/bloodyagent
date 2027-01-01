@@ -38,7 +38,7 @@ fn monid_find(
     min_score: str,
     flatten: bool,
     include_unavailable: bool,
-) -> Result<MonidFindResult, MonidFailure> needs { std.sys.Process, std.sys.Env } {
+) -> Result<MonidFindResult, MonidFailure> needs {std.sys.Clock, std.sys.Fs, bloodyagent.NetworkNative,  std.sys.Process, std.sys.Env } {
     let query = q.trim()
     if query.is_empty() {
         return .Err(monid_fail("give a search query, for example: bloody monid find \"web search\""))
@@ -209,7 +209,7 @@ struct MonidRunOutcome {
     http_status: u16 = 0u16,
 }
 
-fn monid_run_result_fields(out_in: MonidRunOutcome, home: str, base: str, token: str, run_id: str, root: std.json.DocNode) -> MonidRunOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+fn monid_run_result_fields(out_in: MonidRunOutcome, home: str, base: str, token: str, run_id: str, root: std.json.DocNode) -> MonidRunOutcome needs {std.sys.Clock, bloodyagent.NetworkNative,  std.sys.Fs, std.sys.Process, std.sys.Env } {
     let out = out_in.clone()
     let res = monid_result_from_run(home, base, token, run_id, root)
     out.output_present = res.output_present
@@ -220,7 +220,7 @@ fn monid_run_result_fields(out_in: MonidRunOutcome, home: str, base: str, token:
     out
 }
 
-fn monid_outcome_for_run(out_in: MonidRunOutcome, rec: MonidRunRecord, run_json: str, home: str, base: str, token: str) -> MonidRunOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+fn monid_outcome_for_run(out_in: MonidRunOutcome, rec: MonidRunRecord, run_json: str, home: str, base: str, token: str) -> MonidRunOutcome needs {std.sys.Clock, bloodyagent.NetworkNative,  std.sys.Fs, std.sys.Process, std.sys.Env } {
     let out = out_in.clone()
     let text = if run_json.trim().is_empty() { "{}".clone() } else { run_json.clone() }
     let doc = try { std.json.Doc.parse(text.clone())? } catch {
@@ -287,7 +287,7 @@ fn monid_save_record(home: str, rec: MonidRunRecord) -> bool needs { std.sys.Fs,
 
 // After an unclear POST /v1/run outcome: look the run up by tag. Never sends
 // the run again. Returns the found run's record (applied) or None.
-fn monid_recover_by_tag(home: str, base: str, token: str, rec_in: MonidRunRecord) -> Result<Option<MonidRunRecord>, MonidFailure> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+fn monid_recover_by_tag(home: str, base: str, token: str, rec_in: MonidRunRecord) -> Result<Option<MonidRunRecord>, MonidFailure> needs {bloodyagent.NetworkNative,  std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
     let found = match monid_lookup_by_tag(base.clone(), token.clone(), rec_in.key.clone()) {
         .Ok(v) => v
         .Err(MonidFailure { message, .. }) => {
@@ -344,7 +344,7 @@ fn monid_err_outcome(out_in: MonidRunOutcome, message: str) -> MonidRunOutcome {
     out
 }
 
-fn monid_run(base: str, token: str, home: str, provider: str, endpoint: str, opts: MonidRunOptions) -> MonidRunOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+fn monid_run(base: str, token: str, home: str, provider: str, endpoint: str, opts: MonidRunOptions) -> MonidRunOutcome needs {bloodyagent.NetworkNative,  std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
     let out = MonidRunOutcome {
         bot: opts.bot.clone(),
         provider: provider.clone(),
@@ -513,7 +513,7 @@ fn monid_run(base: str, token: str, home: str, provider: str, endpoint: str, opt
 
 // Unclear outcome (timeout, lost response, 408/5xx, transport failure, garbled
 // body): look up by tag once; never send the run again.
-fn monid_unclear(base: str, token: str, home: str, out_in: MonidRunOutcome, rec_in: MonidRunRecord, why: str) -> MonidRunOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+fn monid_unclear(base: str, token: str, home: str, out_in: MonidRunOutcome, rec_in: MonidRunRecord, why: str) -> MonidRunOutcome needs {bloodyagent.NetworkNative,  std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
     let out = out_in.clone()
     let rec_open = rec_in.clone()
     rec_open.status = "unknown".clone()
@@ -578,7 +578,7 @@ struct MonidRefreshResult {
     message: str = "",
 }
 
-fn monid_refresh(base: str, token: str, home: str, only_key: str) -> MonidRefreshResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+fn monid_refresh(base: str, token: str, home: str, only_key: str) -> MonidRefreshResult needs {bloodyagent.NetworkNative,  std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
     let out = MonidRefreshResult {}
     let ledger = try { monid_ledger_load(home.clone())? } catch {
         MonidFailure { message, .. } => {
@@ -660,7 +660,7 @@ struct MonidStopResult {
     message: str = "",
 }
 
-fn monid_stop(base: str, token: str, run_id: str) -> Result<MonidStopResult, MonidFailure> needs { std.sys.Process, std.sys.Env } {
+fn monid_stop(base: str, token: str, run_id: str) -> Result<MonidStopResult, MonidFailure> needs {std.sys.Clock, std.sys.Fs, bloodyagent.NetworkNative,  std.sys.Process, std.sys.Env } {
     if !monid_run_id_ok(run_id.clone()) {
         return .Err(monid_fail("run id is not valid"))
     }
@@ -692,7 +692,7 @@ struct MonidBalance {
     known: bool = false,
 }
 
-fn monid_balance(base: str, token: str) -> Result<MonidBalance, MonidFailure> needs { std.sys.Process, std.sys.Env } {
+fn monid_balance(base: str, token: str) -> Result<MonidBalance, MonidFailure> needs {std.sys.Clock, std.sys.Fs, bloodyagent.NetworkNative,  std.sys.Process, std.sys.Env } {
     let http = monid_get_json(base, token, "/v1/wallet/balance".clone(), "".clone())
     if !http.ok || http.status != 200u16 {
         return .Err(monid_http_failure("Monid balance", http))
@@ -730,7 +730,7 @@ struct MonidWhoami {
     scopes: Vec<str> = [],
 }
 
-fn monid_whoami(base: str, token: str) -> Result<MonidWhoami, MonidFailure> needs { std.sys.Process, std.sys.Env } {
+fn monid_whoami(base: str, token: str) -> Result<MonidWhoami, MonidFailure> needs {std.sys.Clock, std.sys.Fs, bloodyagent.NetworkNative,  std.sys.Process, std.sys.Env } {
     let http = monid_get_json(base, token, "/v1/auth/whoami".clone(), "".clone())
     if !http.ok || http.status != 200u16 {
         return .Err(monid_http_failure("Monid whoami", http))
@@ -790,7 +790,7 @@ struct MonidApiRunPage {
     cursor: str = "",
 }
 
-fn monid_api_runs(base: str, token: str, query: str) -> Result<MonidApiRunPage, MonidFailure> needs { std.sys.Process, std.sys.Env } {
+fn monid_api_runs(base: str, token: str, query: str) -> Result<MonidApiRunPage, MonidFailure> needs {std.sys.Clock, std.sys.Fs, bloodyagent.NetworkNative,  std.sys.Process, std.sys.Env } {
     let http = monid_get_json(base, token, "/v1/runs".clone(), query)
     if !http.ok || http.status != 200u16 {
         return .Err(monid_http_failure("Monid runs", http))
