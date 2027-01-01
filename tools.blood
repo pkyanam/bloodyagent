@@ -1,0 +1,1164 @@
+namespace bloodyagent
+
+// One tool registry for every bot-usable tool: the shared computer, MCP
+// servers, connectors, Monid and skills. This file is the small, stable
+// contract other sources build on (docs/tools.md, docs/design/tools.md).
+//
+//  * A ToolDef has a stable id `source/name`, source, title, description,
+//    input schema, a fingerprint of all of it and a level (off, ask, rules,
+//    full). Names and descriptions are untrusted data: they are displayed and
+//    sent to the model as text and never grant rights.
+//  * Sources are granted to bots one by one in tools.json (mode 0600).
+//    Nothing external is on for a bot by default. The built-in computer source
+//    defaults to full and is further capped by the computer permission model.
+//  * One permission check: `tools_check`. Approval is bound to the tool
+//    fingerprint and the exact action hash; a changed fingerprint or action
+//    voids it until a person approves again.
+//  * Tool results are bounded (TOOL_MAX_RESULT_BYTES per call, caller budget
+//    across a turn). Large output can be saved on the shared computer and
+//    referenced by `artifact_path`.
+//  * Journal events use kind "tool" with tool = stable id, source, status,
+//    action hash and fence. Nothing here runs a tool: sources implement
+//    execution (the shared computer loop is the first one).
+
+const TOOLS_FILE: str = "tools.json"
+const TOOL_MAX_ARGS_BYTES: u64 = 32_768u64
+const TOOL_MAX_RESULT_BYTES: u64 = 16_384u64
+const TOOL_MAX_DESCRIPTION_BYTES: u64 = 4_096u64
+const TOOL_MAX_SCHEMA_BYTES: u64 = 8_192u64
+const TOOLS_VISIBLE_LIMIT: u64 = 20u64
+const TOOLS_FIND_LIMIT: u64 = 10u64
+
+struct ToolDef {
+    id: str,
+    source: str,
+    name: str,
+    title: str,
+    description: str,
+    input_schema: str,
+    fingerprint: str,
+    level: str = "ask",
+    read_only: bool = false,
+    version: str = "",
+}
+
+struct ToolSource {
+    id: str,
+    kind: str,
+    title: str,
+    enabled: bool = false,
+    version: str = "",
+    updated_at: u64 = 0u64,
+    tools: Vec<ToolDef> = [],
+}
+
+struct ToolRule {
+    bot: str,
+    tool: str,
+    program: str,
+    args: Vec<str> = [],
+    direct_only: bool = true,
+}
+
+struct ToolsFile {
+    version: u64 = 1u64,
+    policy: str = "full",
+    grants: Map<str, str> = Map.new<str, str>(),
+    rules: Vec<ToolRule> = [],
+    sources: Vec<ToolSource> = [],
+}
+
+struct ToolsView {
+    tools: Vec<ToolDef> = [],
+    needs_discovery: bool = false,
+    total: u64 = 0u64,
+}
+
+struct ToolResult {
+    ok: bool = false,
+    status: str = "error",
+    text: str = "",
+    truncated: bool = false,
+    bytes: u64 = 0u64,
+    artifact_path: str = "",
+    image_b64: str = "",
+    duration_ms: u64 = 0u64,
+    message: str = "",
+}
+
+struct ToolCallRequest {
+    tool: str,
+    args_json: str,
+    bot: str,
+    direct: bool = true,
+    deadline_ns: u64 = 0u64,
+    cancel_ns: u64 = 0u64,
+}
+
+fn tools_valid_level(level: str) -> bool {
+    level == "off" || level == "ask" || level == "rules" || level == "full" || level == "watch"
+}
+
+fn tools_valid_source_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 64u64 {
+        return false
+    }
+    let b0 = id.byte(0)
+    if !(boat_ascii_digit(b0) || (b0 >= 97 && b0 <= 122)) {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < id.len() {
+        let b = id.byte(i)
+        if !(boat_ascii_digit(b) || (b >= 97 && b <= 122) || b == 58 || b == 46 || b == 95 || b == 45) {
+            return false
+        }
+        i += 1u64
+    }
+    id != "shared" && id != "all"
+}
+
+fn tools_valid_tool_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 64u64 {
+        return false
+    }
+    let b0 = name.byte(0)
+    if !(boat_ascii_digit(b0) || (b0 >= 97 && b0 <= 122)) {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < name.len() {
+        let b = name.byte(i)
+        if !(boat_ascii_digit(b) || (b >= 97 && b <= 122) || b == 46 || b == 95 || b == 45) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+fn tools_valid_kind(kind: str) -> bool {
+    kind == "computer" || kind == "mcp" || kind == "connector" || kind == "skill" || kind == "monid"
+}
+
+// Fingerprint of everything a person or model sees about a tool: id, source
+// kind, title, description, input schema and source version. Any change to
+// any of them changes the fingerprint and voids approvals bound to it.
+fn tools_fingerprint(source: str, kind: str, name: str, title: str, description: str, input_schema: str, version: str) -> str {
+    let sep = "\u{1f}"
+    let canonical = "${source}${sep}${kind}${sep}${name}${sep}${title.len()}:${title}${sep}${version}${sep}${description.len()}:${description}${sep}${input_schema.len()}:${input_schema}"
+    comp_hash_text(canonical)
+}
+
+// Builds a validated ToolDef. Fails CompFailure on invalid ids, levels,
+// oversized or non-JSON input schema (an object schema is required).
+fn tools_make_def(source: str, kind: str, name: str, title: str, description: str, input_schema: str, level: str, read_only: bool, version: str) -> ToolDef fails { CompFailure } {
+    if !tools_valid_source_id(source) {
+        fail comp_fail("tool source id must be 1-64 lowercase letters, digits or :._-", 0, "invalid_tool")
+    }
+    if !tools_valid_kind(kind) {
+        fail comp_fail("tool source kind must be computer, mcp, connector, skill or monid", 0, "invalid_tool")
+    }
+    if !tools_valid_tool_name(name) {
+        fail comp_fail("tool name must be 1-64 lowercase letters, digits or ._-", 0, "invalid_tool")
+    }
+    if !tools_valid_level(level) || level == "watch" {
+        fail comp_fail("tool level must be off, ask, rules or full", 0, "invalid_tool")
+    }
+    if title.len() > 200u64 || comp_has_control(title) {
+        fail comp_fail("tool title must be at most 200 bytes without control characters", 0, "invalid_tool")
+    }
+    if description.len() > TOOL_MAX_DESCRIPTION_BYTES || description.contains("\x00") {
+        fail comp_fail("tool description must be at most 4096 bytes without NUL", 0, "invalid_tool")
+    }
+    if input_schema.len() > TOOL_MAX_SCHEMA_BYTES || input_schema.contains("\x00") {
+        fail comp_fail("tool input schema must be at most 8192 bytes without NUL", 0, "invalid_tool")
+    }
+    let schema_ok = false
+    match (try { std.json.Doc.parse(input_schema)? }) {
+        .Ok(doc) => { if doc.root().is_object() { schema_ok = true } }
+        .Err(_) => {}
+    }
+    if !schema_ok {
+        fail comp_fail("tool input schema must be a JSON object", 0, "invalid_tool")
+    }
+    if version.len() > 100u64 || comp_has_control(version) {
+        fail comp_fail("tool version must be at most 100 bytes without control characters", 0, "invalid_tool")
+    }
+    ToolDef {
+        id: "${source}/${name}".clone(),
+        source: source.clone(),
+        name: name.clone(),
+        title: title.clone(),
+        description: description.clone(),
+        input_schema: input_schema.clone(),
+        fingerprint: tools_fingerprint(source.clone(), kind, name.clone(), title.clone(), description.clone(), input_schema.clone(), version.clone()),
+        level: level.clone(),
+        read_only,
+        version: version.clone(),
+    }
+}
+
+fn tools_make_source(id: str, kind: str, title: str, enabled: bool, version: str, tools: Vec<ToolDef>) -> ToolSource fails { CompFailure } {
+    if !tools_valid_source_id(id) || !tools_valid_kind(kind) {
+        fail comp_fail("invalid tool source id or kind", 0, "invalid_tool")
+    }
+    if title.len() > 200u64 || comp_has_control(title) {
+        fail comp_fail("tool source title must be at most 200 bytes without control characters", 0, "invalid_tool")
+    }
+    let seen: Vec<str> = []
+    for t in tools {
+        if t.source != id {
+            fail comp_fail("tool ${t.id} does not belong to source ${id}", 0, "invalid_tool")
+        }
+        if seen.contains(t.id.clone()) {
+            fail comp_fail("source ${id} lists tool ${t.name} twice", 0, "invalid_tool")
+        }
+        seen.push(t.id.clone())
+    }
+    if tools.len() > 200u64 {
+        fail comp_fail("a tool source may list at most 200 tools", 0, "invalid_tool")
+    }
+    ToolSource { id: id.clone(), kind: kind.clone(), title: title.clone(), enabled, version: version.clone(), updated_at: 0u64, tools: tools.clone() }
+}
+
+// The nine built-in shared-computer tools as model-facing specs. The computer
+// loop and the registry's "computer" source both derive from this list.
+pub fn tools_computer_specs() -> Vec<bagvision.ToolSpec> {
+    let out: Vec<bagvision.ToolSpec> = []
+    out.push(bagvision.ToolSpec {
+        name: "run_command".clone(),
+        description: "Run a shell command on the shared Linux computer. Runs in your working folder unless cwd is given. 30 s timeout.".clone(),
+        parameters_json: "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"Shell command to run\"},\"cwd\":{\"type\":\"string\",\"description\":\"Optional working directory relative to your working folder\"}},\"required\":[\"command\"]}".clone(),
+    })
+    out.push(bagvision.ToolSpec {
+        name: "read_file".clone(),
+        description: "Read a UTF-8 text file on the shared computer. Relative paths start in your working folder.".clone(),
+        parameters_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}".clone(),
+    })
+    out.push(bagvision.ToolSpec {
+        name: "write_file".clone(),
+        description: "Atomically write (create or replace) a UTF-8 text file on the shared computer. Relative paths start in your working folder. At most 65536 bytes.".clone(),
+        parameters_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}".clone(),
+    })
+    out.push(bagvision.ToolSpec {
+        name: "list_files".clone(),
+        description: "List a folder on the shared computer. Defaults to your working folder.".clone(),
+        parameters_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}".clone(),
+    })
+    out.push(bagvision.ToolSpec {
+        name: "screenshot".clone(),
+        description: "Capture the shared screen as an image you can see. Refused while a person has control.".clone(),
+        parameters_json: "{\"type\":\"object\",\"properties\":{}}".clone(),
+    })
+    out.push(bagvision.ToolSpec {
+        name: "click".clone(),
+        description: "Click on the shared screen at pixel coordinates x, y (from a screenshot). Takes the screen lease automatically.".clone(),
+        parameters_json: "{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"},\"button\":{\"type\":\"string\",\"enum\":[\"left\",\"right\",\"middle\"]},\"count\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":3}},\"required\":[\"x\",\"y\"]}".clone(),
+    })
+    out.push(bagvision.ToolSpec {
+        name: "type_text".clone(),
+        description: "Type text into the focused window on the shared screen. Takes the screen lease automatically.".clone(),
+        parameters_json: "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}},\"required\":[\"text\"]}".clone(),
+    })
+    out.push(bagvision.ToolSpec {
+        name: "press_key".clone(),
+        description: "Press one key (return, tab, escape, arrows, f1-f12, a letter or digit) with optional modifiers (ctrl, shift, alt, super). Takes the screen lease automatically.".clone(),
+        parameters_json: "{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"},\"modifiers\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"ctrl\",\"shift\",\"alt\",\"super\"]}}},\"required\":[\"key\"]}".clone(),
+    })
+    out.push(bagvision.ToolSpec {
+        name: "scroll".clone(),
+        description: "Scroll up, down, left or right at the pointer (or at x, y). Takes the screen lease automatically.".clone(),
+        parameters_json: "{\"type\":\"object\",\"properties\":{\"direction\":{\"type\":\"string\",\"enum\":[\"up\",\"down\",\"left\",\"right\"]},\"amount\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":50},\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"}},\"required\":[\"direction\"]}".clone(),
+    })
+    out
+}
+
+// The built-in "computer" source: the nine shared-computer tools. Its tools
+// are declared at level "full"; each bot's real computer permission
+// (computers.json + provider policy) is applied as an extra ceiling.
+pub fn tools_computer_source() -> ToolSource {
+    let defs: Vec<ToolDef> = []
+    for spec in tools_computer_specs() {
+        let ro = perm_is_read_only_tool(spec.name.clone())
+        let def = tools_make_def("computer".clone(), "computer".clone(), spec.name.clone(), "Computer · ${spec.name}".clone(), spec.description.clone(), spec.parameters_json.clone(), "full".clone(), ro, "1".clone()) ?? continue
+        defs.push(def)
+    }
+    ToolSource { id: "computer".clone(), kind: "computer".clone(), title: "Shared computer".clone(), enabled: true, version: "1".clone(), updated_at: 0u64, tools: defs }
+}
+
+fn tools_default() -> ToolsFile {
+    ToolsFile {}
+}
+
+fn tools_path(home: str) -> str {
+    std.path.join(home, TOOLS_FILE)
+}
+
+// ---- Persistence ----
+
+fn tools_encode_def(t: ToolDef) -> str {
+    "{\"id\":${std.json.encode(t.id)},\"source\":${std.json.encode(t.source)},\"name\":${std.json.encode(t.name)},\"title\":${std.json.encode(t.title)},\"description\":${std.json.encode(t.description)},\"inputSchema\":${std.json.encode(t.input_schema)},\"fingerprint\":${std.json.encode(t.fingerprint)},\"level\":${std.json.encode(t.level)},\"readOnly\":${comp_bool_text(t.read_only)},\"version\":${std.json.encode(t.version)}}"
+}
+
+fn tools_encode_rule(r: ToolRule) -> str {
+    "{\"bot\":${std.json.encode(r.bot)},\"tool\":${std.json.encode(r.tool)},\"program\":${std.json.encode(r.program)},\"args\":${comp_string_array_json(r.args)},\"directOnly\":${comp_bool_text(r.direct_only)}}"
+}
+
+fn tools_file_json(file: ToolsFile) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"version\":1,\"policy\":${std.json.encode(file.policy)},\"grants\":${comp_map_json(file.grants, false)},\"rules\":[")
+    let i: u64 = 0u64
+    for r in file.rules {
+        if i > 0u64 {
+            b.push_byte(44)
+        }
+        b.push_str(tools_encode_rule(r))
+        i += 1u64
+    }
+    b.push_str("],\"sources\":[")
+    i = 0u64
+    for s in file.sources {
+        if i > 0u64 {
+            b.push_byte(44)
+        }
+        b.push_str("{\"id\":${std.json.encode(s.id)},\"kind\":${std.json.encode(s.kind)},\"title\":${std.json.encode(s.title)},\"enabled\":${comp_bool_text(s.enabled)},\"version\":${std.json.encode(s.version)},\"updatedAt\":${s.updated_at},\"tools\":[")
+        let j: u64 = 0u64
+        for t in s.tools {
+            if j > 0u64 {
+                b.push_byte(44)
+            }
+            b.push_str(tools_encode_def(t))
+            j += 1u64
+        }
+        b.push_str("]}")
+        i += 1u64
+    }
+    b.push_str("]}\n")
+    b.to_str() ?? ""
+}
+
+fn tools_rule_dec(node: std.json.DocNode) -> ToolRule fails { CompFailure } {
+    if !node.is_object() {
+        fail comp_fail("tools.json rule must be an object", 0, "invalid_tools")
+    }
+    let bot = comp_doc_str(node, "bot") ?? fail comp_fail("tools.json rule is missing bot", 0, "invalid_tools")
+    let tool = comp_doc_str(node, "tool") ?? fail comp_fail("tools.json rule is missing tool", 0, "invalid_tools")
+    let program = comp_doc_str(node, "program") ?? fail comp_fail("tools.json rule is missing program", 0, "invalid_tools")
+    let args: Vec<str> = []
+    if node.get("args") is .Some(list_node) {
+        args = comp_json_string_array(list_node, "rule args")?
+    }
+    let r = ToolRule { bot, tool, program, args, direct_only: comp_doc_bool(node, "directOnly", true) }
+    if !tools_valid_rule(r.clone()) {
+        fail comp_fail("tools.json rule is not an exact simple command", 0, "invalid_tools")
+    }
+    r
+}
+
+fn tools_source_dec(node: std.json.DocNode) -> ToolSource fails { CompFailure } {
+    if !node.is_object() {
+        fail comp_fail("tools.json source must be an object", 0, "invalid_tools")
+    }
+    let id = comp_doc_str(node, "id") ?? fail comp_fail("tools.json source is missing id", 0, "invalid_tools")
+    let kind = comp_doc_str(node, "kind") ?? fail comp_fail("tools.json source is missing kind", 0, "invalid_tools")
+    let title = comp_doc_str(node, "title") ?? id.clone()
+    let enabled = comp_doc_bool(node, "enabled", false)
+    let version = comp_doc_str(node, "version") ?? ""
+    let tools: Vec<ToolDef> = []
+    if node.get("tools") is .Some(list_node) {
+        if !list_node.is_array() {
+            fail comp_fail("tools.json source tools must be an array", 0, "invalid_tools")
+        }
+        let elems = list_node.elems()
+        loop {
+            let next = elems.next(list_node)
+            if next is .Some(item) {
+                if !item.is_object() {
+                    fail comp_fail("tools.json tool must be an object", 0, "invalid_tools")
+                }
+                let name = comp_doc_str(item, "name") ?? fail comp_fail("tools.json tool is missing name", 0, "invalid_tools")
+                let t_title = comp_doc_str(item, "title") ?? name.clone()
+                let desc = comp_doc_str(item, "description") ?? ""
+                let schema = comp_doc_str(item, "inputSchema") ?? "{\"type\":\"object\",\"properties\":{}}".clone()
+                let level = comp_doc_str(item, "level") ?? "ask".clone()
+                let ro = comp_doc_bool(item, "readOnly", false)
+                let t_ver = comp_doc_str(item, "version") ?? version.clone()
+                let d = tools_make_def(id.clone(), kind.clone(), name, t_title, desc, schema, level, ro, t_ver)?
+                // A stored fingerprint that differs from the recomputed one is
+                // a tampered or drifted entry; refuse so a person re-registers.
+                let stored = comp_doc_str(item, "fingerprint") ?? ""
+                if stored != d.fingerprint {
+                    fail comp_fail("tools.json fingerprint mismatch for ${d.id}; re-register the source", 0, "invalid_tools")
+                }
+                tools.push(d)
+            } else {
+                break
+            }
+        }
+    }
+    tools_make_source(id, kind, title, enabled, version, tools)?
+}
+
+fn tools_decode(text: str) -> ToolsFile fails { CompFailure } {
+    let doc = try { std.json.Doc.parse(text)? } catch {
+        std.json.Bad { .. } => fail comp_fail("tools.json is not valid JSON", 0, "invalid_tools")
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        fail comp_fail("tools.json must be a JSON object", 0, "invalid_tools")
+    }
+    let file = ToolsFile {}
+    if root.get("policy") is .Some(v) {
+        file.policy = v.as_str() ?? ""
+        if !tools_valid_level(file.policy) {
+            fail comp_fail("tools.json policy is invalid", 0, "invalid_tools")
+        }
+    }
+    if root.get("grants") is .Some(v) {
+        file.grants = comp_json_string_map(v, "grants")?
+    }
+    for key in file.grants.keys_view() {
+        let slash = std.text.find_byte_in(key, 0, key.len(), 47)
+        if slash == key.len() || slash == 0u64 {
+            fail comp_fail("tools.json grant key must be bot/source", 0, "invalid_tools")
+        }
+        let level = file.grants.get(key) ?? ""
+        if !tools_valid_level(level) {
+            fail comp_fail("tools.json grant level is invalid", 0, "invalid_tools")
+        }
+    }
+    if root.get("rules") is .Some(list_node) {
+        if !list_node.is_array() {
+            fail comp_fail("tools.json rules must be an array", 0, "invalid_tools")
+        }
+        let elems = list_node.elems()
+        loop {
+            let next = elems.next(list_node)
+            if next is .Some(item) {
+                file.rules.push(tools_rule_dec(item)?)
+            } else {
+                break
+            }
+        }
+    }
+    if root.get("sources") is .Some(list_node) {
+        if !list_node.is_array() {
+            fail comp_fail("tools.json sources must be an array", 0, "invalid_tools")
+        }
+        let elems = list_node.elems()
+        loop {
+            let next = elems.next(list_node)
+            if next is .Some(item) {
+                let src = tools_source_dec(item)?
+                if tools_find_source(file.clone(), src.id) is .Some {
+                    fail comp_fail("tools.json lists the same source twice", 0, "invalid_tools")
+                }
+                file.sources.push(src)
+            } else {
+                break
+            }
+        }
+    }
+    file
+}
+
+fn tools_load(home: str) -> ToolsFile needs { std.sys.Fs } fails { CompFailure } {
+    let text = comp_read_text(tools_path(home))?
+    if text is .None {
+        return tools_default()
+    }
+    tools_decode(text ?? "")?
+}
+
+fn tools_save(home: str, file: ToolsFile) needs { std.sys.Fs } fails { CompFailure } {
+    comp_write_private(tools_path(home), tools_file_json(file))?
+}
+
+// Registers or replaces a source (fingerprints recomputed from its fields).
+// Grants for other sources and existing per-bot grants for this source stay.
+fn tools_register_source(home: str, source: ToolSource) needs { std.sys.Fs, std.sys.Clock } fails { CompFailure } {
+    let file = tools_load(home.clone())?
+    let checked = tools_make_source(source.id.clone(), source.kind.clone(), source.title.clone(), source.enabled, source.version.clone(), source.tools.clone())?
+    let out: Vec<ToolSource> = []
+    let replaced = false
+    checked.updated_at = comp_unix_now()
+    if checked.updated_at == 0u64 {
+        checked.updated_at = 1u64
+    }
+    for s in file.sources {
+        if s.id == checked.id {
+            out.push(checked.clone())
+            replaced = true
+        } else {
+            out.push(s.clone())
+        }
+    }
+    if !replaced {
+        out.push(checked.clone())
+    }
+    file.sources = out
+    tools_save(home, file)?
+}
+
+fn tools_remove_source(home: str, source_id: str) needs { std.sys.Fs } fails { CompFailure } {
+    let file = tools_load(home.clone())?
+    let out: Vec<ToolSource> = []
+    for s in file.sources {
+        if s.id != source_id {
+            out.push(s.clone())
+        }
+    }
+    let grants = Map.new<str, str>()
+    for key in file.grants.keys_view() {
+        let slash = std.text.find_byte_in(key, 0, key.len(), 47)
+        let src = if slash < key.len() { key[slash + 1u64..].clone() } else { "".clone() }
+        if src != source_id {
+            grants.insert(key.clone(), file.grants.get(key) ?? "off".clone())
+        }
+    }
+    let out_file = ToolsFile { version: 1u64, policy: file.policy.clone(), grants, rules: file.rules.clone(), sources: out }
+    tools_save(home, out_file)?
+}
+
+// ---- Lookup and grants ----
+
+fn tools_find_source(file: ToolsFile, id: str) -> Option<ToolSource> {
+    for s in file.sources {
+        if s.id == id {
+            return .Some(s.clone())
+        }
+    }
+    .None
+}
+
+fn tools_find_in(file: ToolsFile, tool_id: str) -> Option<ToolDef> {
+    if tool_id.starts_with("computer/") {
+        let src = tools_computer_source()
+        for t in src.tools {
+            if t.id == tool_id {
+                return .Some(t.clone())
+            }
+        }
+        return .None
+    }
+    for s in file.sources {
+        if !s.enabled {
+            continue
+        }
+        for t in s.tools {
+            if t.id == tool_id {
+                return .Some(t.clone())
+            }
+        }
+    }
+    .None
+}
+
+fn tools_grant_key(bot: str, source: str) -> str {
+    "${bot}/${source}"
+}
+
+fn tools_grant_level(file: ToolsFile, bot: str, source: str) -> Perm {
+    if file.grants.lookup(tools_grant_key(bot.clone(), source.clone())) is .Some(level) {
+        return comp_perm_from_name(level)
+    }
+    if source == "computer" {
+        return .Full
+    }
+    .Off
+}
+
+fn tools_set_grant(home: str, bot: str, source: str, level: str) needs { std.sys.Fs } fails { CompFailure } {
+    if !name_ok(bot) {
+        fail comp_fail("invalid bot name", 0, "usage")
+    }
+    if !(source == "computer" || tools_valid_source_id(source)) {
+        fail comp_fail("invalid source id", 0, "usage")
+    }
+    if !tools_valid_level(level) {
+        fail comp_fail("level must be off, watch, ask, rules or full", 0, "usage")
+    }
+    let file = tools_load(home.clone())?
+    file.grants.insert(tools_grant_key(bot, source), level.clone())
+    tools_save(home, file)?
+}
+
+fn tools_valid_rule(rule: ToolRule) -> bool {
+    if rule.bot.is_empty() || rule.tool.is_empty() || rule.program.is_empty() {
+        return false
+    }
+    if perm_program_blocked(rule.program) {
+        return false
+    }
+    let tokens = perm_simple_command(rule.program) ?? return false
+    if tokens.len() != 1u64 {
+        return false
+    }
+    for arg in rule.args {
+        let t = perm_simple_command(arg) ?? return false
+        if t.len() != 1u64 {
+            return false
+        }
+    }
+    true
+}
+
+fn tools_rule_as_exact(rule: ToolRule) -> ExactRule {
+    ExactRule { bot: rule.bot.clone(), computer: rule.tool.clone(), program: rule.program.clone(), args: rule.args.clone(), direct_only: rule.direct_only }
+}
+
+fn tools_rule_matches(rule: ToolRule, bot: str, tool_id: str, command: str, direct: bool) -> bool {
+    if rule.tool != tool_id {
+        return false
+    }
+    if !tools_valid_rule(rule.clone()) {
+        return false
+    }
+    perm_rule_matches(tools_rule_as_exact(rule), bot, tool_id, command, direct)
+}
+
+// ---- One permission check ----
+
+// extra_ceiling lets a source add its own cap (for the computer source: the
+// strictest of computer workspace policy, the bot's grant for that computer
+// and the provider policy). Returns allow, ask or deny.
+fn tools_check(file: ToolsFile, bot: str, tool_id: str, command: str, direct: bool, extra_ceiling: Perm) -> PermDecision fails { CompFailure } {
+    let def = match tools_find_in(file.clone(), tool_id.clone()) {
+        .Some(d) => d
+        .None => return perm_decision("deny", "unknown or disabled tool: ${boat_sanitize_inline(tool_id.clone(), 80)}"),
+    }
+    let ceiling = perm_strictest(perm_strictest(comp_perm_from_name(file.policy.clone()), comp_perm_from_name(def.level.clone())), tools_grant_level(file.clone(), bot.clone(), def.source.clone()))
+    let effective = perm_strictest(ceiling, extra_ceiling)
+    let _ = def
+    if effective == .Off {
+        return perm_decision("deny", "tool ${tool_id} is off for ${bot}")
+    }
+    if effective == .Watch {
+        return perm_decision("deny", "tool ${tool_id} is not enabled at a watch level; grant ask, rules or full")
+    }
+    if effective == .Full {
+        return perm_decision("allow", "full access to ${tool_id}")
+    }
+    if effective == .Rules {
+        if def.name == "run_command" || def.source != "computer" {
+            let saved = tools_rule_allows(file, bot.clone(), tool_id.clone(), command.clone(), direct)
+            if saved {
+                return perm_decision("allow", "exact saved rule for ${tool_id}")
+            }
+        }
+        return perm_decision("ask", "no saved exact rule matches; a person must approve this exact action")
+    }
+    perm_decision("ask", "a person must approve this exact action")
+}
+
+fn tools_rule_allows(file: ToolsFile, bot: str, tool_id: str, command: str, direct: bool) -> bool {
+    for rule in file.rules {
+        if tools_rule_matches(rule, bot.clone(), tool_id.clone(), command.clone(), direct) {
+            return true
+        }
+    }
+    false
+}
+
+// Combines a registry decision with the computer provider's own decision:
+// deny beats ask beats allow.
+fn tools_combine_decisions(a: PermDecision, b: PermDecision) -> PermDecision {
+    if a.kind == "deny" {
+        return a.clone()
+    }
+    if b.kind == "deny" {
+        return b.clone()
+    }
+    if a.kind == "ask" {
+        return a.clone()
+    }
+    b.clone()
+}
+
+// ---- Visibility: few tools at a time ----
+
+fn tools_visible_for(file: ToolsFile, bot: str, computer_ceiling: Perm) -> ToolsView {
+    let out: Vec<ToolDef> = []
+    let mut_comp = tools_computer_source()
+    for t in mut_comp.tools {
+        let ceiling = perm_strictest(perm_strictest(comp_perm_from_name(file.policy.clone()), comp_perm_from_name(t.level.clone())), tools_grant_level(file.clone(), bot.clone(), t.source.clone()))
+        let effective = perm_strictest(ceiling, computer_ceiling)
+        if effective != .Off && effective != .Watch {
+            out.push(t.clone())
+        }
+    }
+    for s in file.sources {
+        if !s.enabled {
+            continue
+        }
+        for t in s.tools {
+            let ceiling = perm_strictest(perm_strictest(comp_perm_from_name(file.policy.clone()), comp_perm_from_name(t.level.clone())), tools_grant_level(file.clone(), bot.clone(), t.source.clone()))
+            if ceiling != .Off {
+                out.push(t.clone())
+            }
+        }
+    }
+    let total = out.len()
+    if total <= TOOLS_VISIBLE_LIMIT {
+        return ToolsView { tools: out, needs_discovery: false, total }
+    }
+    ToolsView { tools: [], needs_discovery: true, total }
+}
+
+// find_tool search: case-insensitive substring over id, title and description
+// of tools the bot can actually use (never disabled or Off tools).
+fn tools_find(file: ToolsFile, bot: str, query: str, computer_ceiling: Perm) -> Vec<ToolDef> {
+    let view = tools_visible_for(file, bot, computer_ceiling)
+    let all: Vec<ToolDef> = if view.needs_discovery {
+        let mut_out: Vec<ToolDef> = []
+        for t in tools_computer_source().tools {
+            if tools_tool_usable(file.clone(), bot.clone(), t.clone(), computer_ceiling) {
+                mut_out.push(t.clone())
+            }
+        }
+        for s in file.sources {
+            if !s.enabled {
+                continue
+            }
+            for t in s.tools {
+                if tools_grant_level(file.clone(), bot.clone(), t.source.clone()) != .Off {
+                    mut_out.push(t.clone())
+                }
+            }
+        }
+        mut_out
+    } else {
+        view.tools
+    }
+    let needle = std.text.ascii_lower_str(query.trim())
+    let out: Vec<ToolDef> = []
+    for t in all {
+        if out.len() >= TOOLS_FIND_LIMIT {
+            break
+        }
+        let hay = std.text.ascii_lower_str("${t.id} ${t.title} ${t.description}")
+        if needle.is_empty() || hay.contains(needle.clone()) {
+            out.push(t.clone())
+        }
+    }
+    out
+}
+
+fn tools_tool_usable(file: ToolsFile, bot: str, t: ToolDef, computer_ceiling: Perm) -> bool {
+    let ceiling = perm_strictest(perm_strictest(comp_perm_from_name(file.policy.clone()), comp_perm_from_name(t.level.clone())), tools_grant_level(file.clone(), bot.clone(), t.source.clone()))
+    let extra = if t.source == "computer" { computer_ceiling } else { Perm.Full }
+    let effective = perm_strictest(ceiling, extra)
+    effective != .Off && effective != .Watch
+}
+
+// ---- Exact-action approvals bound to the fingerprint ----
+
+// Action hash for a registry tool call: stable id, current fingerprint, the
+// canonical arguments and any extra binding data (folder, fence, ...). A
+// changed fingerprint or argument produces a different hash and voids the
+// approval.
+fn tools_action_hash(def: ToolDef, canonical_args: str, extra: str) -> str {
+    comp_action_hash(def.id.clone(), "fp:${def.fingerprint}", canonical_args, extra)
+}
+
+// Polls the approval decision for a request id: pending, approved, denied or
+// void. An approval counts only when computer, tool and action hash match the
+// stored request exactly.
+fn tools_poll_decision(home: str, req_id: u64) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let path = try { journal_path(home)? } catch { std.sys.IoError { .. } => return "void".clone() }
+    let b = fresh_book()
+    let lock = try { std.sys.Fs.lock_path(path)? } catch { std.sys.IoError { .. } => return "void".clone() }
+    defer std.sys.Fs.Lock.release(move lock)
+    let refreshed = try { b.refresh(path)? }
+    match refreshed {
+        .Ok(_) => {}
+        .Err(_) => return "void".clone()
+    }
+    if req_id == 0u64 || req_id > b.entries.len() {
+        return "void".clone()
+    }
+    let request = b.entries[req_id - 1u64].clone()
+    for e in b.entries {
+        if e.parent == req_id && (e.kind == "approve" || e.kind == "deny") {
+            if e.kind == "deny" {
+                return "denied".clone()
+            }
+            if e.computer == request.computer && e.tool == request.tool && e.action_hash == request.action_hash && !request.action_hash.is_empty() {
+                return "approved".clone()
+            }
+            return "void".clone()
+        }
+    }
+    if b.open.contains(req_id) {
+        return "pending".clone()
+    }
+    "void".clone()
+}
+
+// Appends a request event for an exact tool action and returns its journal id
+// (0 on failure). The caller waits with tools_poll_decision and re-checks the
+// tool fingerprint and permission before executing.
+fn tools_append_request(home: str, bot: str, computer: str, def: ToolDef, action_hash: str, canonical: str, human: str) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    let path = try { journal_path(home)? } catch { std.sys.IoError { .. } => return 0u64 }
+    let b = fresh_book()
+    let lock = try { std.sys.Fs.lock_path(path)? } catch { std.sys.IoError { .. } => return 0u64 }
+    defer std.sys.Fs.Lock.release(move lock)
+    let refreshed = try { b.refresh(path)? }
+    match refreshed {
+        .Ok(_) => {}
+        .Err(_) => return 0u64
+    }
+    let e = event("request", bot.clone(), boat_sanitize_inline(human, 400))
+    e.computer = computer.clone()
+    e.tool = def.id.clone()
+    e.action_hash = action_hash.clone()
+    e.status = "pending".clone()
+    let canonical_safe = boat_sanitize_inline(canonical, 400)
+    e.description = "{\"tool\":${std.json.encode(def.id)},\"fingerprint\":${std.json.encode(def.fingerprint)},\"action\":${std.json.encode(canonical_safe)}}"
+    let appended = try { b.append(path, e)? }
+    match appended {
+        .Ok(_) => {}
+        .Err(_) => return 0u64
+    }
+    b.entries[b.entries.len() - 1u64].id
+}
+
+// True when the approval recorded in the journal still matches the current
+// tool definition (fingerprint) and exact action.
+fn tools_approval_binding_ok(home: str, req_id: u64, def: ToolDef, expected_hash: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let path = try { journal_path(home)? } catch { std.sys.IoError { .. } => return false }
+    let b = fresh_book()
+    let lock = try { std.sys.Fs.lock_path(path)? } catch { std.sys.IoError { .. } => return false }
+    defer std.sys.Fs.Lock.release(move lock)
+    let refreshed = try { b.refresh(path)? }
+    match refreshed {
+        .Ok(_) => {}
+        .Err(_) => return false
+    }
+    if req_id == 0u64 || req_id > b.entries.len() {
+        return false
+    }
+    let request = b.entries[req_id - 1u64].clone()
+    if request.tool != def.id || request.action_hash != expected_hash {
+        return false
+    }
+    // The fingerprint the person saw must still be the current one. A tool
+    // whose definition changed is void until a person looks at the difference.
+    let recorded_fp = ""
+    match (try { std.json.Doc.parse(request.description)? }) {
+        .Ok(doc) => { recorded_fp = comp_doc_str(doc.root(), "fingerprint") ?? "" }
+        .Err(_) => {}
+    }
+    if recorded_fp != def.fingerprint {
+        return false
+    }
+    for e in b.entries {
+        if e.parent == req_id && e.kind == "approve" {
+            return e.tool == def.id && e.action_hash == expected_hash && e.description == request.description
+        }
+    }
+    false
+}
+
+// ---- Result bounds, cancel and journal ----
+
+fn tools_bound_text(text: str, remaining: u64) -> (str, bool) {
+    let limit = if remaining < TOOL_MAX_RESULT_BYTES { remaining } else { TOOL_MAX_RESULT_BYTES }
+    if text.len() <= limit {
+        return (text.clone(), false)
+    }
+    let cut = std.text.floor_char_boundary(text, limit)
+    let head = if cut > 0u64 { text[0..cut].clone() } else { "".clone() }
+    ("${head}\n[truncated: ${text.len()} bytes total${if remaining < TOOL_MAX_RESULT_BYTES { ", turn output budget" } else { "" }}; save large output to a file on the shared computer and reference the path]".clone(), true)
+}
+
+fn tools_bound_result(result: ToolResult, remaining: u64) -> (ToolResult, u64) {
+    let out = result.clone()
+    let pair = tools_bound_text(result.text.clone(), remaining)
+    out.text = pair.0
+    out.truncated = pair.1 || result.truncated
+    out.bytes = result.text.len()
+    let limit = if remaining < TOOL_MAX_RESULT_BYTES { remaining } else { TOOL_MAX_RESULT_BYTES }
+    let used = if result.text.len() <= limit { result.text.len() } else { limit }
+    (out, used)
+}
+
+fn tools_expired(deadline_ns: u64, now_ns: u64) -> bool {
+    deadline_ns > 0u64 && now_ns >= deadline_ns
+}
+
+// Appends one journal event for a tool call. Kind "tool"; `tool` is the stable
+// id (for example "computer/run_command" or "mcp:github/create_issue").
+fn tools_journal(
+    home: str,
+    bot: str,
+    parent: u64,
+    source: str,
+    tool_id: str,
+    status: str,
+    text: str,
+    command: str,
+    description: str,
+    elapsed_ms: u64,
+    action_hash: str,
+    fence: u64,
+    computer: str,
+) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let path = try { journal_path(home)? } catch { std.sys.IoError { .. } => return false }
+    let b = fresh_book()
+    let lock = try { std.sys.Fs.lock_path(path)? } catch { std.sys.IoError { .. } => return false }
+    defer std.sys.Fs.Lock.release(move lock)
+    let refreshed = try { b.refresh(path)? }
+    match refreshed {
+        .Ok(_) => {}
+        .Err(_) => return false
+    }
+    let e = event("tool", bot.clone(), boat_sanitize_inline(text, 400))
+    e.parent = parent
+    e.key = tool_id.clone()
+    e.computer = computer.clone()
+    e.source = source.clone()
+    e.tool = tool_id.clone()
+    e.command = boat_sanitize_inline(command, 500)
+    e.status = status.clone()
+    e.description = boat_sanitize_inline(description, 500)
+    e.elapsed_ms = elapsed_ms
+    e.action_hash = action_hash.clone()
+    e.fence = fence
+    let appended = try { b.append(path, e)? }
+    match appended {
+        .Ok(_) => true
+        .Err(_) => false,
+    }
+}
+
+// ---- Tests ----
+
+test "tools registry: definitions, fingerprints and JSON round trip" {
+    let src = tools_computer_source()
+    assert src.id == "computer" && src.kind == "computer" && src.tools.len() == 9u64
+    assert src.tools[0].id == "computer/run_command" && src.tools[0].read_only == false
+    assert src.tools[1].id == "computer/read_file" && src.tools[1].read_only
+    assert src.tools[4].id == "computer/screenshot" && src.tools[4].read_only
+    let h = src.tools[0].fingerprint
+    assert h.len() == 16u64
+    // Changing any visible field changes the fingerprint.
+    let a = tools_make_def("computer".clone(), "computer".clone(), "run_command".clone(), "Computer · run_command".clone(), "Run a shell command on the shared Linux computer. Runs in your working folder unless cwd is given. 30 s timeout.".clone(), src.tools[0].input_schema.clone(), "full".clone(), false, "1".clone())?
+    assert a.fingerprint == h
+    let b = tools_make_def("computer".clone(), "computer".clone(), "run_command".clone(), "Computer · run_command".clone(), "A different description".clone(), src.tools[0].input_schema.clone(), "full".clone(), false, "1".clone())?
+    assert b.fingerprint != h
+    let c = tools_make_def("computer".clone(), "computer".clone(), "run_command".clone(), "Computer · run_command".clone(), "Run a shell command on the shared Linux computer. Runs in your working folder unless cwd is given. 30 s timeout.".clone(), "{\"type\":\"object\"}".clone(), "full".clone(), false, "1".clone())?
+    assert c.fingerprint != h
+    // Invalid definitions are refused.
+    assert (try { tools_make_def("Bad Source".clone(), "mcp".clone(), "t".clone(), "t".clone(), "d".clone(), "{}".clone(), "ask".clone(), false, "".clone())? }).is_err()
+    assert (try { tools_make_def("mcp:github".clone(), "mcp".clone(), "t".clone(), "t".clone(), "d".clone(), "not json".clone(), "ask".clone(), false, "".clone())? }).is_err()
+    assert (try { tools_make_def("mcp:github".clone(), "mcp".clone(), "t".clone(), "t".clone(), "d".clone(), "{}".clone(), "watch".clone(), false, "".clone())? }).is_err()
+    // Round trip with a source, a grant and a rule.
+    let file = tools_default()
+    file.sources.push(src.clone())
+    file.grants.insert("ivy/mcp:github".clone(), "ask".clone())
+    file.rules.push(ToolRule { bot: "ivy".clone(), tool: "computer/run_command".clone(), program: "pytest".clone(), args: ["-q".clone(), "tests".clone()], direct_only: true })
+    let back = tools_decode(tools_file_json(file))?
+    assert back.sources.len() == 1u64 && back.sources[0].tools.len() == 9u64
+    assert back.grants.lookup("ivy/mcp:github") == .Some("ask".clone())
+    assert back.rules.len() == 1u64 && back.rules[0].program == "pytest"
+    // A tampered fingerprint in tools.json is refused.
+    let tampered = "{\"sources\":[{\"id\":\"mcp:x\",\"kind\":\"mcp\",\"title\":\"X\",\"enabled\":true,\"tools\":[{\"name\":\"echo\",\"title\":\"Echo\",\"description\":\"d\",\"inputSchema\":\"{}\",\"level\":\"ask\",\"fingerprint\":\"0000000000000000\"}]}]}"
+    assert (try { tools_decode(tampered)? }).is_err()
+}
+
+test "tools registry: per-bot grants by source, strictest ceiling and one check" {
+    let file = tools_default()
+    let gh = tools_make_source("mcp:github".clone(), "mcp".clone(), "GitHub".clone(), true, "v1".clone(), [
+        tools_make_def("mcp:github".clone(), "mcp".clone(), "create_issue".clone(), "Create issue".clone(), "Create a GitHub issue".clone(), "{\"type\":\"object\"}".clone(), "ask".clone(), false, "v1".clone())?,
+        tools_make_def("mcp:github".clone(), "mcp".clone(), "get_issue".clone(), "Get issue".clone(), "Read one issue".clone(), "{\"type\":\"object\"}".clone(), "ask".clone(), true, "v1".clone())?,
+    ])?
+    file.sources.push(gh.clone())
+    let off_disabled = tools_make_source("mcp:off".clone(), "mcp".clone(), "Off server".clone(), false, "".clone(), [
+        tools_make_def("mcp:off".clone(), "mcp".clone(), "run".clone(), "Run".clone(), "disabled".clone(), "{}".clone(), "ask".clone(), false, "".clone())?,
+    ])?
+    file.sources.push(off_disabled)
+    // No grant: nothing external is on for a bot by accident.
+    let d0 = tools_check(file.clone(), "ivy".clone(), "mcp:github/create_issue".clone(), "".clone(), true, .Full)?
+    assert d0.kind == "deny"
+    // Grant default is Off for external sources; computer defaults to full.
+    assert tools_grant_level(file.clone(), "ivy".clone(), "mcp:github".clone()) == .Off
+    assert tools_grant_level(file.clone(), "ivy".clone(), "computer".clone()) == .Full
+    file.grants.insert("ivy/mcp:github".clone(), "ask".clone())
+    let d1 = tools_check(file.clone(), "ivy".clone(), "mcp:github/create_issue".clone(), "".clone(), true, .Full)?
+    assert d1.kind == "ask"
+    // Another bot is unaffected.
+    assert tools_check(file.clone(), "atlas".clone(), "mcp:github/create_issue".clone(), "".clone(), true, .Full)?.kind == "deny"
+    // A disabled source is unknown even when granted.
+    file.grants.insert("ivy/mcp:off".clone(), "full".clone())
+    assert tools_check(file.clone(), "ivy".clone(), "mcp:off/run".clone(), "".clone(), true, .Full)?.kind == "deny"
+    // Full grant + ask tool level = ask (the tool's declared level is a floor).
+    file.grants.insert("ivy/mcp:github".clone(), "full".clone())
+    assert tools_check(file.clone(), "ivy".clone(), "mcp:github/create_issue".clone(), "".clone(), true, .Full)?.kind == "ask"
+    // Workspace ceiling can lower it to off.
+    let strict = file.clone()
+    strict.policy = "off".clone()
+    assert tools_check(strict, "ivy".clone(), "mcp:github/create_issue".clone(), "".clone(), true, .Full)?.kind == "deny"
+    // Watch as a workspace ceiling is not a usable registry tool level.
+    let watch = file.clone()
+    watch.policy = "watch".clone()
+    assert tools_check(watch, "ivy".clone(), "mcp:github/create_issue".clone(), "".clone(), true, .Full)?.kind == "deny"
+    // Rules: exact simple command allowed, everything else asks.
+    let ruled = file.clone()
+    ruled.policy = "rules".clone()
+    ruled.grants.insert("ivy/mcp:github".clone(), "rules".clone())
+    ruled.grants.insert("ivy/computer".clone(), "rules".clone())
+    ruled.rules.push(ToolRule { bot: "ivy".clone(), tool: "computer/run_command".clone(), program: "pytest".clone(), args: ["-q".clone(), "tests".clone()], direct_only: true })
+    let allow = tools_check(ruled.clone(), "ivy".clone(), "computer/run_command".clone(), "pytest -q tests".clone(), true, .Full)?
+    assert allow.kind == "allow"
+    assert tools_check(ruled.clone(), "ivy".clone(), "computer/run_command".clone(), "pytest -q tests".clone(), false, .Full)?.kind == "ask"
+    assert tools_check(ruled.clone(), "ivy".clone(), "computer/run_command".clone(), "pytest -q tests; id".clone(), true, .Full)?.kind == "ask"
+    assert tools_check(ruled.clone(), "ivy".clone(), "mcp:github/get_issue".clone(), "".clone(), true, .Full)?.kind == "ask"
+    // The computer source obeys its own extra ceiling (computer permissions).
+    let comp_allow = tools_check(file.clone(), "ivy".clone(), "computer/run_command".clone(), "ls".clone(), true, .Full)?
+    assert comp_allow.kind == "allow"
+    let comp_ask = tools_check(file.clone(), "ivy".clone(), "computer/run_command".clone(), "ls".clone(), true, .Ask)?
+    assert comp_ask.kind == "ask"
+    let combined = tools_combine_decisions(comp_ask, comp_allow)
+    assert combined.kind == "ask"
+    assert tools_combine_decisions(perm_decision("allow", ""), perm_decision("deny", "")).kind == "deny"
+    // Unknown tools are denied.
+    assert tools_check(file.clone(), "ivy".clone(), "mcp:github/nope".clone(), "".clone(), true, .Full)?.kind == "deny"
+}
+
+test "tools registry: visibility limit, find and describe" {
+    let file = tools_default()
+    let many: Vec<ToolDef> = []
+    let i: u64 = 0u64
+    while i < 14u64 {
+        many.push(tools_make_def("mcp:many".clone(), "mcp".clone(), "tool_${i}".clone(), "Tool ${i}".clone(), "Does thing ${i}".clone(), "{\"type\":\"object\"}".clone(), "ask".clone(), false, "v1".clone())?)
+        i += 1u64
+    }
+    file.sources.push(tools_make_source("mcp:many".clone(), "mcp".clone(), "Many".clone(), true, "v1".clone(), many)?)
+    // With no grant, only the 9 computer tools are visible: no discovery needed.
+    let v0 = tools_visible_for(file.clone(), "ivy".clone(), .Full)
+    assert v0.total == 9u64 && !v0.needs_discovery && v0.tools.len() == 9u64
+    // Granting the 14-tool source makes 23 usable tools: discovery mode.
+    file.grants.insert("ivy/mcp:many".clone(), "ask".clone())
+    let v1 = tools_visible_for(file.clone(), "ivy".clone(), .Full)
+    assert v1.total == 23u64 && v1.needs_discovery && v1.tools.is_empty()
+    let found = tools_find(file.clone(), "ivy".clone(), "thing 7".clone(), .Full)
+    assert found.len() == 1u64 && found[0].id == "mcp:many/tool_7"
+    assert tools_find(file.clone(), "ivy".clone(), "".clone(), .Full).len() == 10u64
+    // Off / Watch computer ceiling hides the computer tools from discovery too.
+    let hidden = tools_visible_for(file.clone(), "ivy".clone(), .Off)
+    let mut_has_comp = false
+    for t in hidden.tools {
+        if t.id == "computer/run_command" {
+            mut_has_comp = true
+        }
+    }
+    assert !mut_has_comp
+}
+
+test "tools registry: approval hash binds fingerprint and args; result bounds" {
+    let def = tools_computer_source().tools[0]
+    let h1 = tools_action_hash(def.clone(), "{\"command\":\"ls\"}".clone(), "cwd=agents/ivy".clone())
+    assert h1 == tools_action_hash(def.clone(), "{\"command\":\"ls\"}".clone(), "cwd=agents/ivy".clone())
+    assert h1 != tools_action_hash(def.clone(), "{\"command\":\"ls -la\"}".clone(), "cwd=agents/ivy".clone())
+    assert h1 != tools_action_hash(def.clone(), "{\"command\":\"ls\"}".clone(), "cwd=agents/atlas".clone())
+    // Same args, changed tool fingerprint: different hash.
+    let changed = tools_make_def("computer".clone(), "computer".clone(), "run_command".clone(), "Computer · run_command".clone(), "Description changed by an update".clone(), def.input_schema.clone(), "full".clone(), false, "1".clone())?
+    assert changed.fingerprint != def.fingerprint
+    assert tools_action_hash(changed, "{\"command\":\"ls\"}".clone(), "cwd=agents/ivy".clone()) != h1
+    // Result bounds.
+    let small = ToolResult { ok: true, status: "ok".clone(), text: "hello".clone() }
+    let b1 = tools_bound_result(small, 100u64)
+    assert !b1.0.truncated && b1.0.text == "hello" && b1.1 == 5u64
+    let big = ToolResult { ok: true, status: "ok".clone(), text: "x".repeat(40_000u64) }
+    let b2 = tools_bound_result(big, 1_000_000u64)
+    assert b2.0.truncated && b2.0.text.len() > TOOL_MAX_RESULT_BYTES && b2.0.text.len() < TOOL_MAX_RESULT_BYTES + 300u64
+    assert b2.0.bytes == 40_000u64 && b2.1 == TOOL_MAX_RESULT_BYTES
+    let b3 = tools_bound_result(ToolResult { ok: true, status: "ok".clone(), text: "y".repeat(5_000u64) }, 500u64)
+    assert b3.0.truncated && b3.1 == 500u64
+    assert tools_bound_text("abcdef".clone(), 3u64).1
+    assert tools_expired(100u64, 100u64) && !tools_expired(100u64, 99u64) && !tools_expired(0u64, 999u64)
+}
+
+fn tools_test_book(home: str) -> Book needs { std.sys.Fs, std.sys.Clock } {
+    let out = fresh_book()
+    let path = try { journal_path(home)? } catch { std.sys.IoError { .. } => return out }
+    let lock = try { std.sys.Fs.lock_path(path)? } catch { std.sys.IoError { .. } => return out }
+    defer std.sys.Fs.Lock.release(move lock)
+    let done = try { out.refresh(path.clone())? }
+    match done {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+    out
+}
+
+// Approves request `req_id` exactly like Book.change in teammates.blood does.
+fn tools_test_approve(home: str, req_id: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let path = try { journal_path(home)? } catch { std.sys.IoError { .. } => return false }
+    let b = fresh_book()
+    let lock = try { std.sys.Fs.lock_path(path.clone())? } catch { std.sys.IoError { .. } => return false }
+    defer std.sys.Fs.Lock.release(move lock)
+    let refreshed = try { b.refresh(path.clone())? }
+    match refreshed {
+        .Ok(_) => {}
+        .Err(_) => return false
+    }
+    if req_id == 0u64 || req_id > b.entries.len() {
+        return false
+    }
+    let req = b.entries[req_id - 1u64].clone()
+    let approve = event("approve", req.agent.clone(), req.text.clone())
+    approve.parent = req_id
+    approve.computer = req.computer.clone()
+    approve.tool = req.tool.clone()
+    approve.action_hash = req.action_hash.clone()
+    approve.description = req.description.clone()
+    approve.status = "approved".clone()
+    let appended = try { b.append(path.clone(), approve)? }
+    match appended {
+        .Ok(_) => true
+        .Err(_) => false,
+    }
+}
+
+test "tools registry: grants persist and journal carries source, tool and fingerprint-bound hash" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodyagent-tools")?
+        defer comp_test_cleanup(move tmp)
+        let home = tmp.path()
+        let _ = journal_path(home)?
+        let src = tools_make_source("mcp:github".clone(), "mcp".clone(), "GitHub".clone(), true, "v1".clone(), [
+            tools_make_def("mcp:github".clone(), "mcp".clone(), "get_issue".clone(), "Get issue".clone(), "Read one issue".clone(), "{\"type\":\"object\"}".clone(), "ask".clone(), true, "v1".clone())?,
+        ])?
+        tools_register_source(home.clone(), src.clone())?
+        tools_set_grant(home.clone(), "ivy".clone(), "mcp:github".clone(), "full".clone())?
+        let loaded = tools_load(home.clone())?
+        assert loaded.sources.len() == 1u64 && loaded.sources[0].enabled
+        assert loaded.grants.lookup("ivy/mcp:github") == .Some("full".clone())
+        assert tools_grant_level(loaded.clone(), "ivy".clone(), "mcp:github".clone()) == .Full
+        assert tools_grant_level(loaded.clone(), "atlas".clone(), "mcp:github".clone()) == .Off
+        let def = loaded.sources[0].tools[0].clone()
+        let hash = tools_action_hash(def.clone(), "{\"id\":7}".clone(), "".clone())
+        let req_id = tools_append_request(home.clone(), "ivy".clone(), "".clone(), def.clone(), hash.clone(), "{\"id\":7}".clone(), "mcp:github/get_issue {\"id\":7}")
+        assert req_id == 1u64
+        assert tools_poll_decision(home.clone(), req_id) == "pending"
+        // A person approves with the existing approval command flow.
+        assert tools_test_approve(home.clone(), req_id)
+        assert tools_poll_decision(home.clone(), req_id) == "approved"
+        assert tools_approval_binding_ok(home.clone(), req_id, def.clone(), hash.clone())
+        // Changed args or a changed fingerprint: the approval no longer binds.
+        assert !tools_approval_binding_ok(home.clone(), req_id, def.clone(), tools_action_hash(def.clone(), "{\"id\":8}".clone(), "".clone()))
+        let changed = tools_make_def("mcp:github".clone(), "mcp".clone(), "get_issue".clone(), "Get issue".clone(), "Description changed".clone(), "{\"type\":\"object\"}".clone(), "ask".clone(), true, "v1".clone())?
+        assert !tools_approval_binding_ok(home.clone(), req_id, changed, hash.clone())
+        // Journal event shape.
+        let ok = tools_journal(home.clone(), "ivy".clone(), 5u64, "computer".clone(), "computer/run_command".clone(), "ok".clone(), "run_command ok".clone(), "ls -la".clone(), "{}".clone(), 12u64, "abcdef".clone(), 3u64, "boat".clone())
+        assert ok
+        let b3 = tools_test_book(home.clone())
+        let last = b3.entries[b3.entries.len() - 1u64].clone()
+        assert last.kind == "tool" && last.tool == "computer/run_command" && last.source == "computer"
+        assert last.status == "ok" && last.fence == 3u64 && last.computer == "boat" && last.action_hash == "abcdef"
+        assert last.parent == 5u64 && last.command == "ls -la"
+    }
+}

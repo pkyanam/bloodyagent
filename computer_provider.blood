@@ -1,0 +1,488 @@
+namespace bloodyagent
+
+// Provider interface for computers. Boat is implemented here; node and mac
+// computers plug in at the marked branches (NODE and VIEWER teams). Every
+// function takes a ProviderRef (home, computer entry, optional API URL / org
+// flags) and fails with CompFailure when the provider is unavailable or the
+// operation is refused by the documented API.
+//
+// Screen operations on Boat use the preinstalled Cua Driver MCP server inside
+// the sandbox (docs.boat.dev/integrated-agents/computer-use): the CLI
+// /opt/ascii/cua-driver/cua-driver talks to the cua-driver daemon on
+// /run/ascii-cua/driver.sock. Fencing is enforced by our driver layer before a
+// call is made: only the newest lease number from computer_lease.blood can
+// reach the provider.
+
+const COMP_CUA_BIN: str = "/opt/ascii/cua-driver/cua-driver"
+const COMP_CUA_SOCKET: str = "/run/ascii-cua/driver.sock"
+const COMP_CUA_SESSION: str = "bloody"
+const COMP_VIEWER_TTL_S: u64 = 600u64
+const COMP_SCREENSHOT_MAX_DIM: u64 = 1280u64
+
+struct ProviderRef {
+    home: str,
+    computer: ComputerEntry,
+    api_url: str = "",
+    org: str = "",
+}
+
+struct CostSample {
+    ok: bool,
+    dollars_micros: u64 = 0u64,
+    seconds: u64 = 0u64,
+    detail: str = "",
+}
+
+fn comp_provider_ref(home: str, entry: ComputerEntry) -> ProviderRef {
+    ProviderRef { home: home.clone(), computer: entry.clone(), api_url: "", org: "" }
+}
+
+fn comp_provider_caps(kind: str) -> ProviderCaps {
+    if kind == "boat" {
+        return ProviderCaps { commands: true, files: true, screen: true, viewer: true, cost: true }
+    }
+    // NODE: return the paired node's capabilities here.
+    // MAC: the existing supervised Control session is not wired into this core.
+    ProviderCaps {}
+}
+
+fn comp_provider_unavailable(kind: str) -> CompFailure {
+    if kind == "node" {
+        return comp_fail("this computer is a node, and the node provider is not connected in this build; run bloody node and pair it", 0, "provider_unavailable")
+    }
+    if kind == "mac" {
+        return comp_fail("this computer is this Mac; the Mac provider is not connected to the shared computer core", 0, "provider_unavailable")
+    }
+    comp_fail("unknown computer kind: ${boat_sanitize_inline(kind, 20)}", 0, "provider_unavailable")
+}
+
+// ---- Boat helpers ----
+
+fn comp_boat_ref_client(ref: ProviderRef) -> CompClient needs { std.sys.Env, std.sys.Fs } fails { CompFailure } {
+    let dir = comp_computer_dir(ref.home, ref.computer.id)
+    comp_ensure_dir(dir)?
+    let env = comp_auth_env(ref.api_url, ref.org)?
+    let auth = comp_require_auth(env)?
+    comp_client(env, auth, dir)
+}
+
+fn comp_boat_ref_optional_sandbox_id(ref: ProviderRef) -> str needs { std.sys.Fs } fails { CompFailure } {
+    let dir = comp_computer_dir(ref.home, ref.computer.id)
+    let state = comp_load_state(dir)?
+    match state {
+        .Some(s) => s.sandbox_id.clone(),
+        .None => "".clone(),
+    }
+}
+
+fn comp_boat_ref_sandbox_id(ref: ProviderRef) -> str needs { std.sys.Fs } fails { CompFailure } {
+    let id = comp_boat_ref_optional_sandbox_id(ref)?
+    if !id.is_empty() {
+        return id
+    }
+    fail comp_fail("computer ${ref.computer.id} has no sandbox yet; run bloody computer setup ${ref.computer.id} --confirm", 0, "not_setup")
+}
+
+// ---- Status ----
+
+fn comp_provider_status(ref: ProviderRef) -> ProviderStatus needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CompFailure } {
+    let kind = ref.computer.kind
+    if kind != "boat" {
+        // NODE / MAC: return the provider's status here.
+        let message = comp_provider_unavailable(kind).message
+        return ProviderStatus { state: "unavailable", detail: message, running: false }
+    }
+    let dir = comp_computer_dir(ref.home, ref.computer.id)
+    let sbx_id = comp_boat_ref_optional_sandbox_id(ref)?
+    if sbx_id.is_empty() {
+        return ProviderStatus { state: "not_setup", detail: "sandbox not created yet", running: false }
+    }
+    let env = try { comp_auth_env(ref.api_url, ref.org)? } catch {
+        CompFailure { message, code, .. } => {
+            return ProviderStatus { state: if code == "auth" || code == "not_signed_in" { "signedOut".clone() } else { "offline".clone() }, detail: message, sandbox_id: sbx_id, running: false }
+        }
+    }
+    if env.auth is .None {
+        return ProviderStatus { state: "signedOut", detail: "not signed in to Boat", sandbox_id: sbx_id, running: false }
+    }
+    let auth = comp_require_auth(env)?
+    let c = comp_client(env, auth, dir)
+    let got = try { comp_get_sandbox(c, sbx_id)? } catch {
+        CompFailure { message, status, .. } => {
+            if status == 404u16 {
+                return ProviderStatus { state: "vanished", detail: "sandbox no longer exists: ${message}", sandbox_id: sbx_id, running: false }
+            }
+            if status == 401u16 || status == 403u16 {
+                return ProviderStatus { state: "authFailed", detail: message, sandbox_id: sbx_id, running: false }
+            }
+            return ProviderStatus { state: "offline", detail: message, sandbox_id: sbx_id, running: false }
+        }
+    }
+    let mapped = if got.state == "ready" || got.state == "idle" || got.state == "running" {
+        "running".clone()
+    } else if got.state == "archived" {
+        "stopped".clone()
+    } else if got.state == "archiving" {
+        "stopping".clone()
+    } else if got.state == "error" || got.state == "cancelled" {
+        "error".clone()
+    } else {
+        "starting".clone()
+    }
+    // Remember the last observed state; best effort.
+    let rec = try { comp_state_record(dir, comp_workspace_id(ref.home), sbx_id.clone(), got.state.clone())? }
+    match rec {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+    ProviderStatus {
+        state: mapped.clone(),
+        detail: if mapped == "running" { "Ready".clone() } else { "Boat state ${got.state}".clone() },
+        sandbox_id: sbx_id,
+        name: got.name.clone(),
+        type_name: got.type_name.clone(),
+        archive_after: got.archive_after.clone(),
+        ip: got.ip.clone(),
+        ssh_endpoint: got.ssh_endpoint.clone(),
+        created_at: got.created_at.clone(),
+        stopped_at: got.stopped_at.clone(),
+        error: got.error.clone(),
+        health: got.health.clone(),
+        health_reason: got.health_reason.clone(),
+        desktop_available: got.desktop_available,
+        snapshot_available: got.snapshot_available,
+        running: mapped == "running",
+    }
+}
+
+fn comp_provider_require_running(ref: ProviderRef) -> ProviderStatus needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CompFailure } {
+    let status = comp_provider_status(ref)?
+    if status.running {
+        return status
+    }
+    if status.state == "stopped" {
+        fail comp_fail("computer ${ref.computer.id} is stopped; start it with: bloody computer start --computer ${ref.computer.id}", 0, "machine_not_running")
+    }
+    if status.state == "not_setup" {
+        fail comp_fail("computer ${ref.computer.id} has no sandbox yet; run: bloody computer setup ${ref.computer.id} --confirm", 0, "not_setup")
+    }
+    fail comp_fail("computer ${ref.computer.id} is not running (${status.state}): ${boat_sanitize_inline(status.detail, 200)}", 0, status.state.clone())
+}
+
+// ---- Commands ----
+
+fn comp_provider_exec(
+    ref: ProviderRef,
+    agent: str,
+    command: str,
+    cwd: str,
+    timeout_ms: u64,
+    capture_bytes: u64,
+    deadline_ns: u64,
+    cancel_from_ns: u64,
+) -> CompRunOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CompFailure } {
+    if ref.computer.kind != "boat" {
+        fail comp_provider_unavailable(ref.computer.kind)
+    }
+    let c = comp_boat_ref_client(ref)?
+    let id = comp_boat_ref_sandbox_id(ref)?
+    let dir = comp_computer_dir(ref.home, ref.computer.id)
+    let outcome = comp_run_detached(c, dir, id, command.clone(), CompRunOptions {
+        agent: agent.clone(),
+        cwd: cwd.clone(),
+        timeout_ms,
+        capture_bytes,
+        deadline_ns,
+        cancel_from_ns,
+        poll_ms: 120u64,
+        tool: "run_command".clone(),
+    })
+    outcome
+}
+
+// ---- Files ----
+
+fn comp_provider_read_file(ref: ProviderRef, path: str, encoding: str) -> CompFileRead needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CompFailure } {
+    if ref.computer.kind != "boat" {
+        fail comp_provider_unavailable(ref.computer.kind)
+    }
+    let c = comp_boat_ref_client(ref)?
+    let id = comp_boat_ref_sandbox_id(ref)?
+    comp_file_read(c, id, path, encoding)?
+}
+
+fn comp_provider_write_file(ref: ProviderRef, path: str, content: str, encoding: str) -> CompFileWrite needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CompFailure } {
+    if ref.computer.kind != "boat" {
+        fail comp_provider_unavailable(ref.computer.kind)
+    }
+    let c = comp_boat_ref_client(ref)?
+    let id = comp_boat_ref_sandbox_id(ref)?
+    // Atomic replace: write a hidden sibling temp file, then rename over the
+    // destination. Readers see the old file or the new one, never a partial.
+    let slash = std.text.rfind(path, "/") ?? 0u64
+    let dir_path = if slash > 0u64 { path[0..slash].clone() } else { ".".clone() }
+    let base = if slash > 0u64 { path[slash + 1u64..].clone() } else { path.clone() }
+    if base.is_empty() {
+        fail comp_fail("cannot write to a folder path: ${boat_sanitize_inline(path, 120)}", 0, "invalid_path")
+    }
+    let temp_path = "${dir_path}/.${base}.tmp-${comp_new_key("w")}"
+    let written = comp_file_write(c, id, temp_path.clone(), content, encoding)?
+    let moved = try { comp_file_move(c, id, temp_path.clone(), path.clone(), true)? } catch {
+        CompFailure { message, status, code } => {
+            try { let _ = comp_file_delete(c, id, temp_path.clone(), false)? } catch { CompFailure { .. } => {} }
+            fail CompFailure { message, status, code }
+        }
+    }
+    CompFileWrite { path: moved.destination, encoding: written.encoding, size: written.size }
+}
+
+fn comp_provider_list_files(ref: ProviderRef, path: str) -> CompFileList needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CompFailure } {
+    if ref.computer.kind != "boat" {
+        fail comp_provider_unavailable(ref.computer.kind)
+    }
+    let c = comp_boat_ref_client(ref)?
+    let id = comp_boat_ref_sandbox_id(ref)?
+    comp_file_list(c, id, path)?
+}
+
+fn comp_provider_mkdir(ref: ProviderRef, path: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CompFailure } {
+    if ref.computer.kind != "boat" {
+        fail comp_provider_unavailable(ref.computer.kind)
+    }
+    let c = comp_boat_ref_client(ref)?
+    let id = comp_boat_ref_sandbox_id(ref)?
+    comp_file_folder(c, id, path, "")?
+}
+
+// ---- Screen: viewer session, screenshot, input ----
+
+fn comp_provider_viewer(ref: ProviderRef, kind: str) -> ViewerSession needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CompFailure } {
+    if ref.computer.kind != "boat" {
+        fail comp_provider_unavailable(ref.computer.kind)
+    }
+    let c = comp_boat_ref_client(ref)?
+    let id = comp_boat_ref_sandbox_id(ref)?
+    let now = comp_unix_now()
+    if kind == "browser" {
+        let url = comp_browser(c, id)?
+        return ViewerSession { kind: "browser".clone(), url, issued_at: now, expires_at: now + COMP_VIEWER_TTL_S, mode: "webrtc".clone() }
+    }
+    if kind != "desktop" && kind != "vnc" {
+        fail comp_fail("viewer kind must be desktop or browser", 0, "usage")
+    }
+    let desktop = comp_desktop(c, id, true)?
+    let tries: u64 = 1u64
+    while desktop.url.is_empty() && desktop.provisioning && tries < 10u64 {
+        comp_sleep_ms(1000u64)
+        desktop = comp_desktop(c, id, true)?
+        tries += 1u64
+    }
+    if desktop.url.is_empty() {
+        let why = if desktop.message.is_empty() { "the desktop is not ready yet; try again shortly".clone() } else { boat_sanitize_inline(desktop.message, 200) }
+        fail comp_fail("desktop viewer URL unavailable: ${why}", 0, "not_ready")
+    }
+    ViewerSession { kind: "desktop".clone(), url: desktop.url, issued_at: now, expires_at: now + COMP_VIEWER_TTL_S, mode: "webrtc".clone() }
+}
+
+fn comp_b64_decode(text: str) -> Vec<u8> {
+    try { std.enc.base64_decode_vec(text, std.enc.Base64.Standard)? } catch {
+        std.Malformed { .. } => []
+    }
+}
+
+fn comp_shell_single_quote(text: str) -> str {
+    // Wrap in single quotes; a single quote becomes '\''.
+    let b = std.bytes.Bytes.new()
+    b.push_byte(39)
+    let i: u64 = 0u64
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == 39u8 {
+            b.push_str("'\\''")
+        } else {
+            b.push_byte(c)
+        }
+        i += 1u64
+    }
+    b.push_byte(39)
+    b.to_str() ?? "''"
+}
+
+fn comp_cua_command(tool: str, args_json: str) -> str {
+    "${COMP_CUA_BIN} call ${tool} ${comp_shell_single_quote(args_json)} --raw --compact --socket ${COMP_CUA_SOCKET}"
+}
+
+fn comp_cua_text_result(doc: std.json.Doc) -> str {
+    let root = doc.root()
+    let out = ""
+    if root.get("content") is .Some(content) {
+        if content.is_array() {
+            let elems = content.elems()
+            loop {
+                let next = elems.next(content)
+                if next is .Some(item) {
+                    if (comp_doc_str(item, "type") ?? "") == "text" {
+                        out = comp_doc_str(item, "text") ?? ""
+                        break
+                    }
+                } else {
+                    break
+                }
+            }
+        }
+    }
+    boat_sanitize_inline(out, 400)
+}
+
+fn comp_provider_screenshot(ref: ProviderRef, agent: str) -> ScreenShot needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CompFailure } {
+    if ref.computer.kind != "boat" {
+        fail comp_provider_unavailable(ref.computer.kind)
+    }
+    let c = comp_boat_ref_client(ref)?
+    let id = comp_boat_ref_sandbox_id(ref)?
+    // The screenshot is returned as base64 image content on stdout. No file is
+    // written on the sandbox, the Mac, the journal or anywhere else.
+    let args = "{\"screenshot_format\":\"png\",\"max_image_dimension\":${COMP_SCREENSHOT_MAX_DIM},\"session\":\"${COMP_CUA_SESSION}\"}"
+    let command = comp_cua_command("get_desktop_state", args)
+    let res = comp_exec_sync(c, id, CompCommandRequest { command, timeout_s: 25u64 })?
+    if res.exit_code is .None || res.exit_code != .Some(0) {
+        fail comp_fail("screenshot tool failed (exit ${comp_opt_i64_text(res.exit_code)}): ${boat_sanitize_inline(res.stderr, 200)}", 0, "screen_failed")
+    }
+    let doc = try { std.json.Doc.parse(res.stdout)? } catch {
+        std.json.Bad { .. } => fail comp_fail("screenshot tool returned invalid JSON", 0, "screen_failed")
+    }
+    let root = doc.root()
+    if comp_doc_bool(root, "isError", false) {
+        fail comp_fail("screenshot failed: ${comp_cua_text_result(doc)}", 0, "screen_failed")
+    }
+    let png = ""
+    if root.get("content") is .Some(content) {
+        if content.is_array() {
+            let elems = content.elems()
+            loop {
+                let next = elems.next(content)
+                if next is .Some(item) {
+                    if (comp_doc_str(item, "type") ?? "") == "image" {
+                        png = comp_doc_str(item, "data") ?? ""
+                        break
+                    }
+                } else {
+                    break
+                }
+            }
+        }
+    }
+    if png.is_empty() {
+        fail comp_fail("screenshot tool returned no image", 0, "screen_failed")
+    }
+    let bytes = comp_b64_decode(png)
+    if bytes.is_empty() {
+        fail comp_fail("screenshot tool returned an invalid image", 0, "screen_failed")
+    }
+    let width = 0u64
+    let height = 0u64
+    if root.get("structuredContent") is .Some(st) {
+        if st.is_object() {
+            width = comp_doc_u64_or(st, "screenshot_width", comp_doc_u64_or(st, "width", 0u64))
+            height = comp_doc_u64_or(st, "screenshot_height", comp_doc_u64_or(st, "height", 0u64))
+        }
+    }
+    ScreenShot { png_base64: png, width, height, bytes: bytes.len(), display: "primary".clone() }
+}
+
+fn comp_opt_i64_text(value: Option<i64>) -> str {
+    match value {
+        .Some(n) => "${n}"
+        .None => "signal".clone()
+    }
+}
+
+fn comp_screen_action_args(action: ScreenAction) -> (str, str) {
+    // Returns (tool name, JSON arguments) for the Cua Driver desktop scope.
+    match action {
+        ScreenAction.Click { x, y, button, count } => {
+            let b = std.bytes.Bytes.new()
+            b.push_str("{\"scope\":\"desktop\",\"x\":${x},\"y\":${y},\"count\":${count}")
+            if !button.is_empty() && button != "left" {
+                b.push_str(",\"button\":${std.json.encode(button)}")
+            }
+            b.push_str(",\"session\":\"${COMP_CUA_SESSION}\"}")
+            ("click".clone(), b.to_str() ?? "")
+        }
+        ScreenAction.TypeText { text } => {
+            ("type_text".clone(), "{\"scope\":\"desktop\",\"text\":${std.json.encode(text)},\"session\":\"${COMP_CUA_SESSION}\"}")
+        }
+        ScreenAction.PressKey { key, modifiers } => {
+            let b = std.bytes.Bytes.new()
+            b.push_str("{\"scope\":\"desktop\",\"key\":${std.json.encode(key)}")
+            if !modifiers.is_empty() {
+                b.push_str(",\"modifiers\":${comp_string_array_json(modifiers)}")
+            }
+            b.push_str(",\"session\":\"${COMP_CUA_SESSION}\"}")
+            ("press_key".clone(), b.to_str() ?? "")
+        }
+        ScreenAction.Scroll { direction, amount, x, y, has_point } => {
+            let b = std.bytes.Bytes.new()
+            b.push_str("{\"scope\":\"desktop\",\"direction\":${std.json.encode(direction)},\"amount\":${amount}")
+            if has_point {
+                b.push_str(",\"x\":${x},\"y\":${y}")
+            }
+            b.push_str(",\"session\":\"${COMP_CUA_SESSION}\"}")
+            ("scroll".clone(), b.to_str() ?? "")
+        }
+    }
+}
+
+fn comp_provider_input(ref: ProviderRef, action: ScreenAction) -> ScreenResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CompFailure } {
+    if ref.computer.kind != "boat" {
+        fail comp_provider_unavailable(ref.computer.kind)
+    }
+    let c = comp_boat_ref_client(ref)?
+    let id = comp_boat_ref_sandbox_id(ref)?
+    let pair = comp_screen_action_args(action)
+    let command = comp_cua_command(pair.0, pair.1)
+    let res = comp_exec_sync(c, id, CompCommandRequest { command, timeout_s: 25u64 })?
+    if res.exit_code is .None || res.exit_code != .Some(0) {
+        return ScreenResult { ok: false, message: "input tool failed: ${boat_sanitize_inline(res.stderr, 200)}", detail: "" }
+    }
+    let parsed = try { std.json.Doc.parse(res.stdout)? } catch {
+        std.json.Bad { .. } => return ScreenResult { ok: false, message: "input tool returned invalid JSON", detail: "" }
+    }
+    let root = parsed.root()
+    if comp_doc_bool(root, "isError", false) {
+        return ScreenResult { ok: false, message: comp_cua_text_result(parsed), detail: "" }
+    }
+    let detail = ""
+    if root.get("structuredContent") is .Some(st) {
+        if st.is_object() {
+            detail = boat_sanitize_inline(st.encode(), 400)
+        }
+    }
+    if detail.is_empty() {
+        detail = comp_cua_text_result(parsed)
+    }
+    ScreenResult { ok: true, message: "sent", detail }
+}
+
+// ---- Cost (documented usage endpoint) ----
+
+fn comp_provider_cost_today(ref: ProviderRef, day_start_epoch: u64) -> CostSample needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CompFailure } {
+    if ref.computer.kind != "boat" {
+        return CostSample { ok: true, dollars_micros: 0u64, seconds: 0u64, detail: "no cloud cost".clone() }
+    }
+    let sbx_id = comp_boat_ref_optional_sandbox_id(ref)?
+    if sbx_id.is_empty() {
+        return CostSample { ok: true, dollars_micros: 0u64, seconds: 0u64, detail: "no sandbox".clone() }
+    }
+    let c = comp_boat_ref_client(ref)?
+    let res = try { comp_sandbox_usage(c, sbx_id, day_start_epoch)? }
+    match res {
+        .Ok(usage) => CostSample { ok: true, dollars_micros: usage.dollars_micros, seconds: usage.seconds, detail: "" }
+        .Err(e) => {
+            if e.status == 404u16 {
+                return CostSample { ok: true, dollars_micros: 0u64, seconds: 0u64, detail: "sandbox deleted".clone() }
+            }
+            CostSample { ok: false, detail: e.message }
+        }
+    }
+}

@@ -1,0 +1,353 @@
+namespace bloodyagent
+
+// `bloody computer config get/set` helpers. Configuration is per computer
+// (computers/<id>/config.json). Values are validated with the same rules as
+// the file. Secret env values must come from stdin, never argv; get never
+// prints env values or seed file contents.
+
+fn comp_cfg_parse_bool(raw: str) -> Option<bool> {
+    let v = std.text.ascii_lower_str(raw.trim())
+    if v == "true" || v == "on" || v == "yes" || v == "1" {
+        .Some(true)
+    } else if v == "false" || v == "off" || v == "no" || v == "0" {
+        .Some(false)
+    } else {
+        .None
+    }
+}
+
+fn comp_cfg_json_doc(raw: str, what: str) -> std.json.Doc fails { CompFailure } {
+    let parsed = try { std.json.Doc.parse(raw)? } catch {
+        std.json.Bad { .. } => fail comp_fail("${what} must be valid JSON", 0, "usage")
+    }
+    parsed
+}
+
+fn comp_cfg_public_files_json(files: Vec<CompSeedFile>) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(91)
+    let i: u64 = 0u64
+    for file in files {
+        if i > 0u64 {
+            b.push_byte(44)
+        }
+        b.push_str("{\"path\":${std.json.encode(file.path)},\"encoding\":${std.json.encode(file.encoding)},\"content\":\"***\",\"contentBytes\":${file.content.len()}}")
+        i += 1u64
+    }
+    b.push_byte(93)
+    b.to_str() ?? "[]"
+}
+
+fn comp_cfg_ports_json(ports: Vec<CompHostedPort>) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(91)
+    let i: u64 = 0u64
+    for hosted in ports {
+        if i > 0u64 {
+            b.push_byte(44)
+        }
+        b.push_str("{\"port\":${hosted.port},\"public\":${if hosted.public { "true" } else { "false" }},\"localhost\":${if hosted.localhost { "true" } else { "false" }},\"title\":${std.json.encode(hosted.title)}}")
+        i += 1u64
+    }
+    b.push_byte(93)
+    b.to_str() ?? "[]"
+}
+
+fn comp_cfg_bool_text(value: bool) -> str {
+    if value { "true".clone() } else { "false".clone() }
+}
+
+fn comp_cfg_ttl_text(ttl: Option<u64>) -> str {
+    match ttl {
+        .Some(n) => "${n}"
+        .None => "off".clone()
+    }
+}
+
+fn comp_cfg_get_key(cfg: CompConfig, key: str) -> Option<str> {
+    if key == "type" {
+        return .Some(cfg.type_name.clone())
+    }
+    if key == "ttlSeconds" {
+        return .Some(comp_cfg_ttl_text(cfg.ttl_seconds))
+    }
+    if key == "snapshots" {
+        return .Some(comp_cfg_bool_text(cfg.snapshots))
+    }
+    if key == "monitoring" {
+        return .Some(comp_cfg_bool_text(cfg.monitoring))
+    }
+    if key == "noEnv" {
+        return .Some(comp_cfg_bool_text(cfg.no_env))
+    }
+    if key == "keepFiles" {
+        return .Some(comp_cfg_bool_text(cfg.keep_files))
+    }
+    if key == "requireDiskRetention" {
+        return .Some(comp_cfg_bool_text(cfg.require_disk_retention))
+    }
+    if key == "failFast" {
+        return .Some(comp_cfg_bool_text(cfg.fail_fast))
+    }
+    if key == "ci" {
+        return .Some(comp_cfg_bool_text(cfg.ci))
+    }
+    if key == "environment" {
+        return .Some(cfg.environment.clone())
+    }
+    if key == "name" {
+        return .Some(cfg.name.clone())
+    }
+    if key == "setupScript" {
+        return .Some(cfg.setup_script.clone())
+    }
+    if key == "org" {
+        return .Some(cfg.org.clone())
+    }
+    if key == "from" {
+        return .Some(cfg.from.clone())
+    }
+    if key == "visibility" {
+        return .Some(cfg.visibility.clone())
+    }
+    if key == "labels" {
+        return .Some(comp_map_json(cfg.labels, false))
+    }
+    if key == "env" {
+        return .Some(comp_map_json(cfg.env, true))
+    }
+    if key == "network" {
+        return .Some(comp_network_json(cfg.network))
+    }
+    if key == "files" {
+        return .Some(comp_cfg_public_files_json(cfg.files))
+    }
+    if key == "hostedPorts" {
+        return .Some(comp_cfg_ports_json(cfg.hosted_ports))
+    }
+    if key.starts_with("labels.") {
+        let sub = key[7u64..].clone()
+        return cfg.labels.lookup(sub)
+    }
+    if key.starts_with("env.") {
+        let sub = key[4u64..].clone()
+        if cfg.env.lookup(sub.clone()) is .Some(value) {
+            return .Some("(secret, ${value.len()} bytes)".clone())
+        }
+        return .None
+    }
+    if key == "network.mode" {
+        return .Some(cfg.network.mode.clone())
+    }
+    if key == "network.inbound" {
+        return .Some(cfg.network.inbound.clone())
+    }
+    if key == "network.allow" {
+        return .Some(comp_string_array_json(cfg.network.allow))
+    }
+    if key == "network.inboundAllow" {
+        return .Some(comp_string_array_json(cfg.network.inbound_allow))
+    }
+    if key == "network.httpsAllow" {
+        return .Some(comp_string_array_json(cfg.network.https_allow))
+    }
+    .None
+}
+
+fn comp_cfg_set_key(cfg: CompConfig, key: str, value: str, secret_input: bool) -> CompConfig fails { CompFailure } {
+    let out = cfg.clone()
+    if key == "type" {
+        out.type_name = value.trim().clone()
+        return comp_validate_config(out)?
+    }
+    if key == "ttlSeconds" {
+        let lower = std.text.ascii_lower_str(value.trim())
+        if lower == "off" || lower == "null" || lower == "none" || lower == "never" {
+            out.ttl_seconds = .None
+        } else {
+            let n = std.num.parse_u64(value.trim()) ?? fail comp_fail("ttlSeconds must be a number of seconds or off", 0, "usage")
+            out.ttl_seconds = .Some(n)
+        }
+        return comp_validate_config(out)?
+    }
+    let bool_fields = ["snapshots", "monitoring", "noEnv", "keepFiles", "requireDiskRetention", "failFast", "ci"]
+    for name in bool_fields {
+        if key == name {
+            let parsed = comp_cfg_parse_bool(value) ?? fail comp_fail("${key} must be true or false", 0, "usage")
+            if key == "snapshots" {
+                out.snapshots = parsed
+            } else if key == "monitoring" {
+                out.monitoring = parsed
+            } else if key == "noEnv" {
+                out.no_env = parsed
+            } else if key == "keepFiles" {
+                out.keep_files = parsed
+            } else if key == "requireDiskRetention" {
+                out.require_disk_retention = parsed
+            } else if key == "failFast" {
+                out.fail_fast = parsed
+            } else {
+                out.ci = parsed
+            }
+            return comp_validate_config(out)?
+        }
+    }
+    if key == "environment" {
+        out.environment = value.trim().clone()
+        return comp_validate_config(out)?
+    }
+    if key == "name" {
+        out.name = value.clone()
+        return comp_validate_config(out)?
+    }
+    if key == "setupScript" {
+        out.setup_script = value.clone()
+        return comp_validate_config(out)?
+    }
+    if key == "org" {
+        out.org = value.trim().clone()
+        return comp_validate_config(out)?
+    }
+    if key == "from" {
+        out.from = value.trim().clone()
+        return comp_validate_config(out)?
+    }
+    if key == "visibility" {
+        out.visibility = value.trim().clone()
+        return comp_validate_config(out)?
+    }
+    if key == "labels" {
+        out.labels = comp_json_string_map(comp_cfg_json_doc(value, "labels").root(), "labels")?
+        return comp_validate_config(out)?
+    }
+    if key.starts_with("labels.") {
+        let sub = key[7u64..].clone()
+        if !comp_valid_label_key(sub) {
+            fail comp_fail("invalid label key: ${boat_sanitize_inline(sub, 60)}", 0, "usage")
+        }
+        out.labels.insert(sub, value.clone())
+        return comp_validate_config(out)?
+    }
+    if key == "env" {
+        if !secret_input {
+            fail comp_fail("env values are secrets: pass them as JSON on standard input with --stdin, never in argv", 0, "usage")
+        }
+        out.env = comp_json_string_map(comp_cfg_json_doc(value, "env").root(), "env")?
+        return comp_validate_config(out)?
+    }
+    if key.starts_with("env.") {
+        let sub = key[4u64..].clone()
+        if !secret_input {
+            fail comp_fail("use --stdin to set env values; secrets are refused in argv (bloody computer config set env.NAME --stdin < file)", 0, "usage")
+        }
+        if !comp_valid_env_key(sub) {
+            fail comp_fail("invalid env name", 0, "usage")
+        }
+        let secret = value.trim()
+        out.env.insert(sub, secret.clone())
+        return comp_validate_config(out)?
+    }
+    if key == "network" {
+        out.network = comp_json_network(comp_cfg_json_doc(value, "network").root())?
+        return comp_validate_config(out)?
+    }
+    if key == "network.mode" {
+        out.network.mode = value.trim().clone()
+        return comp_validate_config(out)?
+    }
+    if key == "network.inbound" {
+        out.network.inbound = value.trim().clone()
+        return comp_validate_config(out)?
+    }
+    if key == "network.allow" {
+        out.network.allow = comp_json_string_array(comp_cfg_json_doc(value, "network.allow").root(), "network.allow")?
+        return comp_validate_config(out)?
+    }
+    if key == "network.inboundAllow" {
+        out.network.inbound_allow = comp_json_string_array(comp_cfg_json_doc(value, "network.inboundAllow").root(), "network.inboundAllow")?
+        return comp_validate_config(out)?
+    }
+    if key == "network.httpsAllow" {
+        out.network.https_allow = comp_json_string_array(comp_cfg_json_doc(value, "network.httpsAllow").root(), "network.httpsAllow")?
+        return comp_validate_config(out)?
+    }
+    if key == "files" {
+        out.files = comp_json_files(comp_cfg_json_doc(value, "files").root())?
+        return comp_validate_config(out)?
+    }
+    if key == "hostedPorts" {
+        out.hosted_ports = comp_json_ports(comp_cfg_json_doc(value, "hostedPorts").root())?
+        return comp_validate_config(out)?
+    }
+    fail comp_fail("unknown config key: ${boat_sanitize_inline(key, 60)}", 0, "usage")
+}
+
+// PATCH /sandboxes/{id} body for the fields a config change can apply live.
+fn comp_cfg_patch_body(cfg: CompConfig, workspace_label: str, key: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(123)
+    let first = true
+    if key == "name" {
+        b.push_str("\"name\":${std.json.encode(cfg.name)}")
+        first = false
+    }
+    if key == "ttlSeconds" {
+        b.push_str("\"ttlSeconds\":${comp_ttl_json(cfg.ttl_seconds)}")
+        first = false
+    }
+    if key == "labels" || key.starts_with("labels.") {
+        if !first {
+            b.push_byte(44)
+        }
+        b.push_str("\"labels\":{\"${COMP_LABEL_WORKSPACE}\":${std.json.encode(workspace_label)}")
+        for k in cfg.labels.keys_view() {
+            b.push_byte(44)
+            b.push_str(std.json.encode(k))
+            b.push_byte(58)
+            b.push_str(std.json.encode(cfg.labels.get(k) ?? ""))
+        }
+        b.push_byte(125)
+    }
+    b.push_byte(125)
+    b.to_str() ?? "{}"
+}
+
+test "config set validates values, keeps env out of argv and masks secrets on get" {
+    let cfg = comp_default_config()
+    let changed = comp_cfg_set_key(cfg, "type", "large", false)?
+    assert changed.type_name == "large"
+    let ttl_off = comp_cfg_set_key(changed, "ttlSeconds", "off", false)?
+    assert ttl_off.ttl_seconds == .None
+    let ttl = comp_cfg_set_key(ttl_off, "ttlSeconds", "1800", false)?
+    assert ttl.ttl_seconds == .Some(1800u64)
+    let labeled = comp_cfg_set_key(ttl, "labels.team", "research", false)?
+    assert labeled.labels.lookup("team") == .Some("research".clone())
+    assert comp_cfg_get_key(labeled.clone(), "labels.team") == .Some("research".clone())
+    // Env values are refused without stdin input.
+    assert (try { comp_cfg_set_key(labeled.clone(), "env.API_TOKEN", "secret-value", false)? }).is_err()
+    let with_env = comp_cfg_set_key(labeled.clone(), "env.API_TOKEN", "secret-value\n", true)?
+    assert with_env.env.lookup("API_TOKEN") == .Some("secret-value".clone())
+    let shown = comp_cfg_get_key(with_env.clone(), "env.API_TOKEN") ?? ""
+    assert shown.contains("secret") && !shown.contains("secret-value")
+    assert !comp_cfg_get_key(with_env.clone(), "env") .unwrap_or("").contains("secret-value")
+    assert comp_cfg_get_key(with_env.clone(), "noEnv") == .Some("true".clone())
+    let allow = try { comp_cfg_set_key(with_env, "network.allow", "[\"github.com\",\"*.npmjs.org\"]", false)? }
+    // mode is still open, so a non-empty allow list is refused until mode is allow.
+    match allow {
+        .Ok(_) => assert false
+        .Err(e) => assert e.message.contains("network.allow")
+    }
+    // An allow list and the allow mode must change together in one JSON value,
+    // because an allow list with any other mode is invalid.
+    assert (try { comp_cfg_set_key(comp_default_config(), "network.mode", "allow", false)? }).is_err()
+    let allowed = comp_cfg_set_key(comp_default_config(), "network", "{\"mode\":\"allow\",\"allow\":[\"github.com\"]}", false)?
+    assert allowed.network.mode == "allow" && allowed.network.allow == ["github.com"]
+    let bad_bool = comp_cfg_parse_bool("maybe")
+    assert bad_bool is .None
+    assert (try { comp_cfg_set_key(comp_default_config(), "bogus", "1", false)? }).is_err()
+    let patch = comp_cfg_patch_body(allowed, "ws-boat", "labels.team")
+    let doc = std.json.Doc.parse(patch)?
+    assert doc.root().get("labels") is .Some
+    assert patch.contains("bloodyagent-workspace")
+    assert !patch.contains("bogus")
+}
