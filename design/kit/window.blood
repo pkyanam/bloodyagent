@@ -14,8 +14,6 @@ pub struct Start {
     pub material: Option<Material> = .None
     pub rail: bool = false
     pub details: bool = false
-    /// The folder with the mascot pictures.
-    pub art: str
 }
 
 pub struct Window {
@@ -38,7 +36,7 @@ priv struct Parts {
 priv fn chat_id() -> ui.Id { ui.key("root").child("body").child("main").child("panel").child("talk").child("chat") }
 priv fn draft_id() -> ui.Id { ui.key("root").child("body").child("main").child("panel").child("talk").child("foot").child("composer").child("field").child("text") }
 
-pub fn Window.open(move start: Start, move screen: Screen) -> Option<Window> needs { ui.WindowHost, Desktop, std.sys.Fs } {
+pub fn Window.open(move start: Start, move screen: Screen) -> Option<Window> needs { ui.WindowHost, Desktop, mascot_cg.CG } {
     let sh = ui.Window.open(start.w, start.h, "bloodyagent", .Dark, .Standard { unified_toolbar: true, min_w_pt: WINDOW_MIN_W, min_h_pt: WINDOW_MIN_H })
     if !sh.is_open() { sh.close(); return .None }
     let .Some(doc) = ui.SharedDocument.new(ui.key("draft"), "", ui.doc.HistoryLimit {}, 2u64) else { sh.close(); return .None }
@@ -62,7 +60,7 @@ pub fn Window.open(move start: Start, move screen: Screen) -> Option<Window> nee
     }
     if want.still { scene.prefer(.Reduced) }
     let parts = Parts { sh: move sh, scene: move scene, state: move state }
-    parts.dress(start.art)
+    parts.dress()
     parts.frame()
     parts.write_here()
     let w = Window {
@@ -76,7 +74,7 @@ pub fn Window.open(move start: Start, move screen: Screen) -> Option<Window> nee
 }
 
 /// Shows a changed screen.
-pub fn Window.show(mut w: Window, move screen: Screen) needs { ui.WindowHost } {
+pub fn Window.show(mut w: Window, move screen: Screen) needs { ui.WindowHost, mascot_cg.CG } {
     let parts = std.hot.box_take<Parts>(w.room)
     let moved = parts.state.screen.open != screen.open
     if moved {
@@ -85,6 +83,7 @@ pub fn Window.show(mut w: Window, move screen: Screen) needs { ui.WindowHost } {
         parts.write(parts.state.drafts.lookup(screen.open) ?? "")
     }
     parts.state.screen = move screen
+    parts.faces()
     parts.state.stale = true
     parts.state.about_room = 0.0
     if moved { parts.state.jump = true }
@@ -95,7 +94,7 @@ pub fn Window.show(mut w: Window, move screen: Screen) needs { ui.WindowHost } {
 }
 
 /// Waits up to `wait_ms` for the person, and gives what they asked for. `.None` once the window is gone.
-pub fn Window.turn(mut w: Window, wait_ms: u64) -> Option<Vec<Action>> needs { ui.WindowHost, Desktop, Live, std.sys.Fs } {
+pub fn Window.turn(mut w: Window, wait_ms: u64) -> Option<Vec<Action>> needs { ui.WindowHost, Desktop, Live, mascot_cg.CG } {
     let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut w.events, 0u64, 64u64)
     let n = ui.poll_live(w.host, wait_ms, mut into, Live.callback(), w.room)
     let parts = std.hot.box_take<Parts>(w.room)
@@ -113,7 +112,7 @@ pub fn Window.turn(mut w: Window, wait_ms: u64) -> Option<Vec<Action>> needs { u
             if look != parts.state.look || material != parts.state.material {
                 parts.state.look = look
                 parts.state.material = material
-                parts.dress(w.start.art)
+                parts.dress()
                 parts.scene.invalidate()
             }
             parts.scene.prefer(if want.still { .Reduced } else { .Full })
@@ -209,43 +208,49 @@ fn Parts.write(mut p: Parts, text: str) {
 }
 
 /// Gives the window its look: light or dark, glass or solid, and the mascots that go with it.
-fn Parts.dress(mut p: Parts, art: str) needs { ui.WindowHost, std.sys.Fs } {
+fn Parts.dress(mut p: Parts) needs { ui.WindowHost, mascot_cg.CG } {
     let dark = p.state.look is .Dark
     let _ = p.sh.set_theme(if dark { .Dark } else { .Light })
     let _ = p.sh.set_traffic_light_inset(.Some(ui.TrafficLightInset { start: LIGHTS_X, top: TOP_LINE - 8.0 }))
     if p.state.material is .Glass { if !p.sh.set_glass(glass(p.state.look)) { p.state.material = .Solid } } else { let _ = p.sh.set_glass(ui.GlassKnobs.off()) }
-    for m in [Mascot.Red, Mascot.Cobalt, Mascot.Emerald, Mascot.Amber] {
-        let have = false
-        for a in p.state.art { if a.look == p.state.look && a.mascot == m { have = true } }
-        if have { continue }
-        let name = match m { .Red => "atlas", .Cobalt => "ivy", .Emerald => "wren", .Amber => "nova" }
-        let path = "${art}/${name}-${if dark { "dark" } else { "light" }}.png"
-        let img = try {
-            image.decode(std.sys.Fs.read(path)?, image.Caps {})?
-        } catch { _ => continue }
+    p.faces()
+}
+
+/// Draws the faces this screen needs and does not have yet.
+fn Parts.faces(mut p: Parts) needs { ui.WindowHost, mascot_cg.CG } {
+    for i in 0u64..p.state.screen.bots.len() {
+        let who = p.state.screen.bots[i].mascot
+        let here = p.state.screen.bots[i].id == p.state.screen.open
         for pt in MASCOT_SIZES {
-            let px = (pt.to_f32() * p.sh.ui_scale() + 0.5).to_u64()
-            let small = shrink(img, px)
+            if pt != 36u64 && !here { continue }
+            let have = false
+            for a in p.state.art { if a.look == p.state.look && a.pt == pt && mascot.look_eq(a.mascot.drop, who.drop) { have = true } }
+            if have { continue }
+            let scale = p.sh.ui_scale().to_f64()
+            let px = (pt.to_f64() * scale + 0.5).to_u64()
+            let big = mascot_cg.render_look(who.drop, mascot.S_IDLE, pt.to_f64(), scale * 4.0, if p.state.look is .Dark { 1u64 } else { 0u64 }, 0u64, mascot.STYLE_A)
+            let small = shrink(big, px)
             let id = p.sh.upload_image(small.view_of(), px, px)
-            p.state.art.push(Art { look: p.state.look, mascot: m, px: pt, id })
+            p.state.art.push(Art { look: p.state.look, mascot: who, pt, id })
         }
     }
 }
 
-/// A smaller square picture without the empty margins, every pixel the fair average of those it covers.
-priv fn shrink(img: image.Image, px: u64) -> Vec<u8> {
+/// A smaller square picture without the empty margins, every pixel the fair average of those it
+/// covers. The colours come in already multiplied by their alpha and go out plain.
+priv fn shrink(img: mascot_cg.Bitmap, px: u64) -> Vec<u8> {
     let out: Vec<u8> = Vec.with_capacity(px * px * 4u64)
-    let all = img.w.to_u64()
+    let all = img.width
     let (l, r0, t, b0) = (all, 0u64, all, 0u64)
     for y in 0u64..all { for x in 0u64..all {
-        if img.pixels[(y * all + x) * 4u64 + 3u64] > 40u8 {
+        if img.pixels[(y * all + x) * 4u64 + 3u64] > 110u8 {
             l = std.num.min(l, x)
             r0 = std.num.max(r0, x + 1u64)
             t = std.num.min(t, y)
             b0 = std.num.max(b0, y + 1u64)
         }
     } }
-    let n = std.num.min(std.num.max(r0 - l, b0 - t), all)
+    let n = std.num.min(std.num.max(r0.saturating_sub(l), b0.saturating_sub(t)) + 4u64, all)
     let left = std.num.min((l + r0).saturating_sub(n) / 2u64, all - n)
     let top = std.num.min((t + b0).saturating_sub(n) / 2u64, all - n)
     for y in 0u64..px {
@@ -254,25 +259,13 @@ priv fn shrink(img: image.Image, px: u64) -> Vec<u8> {
         for x in 0u64..px {
             let x0 = x * n / px
             let x1 = std.num.max((x + 1u64) * n / px, x0 + 1u64)
-            let r = 0u64
-            let g = 0u64
-            let b = 0u64
-            let a = 0u64
-            for j in y0..y1 {
-                for i in x0..x1 {
-                    let k = ((top + j) * all + left + i) * 4u64
-                    let w = img.pixels[k + 3u64].to_u64()
-                    r += img.pixels[k].to_u64() * w
-                    g += img.pixels[k + 1u64].to_u64() * w
-                    b += img.pixels[k + 2u64].to_u64() * w
-                    a += w
-                }
-            }
-            let d = std.num.max(a, 1u64)
-            out.push((r / d).to_u8())
-            out.push((g / d).to_u8())
-            out.push((b / d).to_u8())
-            out.push((a / ((y1 - y0) * (x1 - x0))).to_u8())
+            let sum: [u64; 4] = [0u64; 4]
+            for j in y0..y1 { for i in x0..x1 {
+                let k = ((top + j) * all + left + i) * 4u64
+                for c in 0u64..4u64 { sum[c] += img.pixels[k + c].to_u64() }
+            } }
+            for c in 0u64..3u64 { out.push(std.num.min(sum[c] * 255u64 / std.num.max(sum[3], 1u64), 255u64).to_u8()) }
+            out.push((sum[3] / ((y1 - y0) * (x1 - x0))).to_u8())
         }
     }
     out

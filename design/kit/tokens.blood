@@ -6,8 +6,11 @@ namespace kit
 priv struct Paint {
     dark: bool
     solid_base: bool
-    /// Behind everything; nothing at all on glass.
+    /// Behind everything. On glass it is a thin veil, so that text stays readable and the panel
+    /// keeps its edge whatever lies behind the window.
     base: ui.Color
+    /// The line round the panel.
+    edge: ui.Color
     panel: ui.Color
     bubble: ui.Color
     mine: ui.Color
@@ -16,6 +19,10 @@ priv struct Paint {
     hair: ui.Color
     text: ui.Color
     quiet: ui.Color
+    /// In the sidebar, where what lies behind is glass or the base.
+    side_quiet: ui.Color
+    side_hover: ui.Color
+    side_press: ui.Color
     picked: ui.Color
     hover: ui.Color
     press: ui.Color
@@ -31,6 +38,18 @@ priv struct Paint {
 
 priv fn hex(rgb: u32, a: f32) -> ui.Color { ui.Color.from_rgb(rgb, a) }
 
+/// A colour that looks like `rgb` at strength `a` over the desktop's glass. The desktop mixes the
+/// window with its glass as numbers, not as light, so the light has to be worked out backwards.
+priv fn over_glass(rgb: u32, a: f32) -> ui.Color {
+    let c = ui.Color.from_rgb(rgb, 1.0)
+    ui.Color { r: under(c.r, a), g: under(c.g, a), b: under(c.b, a), a }
+}
+
+priv fn under(light: f32, a: f32) -> f32 {
+    let n = (if light <= 0.0031308 { light * 12.92 } else { 1.055 * std.f32.pow(light, 1.0 / 2.4) - 0.055 }) * a
+    (if n <= 0.04045 { n / 12.92 } else { std.f32.pow((n + 0.055) / 1.055, 2.4) }) / a
+}
+
 priv fn paint(look: Look, material: Material) -> Paint {
     let solid = material is .Solid
     let red = hex(0xF42A46u32, 1.0)
@@ -38,7 +57,11 @@ priv fn paint(look: Look, material: Material) -> Paint {
         Paint {
             dark: true
             solid_base: solid
-            base: if solid { hex(0x1B1B1Du32, 1.0) } else { ui.Color.clear() }
+            base: if solid { hex(0x1B1B1Du32, 1.0) } else { over_glass(0x161618u32, 0.50) }
+            edge: if solid { ui.Color.clear() } else { hex(0xFFFFFFu32, 0.022) }
+            side_quiet: if solid { hex(0xA6A6ABu32, 1.0) } else { hex(0xBCBCC1u32, 1.0) }
+            side_hover: hex(0xFFFFFFu32, if solid { 0.014 } else { 0.005 })
+            side_press: hex(0xFFFFFFu32, if solid { 0.026 } else { 0.010 })
             panel: hex(0x121213u32, 1.0)
             bubble: hex(0x1E1E20u32, 1.0)
             mine: hex(0x303033u32, 1.0)
@@ -47,7 +70,7 @@ priv fn paint(look: Look, material: Material) -> Paint {
             hair: hex(0xFFFFFFu32, 0.022)
             text: hex(0xF2F2F3u32, 1.0)
             quiet: hex(0xA6A6ABu32, 1.0)
-            picked: hex(0xFFFFFFu32, 0.032)
+            picked: hex(0xFFFFFFu32, if solid { 0.032 } else { 0.012 })
             hover: hex(0xFFFFFFu32, 0.014)
             press: hex(0xFFFFFFu32, 0.026)
             solid: hex(0xF5F5F6u32, 1.0)
@@ -62,7 +85,11 @@ priv fn paint(look: Look, material: Material) -> Paint {
         Paint {
             dark: false
             solid_base: solid
-            base: if solid { hex(0xEDEDEFu32, 1.0) } else { ui.Color.clear() }
+            base: if solid { hex(0xEDEDEFu32, 1.0) } else { over_glass(0xE6E6E9u32, 0.60) }
+            edge: if solid { ui.Color.clear() } else { hex(0x000000u32, 0.13) }
+            side_quiet: if solid { hex(0x626268u32, 1.0) } else { hex(0x48484Eu32, 1.0) }
+            side_hover: hex(0x000000u32, 0.07)
+            side_press: hex(0x000000u32, 0.12)
             panel: hex(0xFFFFFFu32, 1.0)
             bubble: hex(0xF4F4F5u32, 1.0)
             mine: hex(0xE7E7EAu32, 1.0)

@@ -114,12 +114,12 @@ bloody agent mascot ivy --svg --size 256 --state waiting --phase 2 \
   --theme dark --style a > ivy-waiting.svg
 bloody agent mascot ivy --svg --look 1-492*1 --state working > ivy-pinned.svg
 
-# Native renderer CLI (built with: blood build mascot_cg.main -o .build/ui/bin/mascot_cg)
-.build/ui/bin/mascot_cg render --out icon.png --seed 0 --state idle --size 256 --scale 2 --theme light --style a
-.build/ui/bin/mascot_cg render --out pinned.png --look 0,0,0,3,2 --state waiting --size 128 --scale 2 --phase 2 --style b
-.build/ui/bin/mascot_cg atlas --out .build/ui/mascots/atlas-1024.png
-.build/ui/bin/mascot_cg assets --out .build/ui/assets   # 48 seeds, showcase sizes/states/phases, pickers, atlas
-.build/ui/bin/mascot_cg bench
+# Native renderer CLI (built with: blood build mascot_draw.main -o .build/ui/bin/mascot_draw)
+.build/ui/bin/mascot_draw render --out icon.png --seed 0 --state idle --size 256 --scale 2 --theme light --style a
+.build/ui/bin/mascot_draw render --out pinned.png --look 0,0,0,3,2 --state waiting --size 128 --scale 2 --phase 2 --style b
+.build/ui/bin/mascot_draw atlas --out .build/ui/mascots/atlas-1024.png
+.build/ui/bin/mascot_draw assets --out .build/ui/assets   # 48 seeds, showcase sizes/states/phases, pickers, atlas
+.build/ui/bin/mascot_draw bench
 ```
 
 `bloody agent mascot` flags: `--svg`, `--size N`, `--state idle|working|waiting|done|error|asleep`, `--phase N`, `--theme light|dark`, `--style a|b|c`, `--look CODE`. The CLI wraps phases modulo the state's count.
@@ -142,7 +142,7 @@ BLOOD_JOBS=2 blood test mascot_cg   # raster pixels/alpha, PNG, cache, thumbnail
 
 The pure suite covers 15,360-look catalogue counts; code parse/round-trip and rejection; seed-0 Atlas and pinned parts; 48 distinct seeds; workspace assignment; style switching; 4/8 phase behaviour; a broad scene-bounds check over every body × cap × state × phase × style at 20/32/64/256 pt; waiting-ring separation (sampled curves and clip-aware bounds, silhouette inside the ring's inner edge); golden seed looks and FNV-1a SVG digests across states, sizes, themes and styles. The native suite checks premultiplied RGBA, alpha corners, size rounding, deterministic pixels, distinct phases/styles/themes, PNG signature/IHDR determinism, cache hits/misses/eviction/clone isolation, thumbnail parity, and rendering plus PNG encoding via `std.tasks` workers with `provide { mascot_cg.CG, std.tasks.PoolTasks }`.
 
-Measured with `mascot_cg bench` on the development Mac (Apple Silicon, Blood 0.0.28; saved in `docs/mascots/perf.txt`):
+Measured with `mascot_draw bench` on the development Mac (Apple Silicon, Blood 0.0.28; saved in `docs/mascots/perf.txt`):
 
 - 20 pt @2×: 91 µs/render · 6.4 KB raw; 64 pt @2×: 387 µs · 64 KB; 256 pt @2×: 2604 µs · 1 MiB raw bitmap.
 - Display-list build (256 pt waiting, no drawing): 5 µs.

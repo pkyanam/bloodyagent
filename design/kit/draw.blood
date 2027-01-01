@@ -59,10 +59,10 @@ priv fn pill(mut v: ui.View<Msg>, p: Paint, key: str, label: str, solid: bool, m
     }
 }
 
-priv fn mascot(mut v: ui.View<Msg>, s: State, key: str, who: Mascot, size: f32) {
+priv fn face_of(mut v: ui.View<Msg>, s: State, key: str, who: Mascot, size: f32) {
     let want = (size + 0.5).to_u64()
     for a in s.art {
-        if a.look == s.look && a.mascot == who && a.px == want {
+        if a.look == s.look && a.pt == want && mascot.look_eq(a.mascot.drop, who.drop) {
             v.image(key, ui.Size { w: size, h: size }, a.id)
             v.decorative()
             return
@@ -82,8 +82,8 @@ priv fn open_bot(s: State) -> Option<Bot> {
 priv fn side_row(mut v: ui.View<Msg>, p: Paint, key: str, label: str, open: f32, picked: bool, quiet: bool, move msg: Msg, waiting: bool, face: |mut ui.View<Msg>| -> ()) {
     let st = v.style(ui.Style {
         bg: .Some(if picked { p.picked } else { p.clear })
-        hover_bg: .Some(if picked { p.picked } else { p.hover })
-        pressed_bg: .Some(p.press)
+        hover_bg: .Some(if picked { p.picked } else { p.side_hover })
+        pressed_bg: .Some(p.side_press)
         radius: ROW_RADIUS
         clip_children: true
     })
@@ -92,7 +92,7 @@ priv fn side_row(mut v: ui.View<Msg>, p: Paint, key: str, label: str, open: f32,
         v.describe_label(label)
         v.row("face", ui.Box { w: .Fixed { pt: MASCOT }, h: .Fixed { pt: MASCOT }, align: .Center, justify: .Center }) { mut v => face(mut v) }
         if open > 0.02 {
-            let t = v.style(ui.Style { font: Type.Name.font(), color: .Some(if quiet { p.quiet } else { p.text }), opacity: open })
+            let t = v.style(ui.Style { font: Type.Name.font(), color: .Some(if quiet { p.side_quiet } else { p.text }), opacity: open })
             v.text("label", label, t)
         }
         if waiting {
@@ -114,7 +114,7 @@ priv fn sidebar(mut v: ui.View<Msg>, s: State, p: Paint, wide: f32, open: f32) {
             for b in s.screen.bots {
                 side_row(mut v, p, b.id, b.name, open, b.id == s.screen.open, false, .Do(.OpenBot(b.id.clone())), b.waiting && open >= 0.5) { mut v =>
                     v.stack("who", ui.Box { w: .Fixed { pt: MASCOT }, h: .Fixed { pt: MASCOT } }) { mut v =>
-                        mascot(mut v, s, "m", b.mascot, MASCOT)
+                        face_of(mut v, s, "m", b.mascot, MASCOT)
                         if b.waiting && open < 0.5 {
                             v.row("dot", ui.Box { w: .Fill, h: .Fill, align: .Start, justify: .End }) { mut v =>
                                 waiting_dot(mut v, p)
@@ -124,9 +124,9 @@ priv fn sidebar(mut v: ui.View<Msg>, s: State, p: Paint, wide: f32, open: f32) {
                 }
             }
         }
-        side_row(mut v, p, "search", "Search", open, false, true, .Do(.Search), false) { mut v => symbol(mut v, "magnifyingglass", 17.0, p.quiet) }
-        side_row(mut v, p, "new", "New bot", open, false, true, .Do(.NewBot), false) { mut v => symbol(mut v, "plus", 17.0, p.quiet) }
-        side_row(mut v, p, "settings", "Settings", open, false, true, .Do(.Settings), false) { mut v => symbol(mut v, "gearshape", 17.0, p.quiet) }
+        side_row(mut v, p, "search", "Search", open, false, true, .Do(.Search), false) { mut v => symbol(mut v, "magnifyingglass", 17.0, p.side_quiet) }
+        side_row(mut v, p, "new", "New bot", open, false, true, .Do(.NewBot), false) { mut v => symbol(mut v, "plus", 17.0, p.side_quiet) }
+        side_row(mut v, p, "settings", "Settings", open, false, true, .Do(.Settings), false) { mut v => symbol(mut v, "gearshape", 17.0, p.side_quiet) }
     }
 }
 
@@ -258,7 +258,7 @@ priv fn working(mut v: ui.View<Msg>, s: State, p: Paint) {
 
 priv fn hello(mut v: ui.View<Msg>, s: State, p: Paint) {
     v.col("hello", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 20.0, pad: ui.Insets { left: 24.0, top: 0.0, right: 24.0, bottom: 40.0 } }) { mut v =>
-        if open_bot(s) is .Some(b) { mascot(mut v, s, "m", b.mascot, 128.0) }
+        if open_bot(s) is .Some(b) { face_of(mut v, s, "m", b.mascot, 128.0) }
         let t = ink(mut v, .Hello, p.text)
         v.text("hi", "What can I do for you?", t)
     }
@@ -299,7 +299,7 @@ priv fn name_pill(mut v: ui.View<Msg>, s: State, p: Paint) {
     v.row("name", ui.Box { style: st, w: .Hug, h: .Fixed { pt: 44.0 }, align: .Center, gap: 8.0, pad: ui.Insets { left: 10.0, top: 0.0, right: 18.0, bottom: 0.0 } }) { mut v =>
         v.on_click(.Details)
         v.describe_label(b.name)
-        mascot(mut v, s, "m", b.mascot, 28.0)
+        face_of(mut v, s, "m", b.mascot, 28.0)
         let t = ink(mut v, .Name, p.text)
         v.text("label", b.name, t)
     }
@@ -379,7 +379,7 @@ priv fn details(mut v: ui.View<Msg>, s: State, p: Paint) {
     let .Some(b) = open_bot(s) else { return }
     v.scroll("about", ui.Box { w: .Fill, h: .Fill, gap: 28.0, pad: ui.Insets { left: DETAILS_EDGE, top: 64.0, right: DETAILS_EDGE, bottom: 28.0 } }) { mut v =>
         v.col("who", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 4.0 }) { mut v =>
-            mascot(mut v, s, "m", b.mascot, 112.0)
+            face_of(mut v, s, "m", b.mascot, 112.0)
             v.spacer("g", .Fill, .Fixed { pt: 12.0 })
             let t = ink(mut v, .Title, p.text)
             v.text("name", b.name, t)
@@ -417,7 +417,7 @@ priv fn draw(s: State, mut v: ui.View<Msg>) {
     v.stack("root", ui.Box { style: base, w: .Fill, h: .Fill }) { mut v => v.row("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         sidebar(mut v, s, p, wide, open)
         v.col("main", ui.Box { w: .Fixed { pt: whole + INSET }, h: .Fill, pad: ui.Insets { left: 0.0, top: INSET, right: INSET, bottom: INSET } }) { mut v =>
-            let st = v.style(ui.Style { bg: .Some(p.panel), radius: PANEL_RADIUS, squircle: true, clip_children: true })
+            let st = v.style(ui.Style { bg: .Some(p.panel), radius: PANEL_RADIUS, clip_children: true, border_w: if p.solid_base { 0.0 } else { 1.0 }, border: .Some(p.edge) })
             v.stack("panel", ui.Box { style: st, w: .Fill, h: .Fill }) { mut v =>
                 v.stack("talk", ui.Box { w: .Fixed { pt: room }, h: .Fill }) { mut v =>
                     if s.screen.chat.is_empty() { hello(mut v, s, p) } else {
@@ -441,7 +441,7 @@ priv fn drawer(mut v: ui.View<Msg>, s: State, p: Paint, whole: f32, slide: f32) 
     let over = s.details_over
     if over {
         // Without room beside the chat, details come forward and the chat steps back.
-        let veil = v.style(ui.Style { bg: .Some(p.veil.with_alpha(p.veil.a * std.num.clamp(slide / DETAILS, 0.0, 1.0))), overlay: true, radius: PANEL_RADIUS, squircle: true })
+        let veil = v.style(ui.Style { bg: .Some(p.veil.with_alpha(p.veil.a * std.num.clamp(slide / DETAILS, 0.0, 1.0))), overlay: true })
         v.row("veil", ui.Box { style: veil, w: .Fixed { pt: whole }, h: .Fill }) { mut v => v.on_click(.Details); v.describe_label("Close") }
     }
     v.row("drawer", ui.Box { w: .Fixed { pt: whole }, h: .Fill, justify: .End }) { mut v =>
