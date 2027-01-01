@@ -1,0 +1,419 @@
+/// Interfaces made by bots: laid out here, drawn from the same tokens as everything else.
+namespace kit
+
+/// One placed piece.
+priv struct Bit { x: f32, y: f32, w: f32, h: f32, what: What }
+
+priv enum What {
+    Words { text: Prose, quiet: bool }
+    Hair
+    /// A soft surface behind words.
+    Shade(Tone)
+    Mark { text: str, tone: Tone }
+    Press { id: str, label: str }
+    Visit { id: str, label: str }
+    Pick { id: str, label: str, send: str, on: bool, many: bool }
+    Write { id: str, label: str, value: str, hint: str }
+    Flip { id: str, label: str, on: bool }
+    Slide { id: str, value: f64, low: f64, high: f64, step: f64 }
+    Bar { part: f32, strength: f32, upright: bool }
+    Sign { went: Went, ahead: bool }
+    Page
+}
+
+priv const MADE_GAP: f32 = 18.0
+priv const CELL_X: f32 = 14.0
+priv const CELL_Y: f32 = 10.0
+priv const PICK: f32 = 44.0
+priv const CHART_H: f32 = 120.0
+
+priv fn type_of(v: Voice) -> Type {
+    match v { .Body => .Body, .Strong => .Strong, .Quiet => .Label, .Title => .Heading, .Code => .Code }
+}
+
+priv struct Layout { bits: Vec<Bit> = [] }
+
+fn Layout.say(mut l: Layout, mut r: Ruler, text: str, t: Type, quiet: bool, x: f32, y: f32, room: f32) -> (f32, f32) needs { ui.WindowHost } {
+    if text.is_empty() { return (0.0, 0.0) }
+    let p = verbatim(mut r, text, room, t)
+    let size = (p.w, p.h)
+    l.bits.push(Bit { x, y, w: p.w + 2.0, h: p.h, what: .Words { text: move p, quiet } })
+    size
+}
+
+/// Lays `part` out in `room` and gives the width and height it took.
+fn Layout.add(mut l: Layout, mut r: Ruler, part: Part, x: f32, y: f32, room: f32) -> (f32, f32) needs { ui.WindowHost } {
+    match part {
+        .Say { text, voice } => l.say(mut r, text, type_of(voice), voice is .Quiet, x, y, room)
+        .Divide => { l.bits.push(Bit { x, y: y + 4.0, w: room, h: 1.0, what: .Hair }); (room, 9.0) }
+        .Mark { text, tone } => {
+            let w = std.num.min(r.width(text, .Label) + 24.0, room)
+            l.bits.push(Bit { x, y, w, h: 30.0, what: .Mark { text: text.clone(), tone } })
+            (w, 30.0)
+        }
+        .Down(parts) => {
+            let h: f32 = 0.0
+            let w: f32 = 0.0
+            for q in parts {
+                let (a, b) = l.add(mut r, q, x, y + h, room)
+                if b <= 0.0 { continue }
+                h += b + MADE_GAP
+                w = std.num.max(w, a)
+            }
+            (w, std.num.max(h - MADE_GAP, 0.0))
+        }
+        .Across(parts) => l.across(mut r, parts, x, y, room)
+        .Grid { heads, right, rows } => l.grid(mut r, heads, right, rows, x, y, room)
+        .Press { id, label } => {
+            let w = std.num.min(std.num.max(r.width(label, .Name) + 40.0, 88.0), room)
+            l.bits.push(Bit { x, y, w, h: BUTTON, what: .Press { id: id.clone(), label: label.clone() } })
+            (w, BUTTON)
+        }
+        .Visit { id, label, host } => {
+            let text = if host.is_empty() || label.contains(host) { label.clone() } else { "${label} · ${host}" }
+            let w = std.num.min(r.width(text, .Name) + 40.0, room)
+            l.bits.push(Bit { x, y, w, h: BUTTON, what: .Visit { id: id.clone(), label: text } })
+            (w, BUTTON)
+        }
+        .Pick { id, label, options, picked } => {
+            let h = l.head(mut r, label, x, y, room)
+            let many = id.starts_with("+")
+            for o in options {
+                let on = picked.contains(o.value)
+                l.bits.push(Bit { x, y: y + h, w: room, h: PICK, what: .Pick { id: id.clone(), label: o.label.clone(), send: o.value.clone(), on, many } })
+                h += PICK + 4.0
+            }
+            (room, std.num.max(h - 4.0, 0.0))
+        }
+        .Write { id, label, value, hint } => {
+            let h = l.head(mut r, label, x, y, room)
+            l.bits.push(Bit { x, y: y + h, w: room, h: PICK, what: .Write { id: id.clone(), label: label.clone(), value: value.clone(), hint: hint.clone() } })
+            (room, h + PICK)
+        }
+        .Flip { id, label, on } => {
+            l.bits.push(Bit { x, y, w: room, h: PICK, what: .Flip { id: id.clone(), label: label.clone(), on } })
+            (room, PICK)
+        }
+        .Slide { id, label, value, low, high, step, unit } => {
+            let shown = "${short(value)}${unit}"
+            let h = l.pair(mut r, label, shown, x, y, room)
+            l.bits.push(Bit { x, y: y + h, w: room, h: 32.0, what: .Slide { id: id.clone(), value, low, high, step } })
+            (room, h + 32.0)
+        }
+        .Meter { label, value, whole } => {
+            let full = if whole > 0.0 { std.num.clamp(value / whole, 0.0, 1.0) } else { 0.0 }
+            let h = l.pair(mut r, label, "${(full * 100.0 + 0.5).to_u64()} %", x, y, room)
+            l.bits.push(Bit { x, y: y + h + 4.0, w: room, h: 8.0, what: .Bar { part: full.to_f32(), strength: 1.0, upright: false } })
+            (room, h + 12.0)
+        }
+        .Chart { graph, title, labels, values } => l.chart(mut r, graph, title, labels, values, x, y, room)
+        .Lines { title, lines } => {
+            let h = l.head(mut r, title, x, y, room)
+            let top = y + h
+            l.bits.push(Bit { x, y: top, w: room, h: 0.0, what: .Page })
+            let at = l.bits.len() - 1u64
+            h += CELL_Y
+            for (tone, text) in lines {
+                let p = verbatim(mut r, text, room - CELL_X * 2.0, .Code)
+                let tall = std.num.max(p.h, Type.Code.line())
+                if !(tone is .Plain) { l.bits.push(Bit { x, y: y + h, w: room, h: tall, what: .Shade(tone) }) }
+                l.bits.push(Bit { x: x + CELL_X, y: y + h, w: p.w + 2.0, h: tall, what: .Words { text: move p, quiet: false } })
+                h += tall
+            }
+            h += CELL_Y
+            l.bits[at].h = y + h - top
+            (room, h)
+        }
+        .Steps { title, steps } => {
+            let h = l.head(mut r, title, x, y, room)
+            for s in steps {
+                l.bits.push(Bit { x, y: y + h + 1.0, w: 20.0, h: 20.0, what: .Sign { went: s.went, ahead: s.ahead } })
+                let (_, a) = l.say(mut r, s.label, .Label, s.ahead, x + 30.0, y + h, room - 30.0)
+                h += a
+                if !s.note.is_empty() {
+                    let (_, b) = l.say(mut r, s.note, .Small, true, x + 30.0, y + h + 2.0, room - 30.0)
+                    h += b + 2.0
+                }
+                h += 10.0
+            }
+            (room, std.num.max(h - 10.0, 0.0))
+        }
+        .File { name, note } => {
+            l.bits.push(Bit { x, y, w: 20.0, h: 20.0, what: .Sign { went: .Well, ahead: true } })
+            let (_, a) = l.say(mut r, name, .Name, false, x + 30.0, y, room - 30.0)
+            let (_, b) = l.say(mut r, note, .Small, true, x + 30.0, y + a + 2.0, room - 30.0)
+            (room, a + b + 2.0)
+        }
+    }
+}
+
+fn Layout.head(mut l: Layout, mut r: Ruler, label: str, x: f32, y: f32, room: f32) -> f32 needs { ui.WindowHost } {
+    if label.is_empty() { return 0.0 }
+    let (_, h) = l.say(mut r, label, .Name, false, x, y, room)
+    h + 8.0
+}
+
+/// Words on the left, a value on the right.
+fn Layout.pair(mut l: Layout, mut r: Ruler, label: str, value: str, x: f32, y: f32, room: f32) -> f32 needs { ui.WindowHost } {
+    let w = r.width(value, .Label)
+    let (_, h) = l.say(mut r, label, .Name, false, x, y, std.num.max(room - w - 12.0, 60.0))
+    let _ = l.say(mut r, value, .Label, true, x + room - w, y, w + 8.0)
+    h + 4.0
+}
+
+fn Layout.across(mut l: Layout, mut r: Ruler, parts: Vec<Part>, x: f32, y: f32, room: f32) -> (f32, f32) needs { ui.WindowHost } {
+    let n = parts.len()
+    if n == 0u64 { return (0.0, 0.0) }
+    let wide = false
+    for q in parts {
+        match q { .Say { .. } | .Mark { .. } | .Press { .. } | .Visit { .. } | .Divide => {}, _ => { wide = true } }
+    }
+    let share = (room - MADE_GAP * (n - 1u64).to_f32()) / n.to_f32()
+    if wide && share >= 180.0 {
+        let tall: f32 = 0.0
+        for i in 0u64..n {
+            let (_, h) = l.add(mut r, parts[i], x + i.to_f32() * (share + MADE_GAP), y, share)
+            tall = std.num.max(tall, h)
+        }
+        return (room, tall)
+    }
+    // Small things stand side by side and go on to a new line when there is no more room.
+    let (cx, cy, tall, most): (f32, f32, f32, f32) = (0.0, 0.0, 0.0, 0.0)
+    let first = l.bits.len()
+    for q in parts {
+        let from = l.bits.len()
+        let (w, h) = l.add(mut r, q, x + cx, y + cy, room)
+        if cx > 0.0 && cx + w > room {
+            for i in from..l.bits.len() { l.bits[i].x -= cx; l.bits[i].y += tall + 8.0 }
+            l.level(first, from, y + cy, tall)
+            first = from
+            cy += tall + 8.0
+            cx = 0.0
+            tall = 0.0
+        }
+        cx += w + MADE_GAP
+        most = std.num.max(most, cx - MADE_GAP)
+        tall = std.num.max(tall, h)
+    }
+    l.level(first, l.bits.len(), y + cy, tall)
+    (most, cy + tall)
+}
+
+/// Single lines on one row share a middle.
+fn Layout.level(mut l: Layout, first: u64, end: u64, y: f32, tall: f32) {
+    for i in first..end { if l.bits[i].y == y && l.bits[i].h < tall { l.bits[i].y += (tall - l.bits[i].h) * 0.5 } }
+}
+
+fn Layout.grid(mut l: Layout, mut r: Ruler, heads: Vec<str>, right: Vec<bool>, rows: Vec<Vec<str>>, x: f32, y: f32, room: f32) -> (f32, f32) needs { ui.WindowHost } {
+    let n = heads.len()
+    if n == 0u64 { return (0.0, 0.0) }
+    let gap: f32 = 18.0
+    let want: Vec<f32> = []
+    let all: f32 = gap * (n - 1u64).to_f32()
+    for c in 0u64..n {
+        let w = r.width(heads[c], .Small)
+        for row in rows { if c < row.len() { w = std.num.max(w, r.width(row[c], .Label)) } }
+        want.push(w + 2.0)
+        all += w + 2.0
+    }
+    // The widest columns give way first, until everything fits.
+    let guard = 0u64
+    while all > room && guard < 400u64 {
+        let k = 0u64
+        for c in 1u64..n { if want[c] > want[k] { k = c } }
+        let cut = std.num.min(std.num.min(all - room, 8.0), std.num.max(want[k] - 24.0, 0.0))
+        if cut <= 0.0 { break }
+        want[k] -= cut
+        all -= cut
+        guard += 1u64
+    }
+    let spare = std.num.max(room - all, 0.0) / n.to_f32()
+    let h: f32 = 0.0
+    for i in 0u64..=rows.len() {
+        let head = i == 0u64
+        let tall: f32 = 0.0
+        let cx = x
+        for c in 0u64..n {
+            let text = if head { heads[c].clone() } else if c < rows[i - 1u64].len() { rows[i - 1u64][c].clone() } else { "" }
+            let t: Type = if head { .Small } else { .Label }
+            let end = c < right.len() && right[c]
+            let space = want[c] + spare
+            let w = std.num.min(r.width(text, t), want[c])
+            let (_, a) = l.say(mut r, text, t, head, if end { cx + space - w } else { cx }, y + h + (if head { 0.0 } else { 10.0 }), want[c] + 1.0)
+            tall = std.num.max(tall, a)
+            cx += space + gap
+        }
+        h += tall + (if head { 8.0 } else { 20.0 })
+        if i < rows.len() { l.bits.push(Bit { x, y: y + h, w: room, h: 1.0, what: .Hair }); h += 1.0 }
+    }
+    (room, h - 10.0)
+}
+
+fn Layout.chart(mut l: Layout, mut r: Ruler, graph: Graph, title: str, labels: Vec<str>, values: Vec<f64>, x: f32, y: f32, room: f32) -> (f32, f32) needs { ui.WindowHost } {
+    let h = l.head(mut r, title, x, y, room)
+    let n = values.len()
+    if n == 0u64 { return (room, h) }
+    let top: f64 = 0.0
+    let sum: f64 = 0.0
+    for v in values { top = std.num.max(top, v); sum += std.num.max(v, 0.0) }
+    if (graph is .Line || graph is .Area) && n > 1u64 {
+        // Over time: slim columns, with the first and the last named.
+        let gap: f32 = if n > 24u64 { 2.0 } else { 4.0 }
+        let w = (room - gap * (n - 1u64).to_f32()) / n.to_f32()
+        for i in 0u64..n {
+            let part = if top > 0.0 { std.num.clamp(values[i] / top, 0.0, 1.0).to_f32() } else { 0.0 }
+            l.bits.push(Bit { x: x + i.to_f32() * (w + gap), y: y + h, w, h: CHART_H, what: .Bar { part, strength: if i + 1u64 == n { 1.0 } else { 0.45 }, upright: true } })
+        }
+        h += CHART_H + 8.0
+        if labels.len() == n {
+            let (_, a) = l.say(mut r, "${labels[0u64]}  ${short(values[0u64])}", .Small, true, x, y + h, room * 0.5)
+            let last = "${labels[n - 1u64]}  ${short(values[n - 1u64])}"
+            let lw = r.width(last, .Small)
+            let _ = l.say(mut r, last, .Small, false, x + room - lw, y + h, lw + 2.0)
+            h += a
+        }
+        return (room, h)
+    }
+    let side: f32 = 0.0
+    for t in labels { side = std.num.max(side, r.width(t, .Label)) }
+    side = std.num.min(side + 2.0, room * 0.38)
+    let most: f32 = 0.0
+    for v in values { most = std.num.max(most, r.width(short(v), .Label)) }
+    for i in 0u64..n {
+        let of = if graph is .Ring { sum } else { top }
+        let part = if of > 0.0 { std.num.clamp(values[i] / of, 0.0, 1.0).to_f32() } else { 0.0 }
+        let tall = Type.Label.line()
+        if i < labels.len() { let (_, a) = l.say(mut r, labels[i], .Label, true, x, y + h, side); tall = std.num.max(tall, a) }
+        l.bits.push(Bit { x: x + side + 14.0, y: y + h + tall * 0.5 - 5.0, w: std.num.max(room - side - most - 30.0, 20.0), h: 10.0, what: .Bar { part, strength: 1.0, upright: false } })
+        let shown = short(values[i])
+        let w = r.width(shown, .Label)
+        let _ = l.say(mut r, shown, .Label, false, x + room - w, y + h, w + 2.0)
+        h += tall + 10.0
+    }
+    (room, h - 10.0)
+}
+
+/// A number as a person would write it.
+priv fn short(v: f64) -> str {
+    let whole = std.f64.round(v)
+    if std.f64.abs(v - whole) < 0.005 { return "${whole.to_i64()}" }
+    let cents = std.f64.round(std.f64.abs(v) * 100.0).to_u64()
+    let low = cents % 100u64
+    let tail = if low % 10u64 == 0u64 { "${low / 10u64}" } else if low < 10u64 { "0${low}" } else { "${low}" }
+    "${if v < 0.0 { "-" } else { "" }}${cents / 100u64}.${tail}"
+}
+
+test "numbers are short" {
+    assert short(3.0) == "3" && short(2.5) == "2.5" && short(0.05) == "0.05" && short(-1.25) == "-1.25"
+}
+
+// ----- Drawing -----
+
+priv fn made_key(entry: u64, id: str) -> str { "made/${entry}/${id}" }
+
+priv fn bits(mut v: ui.View<Msg>, s: State, p: Paint, entry: u64, live: bool, all: Vec<Bit>) {
+    for i in 0u64..all.len() {
+        let b = all[i]
+        v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: b.y + b.h }, pad: ui.Insets { left: b.x, top: b.y, right: 0.0, bottom: 0.0 } }) { mut v =>
+            bit(mut v, s, p, entry, live, b)
+        }
+    }
+}
+
+priv fn bit(mut v: ui.View<Msg>, s: State, p: Paint, entry: u64, live: bool, b: Bit) {
+    let w: ui.Sizing = .Fixed { pt: b.w }
+    let h: ui.Sizing = .Fixed { pt: b.h }
+    match b.what {
+        .Words { text, quiet } => words(mut v, p, "w", text, if quiet { p.quiet } else { p.text }, [])
+        .Hair => v.rect("hair", ui.Box { style: v.style(ui.Style { bg: .Some(p.hair) }), w, h })
+        .Page => v.rect("page", ui.Box { style: v.style(ui.Style { bg: .Some(p.mine), radius: ROW_RADIUS, squircle: true }), w, h })
+        .Shade(tone) => v.rect("shade", ui.Box { style: v.style(ui.Style { bg: .Some(if tone is .Good { p.good.with_alpha(0.20) } else { p.bad.with_alpha(0.20) }) }), w, h })
+        .Mark { text, tone } => {
+            let st = v.style(ui.Style { bg: .Some(p.mine), corners: .Capsule })
+            v.row("mark", ui.Box { style: st, w, h, align: .Center, justify: .Center }) { mut v =>
+                let t = ink(mut v, .Label, match tone { .Plain => p.text, .Good => p.good, .Bad => p.bad })
+                v.text("t", text, t)
+            }
+        }
+        .Press { id, label } => made_button(mut v, p, label, live, w, .Do(.Touch { entry, id: id.clone(), value: "" }))
+        .Visit { id, label } => made_button(mut v, p, label, true, w, .Do(.Touch { entry, id: id.clone(), value: "" }))
+        .Pick { id, label, send, on, many } => {
+            let st = v.style(ui.Style { bg: .Some(p.mine), hover_bg: .Some(ui.Color.over_srgb(p.mine, p.text, if live { 0.06 } else { 0.0 })), pressed_bg: .Some(ui.Color.over_srgb(p.mine, p.text, 0.12)), radius: ROW_RADIUS, squircle: true })
+            v.row("pick", ui.Box { style: st, w, h, align: .Center, gap: 10.0, pad: ui.Insets.xy(CELL_X, 0.0) }) { mut v =>
+                if live { v.on_click(.Do(.Touch { entry, id: id.clone(), value: send.clone() })) }
+                if many { v.describe_switch(on) } else { v.describe_radio(on) }
+                v.describe_label(label)
+                let t = ink(mut v, if on { .Name } else { .Label }, if live || on { p.text } else { p.quiet })
+                v.text_box("t", label, .Fill, .Hug, t)
+                if on { symbol(mut v, "checkmark", 14.0, p.text) }
+            }
+        }
+        .Write { id, label, hint, .. } => {
+            let st = v.style(ui.Style { bg: .Some(p.mine), radius: ROW_RADIUS, squircle: true })
+            v.row("write", ui.Box { style: st, w, h, align: .Center, pad: ui.Insets.xy(CELL_X, 0.0) }) { mut v =>
+                blank(mut v, s, p, made_key(entry, id), if label.is_empty() { hint.clone() } else { label.clone() }, hint, !live)
+            }
+        }
+        .Flip { id, label, on } => v.row("flip", ui.Box { w, h, align: .Center }) { mut v =>
+            if live { v.on_click(.Do(.Touch { entry, id: id.clone(), value: if on { "false" } else { "true" } })) }
+            v.describe_switch(on)
+            v.describe_label(label)
+            let t = ink(mut v, .Label, p.text)
+            v.text_box("t", label, .Fill, .Hug, t)
+            toggle(mut v, p, on, false)
+        }
+        .Slide { id, value, low, high, step } => {
+            let wide = b.w
+            let part = if high > low { std.num.clamp((value - low) / (high - low), 0.0, 1.0).to_f32() } else { 0.0 }
+            v.stack("slide", ui.Box { w, h }) { mut v =>
+                let back = v.style(ui.Style { bg: .Some(p.mine), corners: .Capsule })
+                let fill = v.style(ui.Style { bg: .Some(p.text), corners: .Capsule })
+                v.row("track", ui.Box { w, h, align: .Center }) { mut v => v.rect("r", ui.Box { style: back, w, h: .Fixed { pt: 6.0 } }) }
+                v.row("done", ui.Box { w, h, align: .Center }) { mut v => v.rect("r", ui.Box { style: fill, w: .Fixed { pt: std.num.max(part * wide, 6.0) }, h: .Fixed { pt: 6.0 } }) }
+                v.row("knob", ui.Box { w, h, align: .Center, pad: ui.Insets { left: part * (wide - 20.0), top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v => v.rect("r", ui.Box { style: v.style(ui.Style { bg: .Some(p.solid), corners: .Circle }), w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 20.0 } }) }
+            }
+            if live {
+                v.describe_range(value.to_f32(), low.to_f32(), high.to_f32(), true, true)
+                v.on_input { move e =>
+                    let held = match e.kind { .Down { .. } => true, .Move => s.sliding, _ => false }
+                    if held {
+                        let at = low + (high - low) * std.num.clamp(e.x / wide, 0.0, 1.0).to_f64()
+                        let gave = if step > 0.0 { low + std.f64.round((at - low) / step) * step } else { at }
+                        .Send(.Slide { entry, id: id.clone(), value: std.num.min(gave, high) })
+                    } else { match e.kind { .Up { .. } | .Cancel => .Send(.LetGo), _ => .Pass } }
+                }
+            }
+        }
+        .Bar { part, strength, upright } => if upright {
+            v.col("bar", ui.Box { w, h, justify: .End }) { mut v =>
+                v.rect("r", ui.Box { style: v.style(ui.Style { bg: .Some(p.text.with_alpha(strength)), radius: 3.0 }), w, h: .Fixed { pt: std.num.max(part * b.h, 2.0) } })
+            }
+        } else {
+            v.stack("bar", ui.Box { w, h }) { mut v =>
+                v.rect("all", ui.Box { style: v.style(ui.Style { bg: .Some(p.mine), corners: .Capsule }), w, h })
+                v.rect("part", ui.Box { style: v.style(ui.Style { bg: .Some(p.text), corners: .Capsule }), w: .Fixed { pt: std.num.max(part * b.w, if part > 0.0 { b.h } else { 0.0 }) }, h })
+            }
+        }
+        .Sign { went, ahead } => v.row("sign", ui.Box { w, h, align: .Center, justify: .Center }) { mut v => sign(mut v, p, went, ahead) }
+    }
+}
+
+priv fn sign(mut v: ui.View<Msg>, p: Paint, went: Went, ahead: bool) {
+    if ahead { symbol(mut v, "circle", 11.0, p.quiet); return }
+    match went {
+        .Now => symbol(mut v, "circle.dotted", 13.0, p.text)
+        .Well => symbol(mut v, "checkmark", 12.0, p.quiet)
+        .Badly => symbol(mut v, "exclamationmark", 12.0, p.bad)
+    }
+}
+
+priv fn made_button(mut v: ui.View<Msg>, p: Paint, label: str, live: bool, w: ui.Sizing, move msg: Msg) {
+    let over = if live { 0.10 } else { 0.0 }
+    let st = v.style(ui.Style { bg: .Some(p.mine), hover_bg: .Some(ui.Color.over_srgb(p.mine, p.text, over)), pressed_bg: .Some(ui.Color.over_srgb(p.mine, p.text, over * 2.0)), corners: .Capsule })
+    v.row("press", ui.Box { style: st, w, h: .Fixed { pt: BUTTON }, align: .Center, justify: .Center }) { mut v =>
+        if live { v.on_click(move msg) }
+        v.describe_label(label)
+        let t = ink(mut v, .Name, if live { p.text } else { p.quiet })
+        v.text("t", label, t)
+    }
+}

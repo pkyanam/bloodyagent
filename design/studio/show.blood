@@ -1,0 +1,131 @@
+/// Made-up states of every screen, by name: `--show settings`.
+namespace studio
+
+fn item(id: str, label: str, value: str) -> kit.Item { .Link { id: id.clone(), label: label.clone(), value: value.clone() } }
+fn fact(label: str, value: str) -> kit.Item { .Fact { label: label.clone(), value: value.clone() } }
+fn say(text: str, voice: kit.Voice) -> kit.Part { .Say { text: text.clone(), voice } }
+fn did(label: str) -> kit.Step { kit.Step { label: label.clone() } }
+
+/// What the switches and choices of the sample stand at.
+struct Set { on: Vec<str>, text: Map<str, str> }
+
+fn Set.has(s: Set, id: str) -> bool { s.on.contains(id) }
+
+fn Set.flip(mut s: Set, id: str) {
+    let left: Vec<str> = []
+    for k in s.on { if k != id { left.push(k.clone()) } }
+    if left.len() == s.on.len() { left.push(id.clone()) }
+    s.on = move left
+}
+
+fn switch(s: Set, id: str, label: str, risky: bool) -> kit.Item { .Switch { id: id.clone(), label: label.clone(), on: s.has(id), risky } }
+
+fn board(s: Set) -> kit.Part {
+    .Down([
+        say("Porto, two nights", .Title)
+        .Across([.Mark { text: "Dry", tone: .Good }, .Mark { text: "19°", tone: .Plain }, .Mark { text: "Few rooms left", tone: .Bad }])
+        .Grid { heads: ["Stay", "Area", "Price"], right: [false, false, true], rows: [["Casa das Camélias", "Cedofeita", "118 €"], ["Flores 41", "Ribeira", "96 €"]] }
+        .Pick { id: "stay", label: "Where", options: [kit.Choosing { label: "Casa das Camélias", value: "casa" }, kit.Choosing { label: "Flores 41", value: "flores" }], picked: [s.text.lookup("stay") ?? "casa"] }
+        .Write { id: "note", label: "Note for the host", value: "", hint: "Arriving at six" }
+        .Flip { id: "late", label: "Late arrival", on: s.has("late") }
+        .Slide { id: "spend", label: "Dinner", value: std.num.parse_f64(s.text.lookup("spend") ?? "60") ?? 60.0, low: 20.0, high: 120.0, step: 5.0, unit: " €" }
+        .Across([.Press { id: "book", label: "Hold the room" }, .Visit { id: "see", label: "Open", host: "camelias.example" }])
+    ])
+}
+
+fn charts() -> kit.Part {
+    .Down([
+        .Chart { graph: .Line, title: "Steps", labels: ["1 Dec", "2", "3", "4", "5", "6", "7 Dec"], values: [4200.0, 6100.0, 5300.0, 8800.0, 7900.0, 11200.0, 9400.0] }
+        .Chart { graph: .Bars, title: "Hours by project", labels: ["Studio", "Garden", "Reading"], values: [14.5, 6.0, 3.25] }
+        .Meter { label: "Uploaded", value: 42.0, whole: 60.0 }
+        .Lines { title: "config.toml", lines: [(.Plain, "[server]"), (.Bad, "port = 80"), (.Good, "port = 8080")] }
+        .Steps { title: "Release", steps: [did("Build"), kit.Step { label: "Tests", went: .Badly, note: "2 failed" }, kit.Step { label: "Publish", ahead: true }] }
+    ])
+}
+
+fn settings(s: Set) -> kit.Sheet {
+    let groups: Vec<kit.Group> = [
+        kit.Group { items: [item("model", "Model", "Automatic"), item("machines", "Computers", ""), item("links", "Connections", ""), item("voice", "Voice", "")] }
+        kit.Group { items: [switch(s, "advanced", "Advanced", false)] }
+    ]
+    if s.has("advanced") { groups.push(kit.Group { title: "Access", items: [switch(s, "full", "Full Access", true), fact("Until", "Quit")] }) }
+    kit.Sheet { id: "settings", title: "Settings", groups: move groups }
+}
+
+fn add_machine() -> kit.Sheet {
+    kit.Sheet {
+        id: "add", title: "Add a computer"
+        groups: [
+            kit.Group { items: [
+                .Field { id: "name", label: "Name", value: "", hint: "Desk", live: false }
+                .Field { id: "addr", label: "Address", value: "10.0.0.12", hint: "", live: false }
+                .Field { id: "code", label: "Pairing code", value: "", hint: "", live: false }
+            ] }
+        ]
+        main: .Some(kit.Button { id: "pair", label: "Pair" })
+        trouble: "That code has run out."
+    }
+}
+
+fn hello_sheet(s: Set, face: kit.Mascot) -> kit.Sheet {
+    kit.Sheet {
+        id: "first", title: "Meet your first bot", face: .Some(face), back: false
+        groups: [kit.Group { items: [
+            .Field { id: "name", label: "Name", value: "Atlas", hint: "", live: true }
+            .Field { id: "job", label: "What should it do?", value: "", hint: "Plan trips and keep lists", live: false }
+        ] }]
+        main: .Some(kit.Button { id: "make", label: "Create" })
+        other: .Some(kit.Button { id: "other", label: "New face" })
+    }
+}
+
+fn machines() -> kit.Sheet {
+    kit.Sheet {
+        id: "machines", title: "Computers"
+        groups: [
+            kit.Group { items: [
+                .Computer { id: "one", name: "Atlas’s computer", state: "Running", awake: true }
+                .Computer { id: "two", name: "Ivy’s computer", state: "Asleep", awake: false }
+            ] }
+            kit.Group { items: [.Link { id: "new", label: "Add a computer", value: "" }] }
+        ]
+    }
+}
+
+fn search(d: Desk) -> kit.Sheet {
+    let rows: Vec<kit.Item> = [.Field { id: "q", label: "Search", value: "", hint: "", live: true }]
+    for b in d.bots { rows.push(.Who { id: b.id.clone(), name: b.name.clone(), note: b.role.clone(), mascot: kit.Mascot.of(0u64, b.mascot) }) }
+    kit.Sheet { id: "search", title: "Search", groups: [kit.Group { items: move rows }] }
+}
+
+/// Puts the state called `name` on the screen.
+fn Desk.dress(d: Desk, name: str, mut s: kit.Screen) {
+    let set = d.set
+    match name {
+        "settings" => { s.page = .Some(settings(set)) }
+        "add" => { s.page = .Some(add_machine()) }
+        "first" => { s.page = .Some(hello_sheet(set, kit.Mascot.of(7u64, ""))); s.bots = [] }
+        "busy" => { let a = add_machine(); a.trouble = ""; a.busy = true; s.page = .Some(move a) }
+        "machines" => { s.page = .Some(machines()) }
+        "search" => { s.page = .Some(search(d)) }
+        "inner" => { s.inner = .Some(machines()) }
+        "made" => s.chat.push(.Made { id: 900u64, part: board(set), live: true })
+        "charts" => s.chat.push(.Made { id: 901u64, part: charts(), live: false })
+        "work" => {
+            s.chat.push(.Did { id: 902u64, label: "Read 3 pages", went: .Well, steps: [did("casadascamelias.example"), did("flores41.example"), did("Weather in Porto")] })
+            s.chat.push(.Did { id: 903u64, label: "Could not open the map", went: .Badly, steps: [kit.Step { label: "maps.example", note: "No answer", went: .Badly }] })
+            s.chat.push(.Trouble { id: 904u64, text: "The model did not answer.", again: true })
+            s.chat.push(.Ask { id: 905u64, title: "Run this command?", exact: "rm -r ~/Downloads/old", command: true, answer: .Open })
+            s.chat.push(.Did { id: 906u64, label: "Looking at the page", went: .Now, steps: [] })
+            s.working = true
+            s.can_stop = true
+            s.running = true
+        }
+        "offline" => { s.offline = "Offline" }
+        "free" => { for i in 0u64..s.bots.len() { s.bots[i].free = true } }
+        "watch" => { s.stage = .Some(kit.Stage { name: "Atlas’s computer", state: "Atlas is working", hands: .Bot }); s.running = true }
+        "mine" => { s.stage = .Some(kit.Stage { name: "Atlas’s computer", state: "You are in control", hands: .Mine }) }
+        "asleep" => { s.stage = .Some(kit.Stage { name: "Atlas’s computer", state: "", hands: .Nobody, empty: "Asleep", start: .Some(kit.Button { id: "wake", label: "Start" }) }) }
+        _ => {}
+    }
+}

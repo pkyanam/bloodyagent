@@ -15,8 +15,8 @@ pub struct Mascot { priv drop: mascot.Look }
 
 pub fn Mascot.of(seed: u64, code: str) -> Mascot { Mascot { drop: mascot.look_for(seed, code) } }
 
-@derive(Copy, Eq)
-pub enum Page { About, Computer, Routines, Memory, Tools, Activity }
+/// One field and what stands in it.
+pub struct Word { pub id: str, pub text: str }
 
 /// Everything a person can ask for. The app gets these back from `Window.turn`.
 pub enum Action {
@@ -24,13 +24,23 @@ pub enum Action {
     Send(str)
     Allow(u64)
     Deny(u64)
-    OpenPage(Page)
+    /// A row, button, switch or choice on a sheet, and what stands in that sheet's fields.
+    Tap { id: str, words: Vec<Word> }
+    /// Leave the open sheet.
+    Back
+    /// A part of an interface a bot made. `value` is what was written, picked or set.
+    Touch { entry: u64, id: str, value: str }
+    Retry(u64)
+    Stop
+    StopAll
     Attach
     Talk
     Search
     NewBot
     EditBot
     Settings
+    /// Hand the computer back, from the keyboard.
+    HandBack
 }
 
 pub struct Bot {
@@ -39,28 +49,122 @@ pub struct Bot {
     pub mascot: Mascot
     /// It cannot go on without the person.
     pub waiting: bool = false
+    /// It acts without asking.
+    pub free: bool = false
 }
 
 @derive(Copy, Eq)
-pub enum Answer { Open, Allowed, Denied }
+pub enum Answer { Open, Allowed, Denied, Late }
+
+@derive(Copy, Eq)
+pub enum Went { Now, Well, Badly }
 
 pub enum Entry {
     Mine { text: str }
     Reply { text: str }
+    /// What the bot did between words: one line that opens to show each step.
+    Did { id: u64, label: str, steps: Vec<Step>, went: Went }
     /// One exact action that waits for a yes. `exact` is what will run, word for word;
     /// `command` says it is for a machine to read.
     Ask { id: u64, title: str, exact: str, command: bool, answer: Answer }
+    /// Something that did not work. With `again`, the person can try once more.
+    Trouble { id: u64, text: str, again: bool }
+    /// An interface the bot made. It is not `live` once the conversation has moved on.
+    Made { id: u64, part: Part, live: bool }
 }
 
+pub struct Step { pub label: str, pub note: str = "", pub went: Went = .Well, pub ahead: bool = false }
+
+pub struct Choosing { pub label: str, pub value: str }
+
+@derive(Copy, Eq)
+pub enum Voice { Body, Strong, Quiet, Title, Code }
+
+@derive(Copy, Eq)
+pub enum Tone { Plain, Good, Bad }
+
+@derive(Copy, Eq)
+pub enum Graph { Bars, Line, Area, Ring }
+
+/// What a bot may build an interface from. Looks and measures come from the kit alone.
+pub enum Part {
+    Say { text: str, voice: Voice }
+    Divide
+    Mark { text: str, tone: Tone }
+    Down(Vec<Part>)
+    Across(Vec<Part>)
+    Grid { heads: Vec<str>, right: Vec<bool>, rows: Vec<Vec<str>> }
+    Press { id: str, label: str }
+    Visit { id: str, label: str, host: str }
+    Pick { id: str, label: str, options: Vec<Choosing>, picked: Vec<str> }
+    Write { id: str, label: str, value: str, hint: str }
+    Flip { id: str, label: str, on: bool }
+    Slide { id: str, label: str, value: f64, low: f64, high: f64, step: f64, unit: str }
+    Meter { label: str, value: f64, whole: f64 }
+    Chart { graph: Graph, title: str, labels: Vec<str>, values: Vec<f64> }
+    Lines { title: str, lines: Vec<(Tone, str)> }
+    Steps { title: str, steps: Vec<Step> }
+    File { name: str, note: str }
+}
+
+/// A row on a sheet or in the details.
 pub enum Item {
     Text(str)
-    Link { label: str, page: Page }
-    Computer { name: str, state: str }
+    /// A fact.
+    Fact { label: str, value: str }
+    /// Leads somewhere.
+    Link { id: str, label: str, value: str }
+    Computer { id: str, name: str, state: str, awake: bool }
+    /// One of several.
+    Choice { id: str, label: str, note: str, on: bool }
+    /// `risky` ones are marked while they are on.
+    Switch { id: str, label: str, on: bool, risky: bool }
+    /// With `live`, every change is sent as a `Tap`.
+    Field { id: str, label: str, value: str, hint: str, live: bool }
+    /// Does something at once. `harm` is for what cannot be undone.
+    Deed { id: str, label: str, harm: bool }
+    /// Something to read out or copy.
+    Copy { label: str, value: str }
+    Who { id: str, name: str, note: str, mascot: Mascot }
 }
 
 pub struct Group {
     pub title: str = ""
     pub items: Vec<Item>
+}
+
+pub struct Button { pub id: str, pub label: str }
+
+/// A page of rows.
+pub struct Sheet {
+    /// Two sheets with the same id are the same sheet: what was typed and scrolled stays.
+    pub id: str
+    pub title: str
+    pub face: Option<Mascot> = .None
+    pub groups: Vec<Group>
+    /// The one thing to do here.
+    pub main: Option<Button> = .None
+    pub other: Option<Button> = .None
+    /// What went wrong, in a few words.
+    pub trouble: str = ""
+    pub busy: bool = false
+    /// False for the first sheet of all, which leads nowhere.
+    pub back: bool = true
+}
+
+@derive(Copy, Eq)
+pub enum Hands { Nobody, Bot, Waiting, Mine }
+
+/// A computer's live screen. The app puts the picture where `Window.stage` says.
+pub struct Stage {
+    pub name: str
+    pub state: str
+    pub hands: Hands
+    /// Width by height.
+    pub shape: f32 = 1.6
+    /// Shown while there is no picture.
+    pub empty: str = ""
+    pub start: Option<Button> = .None
 }
 
 pub struct Screen {
@@ -69,5 +173,17 @@ pub struct Screen {
     pub role: str = ""
     pub chat: Vec<Entry>
     pub working: bool = false
+    pub can_stop: bool = false
+    pub can_talk: bool = false
+    pub can_attach: bool = false
     pub details: Vec<Group>
+    /// A sheet in the details, in front of them.
+    pub inner: Option<Sheet> = .None
+    /// A sheet in place of the chat.
+    pub page: Option<Sheet> = .None
+    pub stage: Option<Stage> = .None
+    /// Something runs somewhere, and all of it can be stopped.
+    pub running: bool = false
+    /// Nothing can be sent now, and why.
+    pub offline: str = ""
 }

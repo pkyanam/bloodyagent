@@ -17,6 +17,10 @@ extern service Desktop {
     @objc("sharedWorkspace") priv fn workspace(c: Ref) -> Ref
     @objc("accessibilityDisplayShouldReduceTransparency") priv fn solid(w: Ref) -> bool
     @objc("accessibilityDisplayShouldReduceMotion") priv fn still(w: Ref) -> bool
+    @objc("currentEvent") priv fn event(app: Ref) -> Option<Ref>
+    @objc("type") priv fn event_type(e: Ref) -> u64
+    @objc("CGEvent") priv fn event_cg(e: Ref) -> Option<Ref>
+    priv fn event_field(e: Ref, field: u32) -> i64 = "CGEventGetIntegerValueField"
 }
 
 /// What the person has asked of their desktop.
@@ -39,4 +43,25 @@ priv fn wishes() -> Wishes needs { Desktop } {
         solid: Desktop.solid(w)
         still: Desktop.still(w)
     }
+}
+
+/// Our own driver signs the events it makes with this.
+priv const DRIVER: i64 = 0x4241474445534B31i64
+
+/// Events made by programs carry the program's number; those of a mouse or keyboard carry none.
+priv fn by_program(source: i64, signature: i64) -> bool { source != 0i64 || signature == DRIVER }
+
+/// True when the event being handled is a click or key that a program made.
+priv fn by_software() -> bool needs { Desktop } {
+    let .Some(e) = Desktop.event(Desktop.shared(Desktop.app_class())) else { return false }
+    let t = Desktop.event_type(e)
+    // Left, right and other buttons, and keys.
+    if !((t >= 1u64 && t <= 4u64) || (t >= 10u64 && t <= 12u64) || t == 25u64 || t == 26u64) { return false }
+    let .Some(cg) = Desktop.event_cg(e) else { return true }
+    by_program(Desktop.event_field(cg, 41u32), Desktop.event_field(cg, 42u32))
+}
+
+test "only a mouse or a keyboard counts as a hand" {
+    assert !by_program(0i64, 0i64)
+    assert by_program(812i64, 0i64) && by_program(0i64, DRIVER) && by_program(-1i64, 7i64)
 }

@@ -1,6 +1,9 @@
 /// What the window itself remembers: what is open, how wide, what is selected.
 namespace kit
 
+/// Nobody reads a question faster than this.
+priv const READ_NS: u64 = 500_000_000u64
+
 priv enum Msg {
     Do(Action)
     Side
@@ -18,6 +21,14 @@ priv enum Msg {
     LetGo
     SelectAll { entry: u64 }
     Copy
+    /// A row, switch or button on a sheet.
+    Tap { sheet: str, id: str }
+    Blank { at: u64, change: ui.FieldChange }
+    Slide { entry: u64, id: str, value: f64 }
+    CopyText(str)
+    /// Shows or hides the steps of one piece of work.
+    Unfold(u64)
+    OpenAt(u64)
 }
 
 /// One entry of the chat, laid out.
@@ -27,7 +38,10 @@ priv struct Placed {
     h: f32 = 0.0
     text: Prose
     exact: Prose
+    bits: Vec<Bit>
 }
+
+priv struct Laid { text: str, room: f32, prose: Prose }
 
 priv struct Pick {
     entry: u64
@@ -73,8 +87,18 @@ priv struct State {
     scroll: f32 = 0.0
     first: u64 = 0u64
     end: u64 = 0u64
-    about: Prose
-    about_room: f32 = 0.0
+    /// Paragraphs on sheets and in the details, laid out, and the width of a page's column.
+    texts: Vec<Laid>
+    page_room: f32 = 0.0
+    blanks: Vec<Blank>
+    sliding: bool = false
+    copied: str = ""
+    unfolded: Vec<u64>
+    /// Whether the last thing that came in was done by a person's own hand.
+    by_hand: bool = true
+    /// The newest open question and when it came into view.
+    asked: u64 = 0u64
+    asked_at: u64 = 0u64
     pick: Option<Pick> = .None
     aim: Vec<Aim>
     selecting: bool = false
@@ -91,6 +115,9 @@ priv struct State {
 
 fn State.narrow(s: State) -> bool { s.rail || s.w < RAIL_BELOW }
 
+/// True when the details are in sight: they belong to a chat.
+fn State.drawn(s: State) -> bool { s.details && s.screen.page is .None && s.screen.stage is .None }
+
 fn State.side_target(s: State) -> f32 { if s.narrow() { RAIL } else { s.side } }
 
 /// Everything a frame needs is worked out here, so drawing only draws. True when it must be drawn again.
@@ -102,7 +129,7 @@ fn State.settle(mut s: State, w: f32, h: f32) -> bool needs { ui.WindowHost } {
     s.h = h
     let room = w - s.side_target() - INSET
     s.details_over = room - DETAILS < CHAT_MIN
-    let chat = if s.details && !s.details_over { room - DETAILS } else { room }
+    let chat = if s.drawn() && !s.details_over { room - DETAILS } else { room }
     let column = std.num.min(chat - COLUMN_EDGE * 2.0, COLUMN)
     let bubble = std.num.min(BUBBLE, if column < BUBBLE { column * 0.94 } else { column * 0.8 })
     if s.stale || bubble != s.bubble {
@@ -123,20 +150,32 @@ fn State.settle(mut s: State, w: f32, h: f32) -> bool needs { ui.WindowHost } {
     }
     let (first, end) = s.window_of(s.scroll)
     if first != s.first || end != s.end { s.first = first; s.end = end; dirty = true }
-    let room_about = DETAILS - DETAILS_EDGE * 2.0 - 32.0
-    if s.about_room != room_about {
-        s.about_room = room_about
-        s.about = Prose {}
-        for g in s.screen.details { for i in g.items {
-            if i is .Text(t) { s.about = prose(mut s.ruler, t, room_about) }
-        } }
+    let page_room = std.num.min(room - COLUMN_EDGE * 2.0, SHEET) - 32.0
+    if s.page_room != page_room {
+        s.page_room = page_room
+        s.set_texts()
         dirty = true
     }
     for a in std.mem.take(mut s.aim) { s.take_aim(a); dirty = true }
     dirty
 }
 
+/// Lays out the paragraphs that stand on sheets and in the details.
+fn State.set_texts(mut s: State) needs { ui.WindowHost } {
+    let side = DETAILS - 1.0 - DETAILS_EDGE * 2.0 - 32.0
+    let want: Vec<(str, f32)> = []
+    paragraphs(s.screen.details, side, mut want)
+    if s.screen.inner is .Some(a) { paragraphs(a.groups, side, mut want) }
+    if s.screen.page is .Some(b) { paragraphs(b.groups, s.page_room, mut want) }
+    s.texts = []
+    for (text, room) in want { let p = prose(mut s.ruler, text, room); s.texts.push(Laid { text: text.clone(), room, prose: move p }) }
+}
+
 fn State.view_h(s: State) -> f32 { s.h - INSET * 2.0 }
+
+priv fn paragraphs(groups: Vec<Group>, room: f32, mut out: Vec<(str, f32)>) {
+    for g in groups { for i in g.items { if i is .Text(t) { out.push((t.clone(), room)) } } }
+}
 
 fn State.place(mut s: State) needs { ui.WindowHost } {
     s.stale = false
@@ -147,13 +186,29 @@ fn State.place(mut s: State) needs { ui.WindowHost } {
         let p = match e {
             .Mine { text } | .Reply { text } => {
                 let t = prose(mut s.ruler, text, room)
-                Placed { w: t.w + BUBBLE_X * 2.0, h: t.h + BUBBLE_Y * 2.0, text: move t, exact: Prose {} }
+                Placed { w: t.w + BUBBLE_X * 2.0, h: t.h + BUBBLE_Y * 2.0, text: move t, exact: Prose {}, bits: [] }
             }
             .Ask { title, exact, command, answer, .. } => {
                 let t = prose(mut s.ruler, "**${title}**", room - 32.0)
                 let x = verbatim(mut s.ruler, exact, room, if command { .Code } else { .Body })
                 let foot: f32 = if answer is .Open { 22.0 + BUTTON } else { 20.0 + Type.Label.line() }
-                Placed { w: s.bubble, h: t.h + 10.0 + x.h + foot + 18.0 * 2.0, text: move t, exact: move x }
+                Placed { w: s.bubble, h: t.h + 10.0 + x.h + foot + 18.0 * 2.0, text: move t, exact: move x, bits: [] }
+            }
+            .Did { id, steps, .. } => {
+                let l = Layout {}
+                let h = DID
+                if s.unfolded.contains(id) { let (_, b) = l.add(mut s.ruler, .Steps { title: "", steps: steps.clone() }, 0.0, 0.0, room); h += b + 8.0 }
+                Placed { w: s.bubble, h, text: Prose {}, exact: Prose {}, bits: move l.bits }
+            }
+            .Trouble { text, again, .. } => {
+                let t = verbatim(mut s.ruler, text, room - 32.0, .Body)
+                let foot: f32 = if again { 14.0 + BUTTON } else { 0.0 }
+                Placed { w: std.num.max(t.w + 32.0 + BUBBLE_X * 2.0, 220.0), h: t.h + foot + BUBBLE_Y * 2.0, text: move t, exact: Prose {}, bits: [] }
+            }
+            .Made { part, .. } => {
+                let l = Layout {}
+                let (_, h) = l.add(mut s.ruler, part, 0.0, 0.0, room)
+                Placed { w: s.bubble, h: h + BUBBLE_X * 2.0, text: Prose {}, exact: Prose {}, bits: move l.bits }
             }
         }
         p.top = y
@@ -174,6 +229,29 @@ fn State.window_of(s: State, scroll: f32) -> (u64, u64) {
     let b = a
     while b < s.placed.len() && s.placed[b].top < hi { b += 1u64 }
     (a, b)
+}
+
+/// True for a switch or button that must not answer to software.
+fn State.risky(s: State, id: str) -> bool {
+    let all: Vec<Group> = s.screen.details.clone()
+    if s.screen.page is .Some(a) { for g in a.groups { all.push(g.clone()) } }
+    if s.screen.inner is .Some(b) { for g in b.groups { all.push(g.clone()) } }
+    for g in all { for i in g.items {
+        match i {
+            .Switch { id: k, risky, .. } => if risky && k == id { return true }
+            .Deed { id: k, harm, .. } => if harm && k == id { return true }
+            _ => {}
+        }
+    } }
+    false
+}
+
+/// Notes when a new question comes into view.
+fn State.notice(mut s: State, now: u64) {
+    let newest = 0u64
+    for e in s.screen.chat { if e is .Ask { id, answer, .. } { if answer is .Open { newest = std.num.max(newest, id) } } }
+    if newest != 0u64 && newest != s.asked { s.asked_at = now }
+    s.asked = newest
 }
 
 priv fn letter(b: u8) -> bool {
@@ -229,8 +307,14 @@ fn State.picked_text(s: State) -> str {
 }
 
 priv fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    s.take(move msg)
+    move cmds
+}
+
+fn State.take(mut s: State, move msg: Msg) {
     match move msg {
-        .Do(a) => s.out.push(move a)
+        // A yes counts only from the person's own hand, and not before they could have read the question.
+        .Do(a) => if !(a is .Allow(_)) || (s.by_hand && std.perf.now_ns() > s.asked_at + READ_NS) { s.out.push(move a) }
         .Side => { s.rail = !s.narrow() }
         .SideGrab => { s.grabbed = true }
         .SideDrag(x) => if s.grabbed {
@@ -242,11 +326,17 @@ priv fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg>
         .SideDrop => { s.grabbed = false }
         .SideReset => { s.grabbed = false; s.rail = false; s.side = SIDE }
         .Details => { s.details = !s.details }
-        .Escape => { if s.pick is .Some(_) { s.pick = .None } else { s.details = false } }
+        .Escape => {
+            if s.pick is .Some(_) { s.pick = .None }
+            else if s.screen.stage is .Some(_) { s.out.push(.Back) }
+            else if s.screen.page is .Some(p) { if p.back { s.out.push(.Back) } }
+            else if s.details && s.screen.inner is .Some(_) { s.out.push(.Back) }
+            else { s.details = false }
+        }
         .Edit(c) => if s.doc.apply_change(c) is .Some(d) { s.delta = .Some(d) }
         .SendDraft => {
             let text = s.doc.text().trim()
-            if !text.is_empty() {
+            if !text.is_empty() && s.screen.offline.is_empty() {
                 s.out.push(.Send(text))
                 s.clear_draft = true
                 s.jump = true
@@ -261,9 +351,23 @@ priv fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg>
             if s.selecting && far { s.aim.push(.Drag { entry, x, y }) }
             s.selecting = false
         }
-        .LetGo => { s.selecting = false }
+        .LetGo => { s.selecting = false; s.sliding = false }
+        .Tap { sheet, id } => if s.by_hand || !s.risky(id) { s.out.push(.Tap { id: id.clone(), words: s.words_on(sheet) }) }
+        .Blank { at, change } => if at < s.blanks.len() {
+            let _ = s.blanks[at].field.apply_change(change)
+            if s.told(at) is .Some(a) { s.out.push(move a) }
+        }
+        .Slide { entry, id, value } => { s.sliding = true; s.out.push(.Touch { entry, id, value: short(value) }) }
+        .CopyText(text) => { s.copied = text.clone(); s.clip = text }
+        .Unfold(id) => {
+            let left: Vec<u64> = []
+            for k in s.unfolded { if k != id { left.push(k) } }
+            if left.len() == s.unfolded.len() { left.push(id) }
+            s.unfolded = move left
+            s.stale = true
+        }
+        .OpenAt(i) => if i < s.screen.bots.len() { s.out.push(.OpenBot(s.screen.bots[i].id.clone())) }
         .SelectAll { entry } => s.aim.push(.All { entry })
         .Copy => { s.clip = s.picked_text() }
     }
-    move cmds
 }

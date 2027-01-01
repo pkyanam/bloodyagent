@@ -1,0 +1,239 @@
+/// Pages of rows: settings, first run, a bot's computer, and everything else that is not the chat.
+namespace kit
+
+/// What is being written in one field.
+priv struct Blank { key: str, was: str, field: ui.TextField }
+
+priv fn blank_key(sheet: str, id: str) -> str { "sheet/${sheet}/${id}" }
+
+/// The words of a field, without any surface of its own.
+priv fn blank(mut v: ui.View<Msg>, s: State, p: Paint, key: str, label: str, hint: str, still: bool) {
+    for i in 0u64..s.blanks.len() {
+        if s.blanks[i].key != key { continue }
+        v.stack("in", ui.Box { w: .Fill, h: .Fixed { pt: 34.0 } }) { mut v =>
+            if s.blanks[i].field.value.is_empty() && !hint.is_empty() {
+                v.row("hint", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets.zero() }) { mut v =>
+                    let t = ink(mut v, .Body, p.quiet)
+                    v.text("t", hint, t)
+                    v.decorative()
+                }
+            }
+            if still {
+                v.row("still", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets.zero() }) { mut v => v.text("t", s.blanks[i].field.value, ink(mut v, .Body, p.quiet)) }
+            } else {
+                // An empty field would write its label where the words go, so it is made invisible.
+                let st = v.style(ui.Style { bg: .Some(p.clear), color: .Some(if s.blanks[i].field.value.is_empty() { p.clear } else { p.text }), caret_ink: .Some(p.text), font: Type.Body.font(), pad: ui.Insets.zero() })
+                v.text_field("edit", label, s.blanks[i].field, .{ style: st }, { move c => .Blank { at: i, change: move c } })
+            }
+        }
+        return
+    }
+}
+
+/// An on and off switch. The red is for what is risky while on.
+priv fn toggle(mut v: ui.View<Msg>, p: Paint, on: bool, risky: bool) {
+    let bg = if !on { p.off } else if risky { p.mark } else { p.solid }
+    let st = v.style(ui.Style { bg: .Some(bg), corners: .Capsule })
+    let knob = v.style(ui.Style { bg: .Some(if on && !risky { p.on_solid } else { p.knob }), corners: .Circle })
+    let at = v.spring("at", if on { 20.0 } else { 0.0 }, motion.SETTLE)
+    v.row("toggle", ui.Box { style: st, w: .Fixed { pt: 46.0 }, h: .Fixed { pt: 26.0 }, align: .Center, pad: ui.Insets { left: 3.0 + at, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.rect("knob", ui.Box { style: knob, w: .Fixed { pt: 20.0 }, h: .Fixed { pt: 20.0 } })
+    }
+}
+
+priv fn rows(mut v: ui.View<Msg>, s: State, p: Paint, sheet: str, room: f32, ix: u64, g: Group) {
+    if g.items.is_empty() { return }
+    v.col_ix(ix, ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+        if !g.title.is_empty() {
+            let t = ink(mut v, .Label, p.quiet)
+            v.row("title", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+                v.text("t", g.title, t)
+                v.describe_heading()
+            }
+        }
+        let st = v.style(ui.Style { bg: .Some(p.group), radius: GROUP_RADIUS, squircle: true, clip_children: true })
+        v.col("items", ui.Box { style: st, w: .Fill, h: .Hug }) { mut v =>
+            for i in 0u64..g.items.len() { row(mut v, s, p, sheet, room, i, g.items[i]) }
+        }
+    }
+}
+
+priv fn tapped(sheet: str, id: str) -> Msg { .Tap { sheet: sheet.clone(), id: id.clone() } }
+
+/// One row that can be pressed.
+priv fn press_row(mut v: ui.View<Msg>, p: Paint, i: u64, label: str, tall: f32, move msg: Msg, body: |mut ui.View<Msg>| -> ()) {
+    let st = v.style(ui.Style { bg: .Some(p.clear), hover_bg: .Some(p.hover), pressed_bg: .Some(p.press) })
+    v.row_ix(i, ui.Box { style: st, w: .Fill, h: .Hug, min_h: tall, align: .Center, gap: 12.0, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+        v.on_click(move msg)
+        v.describe_label(label)
+        body(mut v)
+    }
+}
+
+/// A label with something quiet under it.
+priv fn two_lines(mut v: ui.View<Msg>, p: Paint, label: str, note: str) {
+    v.col("words", ui.Box { w: .Fill, h: .Hug, gap: 2.0, pad: ui.Insets.xy(0.0, if note.is_empty() { 0.0 } else { 12.0 }) }) { mut v =>
+        let t = ink(mut v, .Label, p.text)
+        v.text_box("label", label, .Fill, .Hug, t)
+        if !note.is_empty() {
+            let q = ink(mut v, .Small, p.quiet)
+            v.text_box("note", note, .Fill, .Hug, q)
+        }
+    }
+}
+
+priv fn row(mut v: ui.View<Msg>, s: State, p: Paint, sheet: str, room: f32, i: u64, item: Item) {
+    match item {
+        .Text(t) => v.col_ix(i, ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(16.0, 14.0) }) { mut v =>
+            for a in s.texts { if a.room == room && a.text == t { words(mut v, p, "text", a.prose, p.text, []); break } }
+        }
+        .Fact { label, value } => v.row_ix(i, ui.Box { w: .Fill, h: .Hug, min_h: ROW, align: .Center, gap: 16.0, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+            let t = ink(mut v, .Label, p.text)
+            v.text("label", label, t)
+            let q = inked(mut v, .Label, p.quiet, .Right)
+            v.text_box("value", value, .Fill, .Hug, q)
+        }
+        .Link { id, label, value } => press_row(mut v, p, i, label, ROW, tapped(sheet, id)) { mut v =>
+            let t = ink(mut v, .Label, p.text)
+            v.text("label", label, t)
+            let q = inked(mut v, .Label, p.quiet, .Right)
+            v.text_box("value", value, .Fill, .Hug, q)
+            symbol(mut v, "chevron.right", 12.0, p.quiet)
+        }
+        .Computer { id, name, state, awake } => press_row(mut v, p, i, name, 78.0, tapped(sheet, id)) { mut v =>
+            two_lines(mut v, p, name, state)
+            let sc = v.style(ui.Style { bg: .Some(p.mine), radius: 8.0, squircle: true })
+            v.row("picture", ui.Box { style: sc, w: .Fixed { pt: 80.0 }, h: .Fixed { pt: 50.0 }, align: .Center, justify: .Center }) { mut v => symbol(mut v, if awake { "play.fill" } else { "moon.zzz.fill" }, 16.0, p.quiet) }
+        }
+        .Choice { id, label, note, on } => press_row(mut v, p, i, label, ROW, tapped(sheet, id)) { mut v =>
+            v.describe_radio(on)
+            two_lines(mut v, p, label, note)
+            if on { symbol(mut v, "checkmark", 15.0, p.text) }
+        }
+        .Switch { id, label, on, risky } => press_row(mut v, p, i, label, ROW, tapped(sheet, id)) { mut v =>
+            v.describe_switch(on)
+            two_lines(mut v, p, label, "")
+            toggle(mut v, p, on, risky)
+        }
+        .Field { id, label, hint, .. } => v.col_ix(i, ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 16.0, top: 12.0, right: 16.0, bottom: 8.0 } }) { mut v =>
+            let q = ink(mut v, .Small, p.quiet)
+            v.text("label", label, q)
+            v.row("field", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v => blank(mut v, s, p, blank_key(sheet, id), label, hint, false) }
+        }
+        .Deed { id, label, harm } => press_row(mut v, p, i, label, ROW, tapped(sheet, id)) { mut v =>
+            let t = ink(mut v, .Name, if harm { p.bad } else { p.text })
+            v.text("label", label, t)
+        }
+        .Copy { label, value } => press_row(mut v, p, i, label, ROW, .CopyText(value.clone())) { mut v =>
+            two_lines(mut v, p, value, label)
+            symbol(mut v, if s.copied == value { "checkmark" } else { "doc.on.doc" }, 14.0, p.quiet)
+        }
+        .Who { id, name, note, mascot } => press_row(mut v, p, i, name, 64.0, tapped(sheet, id)) { mut v =>
+            face_of(mut v, s, "m", mascot, MASCOT)
+            two_lines(mut v, p, name, note)
+        }
+    }
+}
+
+/// A whole sheet. `room` is the width of its column.
+priv fn sheet(mut v: ui.View<Msg>, s: State, p: Paint, sh: Sheet, edge: f32, room: f32, drawer: bool) {
+    v.scroll(sh.id, ui.Box { w: .Fill, h: .Fill, gap: if drawer { 24.0 } else { 28.0 }, pad: ui.Insets { left: edge, top: if drawer { 68.0 } else { 88.0 }, right: edge, bottom: 40.0 } }) { mut v =>
+        v.col("head", ui.Box { w: .Fill, h: .Hug, gap: 16.0, align: if sh.face is .Some(_) { .Center } else { .Start } }) { mut v =>
+            if sh.face is .Some(f) { face_of(mut v, s, "m", f, FACE_BIG) }
+            let t = inked(mut v, if drawer { .Title } else { .Hello }, p.text, if sh.face is .Some(_) { .Center } else { .Left })
+            v.row("title", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(if sh.face is .Some(_) { 0.0 } else { 16.0 }, 0.0) }) { mut v =>
+                v.text_box("t", sh.title, .Fill, .Hug, t)
+                v.describe_heading()
+            }
+        }
+        for i in 0u64..sh.groups.len() { rows(mut v, s, p, sh.id, room - 32.0, i, sh.groups[i]) }
+        if !sh.trouble.is_empty() {
+            let t = ink(mut v, .Label, p.bad)
+            v.row("trouble", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+                v.text_box("t", sh.trouble, .Fill, .Hug, t)
+                v.describe_live_polite()
+            }
+        }
+        if sh.busy || sh.main is .Some(_) || sh.other is .Some(_) {
+            v.row("deeds", ui.Box { w: .Fill, h: .Fixed { pt: BUTTON }, gap: 10.0, justify: .End, align: .Center }) { mut v =>
+                if sh.busy { dots(mut v, s, p) } else {
+                    if sh.other is .Some(b) { pill(mut v, p, "other", b.label, false, .Tap { sheet: sh.id.clone(), id: b.id.clone() }) }
+                    if sh.main is .Some(b) { pill(mut v, p, "main", b.label, true, .Tap { sheet: sh.id.clone(), id: b.id.clone() }) }
+                }
+            }
+        }
+    }
+    if !sh.busy && sh.main is .Some(b) { v.key(.Enter, ui.Mods { cmd: true }, .Tap { sheet: sh.id.clone(), id: b.id.clone() }) }
+}
+
+// ----- What a sheet remembers -----
+
+/// Every field on a sheet: its key, its sheet, its id, what it stood at, and whether changes are told.
+priv struct Ask { key: str, sheet: str, id: str, value: str, live: bool }
+
+priv fn asks(sh: Option<Sheet>, mut out: Vec<Ask>) {
+    if sh is .Some(a) {
+        for g in a.groups { for i in g.items {
+            if i is .Field { id, value, live, .. } { out.push(Ask { key: blank_key(a.id, id), sheet: a.id.clone(), id: id.clone(), value: value.clone(), live }) }
+        } }
+    }
+}
+
+/// Makes a field for every one on the screen, keeps what was typed, and forgets the rest.
+fn State.keep_blanks(mut s: State) {
+    let want: Vec<(str, str)> = []
+    let all: Vec<Ask> = []
+    asks(s.screen.page, mut all)
+    asks(s.screen.inner, mut all)
+    for a in all { want.push((a.key.clone(), a.value.clone())) }
+    for e in s.screen.chat { if e is .Made { id, part, live } { if live { writes(part, id, mut want) } } }
+    let old = std.mem.take(mut s.blanks)
+    let kept: Vec<Blank> = []
+    for (key, value) in want {
+        let at = old.len()
+        for i in 0u64..old.len() { if old[i].key == key { at = i; break } }
+        if at < old.len() {
+            let b = try { old.remove(at)? } catch { _ => continue }
+            // A value the app itself changed wins over what stood there.
+            if b.was != value && b.field.value != value { b.field.set(value) }
+            b.was = value.clone()
+            kept.push(move b)
+        } else {
+            let f = ui.TextField {}
+            f.set(value)
+            kept.push(Blank { key: key.clone(), was: value.clone(), field: move f })
+        }
+    }
+    s.blanks = move kept
+}
+
+priv fn writes(part: Part, entry: u64, mut out: Vec<(str, str)>) {
+    match part {
+        .Down(ps) | .Across(ps) => for q in ps { writes(q, entry, mut out) }
+        .Write { id, value, .. } => out.push((made_key(entry, id), value.clone()))
+        _ => {}
+    }
+}
+
+fn State.words_on(s: State, sheet: str) -> Vec<Word> {
+    let start = blank_key(sheet, "")
+    let out: Vec<Word> = []
+    for b in s.blanks { if b.key.starts_with(start) { out.push(Word { id: b.key[start.len()..].clone(), text: b.field.value.clone() }) } }
+    out
+}
+
+/// What the app is told when the field at `at` changes.
+fn State.told(s: State, at: u64) -> Option<Action> {
+    let key = s.blanks[at].key.clone()
+    for e in s.screen.chat {
+        if e is .Made { id, .. } {
+            let start = made_key(id, "")
+            if key.starts_with(start) { return .Some(.Touch { entry: id, id: key[start.len()..].clone(), value: s.blanks[at].field.value.clone() }) }
+        }
+    }
+    let all: Vec<Ask> = []
+    asks(s.screen.page, mut all)
+    asks(s.screen.inner, mut all)
+    for a in all { if a.live && a.key == key { return .Some(.Tap { id: a.id.clone(), words: s.words_on(a.sheet) }) } }
+    .None
+}

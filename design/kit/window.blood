@@ -23,6 +23,8 @@ pub struct Window {
     priv events: buf<ui.engine.HostEvent>
     priv start: Start
     priv looked: u64
+    /// When a program last clicked or typed here.
+    priv software: u64 = 0u64
 }
 
 priv struct Parts {
@@ -51,7 +53,7 @@ pub fn Window.open(move start: Start, move screen: Screen) -> Option<Window> nee
         look: start.look ?? want.look
         material: start.material ?? (if want.solid { Material.Solid } else { Material.Glass })
         ruler: move ruler
-        art: [], out: [], placed: [], about: Prose {}, aim: []
+        art: [], out: [], placed: [], texts: [], blanks: [], unfolded: [], aim: []
         doc: move doc
         pane
         rail: start.rail
@@ -60,6 +62,8 @@ pub fn Window.open(move start: Start, move screen: Screen) -> Option<Window> nee
     }
     if want.still { scene.prefer(.Reduced) }
     let parts = Parts { sh: move sh, scene: move scene, state: move state }
+    parts.state.keep_blanks()
+    parts.state.notice(std.perf.now_ns())
     parts.dress()
     parts.frame()
     parts.write_here()
@@ -85,7 +89,9 @@ pub fn Window.show(mut w: Window, move screen: Screen) needs { ui.WindowHost, ma
     parts.state.screen = move screen
     parts.faces()
     parts.state.stale = true
-    parts.state.about_room = 0.0
+    parts.state.page_room = 0.0
+    parts.state.keep_blanks()
+    parts.state.notice(std.perf.now_ns())
     if moved { parts.state.jump = true }
     parts.scene.invalidate()
     parts.frame()
@@ -99,6 +105,13 @@ pub fn Window.turn(mut w: Window, wait_ms: u64) -> Option<Vec<Action>> needs { u
     let n = ui.poll_live(w.host, wait_ms, mut into, Live.callback(), w.room)
     let parts = std.hot.box_take<Parts>(w.room)
     let alive = true
+    if n > 0u64 {
+        let now = std.perf.now_ns()
+        let soft = by_software()
+        for i in 0u64..n { if into[i].kind == ui.engine.EV_A11Y_ACTION { soft = true } }
+        if soft { w.software = now }
+        parts.state.by_hand = w.software == 0u64 || now - w.software > 1_000_000_000u64
+    }
     for i in 0u64..n {
         if !ui.engine.route_event_step_with(mut parts.sh, into[i], mut parts.scene, mut parts.state, draw, on) { alive = false; break }
     }
@@ -117,7 +130,7 @@ pub fn Window.turn(mut w: Window, wait_ms: u64) -> Option<Vec<Action>> needs { u
             }
             parts.scene.prefer(if want.still { .Reduced } else { .Full })
         }
-        if parts.state.screen.working {
+        if parts.state.waits() {
             let beat = now / 320_000_000u64
             if beat != parts.state.beat { parts.state.beat = beat; parts.scene.invalidate() }
         }
@@ -127,6 +140,21 @@ pub fn Window.turn(mut w: Window, wait_ms: u64) -> Option<Vec<Action>> needs { u
     std.hot.box_put<Parts>(w.room, move parts)
     if alive { .Some(move out) } else { .None }
 }
+
+/// Where a live screen belongs in the window, in points from its top left. Empty when none is shown.
+pub fn Window.stage(mut w: Window) -> Option<ui.Rect> {
+    let parts = std.hot.box_take<Parts>(w.room)
+    let at: Option<ui.Rect> = .None
+    if parts.state.screen.stage is .Some(_) {
+        let b = parts.state.stage_box()
+        at = .Some(ui.Rect { x: parts.state.side_target() + b.x, y: INSET + b.y, w: b.w, h: b.h })
+    }
+    std.hot.box_put<Parts>(w.room, move parts)
+    at
+}
+
+/// The desktop's handle of the window, for what has to be shown inside it.
+pub fn Window.handle(w: Window) -> u64 { w.host }
 
 /// Writes what the window last drew to a PNG. The desktop's glass is not in it.
 pub fn Window.picture(mut w: Window, path: str) -> bool needs { ui.WindowHost } {
@@ -159,6 +187,11 @@ pub fn live(host: u64, ev: ui.engine.HostEvent, room: u64) -> u64 needs { ui.Win
     parts.frame()
     std.hot.box_put<Parts>(room, move parts)
     1u64
+}
+
+/// True while something on the screen breathes.
+fn State.waits(s: State) -> bool {
+    s.screen.working || (if s.screen.page is .Some(a) { a.busy } else { false }) || (if s.screen.inner is .Some(b) { b.busy } else { false })
 }
 
 /// Lays out and draws what changed. Asleep when nothing did.
@@ -218,22 +251,31 @@ fn Parts.dress(mut p: Parts) needs { ui.WindowHost, mascot_cg.CG } {
 
 /// Draws the faces this screen needs and does not have yet.
 fn Parts.faces(mut p: Parts) needs { ui.WindowHost, mascot_cg.CG } {
-    for i in 0u64..p.state.screen.bots.len() {
-        let who = p.state.screen.bots[i].mascot
-        let here = p.state.screen.bots[i].id == p.state.screen.open
-        for pt in MASCOT_SIZES {
-            if pt != 36u64 && !here { continue }
-            let have = false
-            for a in p.state.art { if a.look == p.state.look && a.pt == pt && mascot.look_eq(a.mascot.drop, who.drop) { have = true } }
-            if have { continue }
-            let scale = p.sh.ui_scale().to_f64()
-            let px = (pt.to_f64() * scale + 0.5).to_u64()
-            let big = mascot_cg.render_look(who.drop, mascot.S_IDLE, pt.to_f64(), scale * 4.0, if p.state.look is .Dark { 1u64 } else { 0u64 }, 0u64, mascot.STYLE_A)
-            let small = shrink(big, px)
-            let id = p.sh.upload_image(small.view_of(), px, px)
-            p.state.art.push(Art { look: p.state.look, mascot: who, pt, id })
-        }
+    let want: Vec<(Mascot, f32)> = []
+    for b in p.state.screen.bots {
+        want.push((b.mascot, MASCOT))
+        if b.id == p.state.screen.open { want.push((b.mascot, FACE_SMALL)); want.push((b.mascot, FACE_BIG)) }
     }
+    sheet_faces(p.state.screen.page, mut want)
+    sheet_faces(p.state.screen.inner, mut want)
+    for (who, size) in want {
+        let pt = size.to_u64()
+        let have = false
+        for a in p.state.art { if a.look == p.state.look && a.pt == pt && mascot.look_eq(a.mascot.drop, who.drop) { have = true } }
+        if have { continue }
+        let scale = p.sh.ui_scale().to_f64()
+        let px = (pt.to_f64() * scale + 0.5).to_u64()
+        let big = mascot_cg.render_look(who.drop, mascot.S_IDLE, pt.to_f64(), scale * 4.0, if p.state.look is .Dark { 1u64 } else { 0u64 }, 0u64, mascot.STYLE_A)
+        let small = shrink(big, px)
+        let id = p.sh.upload_image(small.view_of(), px, px)
+        p.state.art.push(Art { look: p.state.look, mascot: who, pt, id })
+    }
+}
+
+priv fn sheet_faces(sh: Option<Sheet>, mut out: Vec<(Mascot, f32)>) {
+    let .Some(a) = sh else { return }
+    if a.face is .Some(f) { out.push((f, FACE_BIG)) }
+    for g in a.groups { for i in g.items { if i is .Who { mascot: m, .. } { out.push((m, MASCOT)) } } }
 }
 
 /// A smaller square picture without the empty margins, every pixel the fair average of those it

@@ -14,7 +14,7 @@ priv fn bench(w: f32, h: f32, move chat: Vec<Entry>) -> Option<Bench> needs { ui
     let b = Bench {
         scene: ui.Scene.open<Msg>(4096u64, w, h)
         sh: ui.Window.headless(.Dark)
-        state: State { screen: move screen, look: .Dark, material: .Solid, ruler: Ruler.new(), art: [], out: [], placed: [], about: Prose {}, aim: [], doc: move doc, pane, drafts: Map.new<str, str>() }
+        state: State { screen: move screen, look: .Dark, material: .Solid, ruler: Ruler.new(), art: [], out: [], placed: [], texts: [], blanks: [], unfolded: [], aim: [], doc: move doc, pane, drafts: Map.new<str, str>() }
     }
     b.step()
     .Some(move b)
@@ -145,5 +145,82 @@ test "a double click keeps the whole word when the button comes up" {
             b.does(.Up { x, y })
         }
         assert b.state.picked_text() == "Balcony"
+    }
+}
+
+test "a sheet hands over what was typed, and keeps it while the screen changes around it" {
+    provide { ui.WindowHost } {
+        let .Some(b) = bench(1100.0, 760.0, []) else { assert false; return }
+        b.state.screen.page = .Some(pair_sheet(""))
+        b.state.keep_blanks()
+        b.state.blanks[0u64].field.set("Desk")
+        b.state.screen.page = .Some(pair_sheet("That code has run out."))
+        b.state.keep_blanks()
+        assert b.state.blanks.len() == 2u64 && b.state.blanks[0u64].field.value == "Desk"
+        b.scene.invalidate()
+        b.step()
+        b.does(.Key { key: .Enter, mods: ui.Mods { cmd: true } })
+        assert b.state.out.len() == 1u64
+        match b.state.out[0u64] {
+            .Tap { id, words } => assert id == "pair" && words.len() == 2u64 && words[0u64].id == "name" && words[0u64].text == "Desk" && words[1u64].text == "77"
+            _ => assert false
+        }
+        // Another sheet, and nothing is left of the first.
+        b.state.screen.page = .None
+        b.state.keep_blanks()
+        assert b.state.blanks.is_empty()
+    }
+}
+
+priv fn pair_sheet(trouble: str) -> Sheet {
+    Sheet {
+        id: "add", title: "Add a computer", trouble: trouble.clone()
+        groups: [Group { items: [.Field { id: "name", label: "Name", value: "", hint: "", live: false }, .Field { id: "code", label: "Code", value: "77", hint: "", live: false }] }]
+        main: .Some(Button { id: "pair", label: "Pair" })
+    }
+}
+
+test "a yes needs a hand, and time to read; a risky switch needs a hand" {
+    provide { ui.WindowHost } {
+        let .Some(b) = bench(1100.0, 760.0, [Entry.Ask { id: 5u64, title: "Send?", exact: "x", command: false, answer: .Open }]) else { assert false; return }
+        b.state.notice(std.perf.now_ns())
+        b.state.take(.Do(.Allow(5u64)))
+        assert b.state.out.is_empty()
+        b.state.asked_at = 0u64
+        b.state.by_hand = false
+        b.state.take(.Do(.Allow(5u64)))
+        assert b.state.out.is_empty()
+        b.state.take(.Do(.Deny(5u64)))
+        assert b.state.out.len() == 1u64
+        b.state.by_hand = true
+        b.state.take(.Do(.Allow(5u64)))
+        assert b.state.out.len() == 2u64
+        b.state.screen.page = .Some(Sheet { id: "s", title: "S", groups: [Group { items: [.Switch { id: "full", label: "Full Access", on: false, risky: true }, .Switch { id: "plain", label: "Plain", on: false, risky: false }] }] })
+        b.state.by_hand = false
+        b.state.take(.Tap { sheet: "s", id: "full" })
+        assert b.state.out.len() == 2u64
+        b.state.take(.Tap { sheet: "s", id: "plain" })
+        assert b.state.out.len() == 3u64
+    }
+}
+
+test "everything a bot can build fits its room, narrow and wide" {
+    provide { ui.WindowHost } {
+        let r = Ruler.new()
+        let part: Part = .Down([
+            .Grid { heads: ["A long heading", "Another long heading", "Price"], right: [false, false, true], rows: [["Some words that go on for a while and then some more", "Words", "118 €"]] }
+            .Across([.Mark { text: "One", tone: .Good }, .Mark { text: "A mark with quite a few words in it", tone: .Bad }, .Press { id: "a", label: "A button" }])
+            .Across([.Write { id: "b", label: "Name", value: "", hint: "" }, .Write { id: "c", label: "Place", value: "", hint: "" }])
+            .Chart { graph: .Bars, title: "Hours", labels: ["A rather long label for a bar", "B"], values: [1.0, 3.5] }
+            .Chart { graph: .Line, title: "Steps", labels: [], values: [1.0, 2.0, 3.0] }
+            .Steps { title: "", steps: [Step { label: "One", note: "A note" }] }
+            .Slide { id: "d", label: "Dinner", value: 40.0, low: 20.0, high: 80.0, step: 5.0, unit: " €" }
+        ])
+        for room in [240.0f32, 340.0f32, 628.0f32] {
+            let l = Layout {}
+            let (_, h) = l.add(mut r, part, 0.0, 0.0, room)
+            assert h > 100.0
+            for b in l.bits { assert b.x >= 0.0 && b.y >= 0.0 && b.x + b.w <= room + 9.0 && b.y + b.h <= h + 1.0 }
+        }
     }
 }
