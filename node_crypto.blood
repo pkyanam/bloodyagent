@@ -1,0 +1,530 @@
+namespace bloodyagent
+
+// Device identity, handshake and record protection for the node protocol.
+// Only std.crypto primitives are used: Ed25519, X25519, HKDF-SHA256,
+// SHA-256, HMAC-SHA256 and ChaCha20-Poly1305. See docs/node-protocol.md.
+
+const NODE_HELLO_CLIENT_TAG: str = "bloody-node/1 client-hello"
+const NODE_HELLO_SERVER_TAG: str = "bloody-node/1 server-hello"
+const NODE_KEYS_INFO: str = "bloody-node/1 keys"
+const NODE_SESSION_INFO: str = "bloody-node/1 session"
+const NODE_PAIR_PROOF_TAG: str = "bloody-node/1 pair-ok"
+const NODE_PAIR_HASH_TAG: str = "bloody-node/1 pair-code"
+const PAIR_CODE_ALPHABET: str = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+const PAIR_CODE_LEN: u64 = 8u64
+
+@derive(Copy)
+struct DeviceKey {
+    seed: [u8; 32]
+    public: [u8; 32]
+}
+
+fn device_key_from_seed(seed: [u8; 32]) -> DeviceKey {
+    DeviceKey { seed, public: std.crypto.ed25519_public(seed) }
+}
+
+fn device_key_generate() -> DeviceKey needs { std.sys.Random } fails { NodeError } {
+    let seed = rand32()?
+    device_key_from_seed(seed)
+}
+
+fn device_id(key: DeviceKey) -> str {
+    std.enc.hex_str(key.public)
+}
+
+fn device_id_short(id: str) -> str {
+    if id.len() <= 16u64 { id.clone() } else { id[0..16].clone() }
+}
+
+fn device_sign(key: DeviceKey, message: [u8]) -> [u8; 64] {
+    std.crypto.ed25519_sign_bytes(key.seed, message)
+}
+
+fn device_verify(public: [u8; 32], message: [u8], sig: [u8; 64]) -> bool {
+    match std.crypto.ed25519_verify_bytes(public, message, sig) {
+        std.crypto.SignatureCheck.Valid => true,
+        std.crypto.SignatureCheck.Invalid => false,
+    }
+}
+
+// ---------- pairing codes ----------
+
+fn pairing_code_generate() -> str needs { std.sys.Random } fails { NodeError } {
+    let raw = node_rand(PAIR_CODE_LEN)?
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    for b in raw {
+        if i == 4u64 { out.push_byte(45u8) }
+        out.push_byte(PAIR_CODE_ALPHABET.byte((b & 31u8).to_u64()))
+        i += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+// Accepts lower case, missing or extra dashes and spaces. Returns the
+// canonical 8-symbol upper-case form without a dash.
+fn pairing_code_normalize(raw: str) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..raw.len() {
+        let b = raw.byte(i)
+        if b == 45u8 || b == 32u8 || b == 9u8 { continue }
+        let up = if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b }
+        let hit: u64 = 99u64
+        for j in 0u64..32u64 {
+            if PAIR_CODE_ALPHABET.byte(j) == up { hit = j }
+        }
+        if hit == 99u64 { return .None }
+        out.push_byte(up)
+        if out.len() > PAIR_CODE_LEN { return .None }
+    }
+    if out.len() != PAIR_CODE_LEN { return .None }
+    .Some(out.to_str() ?? "")
+}
+
+fn pairing_code_hash(normalized: str) -> [u8; 32] {
+    let msg = std.bytes.Bytes.new()
+    msg.push_str(NODE_PAIR_HASH_TAG)
+    msg.push_str(normalized)
+    std.crypto.sha256(msg.view_of())
+}
+
+fn pairing_proof(code_normalized: str, session_id: [u8; 16], node_pub: [u8; 32], client_pub: [u8; 32]) -> [u8; 32] {
+    let msg = std.bytes.Bytes.new()
+    msg.push_str(NODE_PAIR_PROOF_TAG)
+    msg.push_bytes(session_id)
+    msg.push_bytes(node_pub)
+    msg.push_bytes(client_pub)
+    std.crypto.hmac_sha256(std.bytes.of_str(code_normalized), msg.view_of())
+}
+
+fn code_hash_equal(a: [u8; 32], b: [u8; 32]) -> bool {
+    std.crypto.ct_eq(a, b)
+}
+
+// ---------- handshake ----------
+
+struct ClientHello {
+    version: u16 = 0u16
+    client_pub: [u8; 32] = [0u8; 32]
+    client_nonce: [u8; 32] = [0u8; 32]
+    client_eph: [u8; 32] = [0u8; 32]
+    client_name: str = ""
+    sig: [u8; 64] = [0u8; 64]
+}
+
+struct ServerHello {
+    version: u16 = 0u16
+    server_pub: [u8; 32] = [0u8; 32]
+    server_nonce: [u8; 32] = [0u8; 32]
+    server_eph: [u8; 32] = [0u8; 32]
+    server_name: str = ""
+    sig: [u8; 64] = [0u8; 64]
+}
+
+fn write_hello_core(kind: u8, version: u16, pub_key: [u8; 32], nonce: [u8; 32], eph: [u8; 32], name: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(kind)
+    b.push_u16_be(version)
+    b.push_bytes(pub_key)
+    b.push_bytes(nonce)
+    b.push_bytes(eph)
+    b.push_u16_be(name.len().to_u16())
+    b.push_str(name)
+    b.into_vec()
+}
+
+fn client_hello_build(key: DeviceKey, nonce: [u8; 32], eph_pub: [u8; 32], name: str) -> Vec<u8> {
+    let core = write_hello_core(MSG_CLIENT_HELLO, NODE_PROTOCOL_VERSION, key.public, nonce, eph_pub, name)
+    let msg = std.bytes.Bytes.new()
+    msg.push_str(NODE_HELLO_CLIENT_TAG)
+    msg.push_bytes(core.view_of())
+    let sig = device_sign(key, msg.view_of())
+    let body = std.bytes.Bytes.with_capacity(core.len() + 64u64)
+    body.push_bytes(core.view_of())
+    body.push_bytes(sig)
+    body.into_vec()
+}
+
+fn parse_hello_core(mut r: std.bytes.Reader, want_kind: u8) -> Option<(u16, [u8; 32], [u8; 32], [u8; 32], str)> {
+    let kind = r.u8() ?? return .None
+    if kind != want_kind { return .None }
+    let version = r.u16_be() ?? return .None
+    let pub_key = rd_fixed32(mut r) ?? return .None
+    let nonce = rd_fixed32(mut r) ?? return .None
+    let eph = rd_fixed32(mut r) ?? return .None
+    let name_len = (r.u16_be() ?? return .None).to_u64()
+    if name_len > NODE_MAX_NAME { return .None }
+    let name_raw = r.take(name_len) ?? return .None
+    let name = std.text.from_utf8_slice(name_raw) ?? return .None
+    if !r.is_empty() { return .None }
+    .Some((version, pub_key, nonce, eph, name))
+}
+
+fn client_hello_parse(body: [u8]) -> Option<ClientHello> {
+    if body.len() < 64u64 || body.len() > NODE_MAX_HANDSHAKE { return .None }
+    let core_len = body.len() - 64u64
+    let r = std.bytes.Reader.new(body[0u64..core_len])
+    let (version, client_pub, client_nonce, client_eph, client_name) = parse_hello_core(mut r, MSG_CLIENT_HELLO) ?? return .None
+    let sig = fixed64(body[core_len..body.len()])
+    .Some(ClientHello { version, client_pub, client_nonce, client_eph, client_name, sig })
+}
+
+fn client_hello_core_bytes(h: ClientHello) -> Vec<u8> {
+    write_hello_core(MSG_CLIENT_HELLO, h.version, h.client_pub, h.client_nonce, h.client_eph, h.client_name)
+}
+
+fn client_hello_verify(h: ClientHello) -> bool {
+    let core = client_hello_core_bytes(h)
+    let msg = std.bytes.Bytes.new()
+    msg.push_str(NODE_HELLO_CLIENT_TAG)
+    msg.push_bytes(core.view_of())
+    device_verify(h.client_pub, msg.view_of(), h.sig)
+}
+
+fn server_hello_build(key: DeviceKey, nonce: [u8; 32], eph_pub: [u8; 32], name: str, client_hello_body: [u8]) -> Vec<u8> {
+    let core = write_hello_core(MSG_SERVER_HELLO, NODE_PROTOCOL_VERSION, key.public, nonce, eph_pub, name)
+    let transcript_hash = std.crypto.sha256(client_hello_body)
+    let msg = std.bytes.Bytes.new()
+    msg.push_str(NODE_HELLO_SERVER_TAG)
+    msg.push_bytes(transcript_hash)
+    msg.push_bytes(core.view_of())
+    let sig = device_sign(key, msg.view_of())
+    let body = std.bytes.Bytes.with_capacity(core.len() + 64u64)
+    body.push_bytes(core.view_of())
+    body.push_bytes(sig)
+    body.into_vec()
+}
+
+fn server_hello_parse(body: [u8]) -> Option<ServerHello> {
+    if body.len() < 64u64 || body.len() > NODE_MAX_HANDSHAKE { return .None }
+    let core_len = body.len() - 64u64
+    let r = std.bytes.Reader.new(body[0u64..core_len])
+    let (version, server_pub, server_nonce, server_eph, server_name) = parse_hello_core(mut r, MSG_SERVER_HELLO) ?? return .None
+    let sig = fixed64(body[core_len..body.len()])
+    .Some(ServerHello { version, server_pub, server_nonce, server_eph, server_name, sig })
+}
+
+fn server_hello_core_bytes(h: ServerHello) -> Vec<u8> {
+    write_hello_core(MSG_SERVER_HELLO, h.version, h.server_pub, h.server_nonce, h.server_eph, h.server_name)
+}
+
+fn server_hello_verify(h: ServerHello, client_hello_body: [u8]) -> bool {
+    let core = server_hello_core_bytes(h)
+    let transcript_hash = std.crypto.sha256(client_hello_body)
+    let msg = std.bytes.Bytes.new()
+    msg.push_str(NODE_HELLO_SERVER_TAG)
+    msg.push_bytes(transcript_hash)
+    msg.push_bytes(core.view_of())
+    device_verify(h.server_pub, msg.view_of(), h.sig)
+}
+
+struct SessionKeys {
+    c2s: [u8; 32] = [0u8; 32]
+    s2c: [u8; 32] = [0u8; 32]
+    session_id: [u8; 16] = [0u8; 16]
+    client_pub: [u8; 32] = [0u8; 32]
+    server_pub: [u8; 32] = [0u8; 32]
+}
+
+fn x25519_shared_key(own_private: [u8; 32], peer_public: [u8; 32]) -> Option<[u8; 32]> {
+    let shared = try { std.crypto.x25519_shared(own_private, peer_public)? } catch {
+        _ => return .None
+    }
+    // Reject the low-order all-zero shared secret.
+    let any = false
+    for b in shared {
+        if b != 0u8 { any = true }
+    }
+    if !any { return .None }
+    .Some(shared)
+}
+
+fn rd_name16(mut r: std.bytes.Reader) -> str fails { std.Malformed } {
+    let at = r.pos()
+    let n = (r.u16_be() ?? fail std.Malformed { at }).to_u64()
+    if n > NODE_MAX_NAME { fail std.Malformed { at } }
+    let raw = r.take(n) ?? fail std.Malformed { at }
+    std.text.from_utf8_slice(raw) ?? fail std.Malformed { at }
+}
+
+fn derive_session_keys(client_hello_body: [u8], server_hello_body: [u8], shared: [u8; 32]) -> Option<SessionKeys> {
+    let rc = std.bytes.Reader.new(client_hello_body)
+    let ck = rc.u8() ?? return .None
+    if ck != MSG_CLIENT_HELLO { return .None }
+    let version = rc.u16_be() ?? return .None
+    if version != NODE_PROTOCOL_VERSION { return .None }
+    let c_pub = rd_fixed32(mut rc) ?? return .None
+    let c_nonce = rd_fixed32(mut rc) ?? return .None
+    let c_eph = rd_fixed32(mut rc) ?? return .None
+    let c_name = rd_name16(mut rc) ?? return .None
+    let c_sig = rd_fixed64(mut rc) ?? return .None
+    if !rc.is_empty() { return .None }
+
+    let rs = std.bytes.Reader.new(server_hello_body)
+    let sk = rs.u8() ?? return .None
+    if sk != MSG_SERVER_HELLO { return .None }
+    let sversion = rs.u16_be() ?? return .None
+    if sversion != NODE_PROTOCOL_VERSION { return .None }
+    let s_pub = rd_fixed32(mut rs) ?? return .None
+    let s_nonce = rd_fixed32(mut rs) ?? return .None
+    let s_eph = rd_fixed32(mut rs) ?? return .None
+    let s_name = rd_name16(mut rs) ?? return .None
+    let s_sig = rd_fixed64(mut rs) ?? return .None
+    if !rs.is_empty() { return .None }
+
+    // The transcript covers the signed hello bodies exactly as transmitted.
+    let ch_hash = std.crypto.sha256(client_hello_body)
+    let sh_hash = std.crypto.sha256(server_hello_body)
+
+    let salt = std.bytes.Bytes.new()
+    salt.push_bytes(c_nonce)
+    salt.push_bytes(s_nonce)
+    let prk = std.crypto.hkdf_sha256_extract(salt.view_of(), shared)
+
+    let info = std.bytes.Bytes.new()
+    info.push_str(NODE_KEYS_INFO)
+    info.push_bytes(c_pub)
+    info.push_bytes(s_pub)
+    info.push_bytes(ch_hash)
+    info.push_bytes(sh_hash)
+    let okm = try { std.crypto.hkdf_sha256_expand(prk, info.view_of(), 64u64)? } catch {
+        _ => return .None
+    }
+    if okm.len() != 64u64 { return .None }
+    let c2s = fixed32(okm[0u64..32u64])
+    let s2c = fixed32(okm[32u64..64u64])
+    let sinfo = std.bytes.Bytes.new()
+    sinfo.push_str(NODE_SESSION_INFO)
+    sinfo.push_bytes(ch_hash)
+    sinfo.push_bytes(sh_hash)
+    let sid_raw = try { std.crypto.hkdf_sha256_expand(prk, sinfo.view_of(), 16u64)? } catch {
+        _ => return .None
+    }
+    if sid_raw.len() != 16u64 { return .None }
+    let sid = [0u8; 16]
+    for i in 0u64..16u64 { sid[i] = sid_raw[i] }
+    .Some(SessionKeys { c2s, s2c, session_id: sid, client_pub: c_pub, server_pub: s_pub })
+}
+
+fn u64_of(data: [u8], at: u64) -> u64 {
+    let v: u64 = 0u64
+    for i in 0u64..8u64 { v = (v << 8) | data[at + i].to_u64() }
+    v
+}
+
+// ---------- sealed records ----------
+
+fn seal_nonce(wire_seq: u64) -> [u8; 12] {
+    let n = [0u8; 12]
+    n[4] = (wire_seq >> 56).to_u8()
+    n[5] = (wire_seq >> 48).to_u8()
+    n[6] = (wire_seq >> 40).to_u8()
+    n[7] = (wire_seq >> 32).to_u8()
+    n[8] = (wire_seq >> 24).to_u8()
+    n[9] = (wire_seq >> 16).to_u8()
+    n[10] = (wire_seq >> 8).to_u8()
+    n[11] = wire_seq.to_u8()
+    n
+}
+
+fn seal_aad(session_id: [u8; 16], dir: u8, wire_seq: u64) -> Vec<u8> {
+    let aad = std.bytes.Bytes.new()
+    aad.push_bytes(session_id)
+    aad.push_byte(dir)
+    aad.push_u64_be(wire_seq)
+    aad.into_vec()
+}
+
+struct SealState {
+    key: [u8; 32] = [0u8; 32]
+    session_id: [u8; 16] = [0u8; 16]
+    dir: u8 = 0u8
+    next_seq: u64 = 1u64
+    broken: bool = false
+}
+
+struct SealedMessage {
+    msg_type: u8 = 0u8
+    app_seq: u64 = 0u64
+    body: Vec<u8> = Vec.new<u8>()
+}
+
+fn seal_payload(mut st: SealState, msg_type: u8, app_seq: u64, body: [u8]) -> Option<Vec<u8>> {
+    if st.broken { return .None }
+    let seq = st.next_seq
+    let plain = std.bytes.Bytes.with_capacity(9u64 + body.len())
+    plain.push_byte(msg_type)
+    plain.push_u64_be(app_seq)
+    plain.push_bytes(body)
+    let nonce = seal_nonce(seq)
+    let aad = seal_aad(st.session_id, st.dir, seq)
+    let out = std.bytes.Bytes.with_capacity(plain.len() + 16u64)
+    let res = try { std.crypto.chacha20_poly1305_seal(st.key, nonce, aad, plain.view_of(), mut out)? } catch {
+        _ => return .None
+    }
+    let _ = res
+    if out.len() != plain.len() + 16u64 {
+        st.broken = true
+        return .None
+    }
+    st.next_seq = seq + 1u64
+    .Some(out.into_vec())
+}
+
+// Opens one sealed payload. `st.next_seq` is the next expected wire sequence.
+// A wrong key, an altered byte, a duplicate or a skipped sequence all fail and
+// break the state permanently.
+fn open_payload(mut st: SealState, payload: [u8]) -> Option<SealedMessage> {
+    if st.broken { return .None }
+    if payload.len() < 9u64 + 16u64 { st.broken = true; return .None }
+    let seq = st.next_seq
+    let nonce = seal_nonce(seq)
+    let aad = seal_aad(st.session_id, st.dir, seq)
+    let out = std.bytes.Bytes.with_capacity(payload.len() - 16u64)
+    let res = try { std.crypto.chacha20_poly1305_open(st.key, nonce, aad, payload, mut out)? } catch {
+        _ => { st.broken = true; return .None }
+    }
+    let _ = res
+    st.next_seq = seq + 1u64
+    let opened = out.view_of()
+    if opened.len() < 9u64 { st.broken = true; return .None }
+    let msg_type = opened[0]
+    let app_seq = u64_of(opened, 1u64)
+    let body = opened[9u64..opened.len()].to_vec()
+    .Some(SealedMessage { msg_type, app_seq, body })
+}
+
+fn client_seal_state(keys: SessionKeys) -> SealState {
+    SealState { key: keys.c2s, session_id: keys.session_id, dir: 0u8, next_seq: 1u64 }
+}
+
+fn server_seal_state(keys: SessionKeys) -> SealState {
+    SealState { key: keys.s2c, session_id: keys.session_id, dir: 1u8, next_seq: 1u64 }
+}
+
+fn client_open_state(keys: SessionKeys) -> SealState {
+    SealState { key: keys.s2c, session_id: keys.session_id, dir: 1u8, next_seq: 1u64 }
+}
+
+fn server_open_state(keys: SessionKeys) -> SealState {
+    SealState { key: keys.c2s, session_id: keys.session_id, dir: 0u8, next_seq: 1u64 }
+}
+
+// ---------- tests ----------
+
+test "device keys sign and verify, tampering fails" {
+    provide { std.sys.Host } {
+    let key = device_key_generate()?
+    assert device_id(key).len() == 64u64
+    let msg = std.bytes.of_str("hello node")
+    let sig = device_sign(key, msg)
+    assert device_verify(key.public, msg.view_of(), sig)
+    let bad = sig
+    bad[0] = bad[0] ^ 1u8
+    assert !device_verify(key.public, msg.view_of(), bad)
+    let other = device_key_generate()?
+    assert !device_verify(other.public, msg.view_of(), sig)
+}
+}
+
+test "pairing code format, normalization and hash" {
+    provide { std.sys.Host } {
+    let code = pairing_code_generate()?
+    assert code.len() == 9u64
+    assert code.byte(4u64) == 45u8
+    let norm = pairing_code_normalize(code).unwrap_or("")
+    assert norm.len() == 8u64
+    let lower = std.text.lower(code)
+    assert pairing_code_normalize(lower) == .Some(norm.clone())
+    assert pairing_code_normalize(" ${norm} ") == .Some(norm.clone())
+    let no_dash = "${norm[0..4]}${norm[4..8]}"
+    assert pairing_code_normalize(no_dash) == .Some(norm.clone())
+    assert pairing_code_normalize("short").is_none()
+    assert pairing_code_normalize("OOOOOOOO").is_none()
+    let h1 = pairing_code_hash(norm)
+    let h2 = pairing_code_hash(pairing_code_normalize(code).unwrap_or(""))
+    assert code_hash_equal(h1, h2)
+    let p = pairing_proof(norm, [1u8; 16], [2u8; 32], [3u8; 32])
+    let q = pairing_proof(norm, [1u8; 16], [2u8; 32], [4u8; 32])
+    assert !code_hash_equal(p, q)
+}
+}
+
+test "handshake derives the same keys on both sides" {
+    provide { std.sys.Host } {
+    let ck = device_key_generate()?
+    let sk = device_key_generate()?
+    let c_priv = rand32()?
+    let s_priv = rand32()?
+    let c_eph = std.crypto.x25519_public(c_priv)
+    let s_eph = std.crypto.x25519_public(s_priv)
+    let c_nonce = rand32()?
+    let s_nonce = rand32()?
+    let ch = client_hello_build(ck, c_nonce, c_eph, "workspace")
+    let ch_parsed = client_hello_parse(ch.view_of()).unwrap_or(ClientHello {})
+    assert ch_parsed.version == 1u16
+    assert client_hello_verify(ch_parsed)
+    let sh = server_hello_build(sk, s_nonce, s_eph, "node", ch.view_of())
+    let sh_parsed = server_hello_parse(sh.view_of()).unwrap_or(ServerHello {})
+    assert sh_parsed.version == 1u16
+    assert server_hello_verify(sh_parsed, ch.view_of())
+    let client_shared = x25519_shared_key(c_priv, s_eph).unwrap_or([0u8; 32])
+    let server_shared = x25519_shared_key(s_priv, c_eph).unwrap_or([1u8; 32])
+    let k1 = derive_session_keys(ch.view_of(), sh.view_of(), client_shared).unwrap_or(SessionKeys {})
+    let k2 = derive_session_keys(ch.view_of(), sh.view_of(), server_shared).unwrap_or(SessionKeys {})
+    assert k1.c2s == k2.c2s
+    assert k1.s2c == k2.s2c
+    assert k1.session_id == k2.session_id
+    // A different server ephemeral gives different keys.
+    let s_priv2 = rand32()?
+    let s_eph2 = std.crypto.x25519_public(s_priv2)
+    let sh2 = server_hello_build(sk, s_nonce, s_eph2, "node", ch.view_of())
+    let shared2 = x25519_shared_key(s_priv2, c_eph).unwrap_or([2u8; 32])
+    let k3 = derive_session_keys(ch.view_of(), sh2.view_of(), shared2).unwrap_or(SessionKeys {})
+    assert k1.c2s != k3.c2s
+    // A modified hello fails signature verification.
+    let bad_parsed = sh_parsed
+    bad_parsed.server_name = "evil".clone()
+    assert !server_hello_verify(bad_parsed, ch.view_of())
+}
+}
+
+test "sealed records open in order and reject replay, reorder and alteration" {
+    provide { std.sys.Host } {
+    let ck = device_key_generate()?
+    let sk = device_key_generate()?
+    let c_priv = rand32()?
+    let s_priv = rand32()?
+    let c_eph = std.crypto.x25519_public(c_priv)
+    let s_eph = std.crypto.x25519_public(s_priv)
+    let ch = client_hello_build(ck, rand32()?, c_eph, "workspace")
+    let sh = server_hello_build(sk, rand32()?, s_eph, "node", ch.view_of())
+    let keys = derive_session_keys(ch.view_of(), sh.view_of(), x25519_shared_key(c_priv, s_eph).unwrap_or([0u8; 32])).unwrap_or(SessionKeys {})
+    let send = client_seal_state(keys)
+    let recv = server_open_state(keys)
+    let p1 = seal_payload(mut send, MSG_PING, 0u64, [1u8, 2u8, 3u8]).unwrap_or([])
+    let p2 = seal_payload(mut send, MSG_PING, 0u64, [4u8, 5u8]).unwrap_or([])
+    // Alteration fails and breaks the channel.
+    let altered = p1.clone()
+    altered[0] = altered[0] ^ 1u8
+    let probe = server_open_state(keys)
+    assert open_payload(mut probe, altered.view_of()).is_none()
+    assert open_payload(mut probe, p1.view_of()).is_none()
+    // Clean channel opens in order.
+    let m1 = open_payload(mut recv, p1.view_of()).unwrap_or(SealedMessage {})
+    assert m1.msg_type == MSG_PING && m1.app_seq == 0u64 && m1.body == [1u8, 2u8, 3u8]
+    // Replay of record 1 when record 2 is expected fails.
+    let replay = server_open_state(keys)
+    let _ = open_payload(mut replay, p1.view_of())
+    assert open_payload(mut replay, p1.view_of()).is_none()
+    // Fresh receiver: skipping record 1 (reorder) fails.
+    let skip = server_open_state(keys)
+    assert open_payload(mut skip, p2.view_of()).is_none()
+    // Wrong direction key fails.
+    let wrong = SealState { key: keys.s2c, session_id: keys.session_id, dir: 0u8, next_seq: 1u64 }
+    assert open_payload(mut wrong, p1.view_of()).is_none()
+    // Normal second record.
+    let m2 = open_payload(mut recv, p2.view_of()).unwrap_or(SealedMessage {})
+    assert m2.body == [4u8, 5u8]
+}
+}

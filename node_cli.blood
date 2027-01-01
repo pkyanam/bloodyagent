@@ -1,0 +1,542 @@
+namespace bloodyagent
+
+// CLI for `bloody node ...` (on the node) and `bloody computer ...` (on the
+// workspace). Local operator actions (approve, deny, revoke, policy, stop)
+// exist only on the node side and only change local files.
+
+fn cli_out(s: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(s))?; true } catch { _ => false }
+}
+
+fn cli_outln(s: str) needs { std.sys.Stdio } {
+    cli_out("${s}\n")
+}
+
+fn cli_errln(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+fn cli_arg(a: Vec<str>, i: u64) -> str {
+    a.get_cloned(i).unwrap_or("")
+}
+
+fn cli_flag(args: Vec<str>, name: str) -> str {
+    let i: u64 = 0u64
+    while i + 1u64 < args.len() {
+        if args[i] == name { return args[i + 1u64].clone() }
+        i += 1u64
+    }
+    ""
+}
+
+fn cli_has(args: Vec<str>, name: str) -> bool {
+    for a in args {
+        if a == name { return true }
+    }
+    false
+}
+
+fn cli_wait_ms(ms: u64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+}
+
+// ---------- node side ----------
+
+fn node_help() needs { std.sys.Stdio } {
+    cli_outln("bloody node · turn this Mac or Linux machine into a computer bots can use")
+    cli_outln("  run [--mode loopback|serve|tailnet] [--bind ADDR] [--port N] [--name NAME]")
+    cli_outln("  pair                      one-time pairing code, valid 10 minutes")
+    cli_outln("  status                    device id, running state, policy, pending work")
+    cli_outln("  policy [show|set CAP LEVEL|allow-exec CMD [ARGS...]|allow-write PATH [SHA256]|reset]")
+    cli_outln("  approve ID [--caps exec,files,screen,input|all]   approve a device, its capabilities or a pending action")
+    cli_outln("  deny ID                   deny a pending action, or revoke a pending device")
+    cli_outln("  revoke DEVICE             revoke an approved device")
+    cli_outln("  pending                   list pending devices and pending approvals")
+    cli_outln("  stop                      stop the running node at once")
+}
+
+fn cmd_node_run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc, NodeOs } {
+    let mode = cli_flag(args.clone(), "--mode")
+    let bind = cli_flag(args.clone(), "--bind")
+    let port_raw = cli_flag(args.clone(), "--port")
+    let name = cli_flag(args.clone(), "--name")
+    let port_u64 = if port_raw.is_empty() { 48765u64 } else { (std.num.parse_u64(port_raw) ?? 0u64) }
+    if port_u64 == 0u64 || port_u64 > 65535u64 {
+        cli_errln("bloody node: --port must be 1..65535")
+        return 2u8
+    }
+    node_run(RunOptions {
+        mode: if mode.is_empty() { "loopback".clone() } else { mode },
+        bind, port: port_u64.to_u16(), name,
+    })
+}
+
+fn cmd_node_pair() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let home = node_home_path()
+    let _ = ensure_ready_dir(home)
+    let now = now_ms()
+    let .Some(res) = pairing_create(home, now) else {
+        cli_errln("bloody node: cannot create a pairing code in ${home}")
+        return 1u8
+    }
+    let (code, expires) = res
+    cli_outln("Pairing code: ${code}")
+    cli_outln("Valid for 10 minutes (until ${expires / 1000u64} epoch seconds), one use only.")
+    cli_outln("On the workspace: bloody computer add-node --name <name> --addr <host:port> --code ${code}")
+    cli_outln("Then approve the device here: bloody node approve <device> --caps exec,files,screen,input")
+    0u8
+}
+
+fn cmd_node_status() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let home = node_home_path()
+    let user_home = user_home_dir()
+    cli_outln("node home  ${home}")
+    if try_load_key(home) is .Some(key) {
+        cli_outln("device     ${device_id(key)}")
+    } else {
+        cli_outln("device     (no key yet; run `bloody node pair` or `bloody node run`)")
+    }
+    if status_load(home) is .Some(st) {
+        if pid_alive(st.pid) {
+            cli_outln("running    yes · pid ${st.pid} · ${st.mode} · ${st.addr}")
+            if st.controlling {
+                cli_outln("control    BEING CONTROLLED by ${st.lease_bot} on screen · fencing ${st.lease_fencing}")
+            } else {
+                cli_outln("control    idle (no screen lease)")
+            }
+        } else {
+            cli_outln("running    no (stale status file from pid ${st.pid})")
+        }
+    } else {
+        cli_outln("running    no")
+    }
+    let p = node_policy_load(home, user_home)
+    cli_outln("policy     exec=${level_name(p.exec_level)} files=${level_name(p.files_level)} screen=${level_name(p.screen_level)} input=${level_name(p.input_level)}")
+    for r in p.roots { cli_outln("root       ${r}") }
+    for r in p.rules {
+        if r.cap == "exec" {
+            let line = std.bytes.Bytes.new()
+            line.push_str("rule       exec ${r.program}")
+            for a in r.args { line.push_str(" ${a}") }
+            cli_outln(line.to_str() ?? "")
+        } else {
+            cli_outln("rule       write ${r.path} ${r.sha256}")
+        }
+    }
+    let devs = devices_load(home)
+    for d in devs.devices {
+        let extra = if d.status == "approved" { " granted=${cap_names(d.granted)}" } else { "" }
+        cli_outln("paired     ${device_id_short(d.id)} ${d.name} ${d.status}${extra}")
+    }
+    for a in approval_pending_list(home) {
+        cli_outln("pending    ${a.id} · ${a.kind} · ${a.summary}")
+    }
+    0u8
+}
+
+fn cmd_node_policy(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let home = node_home_path()
+    let user_home = user_home_dir()
+    let _ = node_policy_ensure(home)
+    let p = node_policy_load(home, user_home.clone())
+    let sub = cli_arg(args.clone(), 2)
+    if sub.is_empty() || sub == "show" {
+        cli_out(policy_describe(p))
+        return 0u8
+    }
+    if sub == "reset" {
+        remove_quiet(node_policy_path(home))
+        let _ = node_policy_ensure(home)
+        cli_outln("policy reset to default Ask")
+        return 0u8
+    }
+    if sub == "set" {
+        let cap = cli_arg(args.clone(), 3)
+        let .Some(level) = parse_level(cli_arg(args.clone(), 4)) else {
+            cli_errln("bloody node: policy set <exec|files|screen|input> <off|watch|ask|rules|full>")
+            return 2u8
+        }
+        if cap != "exec" && cap != "files" && cap != "screen" && cap != "input" {
+            cli_errln("bloody node: unknown capability ${cap}")
+            return 2u8
+        }
+        policy_set_cap_level(mut p, cap.clone(), level)
+        if !node_policy_write(home, p) { cli_errln("bloody node: could not write policy"); return 1u8 }
+        cli_outln("policy ${cap} = ${level_name(level)}")
+        return 0u8
+    }
+    if sub == "allow-exec" {
+        let n = args.len()
+        if n < 4u64 {
+            cli_errln("bloody node: policy allow-exec PROGRAM [ARGS...]")
+            return 2u8
+        }
+        let program = cli_arg(args.clone(), 3).clone()
+        if rule_program_forbidden(program.clone()) {
+            cli_errln("bloody node: rules never name a whole shell, interpreter or browser; ${program} always asks")
+            return 2u8
+        }
+        let argv_args: Vec<str> = []
+        let i: u64 = 4u64
+        while i < n {
+            argv_args.push(cli_arg(args.clone(), i))
+            i += 1u64
+        }
+        p.rules.push(NodeRule { cap: "exec".clone(), program: program.clone(), args: argv_args })
+        if !node_policy_write(home, p) { cli_errln("bloody node: could not write policy"); return 1u8 }
+        cli_outln("rule added: exec ${program}")
+        cli_outln("Note: rules only take effect when exec is set to rules (or full).")
+        return 0u8
+    }
+    if sub == "allow-write" {
+        let path = cli_arg(args.clone(), 3)
+        if path.is_empty() {
+            cli_errln("bloody node: policy allow-write PATH [SHA256]")
+            return 2u8
+        }
+        let .Some(norm) = normalize_abs(path) else { cli_errln("bloody node: path must be absolute"); return 2u8 }
+        let .Some(root) = resolve_in_roots(p.roots, norm.clone()) else {
+            cli_errln("bloody node: ${norm} is outside the policy roots")
+            return 2u8
+        }
+        let _ = root
+        let hash = cli_arg(args.clone(), 4)
+        if !hash.is_empty() && (hash.len() != 64u64 || hex_to_bytes(hash.clone()).is_none()) {
+            cli_errln("bloody node: sha256 must be 64 hex characters")
+            return 2u8
+        }
+        p.rules.push(NodeRule { cap: "file_write".clone(), path: norm.clone(), sha256: hash })
+        if !node_policy_write(home, p) { cli_errln("bloody node: could not write policy"); return 1u8 }
+        cli_outln("rule added: write ${norm}")
+        return 0u8
+    }
+    cli_errln("bloody node: unknown policy command ${sub}")
+    2u8
+}
+
+fn cmd_node_stop() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let home = node_home_path()
+    let .Some(st) = status_load(home) else { cli_outln("node is not running"); return 0u8 }
+    if !pid_alive(st.pid) { status_clear(home); cli_outln("node is not running"); return 0u8 }
+    let _ = stop_request(home)
+    let i: u64 = 0u64
+    while i < 50u64 {
+        if !pid_alive(st.pid) { cli_outln("stop requested; node stopped (pid ${st.pid})"); return 0u8 }
+        cli_wait_ms(100u64)
+        i += 1u64
+    }
+    cli_outln("stop requested, but pid ${st.pid} is still running")
+    1u8
+}
+
+fn cmd_node_approve(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    let home = node_home_path()
+    let id = cli_arg(args.clone(), 2)
+    if id.is_empty() {
+        cli_errln("bloody node: approve ID [--caps exec,files,screen,input|all]")
+        return 2u8
+    }
+    // Pending action approval (32-hex id).
+    if approval_load(home, id.clone()) is .Some(a) {
+        if approval_decide(home, id.clone(), true) {
+            cli_outln("approved action ${id} · ${a.summary}")
+            return 0u8
+        }
+        cli_errln("bloody node: could not record the decision")
+        return 1u8
+    }
+    let caps_text = cli_flag(args.clone(), "--caps")
+    let caps = if cli_has(args.clone(), "--caps") && caps_text.is_empty() { CAP_ALL } else { parse_cap_list(caps_text) }
+    let now = now_ms()
+    let .Some(d) = device_approve(home, id.clone(), caps, now) else {
+        cli_errln("bloody node: no pending action or unique device matches ${id} (use at least 8 hex characters)")
+        return 1u8
+    }
+    if caps == 0u32 {
+        cli_outln("device ${device_id_short(d.id)} (${d.name}) approved; no capabilities granted yet.")
+        cli_outln("Now approve what it may do: bloody node approve ${device_id_short(d.id)} --caps exec,files,screen,input")
+    } else {
+        cli_outln("device ${device_id_short(d.id)} (${d.name}) approved with ${cap_names(d.granted)}")
+        cli_outln("Effective capabilities are capped by what this node offers: ${cap_names(d.granted)}")
+    }
+    0u8
+}
+
+fn cmd_node_deny(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    let home = node_home_path()
+    let id = cli_arg(args.clone(), 2)
+    if approval_load(home, id.clone()) is .Some(a) {
+        let _ = approval_decide(home, id.clone(), false)
+        cli_outln("denied action ${id} · ${a.summary}")
+        return 0u8
+    }
+    let .Some(d) = device_revoke(home, id.clone(), now_ms()) else {
+        cli_errln("bloody node: no pending action or unique device matches ${id}")
+        return 1u8
+    }
+    cli_outln("device ${device_id_short(d.id)} (${d.name}) revoked")
+    0u8
+}
+
+fn cmd_node_revoke(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    let home = node_home_path()
+    let id = cli_arg(args.clone(), 2)
+    if id.is_empty() {
+        cli_errln("bloody node: revoke DEVICE")
+        return 2u8
+    }
+    let .Some(d) = device_revoke(home, id, now_ms()) else {
+        cli_errln("bloody node: no unique device matches ${id} (use at least 8 hex characters)")
+        return 1u8
+    }
+    cli_outln("device ${device_id_short(d.id)} (${d.name}) revoked; its capabilities were cleared")
+    0u8
+}
+
+fn cmd_node_pending() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let home = node_home_path()
+    let devs = devices_load(home)
+    let any = false
+    for d in devs.devices {
+        if d.status == "pending" {
+            cli_outln("device  ${d.id}  ${d.name}  requests ${cap_names(d.requested)}")
+            cli_outln("        approve: bloody node approve ${device_id_short(d.id)} --caps ${cap_names(d.requested)}")
+            any = true
+        }
+    }
+    for a in approval_pending_list(home) {
+        cli_outln("action  ${a.id}  ${a.kind}  ${a.summary}")
+        cli_outln("        approve: bloody node approve ${a.id}   deny: bloody node deny ${a.id}")
+        any = true
+    }
+    if !any { cli_outln("nothing pending") }
+    0u8
+}
+
+fn node_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc, NodeOs } {
+    let sub = cli_arg(args.clone(), 1)
+    if sub == "run" { return cmd_node_run(args) }
+    if sub == "pair" { return cmd_node_pair() }
+    if sub == "status" { return cmd_node_status() }
+    if sub == "policy" { return cmd_node_policy(args) }
+    if sub == "stop" { return cmd_node_stop() }
+    if sub == "approve" { return cmd_node_approve(args) }
+    if sub == "deny" { return cmd_node_deny(args) }
+    if sub == "revoke" { return cmd_node_revoke(args) }
+    if sub == "pending" { return cmd_node_pending() }
+    if sub == "help" || sub == "--help" || sub == "-h" || sub.is_empty() {
+        node_help()
+        return 0u8
+    }
+    cli_errln("bloody node: unknown command ${sub}; run `bloody node help`")
+    2u8
+}
+
+// ---------- workspace side ----------
+
+fn computer_help() needs { std.sys.Stdio } {
+    cli_outln("bloody computer · workspaces that can use nodes")
+    cli_outln("  add-node --name NAME --addr HOST:PORT --code CODE [--caps all|exec,files,...] [--node-id ID] [--policy exec=ask,files=ask,...]")
+    cli_outln("  list")
+    cli_outln("  ping NAME")
+    cli_outln("  remove NAME")
+}
+
+fn parse_workspace_policy(text: str) -> [u8; 4] {
+    let out = workspace_policy_full()
+    if text == "all" { return [LEVEL_OFF, LEVEL_OFF, LEVEL_OFF, LEVEL_OFF] }
+    for part in text.split(",") {
+        let eq = try { part.find("=")? } catch { _ => continue }
+        let cap = part[0..eq].trim()
+        let .Some(level) = parse_level(part[eq + 1u64..part.len()]) else { continue }
+        if cap == "exec" { out[0] = level }
+        else if cap == "files" { out[1] = level }
+        else if cap == "screen" { out[2] = level }
+        else if cap == "input" { out[3] = level }
+    }
+    out
+}
+
+fn cmd_computer_add(args: Vec<str>, ws_home: str) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio } {
+    let name = cli_flag(args.clone(), "--name")
+    let addr = cli_flag(args.clone(), "--addr")
+    let code = cli_flag(args.clone(), "--code")
+    let caps_text = cli_flag(args.clone(), "--caps")
+    let node_id_text = cli_flag(args.clone(), "--node-id")
+    let policy_text = cli_flag(args.clone(), "--policy")
+    if name.is_empty() || addr.is_empty() || code.is_empty() {
+        cli_errln("bloody computer: add-node needs --name, --addr and --code (create a code with `bloody node pair` on the node)")
+        return 2u8
+    }
+    if !name_ok(name.clone()) {
+        cli_errln("bloody computer: name must be 1–32 lowercase letters, digits, '-' or '_'")
+        return 2u8
+    }
+    let caps = if caps_text.is_empty() { CAP_ALL } else { parse_cap_list(caps_text) }
+    if !cap_mask_valid(caps) || caps == 0u32 {
+        cli_errln("bloody computer: --caps must name exec, files, screen or input")
+        return 2u8
+    }
+    let expected: Option<[u8; 32]> = if node_id_text.is_empty() { .None } else {
+        let id_hex = std.text.lower(node_id_text.trim())
+        let .Some(pub_key) = hex_to_32(id_hex) else {
+            cli_errln("bloody computer: --node-id must be 64 hex characters")
+            return 2u8
+        }
+        .Some(pub_key)
+    }
+    let .Some(key) = load_or_create_workspace_key(ws_home) else {
+        cli_errln("bloody computer: cannot load or create the workspace device key")
+        return 1u8
+    }
+    let .Some(fd) = connect_tcp(addr.clone(), 5000i64) else {
+        cli_errln("bloody computer: cannot connect to ${addr}")
+        return 1u8
+    }
+    let hs = client_connect(fd, key, expected, "bloody-workspace".clone())
+    if hs is .None {
+        std.sys.Net.close_quiet(move fd)
+        cli_errln("bloody computer: handshake with ${addr} failed (wrong address, not a node, or wrong --node-id)")
+        return 1u8
+    }
+    let h = hs ?? HelloResult {}
+    let outcome = client_pair(fd, mut h, code, caps)
+    std.sys.Net.close_quiet(move fd)
+    if !outcome.ok {
+        cli_errln("bloody computer: pairing failed: ${outcome.detail}")
+        return 1u8
+    }
+    let node_id = hex_of(outcome.node_pub)
+    let wp = parse_workspace_policy(policy_text)
+    let entry = ComputerEntry {
+        name: name.clone(), node_id: node_id.clone(), addr: addr.clone(), mode: "tcp".clone(), created_ms: now_ms(),
+        policy: [wp[0].to_u32(), wp[1].to_u32(), wp[2].to_u32(), wp[3].to_u32()].to_vec(),
+    }
+    if !computers_upsert(ws_home, entry) {
+        cli_errln("bloody computer: paired, but could not save the computer entry")
+        return 1u8
+    }
+    cli_outln("paired with node ${hex_of(outcome.node_pub)}")
+    cli_outln("saved computer '${name}' in the workspace (${addr})")
+    cli_outln("The workspace device ${device_id_short(device_id(key))} is still pending on the node. On the node run:")
+    cli_outln("  bloody node approve ${device_id_short(device_id(key))} --caps ${cap_names(caps)}")
+    0u8
+}
+
+fn cmd_computer_list(ws_home: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let f = computers_load(ws_home)
+    if f.computers.is_empty() {
+        cli_outln("no computers yet; add a node with `bloody computer add-node`")
+        return 0u8
+    }
+    for c in f.computers {
+        cli_outln("${c.name}  node=${c.node_id}  addr=${c.addr}  policy=${workspace_policy_from_entry(c.clone())[0]},${workspace_policy_from_entry(c.clone())[1]},${workspace_policy_from_entry(c.clone())[2]},${workspace_policy_from_entry(c.clone())[3]}")
+    }
+    0u8
+}
+
+fn cmd_computer_remove(args: Vec<str>, ws_home: str) -> u8 needs { std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let name = cli_arg(args, 2)
+    if name.is_empty() { cli_errln("bloody computer: remove NAME"); return 2u8 }
+    if computers_remove(ws_home, name.clone()) {
+        cli_outln("removed computer '${name}' from this workspace")
+        0u8
+    } else {
+        cli_errln("bloody computer: no computer named ${name}")
+        1u8
+    }
+}
+
+fn session_state_name(state: u8) -> str {
+    if state == SESSION_READY { "ready" }
+    else if state == SESSION_NEEDS_PAIR { "needs_pair" }
+    else if state == SESSION_PENDING_DEVICE { "pending_device" }
+    else if state == SESSION_PENDING_CAPS { "pending_caps" }
+    else if state == SESSION_REVOKED { "revoked" }
+    else { "unknown" }
+}
+
+fn cmd_computer_ping(args: Vec<str>, ws_home: str) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio } {
+    let name = cli_arg(args.clone(), 2)
+    let f = computers_load(ws_home)
+    let entry = find_computer(f, name.clone()) ?? {
+        cli_errln("bloody computer: no computer named ${name}")
+        return 1u8
+    }
+    let .Some(key) = load_or_create_workspace_key(ws_home) else { cli_errln("bloody computer: no workspace key"); return 1u8 }
+    let .Some(expected_pub) = hex_to_32(entry.node_id.clone()) else { cli_errln("bloody computer: stored node id is invalid"); return 1u8 }
+    let .Some(fd) = connect_tcp(entry.addr.clone(), 5000i64) else {
+        cli_errln("bloody computer: cannot connect to ${entry.addr}")
+        return 1u8
+    }
+    let t0 = std.sys.Clock.now()
+    let .Some(h) = client_connect(fd, key, .Some(expected_pub), "bloody-workspace".clone()) else {
+        std.sys.Net.close_quiet(move fd)
+        cli_errln("bloody computer: handshake failed (node identity mismatch or unreachable)")
+        return 1u8
+    }
+    let c = NodeClient { channel: h.channel }
+    let ws_policy = workspace_policy_from_entry(entry.clone())
+    let .Some(ready) = client_open(fd, mut c, "".clone(), 0u64, "bloody-cli".clone(), CAP_ALL, ws_policy) else {
+        std.sys.Net.close_quiet(move fd)
+        cli_errln("bloody computer: session open failed")
+        return 1u8
+    }
+    let setup_ms = (std.sys.Clock.now() - t0) / 1_000_000u64
+    cli_outln("computer   ${entry.name} (${entry.addr})")
+    cli_outln("node       ${device_id_short(entry.node_id)} · ${ready.node_name}")
+    cli_outln("session    ${session_state_name(ready.state)} (handshake+open ${setup_ms} ms)")
+    cli_outln("granted    ${cap_names(ready.granted_caps)}")
+    cli_outln("offered    ${cap_names(ready.offered_caps)}")
+    cli_outln("needs ok   ${cap_names(ready.approval_needed)}")
+    cli_outln("policy     exec=${level_name(ready.effective[0])} files=${level_name(ready.effective[1])} screen=${level_name(ready.effective[2])} input=${level_name(ready.effective[3])}")
+    if ready.state != SESSION_READY {
+        std.sys.Net.close_quiet(move fd)
+        if ready.state == SESSION_PENDING_DEVICE || ready.state == SESSION_PENDING_CAPS {
+            cli_outln("Approve locally on the node: bloody node approve ${device_id_short(device_id(key))} --caps exec,files,screen,input")
+        }
+        return 0u8
+    }
+    let p0 = std.sys.Clock.now()
+    let pong = client_ping(fd, mut c, 0x424C4F4Fu64)
+    let rtt_ms = (std.sys.Clock.now() - p0) / 1_000_000u64
+    std.sys.Net.close_quiet(move fd)
+    if pong is .Some(v) && v == 0x424C4F4Fu64 {
+        cli_outln("ping       ok (${rtt_ms} ms)")
+        0u8
+    } else {
+        cli_errln("bloody computer: ping failed")
+        1u8
+    }
+}
+
+fn find_computer(f: ComputersFile, name: str) -> Option<ComputerEntry> {
+    for c in f.computers {
+        if c.name == name { return .Some(c.clone()) }
+    }
+    .None
+}
+
+fn computer_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let sub = cli_arg(args.clone(), 1)
+    if sub == "help" || sub == "--help" || sub == "-h" || sub.is_empty() {
+        computer_help()
+        return 0u8
+    }
+    let .Some(ws_home) = ws_home_or_none() else { cli_errln("bloody computer: cannot find the workspace home"); return 1u8 }
+    if sub == "add-node" { return cmd_computer_add(args, ws_home) }
+    if sub == "list" { return cmd_computer_list(ws_home) }
+    if sub == "remove" { return cmd_computer_remove(args, ws_home) }
+    if sub == "ping" { return cmd_computer_ping(args, ws_home) }
+    cli_errln("bloody computer: unknown command ${sub}; run `bloody computer help`")
+    2u8
+}
+
+fn ws_home_or_none() -> Option<str> needs { std.sys.Env } {
+    let custom = env_or_empty("BLOODYAGENT_HOME")
+    if !custom.is_empty() { return .Some(custom) }
+    let home = user_home_dir()
+    if home.is_empty() { return .None }
+    if std.os.macos() { return .Some("${home}/Library/Application Support/bloodyagent/team") }
+    .Some("${home}/.bloodyagent")
+}

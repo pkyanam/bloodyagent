@@ -1,0 +1,901 @@
+namespace bloodyagent
+
+// Message bodies for node protocol v1. Every encoder writes the fields in
+// the order documented in docs/node-protocol.md; every decoder rejects
+// truncated input, trailing bytes, invalid booleans and oversized values.
+
+fn wb() -> std.bytes.Bytes { std.bytes.Bytes.new() }
+
+fn bool_byte(v: bool) -> u8 { if v { 1u8 } else { 0u8 } }
+
+fn rd_bool(mut r: std.bytes.Reader) -> Option<bool> {
+    let b = r.u8() ?? return .None
+    if b == 0u8 { .Some(false) } else if b == 1u8 { .Some(true) } else { .None }
+}
+
+fn rd_policy4(mut r: std.bytes.Reader) -> Option<[u8; 4]> {
+    let raw = r.take(4u64) ?? return .None
+    let out = [0u8; 4]
+    for i in 0u64..4u64 {
+        if raw[i] > LEVEL_FULL { return .None }
+        out[i] = raw[i]
+    }
+    .Some(out)
+}
+
+// ---------- ping / pong ----------
+
+struct PingMsg { nonce: u64 = 0u64 }
+
+fn encode_ping(m: PingMsg) -> Vec<u8> {
+    let b = wb()
+    b.push_u64_be(m.nonce)
+    b.into_vec()
+}
+
+fn decode_ping(body: [u8]) -> Option<PingMsg> {
+    let r = std.bytes.Reader.new(body)
+    let nonce = r.u64_be() ?? return .None
+    if !r.is_empty() { return .None }
+    .Some(PingMsg { nonce })
+}
+
+// ---------- pairing ----------
+
+struct PairRequest {
+    code: str = ""
+    device_name: str = ""
+    requested_caps: u32 = 0u32
+}
+
+fn encode_pair_request(m: PairRequest) -> Vec<u8> {
+    let b = wb()
+    push_text(mut b, m.code)
+    push_text(mut b, m.device_name)
+    b.push_u32_be(m.requested_caps)
+    b.into_vec()
+}
+
+fn decode_pair_request(body: [u8]) -> Option<PairRequest> {
+    let r = std.bytes.Reader.new(body)
+    let code = rd_str(mut r, 128u64) ?? return .None
+    let device_name = rd_str(mut r, NODE_MAX_NAME) ?? return .None
+    let requested_caps = r.u32_be() ?? return .None
+    if !r.is_empty() || !cap_mask_valid(requested_caps) { return .None }
+    .Some(PairRequest { code, device_name, requested_caps })
+}
+
+struct PairResult {
+    status: u8 = 0u8
+    detail: str = ""
+    node_pub: [u8; 32] = [0u8; 32]
+    proof: [u8; 32] = [0u8; 32]
+}
+
+fn encode_pair_result(m: PairResult) -> Vec<u8> {
+    let b = wb()
+    b.push_byte(m.status)
+    push_text(mut b, m.detail)
+    b.push_bytes(m.node_pub)
+    b.push_bytes(m.proof)
+    b.into_vec()
+}
+
+fn decode_pair_result(body: [u8]) -> Option<PairResult> {
+    let r = std.bytes.Reader.new(body)
+    let status = r.u8() ?? return .None
+    let detail = rd_str(mut r, 512u64) ?? return .None
+    let node_pub = rd_fixed32(mut r) ?? return .None
+    let proof = rd_fixed32(mut r) ?? return .None
+    if !r.is_empty() { return .None }
+    .Some(PairResult { status, detail, node_pub, proof })
+}
+
+// ---------- session ----------
+
+struct SessionOpen {
+    resume_token: str = ""
+    have_sseq: u64 = 0u64
+    workspace_name: str = ""
+    requested_caps: u32 = 0u32
+    workspace_policy: [u8; 4] = [0u8; 4]
+}
+
+fn encode_session_open(m: SessionOpen) -> Vec<u8> {
+    let b = wb()
+    push_text(mut b, m.resume_token)
+    b.push_u64_be(m.have_sseq)
+    push_text(mut b, m.workspace_name)
+    b.push_u32_be(m.requested_caps)
+    b.push_bytes(m.workspace_policy)
+    b.into_vec()
+}
+
+fn decode_session_open(body: [u8]) -> Option<SessionOpen> {
+    let r = std.bytes.Reader.new(body)
+    let resume_token = rd_str(mut r, 128u64) ?? return .None
+    let have_sseq = r.u64_be() ?? return .None
+    let workspace_name = rd_str(mut r, NODE_MAX_NAME) ?? return .None
+    let requested_caps = r.u32_be() ?? return .None
+    let workspace_policy = rd_policy4(mut r) ?? return .None
+    if !r.is_empty() || !cap_mask_valid(requested_caps) { return .None }
+    .Some(SessionOpen { resume_token, have_sseq, workspace_name, requested_caps, workspace_policy })
+}
+
+struct SessionReady {
+    state: u8 = 0u8
+    resumed: bool = false
+    resume_token: str = ""
+    node_name: str = ""
+    granted_caps: u32 = 0u32
+    offered_caps: u32 = 0u32
+    approval_needed: u32 = 0u32
+    effective: [u8; 4] = [0u8; 4]
+    last_req: u64 = 0u64
+    fencing: u64 = 0u64
+    lease_active: bool = false
+}
+
+fn encode_session_ready(m: SessionReady) -> Vec<u8> {
+    let b = wb()
+    b.push_byte(m.state)
+    b.push_byte(bool_byte(m.resumed))
+    push_text(mut b, m.resume_token)
+    push_text(mut b, m.node_name)
+    b.push_u32_be(m.granted_caps)
+    b.push_u32_be(m.offered_caps)
+    b.push_u32_be(m.approval_needed)
+    b.push_bytes(m.effective)
+    b.push_u64_be(m.last_req)
+    b.push_u64_be(m.fencing)
+    b.push_byte(bool_byte(m.lease_active))
+    b.into_vec()
+}
+
+fn decode_session_ready(body: [u8]) -> Option<SessionReady> {
+    let r = std.bytes.Reader.new(body)
+    let state = r.u8() ?? return .None
+    let resumed = rd_bool(mut r) ?? return .None
+    let resume_token = rd_str(mut r, 128u64) ?? return .None
+    let node_name = rd_str(mut r, NODE_MAX_NAME) ?? return .None
+    let granted_caps = r.u32_be() ?? return .None
+    let offered_caps = r.u32_be() ?? return .None
+    let approval_needed = r.u32_be() ?? return .None
+    let effective = rd_policy4(mut r) ?? return .None
+    let last_req = r.u64_be() ?? return .None
+    let fencing = r.u64_be() ?? return .None
+    let lease_active = rd_bool(mut r) ?? return .None
+    if !r.is_empty() { return .None }
+    .Some(SessionReady { state, resumed, resume_token, node_name, granted_caps, offered_caps, approval_needed, effective, last_req, fencing, lease_active })
+}
+
+// ---------- exec ----------
+
+struct ExecStart {
+    req: u64 = 0u64
+    req_id: [u8; 16] = [0u8; 16]
+    argv: Vec<str> = Vec.new<str>()
+    cwd: str = ""
+    timeout_ms: u32 = 0u32
+    max_output: u32 = 0u32
+}
+
+fn encode_exec_start(m: ExecStart) -> Vec<u8> {
+    let b = wb()
+    b.push_u64_be(m.req)
+    b.push_bytes(m.req_id)
+    b.push_u32_be(m.argv.len().to_u32())
+    for a in m.argv { push_text(mut b, a) }
+    push_text(mut b, m.cwd)
+    b.push_u32_be(m.timeout_ms)
+    b.push_u32_be(m.max_output)
+    b.into_vec()
+}
+
+fn decode_exec_start(body: [u8]) -> Option<ExecStart> {
+    let r = std.bytes.Reader.new(body)
+    let req = r.u64_be() ?? return .None
+    let req_id = rd_fixed16(mut r) ?? return .None
+    let argc = (r.u32_be() ?? return .None).to_u64()
+    if argc == 0u64 || argc > NODE_MAX_ARGV { return .None }
+    let argv: Vec<str> = []
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < argc {
+        let a = rd_str(mut r, NODE_ARG_MAX_BYTES) ?? return .None
+        total = total + a.len()
+        if total > NODE_ARGV_MAX_BYTES { return .None }
+        argv.push(move a)
+        i += 1u64
+    }
+    let cwd = rd_str(mut r, NODE_MAX_PATH) ?? return .None
+    let timeout_ms = r.u32_be() ?? return .None
+    let max_output = r.u32_be() ?? return .None
+    if !r.is_empty() { return .None }
+    if argv[0].is_empty() { return .None }
+    .Some(ExecStart { req, req_id, argv, cwd, timeout_ms, max_output })
+}
+
+fn encode_exec_started(req: u64, req_id: [u8; 16]) -> Vec<u8> {
+    let b = wb()
+    b.push_u64_be(req)
+    b.push_bytes(req_id)
+    b.into_vec()
+}
+
+fn decode_exec_started(body: [u8]) -> Option<(u64, [u8; 16])> {
+    let r = std.bytes.Reader.new(body)
+    let req = r.u64_be() ?? return .None
+    let req_id = rd_fixed16(mut r) ?? return .None
+    if !r.is_empty() { return .None }
+    .Some((req, req_id))
+}
+
+struct ExecOutput {
+    req_id: [u8; 16] = [0u8; 16]
+    stream: u8 = 0u8
+    offset: u64 = 0u64
+    data: Vec<u8> = Vec.new<u8>()
+}
+
+fn encode_exec_output(m: ExecOutput) -> Vec<u8> {
+    let b = wb()
+    b.push_bytes(m.req_id)
+    b.push_byte(m.stream)
+    b.push_u64_be(m.offset)
+    push_blob(mut b, m.data.view_of())
+    b.into_vec()
+}
+
+fn decode_exec_output(body: [u8]) -> Option<ExecOutput> {
+    let r = std.bytes.Reader.new(body)
+    let req_id = rd_fixed16(mut r) ?? return .None
+    let stream = r.u8() ?? return .None
+    let offset = r.u64_be() ?? return .None
+    let data = rd_bytes(mut r, NODE_EXEC_CHUNK) ?? return .None
+    if !r.is_empty() || stream > 2u8 { return .None }
+    .Some(ExecOutput { req_id, stream, offset, data })
+}
+
+struct ExecExit {
+    req_id: [u8; 16] = [0u8; 16]
+    code: i32 = 0i32
+    cancelled: bool = false
+    truncated: bool = false
+}
+
+fn encode_exec_exit(m: ExecExit) -> Vec<u8> {
+    let b = wb()
+    b.push_bytes(m.req_id)
+    wr_i32(mut b, m.code)
+    b.push_byte(bool_byte(m.cancelled))
+    b.push_byte(bool_byte(m.truncated))
+    b.into_vec()
+}
+
+fn decode_exec_exit(body: [u8]) -> Option<ExecExit> {
+    let r = std.bytes.Reader.new(body)
+    let req_id = rd_fixed16(mut r) ?? return .None
+    let code = rd_i32(mut r) ?? return .None
+    let cancelled = rd_bool(mut r) ?? return .None
+    let truncated = rd_bool(mut r) ?? return .None
+    if !r.is_empty() { return .None }
+    .Some(ExecExit { req_id, code, cancelled, truncated })
+}
+
+fn encode_exec_cancel(req: u64, req_id: [u8; 16]) -> Vec<u8> {
+    let b = wb()
+    b.push_u64_be(req)
+    b.push_bytes(req_id)
+    b.into_vec()
+}
+
+fn decode_exec_cancel(body: [u8]) -> Option<(u64, [u8; 16])> {
+    let r = std.bytes.Reader.new(body)
+    let req = r.u64_be() ?? return .None
+    let req_id = rd_fixed16(mut r) ?? return .None
+    if !r.is_empty() { return .None }
+    .Some((req, req_id))
+}
+
+fn encode_exec_cancel_ack(req: u64, req_id: [u8; 16], found: bool) -> Vec<u8> {
+    let b = wb()
+    b.push_u64_be(req)
+    b.push_bytes(req_id)
+    b.push_byte(bool_byte(found))
+    b.into_vec()
+}
+
+fn decode_exec_cancel_ack(body: [u8]) -> Option<(u64, [u8; 16], bool)> {
+    let r = std.bytes.Reader.new(body)
+    let req = r.u64_be() ?? return .None
+    let req_id = rd_fixed16(mut r) ?? return .None
+    let found = rd_bool(mut r) ?? return .None
+    if !r.is_empty() { return .None }
+    .Some((req, req_id, found))
+}
+
+// ---------- files ----------
+
+fn encode_file_path_req(req: u64, path: str) -> Vec<u8> {
+    let b = wb()
+    b.push_u64_be(req)
+    push_text(mut b, path)
+    b.into_vec()
+}
+
+fn decode_file_path_req(body: [u8]) -> Option<(u64, str)> {
+    let r = std.bytes.Reader.new(body)
+    let req = r.u64_be() ?? return .None
+    let path = rd_str(mut r, NODE_MAX_PATH) ?? return .None
+    if !r.is_empty() || path.is_empty() { return .None }
+    .Some((req, path))
+}
+
+struct FileEntry {
+    name: str = ""
+    kind: u8 = 0u8
+    size: u64 = 0u64
+}
+
+fn encode_file_list_result(req: u64, entries: Vec<FileEntry>) -> Vec<u8> {
+    let b = wb()
+    b.push_u64_be(req)
+    b.push_u32_be(entries.len().to_u32())
+    for e in entries {
+        push_text(mut b, e.name)
+        b.push_byte(e.kind)
+        b.push_u64_be(e.size)
+    }
+    b.into_vec()
+}
+
+fn decode_file_list_result(body: [u8]) -> Option<(u64, Vec<FileEntry>)> {
+    let r = std.bytes.Reader.new(body)
+    let req = r.u64_be() ?? return .None
+    let count = (r.u32_be() ?? return .None).to_u64()
+    if count > NODE_FILE_LIST_MAX { return .None }
+    let entries: Vec<FileEntry> = []
+    let i: u64 = 0u64
+    while i < count {
+        let name = rd_str(mut r, 255u64) ?? return .None
+        let kind = r.u8() ?? return .None
+        let size = r.u64_be() ?? return .None
+        entries.push(FileEntry { name, kind, size })
+        i += 1u64
+    }
+    if !r.is_empty() { return .None }
+    .Some((req, entries))
+}
+
+struct FileRead {
+    req: u64 = 0u64
+    path: str = ""
+    offset: u64 = 0u64
+    max: u32 = 0u32
+}
+
+fn encode_file_read(m: FileRead) -> Vec<u8> {
+    let b = wb()
+    b.push_u64_be(m.req)
+    push_text(mut b, m.path)
+    b.push_u64_be(m.offset)
+    b.push_u32_be(m.max)
+    b.into_vec()
+}
+
+fn decode_file_read(body: [u8]) -> Option<FileRead> {
+    let r = std.bytes.Reader.new(body)
+    let req = r.u64_be() ?? return .None
+    let path = rd_str(mut r, NODE_MAX_PATH) ?? return .None
+    let offset = r.u64_be() ?? return .None
+    let max = r.u32_be() ?? return .None
+    if !r.is_empty() || path.is_empty() { return .None }
+    .Some(FileRead { req, path, offset, max })
+}
+
+struct FileChunk {
+    req: u64 = 0u64
+    offset: u64 = 0u64
+    total: u64 = 0u64
+    eof: bool = false
+    data: Vec<u8> = Vec.new<u8>()
+}
+
+fn encode_file_chunk(m: FileChunk) -> Vec<u8> {
+    let b = wb()
+    b.push_u64_be(m.req)
+    b.push_u64_be(m.offset)
+    b.push_u64_be(m.total)
+    b.push_byte(bool_byte(m.eof))
+    push_blob(mut b, m.data.view_of())
+    b.into_vec()
+}
+
+fn decode_file_chunk(body: [u8]) -> Option<FileChunk> {
+    let r = std.bytes.Reader.new(body)
+    let req = r.u64_be() ?? return .None
+    let offset = r.u64_be() ?? return .None
+    let total = r.u64_be() ?? return .None
+    let eof = rd_bool(mut r) ?? return .None
+    let data = rd_bytes(mut r, NODE_FILE_READ_CHUNK) ?? return .None
+    if !r.is_empty() { return .None }
+    .Some(FileChunk { req, offset, total, eof, data })
+}
+
+struct FileWrite {
+    req: u64 = 0u64
+    path: str = ""
+    mode: u8 = 0u8
+    data: Vec<u8> = Vec.new<u8>()
+    sha256: [u8; 32] = [0u8; 32]
+}
+
+fn encode_file_write(m: FileWrite) -> Vec<u8> {
+    let b = wb()
+    b.push_u64_be(m.req)
+    push_text(mut b, m.path)
+    b.push_byte(m.mode)
+    push_blob(mut b, m.data.view_of())
+    b.push_bytes(m.sha256)
+    b.into_vec()
+}
+
+fn decode_file_write(body: [u8]) -> Option<FileWrite> {
+    let r = std.bytes.Reader.new(body)
+    let req = r.u64_be() ?? return .None
+    let path = rd_str(mut r, NODE_MAX_PATH) ?? return .None
+    let mode = r.u8() ?? return .None
+    let data = rd_bytes(mut r, NODE_FILE_WRITE_MAX) ?? return .None
+    let sha256 = rd_fixed32(mut r) ?? return .None
+    if !r.is_empty() || path.is_empty() || mode > 1u8 { return .None }
+    .Some(FileWrite { req, path, mode, data, sha256 })
+}
+
+fn encode_file_written(req: u64, path: str, size: u64) -> Vec<u8> {
+    let b = wb()
+    b.push_u64_be(req)
+    push_text(mut b, path)
+    b.push_u64_be(size)
+    b.into_vec()
+}
+
+fn decode_file_written(body: [u8]) -> Option<(u64, str, u64)> {
+    let r = std.bytes.Reader.new(body)
+    let req = r.u64_be() ?? return .None
+    let path = rd_str(mut r, NODE_MAX_PATH) ?? return .None
+    let size = r.u64_be() ?? return .None
+    if !r.is_empty() { return .None }
+    .Some((req, path, size))
+}
+
+fn encode_req_only(req: u64) -> Vec<u8> {
+    let b = wb()
+    b.push_u64_be(req)
+    b.into_vec()
+}
+
+fn decode_req_only(body: [u8]) -> Option<u64> {
+    let r = std.bytes.Reader.new(body)
+    let req = r.u64_be() ?? return .None
+    if !r.is_empty() { return .None }
+    .Some(req)
+}
+
+fn encode_error(req: u64, code: u8, text: str) -> Vec<u8> {
+    let b = wb()
+    b.push_u64_be(req)
+    b.push_byte(code)
+    push_text(mut b, text)
+    b.into_vec()
+}
+
+fn decode_error(body: [u8]) -> Option<(u64, u8, str)> {
+    let r = std.bytes.Reader.new(body)
+    let req = r.u64_be() ?? return .None
+    let code = r.u8() ?? return .None
+    let text = rd_str(mut r, 512u64) ?? return .None
+    if !r.is_empty() { return .None }
+    .Some((req, code, text))
+}
+
+// ---------- screen ----------
+
+fn encode_screenshot(req: u64, quality: u8, max_bytes: u32) -> Vec<u8> {
+    let b = wb()
+    b.push_u64_be(req)
+    b.push_byte(quality)
+    b.push_u32_be(max_bytes)
+    b.into_vec()
+}
+
+fn decode_screenshot(body: [u8]) -> Option<(u64, u8, u32)> {
+    let r = std.bytes.Reader.new(body)
+    let req = r.u64_be() ?? return .None
+    let quality = r.u8() ?? return .None
+    let max_bytes = r.u32_be() ?? return .None
+    if !r.is_empty() { return .None }
+    .Some((req, quality, max_bytes))
+}
+
+struct FrameMsg {
+    req: u64 = 0u64
+    seq: u64 = 0u64
+    captured_ms: u64 = 0u64
+    width: u32 = 0u32
+    height: u32 = 0u32
+    format: u8 = 1u8
+    data: Vec<u8> = Vec.new<u8>()
+}
+
+fn encode_frame(m: FrameMsg) -> Vec<u8> {
+    let b = wb()
+    b.push_u64_be(m.req)
+    b.push_u64_be(m.seq)
+    b.push_u64_be(m.captured_ms)
+    b.push_u32_be(m.width)
+    b.push_u32_be(m.height)
+    b.push_byte(m.format)
+    push_blob(mut b, m.data.view_of())
+    b.into_vec()
+}
+
+fn decode_frame(body: [u8]) -> Option<FrameMsg> {
+    let r = std.bytes.Reader.new(body)
+    let req = r.u64_be() ?? return .None
+    let seq = r.u64_be() ?? return .None
+    let captured_ms = r.u64_be() ?? return .None
+    let width = r.u32_be() ?? return .None
+    let height = r.u32_be() ?? return .None
+    let format = r.u8() ?? return .None
+    let data = rd_bytes(mut r, NODE_FRAME_MAX) ?? return .None
+    if !r.is_empty() { return .None }
+    .Some(FrameMsg { req, seq, captured_ms, width, height, format, data })
+}
+
+fn encode_watch_start(req: u64, fps: u8, quality: u8) -> Vec<u8> {
+    let b = wb()
+    b.push_u64_be(req)
+    b.push_byte(fps)
+    b.push_byte(quality)
+    b.into_vec()
+}
+
+fn decode_watch_start(body: [u8]) -> Option<(u64, u8, u8)> {
+    let r = std.bytes.Reader.new(body)
+    let req = r.u64_be() ?? return .None
+    let fps = r.u8() ?? return .None
+    let quality = r.u8() ?? return .None
+    if !r.is_empty() { return .None }
+    .Some((req, fps, quality))
+}
+
+fn encode_watch_started(req: u64, fps: u8) -> Vec<u8> {
+    let b = wb()
+    b.push_u64_be(req)
+    b.push_byte(fps)
+    b.into_vec()
+}
+
+fn decode_watch_started(body: [u8]) -> Option<(u64, u8)> {
+    let r = std.bytes.Reader.new(body)
+    let req = r.u64_be() ?? return .None
+    let fps = r.u8() ?? return .None
+    if !r.is_empty() { return .None }
+    .Some((req, fps))
+}
+
+struct WatchFrameMsg {
+    seq: u64 = 0u64
+    captured_ms: u64 = 0u64
+    width: u32 = 0u32
+    height: u32 = 0u32
+    data: Vec<u8> = Vec.new<u8>()
+}
+
+fn encode_watch_frame(m: WatchFrameMsg) -> Vec<u8> {
+    let b = wb()
+    b.push_u64_be(m.seq)
+    b.push_u64_be(m.captured_ms)
+    b.push_u32_be(m.width)
+    b.push_u32_be(m.height)
+    push_blob(mut b, m.data.view_of())
+    b.into_vec()
+}
+
+fn decode_watch_frame(body: [u8]) -> Option<WatchFrameMsg> {
+    let r = std.bytes.Reader.new(body)
+    let seq = r.u64_be() ?? return .None
+    let captured_ms = r.u64_be() ?? return .None
+    let width = r.u32_be() ?? return .None
+    let height = r.u32_be() ?? return .None
+    let data = rd_bytes(mut r, NODE_FRAME_MAX) ?? return .None
+    if !r.is_empty() { return .None }
+    .Some(WatchFrameMsg { seq, captured_ms, width, height, data })
+}
+
+fn encode_watch_stopped(reason: u8) -> Vec<u8> {
+    let b = wb()
+    b.push_byte(reason)
+    b.into_vec()
+}
+
+fn decode_watch_stopped(body: [u8]) -> Option<u8> {
+    let r = std.bytes.Reader.new(body)
+    let reason = r.u8() ?? return .None
+    if !r.is_empty() { return .None }
+    .Some(reason)
+}
+
+// ---------- input and leases ----------
+
+struct InputEventMsg {
+    req: u64 = 0u64
+    lease_id: [u8; 16] = [0u8; 16]
+    fencing: u64 = 0u64
+    kind: u8 = 0u8
+    a: i64 = 0i64
+    b: i64 = 0i64
+    text: str = ""
+}
+
+fn encode_input_event(m: InputEventMsg) -> Vec<u8> {
+    let b = wb()
+    b.push_u64_be(m.req)
+    b.push_bytes(m.lease_id)
+    b.push_u64_be(m.fencing)
+    b.push_byte(m.kind)
+    wr_i64(mut b, m.a)
+    wr_i64(mut b, m.b)
+    push_text(mut b, m.text)
+    b.into_vec()
+}
+
+fn decode_input_event(body: [u8]) -> Option<InputEventMsg> {
+    let r = std.bytes.Reader.new(body)
+    let req = r.u64_be() ?? return .None
+    let lease_id = rd_fixed16(mut r) ?? return .None
+    let fencing = r.u64_be() ?? return .None
+    let kind = r.u8() ?? return .None
+    let a = rd_i64(mut r) ?? return .None
+    let b = rd_i64(mut r) ?? return .None
+    let text = rd_str(mut r, NODE_TYPE_MAX) ?? return .None
+    if !r.is_empty() { return .None }
+    .Some(InputEventMsg { req, lease_id, fencing, kind, a, b, text })
+}
+
+struct InputResultMsg {
+    req: u64 = 0u64
+    accepted: bool = false
+    code: u8 = 0u8
+    fencing: u64 = 0u64
+    text: str = ""
+}
+
+fn encode_input_result(m: InputResultMsg) -> Vec<u8> {
+    let b = wb()
+    b.push_u64_be(m.req)
+    b.push_byte(bool_byte(m.accepted))
+    b.push_byte(m.code)
+    b.push_u64_be(m.fencing)
+    push_text(mut b, m.text)
+    b.into_vec()
+}
+
+fn decode_input_result(body: [u8]) -> Option<InputResultMsg> {
+    let r = std.bytes.Reader.new(body)
+    let req = r.u64_be() ?? return .None
+    let accepted = rd_bool(mut r) ?? return .None
+    let code = r.u8() ?? return .None
+    let fencing = r.u64_be() ?? return .None
+    let text = rd_str(mut r, 512u64) ?? return .None
+    if !r.is_empty() { return .None }
+    .Some(InputResultMsg { req, accepted, code, fencing, text })
+}
+
+struct LeaseGrantMsg {
+    req: u64 = 0u64
+    lease_id: [u8; 16] = [0u8; 16]
+    bot: str = ""
+    screen: str = ""
+    reason: str = ""
+    fencing: u64 = 0u64
+    expires_ms: u64 = 0u64
+}
+
+fn encode_lease_grant(m: LeaseGrantMsg) -> Vec<u8> {
+    let b = wb()
+    b.push_u64_be(m.req)
+    b.push_bytes(m.lease_id)
+    push_text(mut b, m.bot)
+    push_text(mut b, m.screen)
+    push_text(mut b, m.reason)
+    b.push_u64_be(m.fencing)
+    b.push_u64_be(m.expires_ms)
+    b.into_vec()
+}
+
+fn decode_lease_grant(body: [u8]) -> Option<LeaseGrantMsg> {
+    let r = std.bytes.Reader.new(body)
+    let req = r.u64_be() ?? return .None
+    let lease_id = rd_fixed16(mut r) ?? return .None
+    let bot = rd_str(mut r, NODE_MAX_NAME) ?? return .None
+    let screen = rd_str(mut r, NODE_MAX_NAME) ?? return .None
+    let reason = rd_str(mut r, 512u64) ?? return .None
+    let fencing = r.u64_be() ?? return .None
+    let expires_ms = r.u64_be() ?? return .None
+    if !r.is_empty() { return .None }
+    .Some(LeaseGrantMsg { req, lease_id, bot, screen, reason, fencing, expires_ms })
+}
+
+struct LeaseReleaseMsg {
+    req: u64 = 0u64
+    lease_id: [u8; 16] = [0u8; 16]
+    fencing: u64 = 0u64
+}
+
+fn encode_lease_release(m: LeaseReleaseMsg) -> Vec<u8> {
+    let b = wb()
+    b.push_u64_be(m.req)
+    b.push_bytes(m.lease_id)
+    b.push_u64_be(m.fencing)
+    b.into_vec()
+}
+
+fn decode_lease_release(body: [u8]) -> Option<LeaseReleaseMsg> {
+    let r = std.bytes.Reader.new(body)
+    let req = r.u64_be() ?? return .None
+    let lease_id = rd_fixed16(mut r) ?? return .None
+    let fencing = r.u64_be() ?? return .None
+    if !r.is_empty() { return .None }
+    .Some(LeaseReleaseMsg { req, lease_id, fencing })
+}
+
+struct LeaseRevokeMsg {
+    req: u64 = 0u64
+    lease_id: [u8; 16] = [0u8; 16]
+    new_fencing: u64 = 0u64
+    reason: str = ""
+}
+
+fn encode_lease_revoke(m: LeaseRevokeMsg) -> Vec<u8> {
+    let b = wb()
+    b.push_u64_be(m.req)
+    b.push_bytes(m.lease_id)
+    b.push_u64_be(m.new_fencing)
+    push_text(mut b, m.reason)
+    b.into_vec()
+}
+
+fn decode_lease_revoke(body: [u8]) -> Option<LeaseRevokeMsg> {
+    let r = std.bytes.Reader.new(body)
+    let req = r.u64_be() ?? return .None
+    let lease_id = rd_fixed16(mut r) ?? return .None
+    let new_fencing = r.u64_be() ?? return .None
+    let reason = rd_str(mut r, 512u64) ?? return .None
+    if !r.is_empty() { return .None }
+    .Some(LeaseRevokeMsg { req, lease_id, new_fencing, reason })
+}
+
+struct LeaseStateMsg {
+    req: u64 = 0u64
+    state: u8 = 0u8
+    lease_id: [u8; 16] = [0u8; 16]
+    fencing: u64 = 0u64
+    bot: str = ""
+    reason: str = ""
+    expires_ms: u64 = 0u64
+}
+
+fn encode_lease_state(m: LeaseStateMsg) -> Vec<u8> {
+    let b = wb()
+    b.push_u64_be(m.req)
+    b.push_byte(m.state)
+    b.push_bytes(m.lease_id)
+    b.push_u64_be(m.fencing)
+    push_text(mut b, m.bot)
+    push_text(mut b, m.reason)
+    b.push_u64_be(m.expires_ms)
+    b.into_vec()
+}
+
+fn decode_lease_state(body: [u8]) -> Option<LeaseStateMsg> {
+    let r = std.bytes.Reader.new(body)
+    let req = r.u64_be() ?? return .None
+    let state = r.u8() ?? return .None
+    let lease_id = rd_fixed16(mut r) ?? return .None
+    let fencing = r.u64_be() ?? return .None
+    let bot = rd_str(mut r, NODE_MAX_NAME) ?? return .None
+    let reason = rd_str(mut r, 512u64) ?? return .None
+    let expires_ms = r.u64_be() ?? return .None
+    if !r.is_empty() { return .None }
+    .Some(LeaseStateMsg { req, state, lease_id, fencing, bot, reason, expires_ms })
+}
+
+struct ApprovalRequestMsg {
+    approval_id: [u8; 16] = [0u8; 16]
+    req: u64 = 0u64
+    kind: u8 = 0u8
+    summary: str = ""
+    expires_ms: u64 = 0u64
+}
+
+fn encode_approval_request(m: ApprovalRequestMsg) -> Vec<u8> {
+    let b = wb()
+    b.push_bytes(m.approval_id)
+    b.push_u64_be(m.req)
+    b.push_byte(m.kind)
+    push_text(mut b, m.summary)
+    b.push_u64_be(m.expires_ms)
+    b.into_vec()
+}
+
+fn decode_approval_request(body: [u8]) -> Option<ApprovalRequestMsg> {
+    let r = std.bytes.Reader.new(body)
+    let approval_id = rd_fixed16(mut r) ?? return .None
+    let req = r.u64_be() ?? return .None
+    let kind = r.u8() ?? return .None
+    let summary = rd_str(mut r, 1024u64) ?? return .None
+    let expires_ms = r.u64_be() ?? return .None
+    if !r.is_empty() { return .None }
+    .Some(ApprovalRequestMsg { approval_id, req, kind, summary, expires_ms })
+}
+
+test "message codecs round trip and reject malformed bodies" {
+    provide { std.sys.Host } {
+    let reg = rand16()?
+    let s = SessionReady {
+        state: SESSION_READY, resumed: true, resume_token: "abcd", node_name: "mac",
+        granted_caps: CAP_EXEC | CAP_FILES, offered_caps: CAP_ALL, approval_needed: CAP_SCREEN | CAP_INPUT,
+        effective: [LEVEL_ASK, LEVEL_ASK, LEVEL_OFF, LEVEL_OFF], last_req: 9u64, fencing: 12u64, lease_active: true,
+    }
+    let r = decode_session_ready(encode_session_ready(s)).unwrap_or(SessionReady {})
+    assert r.state == SESSION_READY && r.resumed && r.resume_token == "abcd" && r.granted_caps == (CAP_EXEC | CAP_FILES)
+    assert r.approval_needed == (CAP_SCREEN | CAP_INPUT) && r.effective == [LEVEL_ASK, LEVEL_ASK, LEVEL_OFF, LEVEL_OFF]
+    assert r.last_req == 9u64 && r.fencing == 12u64 && r.lease_active
+
+    let es = ExecStart { req: 3u64, req_id: reg, argv: ["/bin/echo", "hi"], cwd: "/tmp", timeout_ms: 100u32, max_output: 4096u32 }
+    let es2 = decode_exec_start(encode_exec_start(es)).unwrap_or(ExecStart {})
+    assert es2.req == 3u64 && es2.argv.len() == 2u64 && es2.argv[1] == "hi" && es2.cwd == "/tmp"
+
+    let fw = FileWrite { req: 4u64, path: "/tmp/a", mode: 0u8, data: [1u8, 2u8, 3u8], sha256: [7u8; 32] }
+    let fw2 = decode_file_write(encode_file_write(fw)).unwrap_or(FileWrite {})
+    assert fw2.path == "/tmp/a" && fw2.data == [1u8, 2u8, 3u8] && fw2.sha256[0] == 7u8
+
+    let ie = InputEventMsg { req: 5u64, lease_id: reg, fencing: 99u64, kind: INPUT_CLICK, a: 10i64, b: -20i64, text: "t" }
+    let ie2 = decode_input_event(encode_input_event(ie)).unwrap_or(InputEventMsg {})
+    assert ie2.a == 10i64 && ie2.b == -20i64 && ie2.fencing == 99u64 && ie2.text == "t"
+
+    let lg = LeaseGrantMsg { req: 6u64, lease_id: reg, bot: "atlas", screen: "main", reason: "task", fencing: 3u64, expires_ms: 77u64 }
+    let lg2 = decode_lease_grant(encode_lease_grant(lg)).unwrap_or(LeaseGrantMsg {})
+    assert lg2.bot == "atlas" && lg2.screen == "main" && lg2.fencing == 3u64 && lg2.expires_ms == 77u64
+
+    let wf = WatchFrameMsg { seq: 1u64, captured_ms: 2u64, width: 640u32, height: 480u32, data: [9u8; 64].to_vec() }
+    let wf2 = decode_watch_frame(encode_watch_frame(wf)).unwrap_or(WatchFrameMsg {})
+    assert wf2.width == 640u32 && wf2.data.len() == 64u64
+
+    // Truncated, trailing, bad-bool and oversized inputs are refused.
+    let good = encode_session_ready(s)
+    assert decode_session_ready(good[0..good.len() - 1u64]).is_none()
+    let extra = good.clone()
+    extra.push(0u8)
+    assert decode_session_ready(extra.view_of()).is_none()
+    let bad_bool = [0u8, 2u8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    assert decode_session_ready(bad_bool).is_none()
+    // An argv claiming 65 entries is refused before allocating.
+    let evil = wb()
+    evil.push_u64_be(1u64)
+    evil.push_bytes(reg)
+    evil.push_u32_be(65u32)
+    assert decode_exec_start(evil.view_of()).is_none()
+    // A 600 KiB file write body is refused (limit 512 KiB).
+    let big = wb()
+    big.push_u64_be(1u64)
+    push_text(mut big, "/tmp/x")
+    big.push_byte(0u8)
+    big.push_u32_be(600_000u32)
+    assert decode_file_write(big.view_of()).is_none()
+    // A watch fps above 15 is rejected by policy, not the codec; bounds are checked server side.
+    assert decode_ping(encode_ping(PingMsg { nonce: 42u64 })).unwrap_or(PingMsg {}).nonce == 42u64
+}
+}

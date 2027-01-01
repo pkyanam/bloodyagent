@@ -1,0 +1,497 @@
+namespace bloodyagent
+
+// Tailscale and SSH-tunnel transport checks for `bloody node`. Nothing here
+// changes Tailscale, SSH, firewall or sharing settings: it only reads
+// `tailscale status --json`, `tailscale whois --json`, `tailscale serve
+// status --json` and `tailscale funnel status --json`. See
+// docs/node-protocol.md section 1.
+
+const TS_PROXY_SIG: [u8; 12] = [13u8, 10u8, 13u8, 10u8, 0u8, 13u8, 10u8, 81u8, 85u8, 73u8, 84u8, 10u8]
+const TS_PROXY_MAX_LEN: u64 = 536u64
+
+struct TailscaleSelf {
+    backend: str = ""
+    user_id: u64 = 0u64
+    dns_name: str = ""
+    hostname: str = ""
+    tailnet: str = ""
+    ips: Vec<str> = Vec.new<str>()
+}
+
+struct PeerIdentity {
+    stable_id: str = ""
+    login: str = ""
+    user_id: u64 = 0u64
+    node_name: str = ""
+}
+
+struct ProxyPeer {
+    src_ip: str = ""
+    dst_ip: str = ""
+    src_port: u16 = 0u16
+    dst_port: u16 = 0u16
+}
+
+fn tailscale_bin() -> str needs { std.sys.Env } {
+    let custom = env_or_empty("BLOODYAGENT_NODE_TAILSCALE")
+    if !custom.is_empty() { custom } else { "tailscale".clone() }
+}
+
+// Read-only command runner. Any failure, timeout or nonzero exit is None.
+fn run_read_only(bin: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let cmd = std.sys.command(bin)
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.timeout_ns = 5_000_000_000u64
+    let out = try { std.sys.Process.run_status(cmd)? } catch { _ => return .None }
+    if out.timed_out { return .None }
+    if out.status != (std.sys.Exit.Code { code: 0 }) { return .None }
+    .Some(out.stdout.trim().clone())
+}
+
+// JSON object lookup with a Null fallback; parsing failures fall back to Null.
+fn jfield(v: std.json.Value, key: str) -> std.json.Value {
+    let got = try { v.get(key)? } catch { _ => return std.json.Value.Null }
+    got
+}
+
+fn jstr(v: std.json.Value, key: str) -> str {
+    jfield(v.clone(), key).as_str() ?? ""
+}
+
+fn ju64(v: std.json.Value, key: str) -> u64 {
+    jfield(v.clone(), key).as_u64() ?? 0u64
+}
+
+fn jbool(v: std.json.Value, key: str) -> bool {
+    jfield(v, key).as_bool() ?? false
+}
+
+fn parse_json_value(text: str) -> Option<std.json.Value> {
+    let v = try { std.json.Value.parse(text)? } catch { _ => return .None }
+    .Some(v)
+}
+
+fn parse_tailscale_status(json_text: str) -> Option<TailscaleSelf> {
+    let v = parse_json_value(json_text) ?? return .None
+    if !v.is_object() { return .None }
+    let backend = jstr(v.clone(), "BackendState")
+    if backend != "Running" { return .None }
+    let me = jfield(v.clone(), "Self")
+    let user_id = ju64(me.clone(), "UserID")
+    if user_id == 0u64 { return .None }
+    let dns_name = jstr(me.clone(), "DNSName")
+    while dns_name.ends_with(".") { dns_name = dns_name[0..dns_name.len() - 1u64].clone() }
+    let hostname = jstr(me.clone(), "HostName")
+    let tailnet = jstr(v.clone(), "MagicDNSSuffix")
+    if tailnet.is_empty() {
+        tailnet = jstr(jfield(v.clone(), "CurrentTailnet"), "MagicDNSSuffix")
+    }
+    let ips: Vec<str> = []
+    let list = jfield(me, "TailscaleIPs")
+    match list {
+        std.json.Value.List { items } => {
+            let k: u64 = 0u64
+            while k < items.len() {
+                let s = items[k].as_str() ?? ""
+                if !s.is_empty() { ips.push(s.clone()) }
+                k += 1u64
+            }
+        }
+        _ => {}
+    }
+    if ips.is_empty() { return .None }
+    .Some(TailscaleSelf { backend, user_id, dns_name, hostname, tailnet, ips })
+}
+
+fn parse_whois(json_text: str) -> Option<PeerIdentity> {
+    let v = parse_json_value(json_text) ?? return .None
+    if !v.is_object() { return .None }
+    let node = jfield(v.clone(), "Node")
+    let user = jfield(v, "User")
+    let stable_id = jstr(node.clone(), "StableID")
+    let node_name = jstr(node, "Name")
+    let user_id = ju64(user.clone(), "ID")
+    let login = jstr(user, "LoginName")
+    if stable_id.is_empty() || user_id == 0u64 || login.is_empty() { return .None }
+    .Some(PeerIdentity { stable_id, login, user_id, node_name })
+}
+
+// The peer must resolve through the local Tailscale daemon and belong to the
+// same tailnet user as this node. Unknown peers or other users are refused.
+fn identity_is_owner(peer: PeerIdentity, owner: TailscaleSelf) -> bool {
+    peer.user_id == owner.user_id && peer.user_id != 0u64 && !peer.stable_id.is_empty() && !peer.login.is_empty()
+}
+
+fn whois_peer(bin: str, ip: str) -> Option<PeerIdentity> needs { std.sys.Process } {
+    if ip.is_empty() { return .None }
+    let text = run_read_only(bin, ["whois".clone(), "--json".clone(), ip.clone()]) ?? return .None
+    parse_whois(text)
+}
+
+fn tailscale_self(bin: str) -> Option<TailscaleSelf> needs { std.sys.Process } {
+    let text = run_read_only(bin, ["status".clone(), "--json".clone()]) ?? return .None
+    parse_tailscale_status(text)
+}
+
+// ---------- addresses ----------
+
+fn is_tailnet_ipv4(ip: str) -> bool {
+    let addr = try { std.sys.Ipv4Addr.parse(ip)? } catch { _ => return false }
+    let o = addr.octets()
+    o[0] == 100u8 && o[1] >= 64u8 && o[1] <= 127u8
+}
+
+fn is_tailnet_ipv6(ip: str) -> bool {
+    let addr = try { std.sys.Ipv6Addr.parse(ip)? } catch { _ => return false }
+    addr.hi >> 16u64 == 0xfd7a_115c_a1e0u64
+}
+
+fn is_tailnet_ip(ip: str) -> bool {
+    if ip.contains(":") { is_tailnet_ipv6(ip) } else { is_tailnet_ipv4(ip) }
+}
+
+fn is_loopback_ip(ip: str) -> bool {
+    ip == "127.0.0.1" || ip == "::1"
+}
+
+fn self_has_ip(me: TailscaleSelf, ip: str) -> bool {
+    for own in me.ips {
+        if own == ip { return true }
+    }
+    false
+}
+
+// What the node may bind in each mode. Loopback and serve modes bind only
+// 127.0.0.1; tailnet mode binds only an address this machine owns in the
+// tailnet ranges. Wildcard, LAN, carrier-grade and public addresses never pass.
+fn bind_allowed(addr: str, mode: str, self_ips: Vec<str>) -> bool {
+    if mode == "loopback" || mode == "serve" {
+        return addr == "127.0.0.1"
+    }
+    if mode == "tailnet" {
+        if !is_tailnet_ip(addr) { return false }
+        for own in self_ips {
+            if own == addr { return true }
+        }
+        return false
+    }
+    false
+}
+
+fn bind_refusal(addr: str, mode: str) -> str {
+    if addr == "0.0.0.0" || addr == "::" || addr == "*" || addr.is_empty() {
+        return "refusing wildcard bind ${addr}: nodes listen on loopback or one tailnet address, never all interfaces"
+    }
+    if mode != "loopback" && mode != "serve" && mode != "tailnet" {
+        return "unknown transport mode ${mode}: use loopback, serve or tailnet"
+    }
+    if (mode == "loopback" || mode == "serve") && addr != "127.0.0.1" {
+        return "mode ${mode} binds 127.0.0.1 only; ${addr} is refused"
+    }
+    if mode == "tailnet" {
+        if !is_tailnet_ip(addr) {
+            return "refusing bind ${addr}: not a tailnet address (100.64.0.0/10 or fd7a:115c:a1e0::/48)"
+        }
+        return "refusing bind ${addr}: not an address of this machine according to tailscale status"
+    }
+    "bind refused".clone()
+}
+
+// ---------- PROXY protocol v2 ----------
+
+fn proxy_ipv4_text(raw: [u8]) -> str {
+    "${raw[0]}.${raw[1]}.${raw[2]}.${raw[3]}"
+}
+
+fn hex4(x: u16) -> str {
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.new()
+    let started = false
+    let shift: i64 = 12i64
+    while shift >= 0i64 {
+        let nib = (x.to_u64() >> shift.to_u64()) & 0xfu64
+        if nib != 0u64 || started || shift == 0i64 {
+            out.push_byte(digits.byte(nib))
+            started = true
+        }
+        shift -= 4i64
+    }
+    out.to_str() ?? "0"
+}
+
+// Canonical compressed IPv6 text for the address forms Tailscale uses.
+fn proxy_ipv6_text(raw: [u8]) -> str {
+    let groups = [0u16; 8]
+    for i in 0u64..8u64 {
+        groups[i] = (raw[i * 2u64].to_u16() << 8u16) | raw[i * 2u64 + 1u64].to_u16()
+    }
+    // Find the longest zero run (length >= 2) to compress.
+    let best_start: u64 = 8u64
+    let best_len: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 8u64 {
+        if groups[i] == 0u16 {
+            let start = i
+            while i < 8u64 && groups[i] == 0u16 { i += 1u64 }
+            if i - start > best_len { best_len = i - start; best_start = start }
+        } else {
+            i += 1u64
+        }
+    }
+    if best_len < 2u64 { best_start = 8u64; best_len = 0u64 }
+    let out = std.bytes.Bytes.new()
+    let fresh = true
+    let j: u64 = 0u64
+    while j < 8u64 {
+        if j == best_start {
+            out.push_str("::")
+            j += best_len
+            fresh = true
+            continue
+        }
+        if !fresh { out.push_byte(58u8) }
+        out.push_str(hex4(groups[j]))
+        fresh = false
+        j += 1u64
+    }
+    out.to_str() ?? ""
+}
+
+// Parses a PROXY protocol v2 header at the start of `data`. Returns the
+// source/destination addresses and the total header size consumed. The LOCAL
+// command, unknown families and short buffers return None.
+fn parse_proxy_v2(data: [u8]) -> Option<(ProxyPeer, u64)> {
+    if data.len() < 16u64 { return .None }
+    for i in 0u64..12u64 {
+        if data[i] != TS_PROXY_SIG[i] { return .None }
+    }
+    let ver_cmd = data[12]
+    if ver_cmd != 0x21u8 { return .None }
+    let fam = data[13]
+    let addr_len = (data[14].to_u64() << 8) | data[15].to_u64()
+    if addr_len > TS_PROXY_MAX_LEN { return .None }
+    let total = 16u64 + addr_len
+    if data.len() < total { return .None }
+    if fam == 0x11u8 {
+        if addr_len < 12u64 { return .None }
+        let src_ip = proxy_ipv4_text(data[16u64..20u64])
+        let dst_ip = proxy_ipv4_text(data[20u64..24u64])
+        let src_port = (data[24].to_u16() << 8u16) | data[25].to_u16()
+        let dst_port = (data[26].to_u16() << 8u16) | data[27].to_u16()
+        return .Some((ProxyPeer { src_ip, dst_ip, src_port, dst_port }, total))
+    }
+    if fam == 0x21u8 {
+        if addr_len < 36u64 { return .None }
+        let s = [0u8; 16]
+        let d = [0u8; 16]
+        for i in 0u64..16u64 { s[i] = data[16u64 + i] }
+        for i in 0u64..16u64 { d[i] = data[32u64 + i] }
+        let src_ip = proxy_ipv6_text(s)
+        let dst_ip = proxy_ipv6_text(d)
+        let src_port = (data[48].to_u16() << 8u16) | data[49].to_u16()
+        let dst_port = (data[50].to_u16() << 8u16) | data[51].to_u16()
+        return .Some((ProxyPeer { src_ip, dst_ip, src_port, dst_port }, total))
+    }
+    .None
+}
+
+// ---------- serve / funnel status checks ----------
+
+fn funnel_flag_on(v: std.json.Value, port: u16, under_allow: bool) -> bool {
+    match v {
+        std.json.Value.Object { keys, values } => {
+            let i: u64 = 0u64
+            while i < keys.len() {
+                if under_allow && keys[i].ends_with(":${port}") {
+                    if values[i].as_bool() ?? false { return true }
+                }
+                if keys[i] == "AllowFunnel" {
+                    if funnel_flag_on(values[i], port, true) { return true }
+                } else {
+                    if funnel_flag_on(values[i], port, false) { return true }
+                }
+                i += 1u64
+            }
+        }
+        std.json.Value.List { items } => {
+            let k: u64 = 0u64
+            while k < items.len() {
+                if funnel_flag_on(items[k], port, false) { return true }
+                k += 1u64
+            }
+        }
+        _ => {}
+    }
+    false
+}
+
+fn text_funnel_on(text: str, port: u16) -> bool {
+    let v = parse_json_value(text) ?? return false
+    funnel_flag_on(v, port, false)
+}
+
+fn serve_forward_line(sv: std.json.Value, public_port: u16, local_port: u16) -> (bool, str) {
+    let tcp = jfield(sv, "TCP")
+    if !tcp.is_object() { return (false, "tailscale serve has no TCP forwarders".clone()) }
+    let handler = jfield(tcp, "${public_port}")
+    if !handler.is_object() {
+        return (false, "tailscale serve is not forwarding TCP port ${public_port}; run the documented serve command first")
+    }
+    if jbool(handler.clone(), "HTTPS") || jbool(handler.clone(), "HTTP") || !jstr(handler.clone(), "TerminateTLS").is_empty() {
+        return (false, "TCP port ${public_port} is an HTTPS/TLS-terminated handler, not a raw TCP forwarder to this node")
+    }
+    let forward = jstr(handler, "TCPForward")
+    if forward == "127.0.0.1:${local_port}" || forward == "localhost:${local_port}" {
+        return (true, "tailscale serve forwards tcp/${public_port} to 127.0.0.1:${local_port}".clone())
+    }
+    (false, "tailscale serve tcp/${public_port} forwards to ${forward}, not 127.0.0.1:${local_port}")
+}
+
+// Before serving in `serve` mode: the public port must be a raw TCP forwarder
+// to our loopback port with PROXY protocol intended, and Funnel must be off.
+fn check_serve_publish(serve_json: str, funnel_json: str, public_port: u16, local_port: u16) -> (bool, str) {
+    let .Some(sv) = parse_json_value(serve_json) else {
+        return (false, "tailscale serve status is not available; run the documented serve command first".clone())
+    }
+    if text_funnel_on(serve_json, public_port) || text_funnel_on(funnel_json, public_port) {
+        return (false, "Funnel is ON for port ${public_port}; turn it off before running a node".clone())
+    }
+    serve_forward_line(sv, public_port, local_port)
+}
+
+// Before binding a tailnet address or serving: Funnel must be off for the port.
+fn check_funnel_off(serve_json: str, funnel_json: str, port: u16) -> (bool, str) {
+    if text_funnel_on(serve_json, port) || text_funnel_on(funnel_json, port) {
+        return (false, "Funnel is ON for port ${port}; turn it off before running a node".clone())
+    }
+    (true, "Funnel is off for port ${port}".clone())
+}
+
+// ---------- tests ----------
+
+test "tailnet and public address classification" {
+    assert is_tailnet_ipv4("100.64.0.1")
+    assert is_tailnet_ipv4("100.127.255.254")
+    assert !is_tailnet_ipv4("100.63.255.255")
+    assert !is_tailnet_ipv4("100.128.0.1")
+    assert !is_tailnet_ipv4("192.168.1.4")
+    assert is_tailnet_ipv6("fd7a:115c:a1e0::9a35:902b")
+    assert !is_tailnet_ipv6("fd00::1")
+    assert is_tailnet_ip("100.81.144.42")
+    assert !is_tailnet_ip("8.8.8.8")
+    let self_ips = ["100.81.144.42".clone(), "fd7a:115c:a1e0::9a35:902b".clone()].to_vec()
+    assert bind_allowed("127.0.0.1", "loopback", self_ips.clone())
+    assert bind_allowed("127.0.0.1", "serve", self_ips.clone())
+    assert !bind_allowed("127.0.0.1", "tailnet", self_ips.clone())
+    assert bind_allowed("100.81.144.42", "tailnet", self_ips.clone())
+    assert !bind_allowed("100.81.144.43", "tailnet", self_ips.clone())
+    assert !bind_allowed("100.81.144.42", "loopback", self_ips.clone())
+    // Wildcard, LAN and public addresses are always refused.
+    for bad in ["0.0.0.0", "::", "*", "", "192.168.1.5", "8.8.8.8", "100.81.144.42"] {
+        assert !bind_allowed(bad, "loopback", self_ips.clone())
+        assert !bind_allowed(bad, "serve", self_ips.clone())
+    }
+    assert !bind_allowed("0.0.0.0", "tailnet", self_ips.clone())
+    assert bind_refusal("0.0.0.0", "loopback").contains("wildcard")
+    assert bind_refusal("8.8.8.8", "tailnet").contains("not a tailnet address")
+}
+
+test "tailscale status and whois parsing enforce tailnet identity" {
+    let status = r#"{"BackendState":"Running","TailscaleIPs":["100.81.144.42"],
+        "Self":{"UserID":7381420083345859,"DNSName":"preethams-macbook-air-1.tailb513fb.ts.net.","HostName":"Preethams-MacBook-Air","TailscaleIPs":["100.81.144.42","fd7a:115c:a1e0::9a35:902b"]},
+        "MagicDNSSuffix":"tailb513fb.ts.net"}"#
+    let me = parse_tailscale_status(status).unwrap_or(TailscaleSelf {})
+    assert me.backend == "Running"
+    assert me.user_id == 7381420083345859u64
+    assert me.dns_name == "preethams-macbook-air-1.tailb513fb.ts.net"
+    assert me.tailnet == "tailb513fb.ts.net"
+    assert me.ips.len() == 2u64
+    assert parse_tailscale_status(r#"{"BackendState":"Stopped"}"#).is_none()
+    assert parse_tailscale_status("not json").is_none()
+
+    let whois = r#"{"Node":{"StableID":"nLq937GskB11CNTRL","Name":"preethams-macbook-air-1.tailb513fb.ts.net."},"User":{"ID":7381420083345859,"LoginName":"pkyanam.github"}}"#
+    let peer = parse_whois(whois).unwrap_or(PeerIdentity {})
+    assert peer.stable_id == "nLq937GskB11CNTRL" && peer.login == "pkyanam.github"
+    assert identity_is_owner(peer, me)
+    let stranger = r#"{"Node":{"StableID":"nOtherNode"},"User":{"ID":42,"LoginName":"mallory@example.com"}}"#
+    let other = parse_whois(stranger).unwrap_or(PeerIdentity {})
+    assert !identity_is_owner(other, me)
+    assert parse_whois(r#"{"Node":{"StableID":""},"User":{"ID":1,"LoginName":"x"}}"#).is_none()
+}
+
+test "serve status must forward our port and Funnel must be off" {
+    let serve_ok = r#"{"TCP":{"48765":{"TCPForward":"127.0.0.1:48765"}}}"#
+    let funnel_empty = "{}"
+    let ok = check_serve_publish(serve_ok, funnel_empty, 48765u16, 48765u16)
+    assert ok.0
+    // Funnel on for the port is refused, whatever hostname is used.
+    let funnel_on = r#"{"TCP":{"48765":{"TCPForward":"127.0.0.1:48765"}},"AllowFunnel":{"node.tail.ts.net:48765":true}}"#
+    assert !check_serve_publish(serve_ok, funnel_on, 48765u16, 48765u16).0
+    assert !check_serve_publish(funnel_on, funnel_empty, 48765u16, 48765u16).0
+    assert !check_funnel_off(serve_ok, funnel_on, 48765u16).0
+    assert check_funnel_off(serve_ok, funnel_empty, 48765u16).0
+    // A false AllowFunnel entry is harmless.
+    let funnel_false = r#"{"AllowFunnel":{"node.tail.ts.net:48765":false}}"#
+    assert check_serve_publish(serve_ok, funnel_false, 48765u16, 48765u16).0
+    // Missing forwarder, wrong target and HTTPS handlers are refused.
+    assert !check_serve_publish(funnel_empty, funnel_empty, 48765u16, 48765u16).0
+    let serve_wrong = r#"{"TCP":{"48765":{"TCPForward":"127.0.0.1:9999"}}}"#
+    assert !check_serve_publish(serve_wrong, funnel_empty, 48765u16, 48765u16).0
+    let serve_https = r#"{"TCP":{"48765":{"HTTPS":true}},"Web":{"node.tail.ts.net:48765":{"Handlers":{"/":{"Proxy":"http://127.0.0.1:48765"}}}}}"#
+    assert !check_serve_publish(serve_https, funnel_empty, 48765u16, 48765u16).0
+    assert !check_serve_publish("not json", funnel_empty, 48765u16, 48765u16).0
+}
+
+test "PROXY protocol v2 header yields the original tailnet source" {
+    // IPv4 TCP: 100.93.224.49:51000 -> 100.81.144.42:48765
+    let h = std.bytes.Bytes.new()
+    h.push_bytes(TS_PROXY_SIG)
+    h.push_byte(0x21u8)
+    h.push_byte(0x11u8)
+    h.push_u16_be(12u16)
+    h.push_bytes([100u8, 93u8, 224u8, 49u8])
+    h.push_bytes([100u8, 81u8, 144u8, 42u8])
+    h.push_u16_be(51000u16)
+    h.push_u16_be(48765u16)
+    let (p, used) = parse_proxy_v2(h.view_of()).unwrap_or((ProxyPeer {}, 0u64))
+    assert used == 28u64
+    assert p.src_ip == "100.93.224.49" && p.dst_ip == "100.81.144.42" && p.src_port == 51000u16 && p.dst_port == 48765u16
+    // IPv6 TCP with a trailing TLV.
+    let v6 = std.bytes.Bytes.new()
+    v6.push_bytes(TS_PROXY_SIG)
+    v6.push_byte(0x21u8)
+    v6.push_byte(0x21u8)
+    v6.push_u16_be(40u16)
+    let src = [0xfd7au16, 0x115cu16, 0xa1e0u16, 0u16, 0u16, 0u16, 0u16, 0x1234u16]
+    let dst = [0xfd7au16, 0x115cu16, 0xa1e0u16, 0u16, 0u16, 0u16, 0u16, 0x5678u16]
+    for g in src { v6.push_u16_be(g) }
+    for g in dst { v6.push_u16_be(g) }
+    v6.push_u16_be(40000u16)
+    v6.push_u16_be(48765u16)
+    v6.push_bytes([0u8, 0u8, 0u8, 0u8])
+    let (p6, used6) = parse_proxy_v2(v6.view_of()).unwrap_or((ProxyPeer {}, 0u64))
+    assert used6 == 56u64
+    assert is_tailnet_ipv6(p6.src_ip) && is_tailnet_ipv6(p6.dst_ip)
+    assert p6.src_port == 40000u16 && p6.dst_port == 48765u16
+    // Missing, truncated, LOCAL and non-TCP headers are refused.
+    assert parse_proxy_v2(h.view_of()[0..10u64]).is_none()
+    let local = std.bytes.Bytes.new()
+    local.push_bytes(TS_PROXY_SIG)
+    local.push_byte(0x20u8)
+    local.push_byte(0x00u8)
+    local.push_u16_be(0u16)
+    assert parse_proxy_v2(local.view_of()).is_none()
+    let udp = std.bytes.Bytes.new()
+    udp.push_bytes(TS_PROXY_SIG)
+    udp.push_byte(0x21u8)
+    udp.push_byte(0x12u8)
+    udp.push_u16_be(12u16)
+    udp.push_bytes([100u8, 93u8, 224u8, 49u8])
+    udp.push_bytes([100u8, 81u8, 144u8, 42u8])
+    udp.push_u16_be(51000u16)
+    udp.push_u16_be(48765u16)
+    assert parse_proxy_v2(udp.view_of()).is_none()
+    // Sanity for IPv6 text compression.
+    let lo = [0u8; 16]
+    assert proxy_ipv6_text(lo) == "::"
+}

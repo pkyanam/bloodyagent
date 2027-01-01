@@ -1,0 +1,198 @@
+namespace bloodyagent
+
+// `bloody node run`: startup checks, listener, accept loop, session reaping
+// and clean shutdown. Local policy and the approval workflow stay on this
+// machine; nothing here changes Tailscale, SSH, firewall or sharing settings.
+
+fn rt_say(s: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(s))?; true } catch { _ => false }
+}
+
+struct RunOptions {
+    mode: str = "loopback"
+    bind: str = ""
+    port: u16 = 48765u16
+    name: str = ""
+}
+
+fn make_sockaddr(addr: str, port: u16) -> Option<std.sys.SocketAddr> {
+    let literal = if addr.contains(":") { "[${addr}]:${port}" } else { "${addr}:${port}" }
+    let sa = try { std.sys.SocketAddr.parse(literal)? } catch { _ => return .None }
+    .Some(sa)
+}
+
+fn helper_available(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() { return false }
+    exists_opt(path)
+}
+
+fn compute_offered(mac_helper: str, test_frames: str, test_input: str, mac: bool) -> u32 needs { std.sys.Fs } {
+    let offered = CAP_EXEC | CAP_FILES
+    if !test_frames.is_empty() {
+        return offered | CAP_SCREEN
+    }
+    if mac && helper_available(mac_helper) {
+        return offered | CAP_SCREEN | CAP_INPUT
+    }
+    if !test_input.is_empty() {
+        return offered | CAP_INPUT
+    }
+    offered
+}
+
+fn first_stale_session(rt: NodeRuntime, now_ms: u64) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < rt.sessions.len() {
+        let s = rt.sessions[i]
+        if !s.connected && now_ms > s.last_seen_ms + NODE_SESSION_GRACE_MS { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+fn node_run(opts: RunOptions) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.os.Libc, NodeOs } {
+    if running_as_root() {
+        rt_log("refusing to run as root; run as the logged-in user")
+        return 1u8
+    }
+    let home = node_home_path()
+    let user_home = user_home_dir()
+    if !ensure_ready_dir(home) {
+        rt_log("cannot create node directory ${home}")
+        return 1u8
+    }
+    let .Some(key) = load_or_create_key(home) else {
+        rt_log("cannot load or create the device key in ${home}")
+        return 1u8
+    }
+    if !node_policy_ensure(home) {
+        rt_log("cannot write the default policy in ${home}")
+        return 1u8
+    }
+    let policy = node_policy_load(home, user_home.clone())
+    // Default workspace root is under the user's home; make sure it exists.
+    for root in policy.roots {
+        let _ = try { std.sys.Fs.make_dir_all(root)?; true } catch { _ => false }
+    }
+    let mode = opts.mode.clone()
+    if mode != "loopback" && mode != "serve" && mode != "tailnet" {
+        rt_log("unknown transport mode ${mode}; use loopback, serve or tailnet")
+        return 1u8
+    }
+    let ts_bin = tailscale_bin()
+    let owner = TailscaleSelf {}
+    let bind_addr = "127.0.0.1".clone()
+    if mode == "loopback" || mode == "serve" {
+        if !opts.bind.is_empty() && opts.bind != "127.0.0.1" {
+            rt_log(bind_refusal(opts.bind.clone(), mode.clone()))
+            return 1u8
+        }
+        bind_addr = "127.0.0.1".clone()
+    } else {
+        bind_addr = opts.bind.clone()
+    }
+    if mode == "serve" || mode == "tailnet" {
+        let .Some(self_info) = tailscale_self(ts_bin.clone()) else {
+            rt_log("refused: Tailscale is not running or `tailscale status --json` failed")
+            return 1u8
+        }
+        owner = self_info.clone()
+        let serve_json = run_read_only(ts_bin.clone(), ["serve".clone(), "status".clone(), "--json".clone()]) ?? ""
+        let funnel_json = run_read_only(ts_bin.clone(), ["funnel".clone(), "status".clone(), "--json".clone()]) ?? ""
+        if mode == "serve" {
+            let (ok, detail) = check_serve_publish(serve_json, funnel_json, opts.port, opts.port)
+            if !ok {
+                rt_log("refused: ${detail}")
+                return 1u8
+            }
+        } else {
+            if !bind_allowed(bind_addr.clone(), "tailnet".clone(), self_info.ips.clone()) {
+                rt_log(bind_refusal(bind_addr.clone(), "tailnet".clone()))
+                return 1u8
+            }
+            let (ok, detail) = check_funnel_off(serve_json, funnel_json, opts.port)
+            if !ok {
+                rt_log("refused: ${detail}")
+                return 1u8
+            }
+        }
+    } else {
+        if !bind_allowed(bind_addr.clone(), "loopback".clone(), []) {
+            rt_log(bind_refusal(bind_addr.clone(), "loopback".clone()))
+            return 1u8
+        }
+    }
+    let .Some(listen_addr) = make_sockaddr(bind_addr.clone(), opts.port) else {
+        rt_log("invalid bind address ${bind_addr}")
+        return 1u8
+    }
+    let listener = try { std.sys.Net.listen(listen_addr, std.sys.ListenOptions { backlog: 32, reuse_addr: true, reuse_port: false, v6_only: .None })? } catch {
+        _ => { rt_log("cannot listen on ${bind_addr}:${opts.port}"); return 1u8 }
+    }
+    let actual_port = try { std.sys.Net.local_port(listener)? } catch { _ => opts.port }
+    // Capabilities this node can really offer here.
+    let host = try { current_host()? } catch { _ => Host.macos(user_home.clone(), "") }
+    let mac_helper = host.helper(.Desktop)
+    let test_frames = env_or_empty("BLOODYAGENT_NODE_TEST_FRAMES")
+    let test_input = env_or_empty("BLOODYAGENT_NODE_TEST_INPUT")
+    let is_mac = std.os.macos()
+    let offered = compute_offered(mac_helper.clone(), test_frames.clone(), test_input.clone(), is_mac)
+    let screen_helper = ""
+    if is_mac && offered & CAP_SCREEN != 0u32 && test_frames.is_empty() { screen_helper = mac_helper.clone() }
+    let frames_tmp = "${home}/frames/current.jpg"
+    if offered & CAP_SCREEN != 0u32 && test_frames.is_empty() {
+        let _ = try { std.sys.Fs.make_dir_all("${home}/frames")?; true } catch { _ => false }
+    }
+    let sink = input_sink_for(if is_mac { mac_helper.clone() } else { "".clone() })
+    // Local human-activity watcher: bagdesktop watch on macOS, or a test helper.
+    let watch_helper = env_or_empty("BLOODYAGENT_NODE_WATCH_HELPER")
+    if watch_helper.is_empty() && is_mac && !env_or_empty("BLOODYAGENT_NODE_TEST_NO_TAKEOVER").is_empty() == false && helper_available(mac_helper.clone()) {
+        watch_helper = mac_helper.clone()
+    }
+    if env_or_empty("BLOODYAGENT_NODE_TEST_NO_TAKEOVER") == "1" { watch_helper = "".clone() }
+    let watcher = watcher_start(watch_helper)
+    let rt = NodeRuntime {
+        home: home.clone(), user_home: user_home.clone(), key, device_id: device_id(key),
+        name: if opts.name.is_empty() { if owner.hostname.is_empty() { "bloody-node".clone() } else { owner.hostname.clone() } } else { opts.name.clone() },
+        mode: mode.clone(), public_port: opts.port, bind_addr: bind_addr.clone(), offered,
+        helper: mac_helper, screen_helper, screen_test_dir: test_frames, frames_tmp: frames_tmp.clone(),
+        input: sink, owner, peer_identity: PeerIdentity {}, ts_bin: ts_bin.clone(),
+        sessions: [], lease: Lease {}, watcher, live_idx: .None, last_notified_lease_state: LEASE_NONE,
+        stop_now: false, watch_events_file: env_or_empty("BLOODYAGENT_NODE_TEST_WATCH"), started_ms: now_ms(),
+        port: 0u16, status_state: 255u8, status_fencing: 0u64, status_bot: "", status_device: "",
+    }
+    rt.port = actual_port
+    stop_clear(home)
+    // Announce.
+    let caps_text = cap_names(offered)
+    let addr_text = if bind_addr.contains(":") { "[${bind_addr}]:${actual_port}" } else { "${bind_addr}:${actual_port}" }
+    rt_say("bloody node listening\n  address  ${addr_text}\n  mode     ${mode}\n  device   ${rt.device_id}\n  caps     ${caps_text}\n  policy   exec=${level_name(policy.exec_level)} files=${level_name(policy.files_level)} screen=${level_name(policy.screen_level)} input=${level_name(policy.input_level)}\n")
+    let _ = status_save(home, NodeStatusFile { pid: std.sys.Process.pid(), port: actual_port, mode: mode.clone(), addr: addr_text.clone(), started_ms: rt.started_ms })
+    let exit_code = 0u8
+    while true {
+        let now = now_ms()
+        periodic_local(mut rt, now)
+        if rt.stop_now { break }
+        // Reap expired sessions (and kill their running commands).
+        while first_stale_session(rt, now) is .Some(stale) {
+            drop_session(mut rt, stale)
+        }
+        if wait_fd(listener, false, 100i64) {
+            let accepted: Option<std.os.Fd> = try { let fd = std.sys.Net.accept(listener)?; .Some(fd) } catch { _ => .None }
+            match accepted {
+                .Some(fd) => {
+                    let _ = serve_connection(fd, mut rt)
+                    std.sys.Net.close_quiet(move fd)
+                }
+                .None => {}
+            }
+        }
+    }
+    // Cleanup.
+    runtime_close(rt)
+    std.sys.Net.close_quiet(move listener)
+    if exists_opt(frames_tmp) { remove_quiet(frames_tmp) }
+    status_clear(home)
+    stop_clear(home)
+    exit_code
+}

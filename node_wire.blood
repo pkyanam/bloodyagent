@@ -1,0 +1,401 @@
+namespace bloodyagent
+
+// Wire primitives, bounds and error vocabulary for the node protocol v1.
+// The contract lives in docs/node-protocol.md; keep constants in sync.
+
+const NODE_PROTOCOL_VERSION: u16 = 1u16
+const NODE_RECORD_HANDSHAKE: u8 = 0u8
+const NODE_RECORD_SEALED: u8 = 1u8
+const NODE_RECORD_HEADER: u64 = 9u64
+const NODE_MAX_RECORD: u64 = 1_114_112u64
+const NODE_MAX_HANDSHAKE: u64 = 4096u64
+const NODE_MAX_STRING: u64 = 4096u64
+const NODE_MAX_NAME: u64 = 64u64
+const NODE_MAX_ARGV: u64 = 64u64
+const NODE_ARG_MAX_BYTES: u64 = 4096u64
+const NODE_ARGV_MAX_BYTES: u64 = 32768u64
+const NODE_MAX_PATH: u64 = 1024u64
+const NODE_MAX_EXEC_TIMEOUT_MS: u32 = 600_000u32
+const NODE_DEFAULT_EXEC_TIMEOUT_MS: u32 = 120_000u32
+const NODE_MAX_OUTPUT_LIMIT: u32 = 4_194_304u32
+const NODE_DEFAULT_OUTPUT_LIMIT: u32 = 1_048_576u32
+const NODE_EXEC_CHUNK: u64 = 16_384u64
+const NODE_FILE_READ_CHUNK: u64 = 262_144u64
+const NODE_FILE_READ_MAX: u64 = 8_388_608u64
+const NODE_FILE_WRITE_MAX: u64 = 524_288u64
+const NODE_FILE_LIST_MAX: u64 = 2048u64
+const NODE_FRAME_MAX: u64 = 1_048_576u64
+const NODE_WATCH_MAX_FPS: u8 = 15u8
+const NODE_WATCH_DEFAULT_FPS: u8 = 10u8
+const NODE_TYPE_MAX: u64 = 4096u64
+const NODE_KEY_MAX: u64 = 64u64
+const NODE_OUTBOX_MAX: u64 = 8_388_608u64
+const NODE_SESSION_GRACE_MS: u64 = 300_000u64
+const NODE_PAIRING_TTL_MS: u64 = 600_000u64
+const NODE_PAIRING_MAX_ATTEMPTS: u32 = 5u32
+const NODE_APPROVAL_TTL_MS: u64 = 120_000u64
+const NODE_HANDSHAKE_TIMEOUT_MS: u64 = 10_000u64
+const NODE_WRITE_TIMEOUT_MS: u64 = 30_000u64
+
+// Capability bits.
+const CAP_EXEC: u32 = 1u32
+const CAP_FILES: u32 = 2u32
+const CAP_SCREEN: u32 = 4u32
+const CAP_INPUT: u32 = 8u32
+const CAP_ALL: u32 = 15u32
+
+// Policy levels, ordered from strictest to loosest.
+const LEVEL_OFF: u8 = 0u8
+const LEVEL_WATCH: u8 = 1u8
+const LEVEL_ASK: u8 = 2u8
+const LEVEL_RULES: u8 = 3u8
+const LEVEL_FULL: u8 = 4u8
+
+// Error codes (Error message and InputResult).
+const NODE_E_BAD_REQUEST: u8 = 1u8
+const NODE_E_DENIED_POLICY: u8 = 2u8
+const NODE_E_NOT_FOUND: u8 = 3u8
+const NODE_E_OUTSIDE_ROOTS: u8 = 4u8
+const NODE_E_TOO_LARGE: u8 = 5u8
+const NODE_E_BUSY: u8 = 6u8
+const NODE_E_STALE_FENCING: u8 = 7u8
+const NODE_E_NO_LEASE: u8 = 8u8
+const NODE_E_LEASE_EXPIRED: u8 = 9u8
+const NODE_E_UNSUPPORTED: u8 = 10u8
+const NODE_E_APPROVAL_DENIED: u8 = 11u8
+const NODE_E_APPROVAL_TIMEOUT: u8 = 12u8
+const NODE_E_CANCELLED: u8 = 13u8
+const NODE_E_INTERNAL: u8 = 14u8
+const NODE_E_IO: u8 = 15u8
+const NODE_E_NOT_APPROVED: u8 = 16u8
+
+// Message types.
+const MSG_CLIENT_HELLO: u8 = 0x01u8
+const MSG_SERVER_HELLO: u8 = 0x02u8
+const MSG_PING: u8 = 0x10u8
+const MSG_PONG: u8 = 0x11u8
+const MSG_PAIR_REQUEST: u8 = 0x12u8
+const MSG_PAIR_RESULT: u8 = 0x13u8
+const MSG_SESSION_OPEN: u8 = 0x14u8
+const MSG_SESSION_READY: u8 = 0x15u8
+const MSG_EXEC_START: u8 = 0x20u8
+const MSG_EXEC_STARTED: u8 = 0x21u8
+const MSG_EXEC_OUTPUT: u8 = 0x22u8
+const MSG_EXEC_EXIT: u8 = 0x23u8
+const MSG_EXEC_CANCEL: u8 = 0x24u8
+const MSG_EXEC_CANCEL_ACK: u8 = 0x25u8
+const MSG_FILE_LIST: u8 = 0x26u8
+const MSG_FILE_LIST_RESULT: u8 = 0x27u8
+const MSG_FILE_READ: u8 = 0x28u8
+const MSG_FILE_CHUNK: u8 = 0x29u8
+const MSG_FILE_WRITE: u8 = 0x2Au8
+const MSG_FILE_WRITTEN: u8 = 0x2Bu8
+const MSG_FILE_DELETE: u8 = 0x2Cu8
+const MSG_FILE_DELETED: u8 = 0x2Du8
+const MSG_ERROR: u8 = 0x2Eu8
+const MSG_SCREENSHOT: u8 = 0x30u8
+const MSG_FRAME: u8 = 0x31u8
+const MSG_WATCH_START: u8 = 0x32u8
+const MSG_WATCH_STARTED: u8 = 0x33u8
+const MSG_WATCH_FRAME: u8 = 0x34u8
+const MSG_WATCH_STOPPED: u8 = 0x35u8
+const MSG_WATCH_STOP: u8 = 0x36u8
+const MSG_WATCH_STOP_ACK: u8 = 0x37u8
+const MSG_INPUT_EVENT: u8 = 0x38u8
+const MSG_INPUT_RESULT: u8 = 0x39u8
+const MSG_LEASE_GRANT: u8 = 0x3Au8
+const MSG_LEASE_STATE: u8 = 0x3Bu8
+const MSG_LEASE_RELEASE: u8 = 0x3Cu8
+const MSG_LEASE_REVOKE: u8 = 0x3Du8
+const MSG_APPROVAL_REQUEST: u8 = 0x3Eu8
+
+const INPUT_CLICK: u8 = 1u8
+const INPUT_KEY: u8 = 2u8
+const INPUT_TYPE: u8 = 3u8
+const INPUT_SCROLL: u8 = 4u8
+
+const LEASE_NONE: u8 = 0u8
+const LEASE_ACTIVE: u8 = 1u8
+const LEASE_TAKEN_OVER: u8 = 2u8
+const LEASE_EXPIRED: u8 = 3u8
+const LEASE_RELEASED: u8 = 4u8
+const LEASE_REVOKED: u8 = 5u8
+
+const SESSION_READY: u8 = 0u8
+const SESSION_NEEDS_PAIR: u8 = 1u8
+const SESSION_PENDING_DEVICE: u8 = 2u8
+const SESSION_PENDING_CAPS: u8 = 3u8
+const SESSION_REVOKED: u8 = 4u8
+
+const PAIR_PENDING_DEVICE: u8 = 0u8
+const PAIR_BAD_CODE: u8 = 1u8
+const PAIR_EXPIRED: u8 = 2u8
+const PAIR_TOO_MANY: u8 = 3u8
+const PAIR_REVOKED: u8 = 4u8
+const PAIR_UNSUPPORTED: u8 = 5u8
+
+struct NodeError { code: u8, text: str }
+
+fn nerr(code: u8, text: str) -> NodeError {
+    NodeError { code: code, text: text.clone() }
+}
+
+fn node_error_name(code: u8) -> str {
+    if code == NODE_E_BAD_REQUEST { "bad_request" }
+    else if code == NODE_E_DENIED_POLICY { "denied_policy" }
+    else if code == NODE_E_NOT_FOUND { "not_found" }
+    else if code == NODE_E_OUTSIDE_ROOTS { "outside_roots" }
+    else if code == NODE_E_TOO_LARGE { "too_large" }
+    else if code == NODE_E_BUSY { "busy" }
+    else if code == NODE_E_STALE_FENCING { "stale_fencing" }
+    else if code == NODE_E_NO_LEASE { "no_lease" }
+    else if code == NODE_E_LEASE_EXPIRED { "lease_expired" }
+    else if code == NODE_E_UNSUPPORTED { "unsupported" }
+    else if code == NODE_E_APPROVAL_DENIED { "approval_denied" }
+    else if code == NODE_E_APPROVAL_TIMEOUT { "approval_timeout" }
+    else if code == NODE_E_CANCELLED { "cancelled" }
+    else if code == NODE_E_INTERNAL { "internal" }
+    else if code == NODE_E_IO { "io" }
+    else if code == NODE_E_NOT_APPROVED { "not_approved" }
+    else { "unknown" }
+}
+
+fn cap_names(mask: u32) -> str {
+    let out = std.bytes.Bytes.new()
+    if mask & CAP_EXEC != 0u32 { out.push_str("exec") }
+    if mask & CAP_FILES != 0u32 {
+        if out.len() > 0u64 { out.push_byte(44u8) }
+        out.push_str("files")
+    }
+    if mask & CAP_SCREEN != 0u32 {
+        if out.len() > 0u64 { out.push_byte(44u8) }
+        out.push_str("screen")
+    }
+    if mask & CAP_INPUT != 0u32 {
+        if out.len() > 0u64 { out.push_byte(44u8) }
+        out.push_str("input")
+    }
+    out.to_str() ?? ""
+}
+
+fn parse_cap_list(text: str) -> u32 {
+    let mask: u32 = 0u32
+    for part in text.split(",") {
+        let name = part.trim()
+        if name == "exec" { mask = mask | CAP_EXEC }
+        else if name == "files" { mask = mask | CAP_FILES }
+        else if name == "screen" { mask = mask | CAP_SCREEN }
+        else if name == "input" { mask = mask | CAP_INPUT }
+        else if name == "all" { mask = CAP_ALL }
+    }
+    mask
+}
+
+fn cap_mask_valid(mask: u32) -> bool {
+    mask & ~CAP_ALL == 0u32
+}
+
+fn level_name(level: u8) -> str {
+    if level == LEVEL_OFF { "off" }
+    else if level == LEVEL_WATCH { "watch" }
+    else if level == LEVEL_ASK { "ask" }
+    else if level == LEVEL_RULES { "rules" }
+    else if level == LEVEL_FULL { "full" }
+    else { "invalid" }
+}
+
+fn parse_level(text: str) -> Option<u8> {
+    let s = text.trim()
+    if s == "off" { .Some(LEVEL_OFF) }
+    else if s == "watch" { .Some(LEVEL_WATCH) }
+    else if s == "ask" { .Some(LEVEL_ASK) }
+    else if s == "rules" { .Some(LEVEL_RULES) }
+    else if s == "full" { .Some(LEVEL_FULL) }
+    else { .None }
+}
+
+fn strictest(a: u8, b: u8) -> u8 {
+    if a < b { a } else { b }
+}
+
+// ---------- byte reading ----------
+
+fn rd_u8(mut r: std.bytes.Reader) -> u8 fails { std.Malformed } {
+    let at = r.pos()
+    r.u8() ?? fail std.Malformed { at }
+}
+
+fn rd_u16(mut r: std.bytes.Reader) -> u16 fails { std.Malformed } {
+    let at = r.pos()
+    r.u16_be() ?? fail std.Malformed { at }
+}
+
+fn rd_u32(mut r: std.bytes.Reader) -> u32 fails { std.Malformed } {
+    let at = r.pos()
+    r.u32_be() ?? fail std.Malformed { at }
+}
+
+fn rd_u64(mut r: std.bytes.Reader) -> u64 fails { std.Malformed } {
+    let at = r.pos()
+    r.u64_be() ?? fail std.Malformed { at }
+}
+
+fn rd_i32(mut r: std.bytes.Reader) -> i32 fails { std.Malformed } {
+    let at = r.pos()
+    r.i32_be() ?? fail std.Malformed { at }
+}
+
+fn rd_i64(mut r: std.bytes.Reader) -> i64 fails { std.Malformed } {
+    let at = r.pos()
+    r.i64_be() ?? fail std.Malformed { at }
+}
+
+fn rd_bytes(mut r: std.bytes.Reader, max: u64) -> Vec<u8> fails { std.Malformed } {
+    let at = r.pos()
+    let n = (r.u32_be() ?? fail std.Malformed { at }).to_u64()
+    if n > max { fail std.Malformed { at } }
+    let raw = r.take(n) ?? fail std.Malformed { at }
+    raw.to_vec()
+}
+
+fn rd_str(mut r: std.bytes.Reader, max: u64) -> str fails { std.Malformed } {
+    let at = r.pos()
+    let raw = rd_bytes(mut r, max)?
+    std.text.from_utf8_slice(raw) ?? fail std.Malformed { at }
+}
+
+fn rd_fixed32(mut r: std.bytes.Reader) -> [u8; 32] fails { std.Malformed } {
+    let at = r.pos()
+    let raw = r.take(32u64) ?? fail std.Malformed { at }
+    let out = [0u8; 32]
+    for i in 0u64..32u64 { out[i] = raw[i] }
+    out
+}
+
+fn rd_fixed16(mut r: std.bytes.Reader) -> [u8; 16] fails { std.Malformed } {
+    let at = r.pos()
+    let raw = r.take(16u64) ?? fail std.Malformed { at }
+    let out = [0u8; 16]
+    for i in 0u64..16u64 { out[i] = raw[i] }
+    out
+}
+
+fn rd_fixed64(mut r: std.bytes.Reader) -> [u8; 64] fails { std.Malformed } {
+    let at = r.pos()
+    let raw = r.take(64u64) ?? fail std.Malformed { at }
+    let out = [0u8; 64]
+    for i in 0u64..64u64 { out[i] = raw[i] }
+    out
+}
+
+fn rd_fixed12(mut r: std.bytes.Reader) -> [u8; 12] fails { std.Malformed } {
+    let at = r.pos()
+    let raw = r.take(12u64) ?? fail std.Malformed { at }
+    let out = [0u8; 12]
+    for i in 0u64..12u64 { out[i] = raw[i] }
+    out
+}
+
+fn fixed32(bs: [u8]) -> [u8; 32] requires bs.len == 32u64 {
+    let out = [0u8; 32]
+    for i in 0u64..32u64 { out[i] = bs[i] }
+    out
+}
+
+fn fixed64(bs: [u8]) -> [u8; 64] requires bs.len == 64u64 {
+    let out = [0u8; 64]
+    for i in 0u64..64u64 { out[i] = bs[i] }
+    out
+}
+
+// ---------- byte writing ----------
+
+fn push_blob(mut b: std.bytes.Bytes, data: [u8]) {
+    b.push_u32_be(data.len().to_u32())
+    b.push_bytes(data)
+}
+
+fn push_text(mut b: std.bytes.Bytes, s: str) {
+    b.push_u32_be(s.len().to_u32())
+    b.push_str(s)
+}
+
+fn push_hex32(mut b: std.bytes.Bytes, bytes: [u8]) {
+    push_text(mut b, std.enc.hex_str(bytes))
+}
+
+fn wr_u32(mut b: std.bytes.Bytes, v: u32) { b.push_u32_be(v) }
+fn wr_u64(mut b: std.bytes.Bytes, v: u64) { b.push_u64_be(v) }
+fn wr_u16(mut b: std.bytes.Bytes, v: u16) { b.push_u16_be(v) }
+fn wr_i32(mut b: std.bytes.Bytes, v: i32) { b.push_u32_be(v.to_u32()) }
+fn wr_i64(mut b: std.bytes.Bytes, v: i64) { b.push_u64_be(v.to_u64()) }
+
+fn as_u32(n: u64) -> u32 {
+    if n > 0xFFFF_FFFFu64 { 0xFFFF_FFFFu32 } else { n.to_u32() }
+}
+
+// ---------- formatting helpers ----------
+
+fn hex_of(bytes: [u8]) -> str { std.enc.hex_str(bytes) }
+
+fn hex32(bytes: [u8]) -> str { std.enc.hex_str(bytes) }
+
+fn hex_to_32(text: str) -> Option<[u8; 32]> {
+    let v = try { std.enc.hex_decode_vec(text)? } catch { std.Malformed { .. } => { return .None } }
+    if v.len() != 32u64 { return .None }
+    .Some(fixed32(v))
+}
+
+fn hex_to_16(text: str) -> Option<[u8; 16]> {
+    let v = try { std.enc.hex_decode_vec(text)? } catch { std.Malformed { .. } => { return .None } }
+    if v.len() != 16u64 { return .None }
+    let out = [0u8; 16]
+    for i in 0u64..16u64 { out[i] = v[i] }
+    .Some(out)
+}
+
+fn hex_to_bytes(text: str) -> Option<Vec<u8>> {
+    let v = try { std.enc.hex_decode_vec(text)? } catch { std.Malformed { .. } => { return .None } }
+    .Some(v)
+}
+
+fn now_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns <= 0i64 { 0u64 } else { (ns / 1_000_000i64).to_u64() }
+}
+
+fn node_rand(n: u64) -> Vec<u8> needs { std.sys.Random } fails { NodeError } {
+    try { std.sys.Random.bytes(n)? } catch {
+        std.os.Errno { .. } => fail nerr(NODE_E_INTERNAL, "system random source unavailable")
+    }
+}
+
+fn rand32() -> [u8; 32] needs { std.sys.Random } fails { NodeError } {
+    let raw = node_rand(32u64)?
+    fixed32(raw)
+}
+
+fn rand16() -> [u8; 16] needs { std.sys.Random } fails { NodeError } {
+    let raw = node_rand(16u64)?
+    let out = [0u8; 16]
+    for i in 0u64..16u64 { out[i] = raw[i] }
+    out
+}
+
+test "capability and level text round trips" {
+    assert cap_names(CAP_ALL) == "exec,files,screen,input"
+    assert cap_names(CAP_EXEC | CAP_SCREEN) == "exec,screen"
+    assert cap_names(0u32) == ""
+    assert parse_cap_list("exec,files") == (CAP_EXEC | CAP_FILES)
+    assert parse_cap_list(" all ") == CAP_ALL
+    assert parse_cap_list("exec,bogus") == CAP_EXEC
+    assert cap_mask_valid(CAP_ALL)
+    assert !cap_mask_valid(16u32)
+    for l in 0u8..=4u8 {
+        assert parse_level(level_name(l)) == .Some(l)
+    }
+    assert parse_level("bogus").is_none()
+    assert strictest(LEVEL_ASK, LEVEL_FULL) == LEVEL_ASK
+    assert strictest(LEVEL_FULL, LEVEL_WATCH) == LEVEL_WATCH
+    assert node_error_name(NODE_E_STALE_FENCING) == "stale_fencing"
+}
