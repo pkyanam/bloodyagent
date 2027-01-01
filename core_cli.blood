@@ -27,11 +27,14 @@ fn core_cli_err(text: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(text)
 }
 
-// Waits until the socket stops answering ping (or timeout_ms passes).
-fn core_wait_stopped(home: str, timeout_ms: u64) -> bool needs { std.sys.Fs, std.sys.Unix, std.sys.Clock, std.sys.Env, std.sys.Process, std.os.Libc } {
+// Waits until the core has removed its socket (or timeout_ms passes). It
+// must not ping in a loop: every ping is a client, and a client keeps the
+// core open, so polling ping would keep alive what it is waiting to stop.
+fn core_wait_stopped(home: str, timeout_ms: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let sock = core_sock_path(home.clone())
     let t0 = std.sys.Clock.now()
     while (std.sys.Clock.now() - t0) / 1_000_000u64 < timeout_ms {
-        if !core_ping(home.clone()) {
+        if !(std.sys.Fs.exists(sock.clone()) ?? false) {
             return true
         }
         comp_sleep_ms(5u64)

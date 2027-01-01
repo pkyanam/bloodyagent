@@ -382,6 +382,14 @@ fn core_finish(mut srv: CoreSrv, job: Turn, kind: str, reply: str, elapsed: u64)
 fn core_run_turn(mut srv: CoreSrv, work_in: Turn, vendor: str) -> CoreCliOut needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random, std.Unsafe, SystemCryptoOs } {
     let work = work_in.clone()
     let start = std.sys.Clock.now()
+    // Persist the claim before any model, tool or vendor call. A kill from
+    // here on leaves a claim with no answer, which restart marks unknown and
+    // never repeats, for direct chats as well as queued work.
+    let claim = event("claim", work.agent.clone(), "provider")
+    claim.parent = work.parent
+    let claimed = try { srv.book.append(srv.path.clone(), move claim)? } catch {
+        std.sys.IoError { .. } => return core_error_row("The workspace journal could not be written."),
+    }
     if !work.skill.is_empty() {
         let loaded: Result<SkillTurn, SkillFailure> = skill_activate(srv.home.clone(), work.agent.clone(), work.skill.clone())
         match loaded {
@@ -478,11 +486,6 @@ fn core_cli_dispatch(mut srv: CoreSrv, argv: Vec<str>, stdin_text: str) -> CoreC
         let job = match srv.book.open.lookup(target) {
             .Some(e) => e.clone(),
             .None => return CoreCliOut { out, code: 0u64 },
-        }
-        let claim = event("claim", job.agent.clone(), "provider")
-        claim.parent = target
-        let claimed = try { srv.book.append(srv.path.clone(), move claim)? } catch {
-            std.sys.IoError { .. } => return core_error_row("The workspace journal could not be written."),
         }
         let turn = srv.book.turn(job.clone(), srv.home.clone())
         return core_run_turn(mut srv, turn, vendor)
