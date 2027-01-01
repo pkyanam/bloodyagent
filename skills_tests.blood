@@ -3,19 +3,29 @@ namespace bloodyagent
 // Tests for skills: strict validation, malicious folders, three-stage loading,
 // sources, per-bot enabling and changed-after-approval.
 
-fn st_write(path: str, text: str) needs { std.sys.Fs, std.sys.Env } {
+// Test setup helpers report a failed write on stderr; the test then fails on
+// the missing file it expects, so a broken fixture is never silent.
+fn st_write(path: str, text: str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let parent = std.path.parent(path.clone()) ?? ""
-    if !parent.is_empty() {
-        let _ = try { std.sys.Fs.make_dir_all(parent.clone())? } catch { std.sys.IoError { .. } => {} }
+    let ok: bool = try {
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent.clone())?
+        }
+        std.sys.Fs.write_atomic(path.clone(), std.bytes.of_str(text.clone()))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
     }
-    let _ = try { std.sys.Fs.write_atomic(path.clone(), std.bytes.of_str(text.clone()))? } catch { std.sys.IoError { .. } => {} }
+    if !ok {
+        std.sys.Stdio.eprintln("test setup: could not write ${path}")
+    }
 }
 
 fn st_md(name: str, description: str, extra_fm: str, body: str) -> str {
     "---\nname: ${name}\ndescription: ${description}\n${extra_fm}---\n\n${body}\n"
 }
 
-fn st_make_skill(dir: str, name: str, description: str, extra_fm: str, body: str) needs { std.sys.Fs, std.sys.Env } {
+fn st_make_skill(dir: str, name: str, description: str, extra_fm: str, body: str) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     st_write("${dir}/${name}/SKILL.md", st_md(name, description, extra_fm, body))
 }
 
@@ -23,10 +33,25 @@ fn st_utf8(bytes: Vec<u8>) -> str {
     std.text.from_utf8(bytes) ?? ""
 }
 
-fn st_home(base: str) -> str needs { std.sys.Fs } {
+fn st_home(base: str) -> str needs { std.sys.Fs, std.sys.Stdio } {
     let home = "${base}/home"
-    let _ = try { std.sys.Fs.make_dir_all(home.clone())? } catch { std.sys.IoError { .. } => {} }
-    let _ = try { std.sys.Fs.create_dir_mode(home.clone(), 448u32)? } catch { std.sys.IoError { .. } => {} }
+    let ok: bool = try {
+        std.sys.Fs.make_dir_all(home.clone())?
+        // Private (0700). An existing directory is fine; any other error is not.
+        try { std.sys.Fs.create_dir_mode(home.clone(), 448u32)? } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind != .Exists {
+                    fail std.sys.IoError { kind, path: home.clone() }
+                }
+            }
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !ok {
+        std.sys.Stdio.eprintln("test setup: could not create ${home}")
+    }
     home
 }
 
@@ -42,7 +67,7 @@ fn st_err_scan(dir: str) -> str needs { std.sys.Fs } {
 }
 
 fn st_err_add(home: str, input: str, mode: str, bot: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
-    let res = try { skills_add(home.clone(), input.clone(), mode.clone(), bot.clone(), true)? } catch { SkillFailure { message } => return message }
+    let res = try { skills_add(home.clone(), input.clone(), mode.clone(), bot.clone(), true, "".clone())? } catch { SkillFailure { message } => return message }
     let _ = res
     "".clone()
 }
@@ -117,7 +142,7 @@ test "skills: valid skill loads in three stages and validates strictly" {
         assert scanned.files.len() == 2u64
         assert scanned.body.starts_with("# PDF tools")
         // Adding copies into the workspace and approves the exact content.
-        let add = skills_add(home.clone(), "${src}/pdf-tools".clone(), "workspace".clone(), "".clone(), true)?
+        let add = skills_add(home.clone(), "${src}/pdf-tools".clone(), "workspace".clone(), "".clone(), true, "".clone())?
         assert add.entry.approved == scanned.fingerprint
         assert add.entry.location == "${home}/skills/pdf-tools"
         // Nothing is enabled for any bot until a person grants it.
@@ -241,7 +266,7 @@ test "skills: symlinks, hidden characters, path escape, huge files and archives 
         // it was not there at install time.
         st_make_skill(root.clone(), "reader", good_desc, "", "body")
         st_write("${root}/reader/references/ok.md", "fine")
-        let _ = skills_add(home.clone(), "${root}/reader".clone(), "workspace".clone(), "".clone(), true)?
+        let _ = skills_add(home.clone(), "${root}/reader".clone(), "workspace".clone(), "".clone(), true, "".clone())?
         let _ = skills_enable(home.clone(), "reader".clone(), ["atlas".clone()].to_vec(), false)?
         assert st_read_ok(home.clone(), "atlas".clone(), "reader".clone(), "references/ok.md".clone()) == "fine"
         st_quiet("/bin/ln".clone(), ["-s".clone(), "${root}/secret.txt".clone(), "${home}/skills/reader/references/planted.md".clone()])
@@ -304,7 +329,7 @@ test "skills: a changed skill is switched off until a person reviews the differe
         let home = st_home(tmp.path())
         let root = tmp.path()
         st_make_skill(root.clone(), "notes", "Keep notes tidy. Use when asked about notes.", "", "Line one.\nLine two.")
-        let add = skills_add(home.clone(), "${root}/notes".clone(), "workspace".clone(), "".clone(), true)?
+        let add = skills_add(home.clone(), "${root}/notes".clone(), "workspace".clone(), "".clone(), true, "".clone())?
         let old_fp = add.entry.approved.clone()
         let _ = skills_enable(home.clone(), "notes".clone(), ["atlas".clone()].to_vec(), false)?
         assert skill_catalog(home.clone(), "atlas".clone()).len() == 1u64
@@ -353,7 +378,7 @@ test "skills: folder sources are read in place; bot sources and MCP offers work"
         let other = "${root}/claude/skills/commit-style"
         st_make_skill("${root}/claude/skills", "commit-style", "Write commit messages in house style. Use when committing.", "", "Use imperative mood.")
         st_write("${other}/references/style.md", "style rules")
-        let folder_add = skills_add(home.clone(), other.clone(), "folder".clone(), "".clone(), true)?
+        let folder_add = skills_add(home.clone(), other.clone(), "folder".clone(), "".clone(), true, "".clone())?
         assert folder_add.entry.source == "folder" && folder_add.entry.location == other
         assert !(std.sys.Fs.exists("${home}/skills/commit-style".clone()) ?? true)
         let _ = skills_enable(home.clone(), "commit-style".clone(), ["atlas".clone()].to_vec(), false)?
@@ -368,7 +393,7 @@ test "skills: folder sources are read in place; bot sources and MCP offers work"
         assert (std.sys.Fs.exists("${other}/SKILL.md".clone()) ?? false)
         // Bot source: copied into the bot's own folder, still needs a grant.
         st_make_skill(root.clone(), "triage", "Triage incoming bugs. Use when a bug report arrives.", "", "Steps.")
-        let bot_add = skills_add(home.clone(), "${root}/triage".clone(), "bot".clone(), "ivy".clone(), true)?
+        let bot_add = skills_add(home.clone(), "${root}/triage".clone(), "bot".clone(), "ivy".clone(), true, "".clone())?
         assert bot_add.entry.source == "bot" && bot_add.entry.owner_bot == "ivy"
         assert bot_add.entry.location == "${home}/bots/ivy/skills/triage"
         assert skill_catalog(home.clone(), "ivy".clone()).is_empty()
@@ -410,7 +435,7 @@ test "skills: folder sources are read in place; bot sources and MCP offers work"
 }
 
 fn st_try_add(home: str, input: str, mode: str) -> SkillAddResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
-    let res = try { skills_add(home.clone(), input.clone(), mode.clone(), "".clone(), true)? } catch {
+    let res = try { skills_add(home.clone(), input.clone(), mode.clone(), "".clone(), true, "".clone())? } catch {
         SkillFailure { message } => {
             dbg("st_try_add failed: ${message}")
             return SkillAddResult {}
@@ -458,5 +483,26 @@ test "skills: git sources are pinned to one commit" {
         // Non-https/file schemes are refused.
         assert !st_err_parse_git("http://example.test/x#${sha1}".clone()).is_empty()
         assert st_err_parse_git("https://example.test/x#${sha1}".clone()).is_empty()
+    }
+}
+
+test "skills: removal fails loudly when the registry cannot be updated" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodyagent-skill-reg")?
+        defer comp_test_cleanup(move tmp)
+        let home = st_home(tmp.path())
+        let root = tmp.path()
+        st_make_skill(root.clone(), "keeper", "Keeps books tidy. Use when bookkeeping.", "", "Body.")
+        let _ = skills_add(home.clone(), "${root}/keeper".clone(), "workspace".clone(), "".clone(), true, "".clone())?
+        let _ = skills_enable(home.clone(), "keeper".clone(), ["atlas".clone()].to_vec(), false)?
+        // Damage the registry (the grant store). Removing the skill must fail
+        // instead of silently leaving its grants and registry entry behind.
+        st_write("${home}/tools.json", "{not json")
+        let msg = try { skills_remove(home.clone(), "keeper".clone())?; "".clone() } catch { SkillFailure { message } => message }
+        assert msg.contains("registry entry")
+        // Nothing was half-removed: the library still lists the skill and its folder is intact.
+        let still_there = skills_load(home.clone())?
+        assert skills_find_name(still_there, "keeper".clone()) is .Some
+        assert (std.sys.Fs.exists("${home}/skills/keeper/SKILL.md".clone()) ?? false)
     }
 }

@@ -235,36 +235,6 @@ fn toolfind_phrase_score(name_words_all: Vec<str>, title_lower: str, desc_lower:
     mut_s
 }
 
-// -1 when any meaningful query token matches nothing in this tool; otherwise
-// a higher score is a better match.
-fn toolfind_score(t: ToolDef, query: str) -> i64 {
-    let q = std.text.ascii_lower_str(query.trim())
-    if q.is_empty() {
-        return 0i64
-    }
-    let qwords_all = toolfind_words(q.clone())
-    let qwords: Vec<str> = []
-    let stop = toolfind_stopwords()
-    for w in qwords_all.clone() {
-        if !stop.contains(w.clone()) {
-            qwords.push(w.clone())
-        }
-    }
-    let (name_words, title_words, desc_words, name_all, id_lower, hay) = toolfind_tool_fields(t.clone())
-    let title_lower = std.text.ascii_lower_str(t.title.clone())
-    let desc_lower = std.text.ascii_lower_str(t.description.clone())
-    let _ = hay
-    let mut_score = 0i64
-    for qw in qwords {
-        let s = toolfind_token_score(name_words.clone(), title_words.clone(), desc_words.clone(), id_lower.clone(), title_lower.clone(), desc_lower.clone(), qw.clone())
-        if s == 0i64 {
-            return -1i64
-        }
-        mut_score = mut_score + s
-    }
-    mut_score + toolfind_phrase_score(name_all, title_lower, desc_lower, qwords_all)
-}
-
 fn toolfind_first_n(tools: Vec<ToolDef>, n: u64) -> Vec<ToolDef> {
     let out: Vec<ToolDef> = []
     let k: u64 = 0u64
@@ -381,58 +351,20 @@ fn toolfind_rank(tools: Vec<ToolDef>, query: str, limit: u64) -> Vec<ToolDef> {
     out
 }
 
-// The naive baseline the registry used before ranking (whole query as a
-// substring of id/title/description, first matches in order). Kept for the
-// measurement only.
-fn toolfind_baseline(tools: Vec<ToolDef>, query: str, limit: u64) -> Vec<ToolDef> {
-    let needle = std.text.ascii_lower_str(query.trim())
-    let out: Vec<ToolDef> = []
-    for t in tools {
-        if out.len() >= limit {
-            break
-        }
-        let hay = std.text.ascii_lower_str("${t.id} ${t.title} ${t.description}")
-        if needle.is_empty() || hay.contains(needle.clone()) {
-            out.push(t.clone())
-        }
-    }
-    out
-}
-
 // ---- find_tool / describe_tool ----
 
-fn toolfind_token_estimate(bytes: u64) -> u64 {
-    // Common rule of thumb for English/code tokens: about 4 bytes per token.
-    (bytes + 3u64) / 4u64
-}
-
-fn toolfind_def_cost(t: ToolDef) -> u64 {
-    toolfind_token_estimate(t.id.len() + t.title.len() + t.description.len() + t.input_schema.len() + 40u64)
-}
-
-fn toolfind_full_cost(tools: Vec<ToolDef>) -> u64 {
-    let total: u64 = 0u64
-    for t in tools {
-        total += toolfind_def_cost(t.clone())
-    }
-    total
-}
-
-// One compact card per tool for find_tool results: id, title, one-line
-// description and a few input names. Untrusted text is cleaned to one line.
-fn toolfind_card(t: ToolDef) -> str {
-    "{\"id\":${std.json.encode(t.id)},\"title\":${std.json.encode(skill_clean_line(t.title.clone(), 80u64))},\"about\":${std.json.encode(skill_clean_line(t.description.clone(), TOOLFIND_DESC_MAX))}}"
-}
-
-fn toolfind_find_schema() -> str {
+priv fn toolfind_find_schema() -> str {
     "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"What you want to do, in plain words\"},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":10}},\"required\":[\"query\"],\"additionalProperties\":false}".clone()
 }
 
-fn toolfind_describe_schema() -> str {
+priv fn toolfind_describe_schema() -> str {
     "{\"type\":\"object\",\"properties\":{\"tool\":{\"type\":\"string\",\"description\":\"A tool id from find_tool, for example connector:github/create_issue\"}},\"required\":[\"tool\"],\"additionalProperties\":false}".clone()
 }
 
-fn tools_discovery_specs() -> Vec<bagvision.ToolSpec> {
+// The two meta-tools a bot gets instead of every schema when it can use more
+// than 20 tools (tools_visible_for(...).needs_discovery). Package-internal:
+// the bot loop in computer_agent.blood / the registry adds them to its prompt.
+priv fn tools_discovery_specs() -> Vec<bagvision.ToolSpec> {
     let out: Vec<bagvision.ToolSpec> = []
     out.push(bagvision.ToolSpec {
         name: "find_tool".clone(),
@@ -445,14 +377,6 @@ fn tools_discovery_specs() -> Vec<bagvision.ToolSpec> {
         parameters_json: toolfind_describe_schema(),
     })
     out
-}
-
-fn toolfind_card_cost(tools: Vec<ToolDef>) -> u64 {
-    let total: u64 = 0u64
-    for t in tools {
-        total += toolfind_token_estimate(toolfind_card(t.clone()).len())
-    }
-    total
 }
 
 // ---- JSON CLI helpers for `bloody tools ...` ----

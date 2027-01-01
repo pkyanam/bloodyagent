@@ -253,9 +253,9 @@ fn mt_launch(tag: u64) -> (std.sys.IoChild, u16) needs { std.sys.Process, std.sy
     fail team_error("could not start the fake Monid server")
 }
 
-fn mt_set_limits(home: str, call: u64, day: u64, bot: u64) needs { std.sys.Fs } {
+fn mt_set_limits(home: str, call: u64, day: u64, bot: u64) needs { std.sys.Fs } fails { MonidFailure } {
     let cfg = MonidConfig { per_call_micros: call, per_day_micros: day, per_bot_micros: bot, bots: [] }
-    let _ = try { monid_config_save(home.clone(), cfg)? } catch { MonidFailure { .. } => {} }
+    monid_config_save(home.clone(), cfg)?
 }
 
 fn mt_run(base: str, token: str, home: str, ep: str, input: str, bot: str, approve: bool, cap: u64, origin: str) -> MonidRunOutcome needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
@@ -407,7 +407,7 @@ test "monid: fake server covers 402, 408, 502, lost response, price change, huge
 
         // 12. Daily limit stops and reports; a person's approve does not override it.
         let spent = monid_spent_for(monid_ledger_load(home.clone())?, monid_day(comp_unix_now()), "".clone())
-        mt_set_limits(home.clone(), 50_000u64, spent + 5000u64, 1_000_000u64)
+        mt_set_limits(home.clone(), 50_000u64, spent + 5000u64, 1_000_000u64)?
         let echo_before = mt_attempts(port, "fake/echo".clone())
         let over = mt_run(base.clone(), token.clone(), home.clone(), "/echo".clone(), "{\"over\":1}".clone(), "atlas".clone(), true, 0u64, "person".clone())
         assert over.status == "stopped" && over.limit_hit == "day" && over.message.contains("Daily limit reached")
@@ -452,7 +452,7 @@ test "monid: limits under two bots at once and full access through COMPUTER's ac
 
         // Two bots share one day limit of $0.035: each $0.01 run reserves under the
         // ledger lock, a fourth is stopped, and neither bot can spend the other's budget.
-        mt_set_limits(home.clone(), 50_000u64, 35_000u64, 1_000_000u64)
+        mt_set_limits(home.clone(), 50_000u64, 35_000u64, 1_000_000u64)?
         // Atlas starts a slow $0.01 run in the background.
         let slow = mt_run(base.clone(), token.clone(), home.clone(), "/slow".clone(), "{\"who\":\"atlas\"}".clone(), "atlas".clone(), false, 0u64, "person".clone())
         // (The slow run completed first; now hold a reservation concurrently.)
@@ -483,7 +483,7 @@ test "monid: limits under two bots at once and full access through COMPUTER's ac
         let spent2 = monid_spent_for(monid_ledger_load(home.clone())?, monid_day(comp_unix_now()), "".clone())
         assert spent2 == 20_000u64
         // Per-bot limit: atlas has $0.015/day ($0.01 already spent today), ivy $1.00/day; atlas is stopped, ivy still runs.
-        mt_set_limits(home.clone(), 50_000u64, 1_000_000u64, 1_000_000u64)
+        mt_set_limits(home.clone(), 50_000u64, 1_000_000u64, 1_000_000u64)?
         let cfg = monid_config_load(home.clone())?
         let mut_cfg = cfg.clone()
         mut_cfg.bots.push(MonidBotLimit { bot: "atlas".clone(), micros: 15_000u64 })
@@ -507,7 +507,7 @@ test "monid: limits under two bots at once and full access through COMPUTER's ac
         assert !eff_outside.full
         // Default limits: $0.05 per call and $1.00 per day still apply.
         // People lookup no longer prompts for atlas, and runs without person approval.
-        mt_set_limits(home.clone(), 50_000u64, 1_000_000u64, 1_000_000u64)
+        mt_set_limits(home.clone(), 50_000u64, 1_000_000u64, 1_000_000u64)?
         let full_people = mt_run(base.clone(), token.clone(), home.clone(), "/people".clone(), "{\"fa\":1}".clone(), "atlas".clone(), false, 0u64, "person".clone())
         assert full_people.status == "completed" && full_people.full_access
         // Over the per-call limit stops (never asks, never approves).
@@ -526,21 +526,35 @@ test "monid: limits under two bots at once and full access through COMPUTER's ac
         assert outside_people.status == "needs_person" && !outside_people.full_access
         // A person sets the per-call limit to none: variable price is now allowed without a cap,
         // but daily and per-bot limits still stop.
-        mt_set_limits(home.clone(), MONID_NO_LIMIT, 1_000_000u64, 1_000_000u64)
+        mt_set_limits(home.clone(), MONID_NO_LIMIT, 1_000_000u64, 1_000_000u64)?
         let full_var_ok = mt_run(base.clone(), token.clone(), home.clone(), "/varprice".clone(), "{\"fa\":4}".clone(), "atlas".clone(), false, 0u64, "person".clone())
         assert full_var_ok.status == "completed" && full_var_ok.full_access && !full_var_ok.has_cap
         let full_np_ok = mt_run(base.clone(), token.clone(), home.clone(), "/noprice".clone(), "{\"fa\":5}".clone(), "atlas".clone(), false, 0u64, "person".clone())
         assert full_np_ok.status == "completed"
         // Daily limit under full access: stops and says so.
         let spent_now = monid_spent_for(monid_ledger_load(home.clone())?, monid_day(comp_unix_now()), "".clone())
-        mt_set_limits(home.clone(), MONID_NO_LIMIT, spent_now + 5000u64, 1_000_000u64)
+        mt_set_limits(home.clone(), MONID_NO_LIMIT, spent_now + 5000u64, 1_000_000u64)?
         let full_day = mt_run(base.clone(), token.clone(), home.clone(), "/echo".clone(), "{\"fd\":1}".clone(), "atlas".clone(), false, 0u64, "person".clone())
         assert full_day.status == "stopped" && full_day.limit_hit == "day" && full_day.message.contains("Full access limit")
         // Turning full access off restores prompts immediately.
         let off = access_turn_off(astate, "bot".clone(), "atlas".clone())?
         access_save(home.clone(), off)?
-        mt_set_limits(home.clone(), 50_000u64, 1_000_000u64, 1_000_000u64)
+        mt_set_limits(home.clone(), 50_000u64, 1_000_000u64, 1_000_000u64)?
         let after_off = mt_run(base.clone(), token.clone(), home.clone(), "/people".clone(), "{\"fa\":6}".clone(), "atlas".clone(), false, 0u64, "person".clone())
         assert after_off.status == "needs_person" && !after_off.full_access
+    }
+}
+
+test "monid: a ledger that cannot be saved is reported, never swallowed" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodyagent-monid-ledger")?
+        defer comp_test_cleanup(move tmp)
+        let home = st_home(tmp.path())
+        // Put a directory where the ledger file belongs: loading and saving must fail.
+        std.sys.Fs.make_dir_all("${home}/monid-ledger.json".clone())?
+        let rec = ledger_record("ba_x".clone(), "unknown".clone(), 10_000u64, 0u64, monid_day(comp_unix_now()), "atlas".clone())
+        assert !monid_save_record(home.clone(), rec)
+        let load_failed = try { let l = monid_ledger_load(home.clone())?; let _ = l; false } catch { MonidFailure { .. } => true }
+        assert load_failed
     }
 }
