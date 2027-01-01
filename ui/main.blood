@@ -7,7 +7,7 @@ fn events(app: Id, delay:f64) needs { Mac } {
     Mac.update(app)
 }
 
-fn run(p:Panel,app:Id) needs { Mac,std.sys.Process,std.sys.Clock } fails { std.sys.IoError } {
+fn run(mut p:Panel,app:Id) needs { Mac,std.sys.Process,std.sys.Clock,std.sys.Env } fails { std.sys.IoError } {
     let exe = std.sys.Process.self_path()?
     let dir = std.path.parent(exe) ?? "."
     let watch = spawn(dir,"bagdesktop","watch")?
@@ -36,6 +36,21 @@ fn run(p:Panel,app:Id) needs { Mac,std.sys.Process,std.sys.Clock } fails { std.s
             if next.center!=dock.center || next.top!=dock.top || next.width!=dock.width {
                 dock=next
                 fit(p,dock,if expanded {1.0} else {0.0})
+            }
+            let v = read_variants(true)
+            if v != p.tokens.variants {
+                Mac.close_window(p.window)
+                p = create_panel()
+                update_video(p, video)
+                if help {
+                    let st = read_permissions(dir)
+                    update_permissions(p, st)
+                    set_permissions(p, true)
+                } else {
+                    idle(p, control, ready, false, video)
+                    hint(p, access)
+                }
+                fit(p, dock, if expanded {1.0} else {0.0})
             }
             if help {
                 let state = read_permissions(dir)
@@ -155,7 +170,7 @@ pub fn main() {
     provide { Mac, std.sys.Host } {
         let args = std.os.args()
         if args.len() > 0u64 && args[0] == "chat" {
-            let _ = chat_main()
+            provide { ui.WindowHost } { let _ = window_main() }
             return
         }
         let pool = Mac.pool()
@@ -163,7 +178,7 @@ pub fn main() {
         let _ = Mac.policy(app,1)
         Mac.finish(app)
         let p = create_panel()
-        try { run(p,app)? } catch {
+        try { run(mut p, app)? } catch {
             std.sys.IoError { path,.. } => std.sys.Stdio.eprintln("Missing desktop helper: ${path}")
         }
         Mac.drain(pool)
