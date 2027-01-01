@@ -60,11 +60,15 @@ fn vault_backend(cfg: VaultCfg) -> str needs { SystemCryptoOs } {
     }
     if std.os.macos() {
         "keychain"
-    } else if SystemCryptoOs.ss_available() == 1u64 {
-        "secret-service"
-    } else {
-        "file"
     }
+    // The Secret Service call lives under std.os.linux() so macOS builds drop
+    // the branch (and none of the blood_ss_* symbols) before linking.
+    if std.os.linux() {
+        if SystemCryptoOs.ss_available() == 1u64 {
+            return "secret-service"
+        }
+    }
+    "file"
 }
 
 // Person-facing place, used in references ("in Keychain on this Mac").
@@ -118,12 +122,14 @@ fn vault_put(cfg: VaultCfg, account: str, value: [u8]) -> VaultOutcome needs { s
         let _ = saved
         return vault_outcome(true, 0, "")
     }
-    if backend == "secret-service" {
-        if ss_put(cfg.clone(), account.clone(), text.clone()) {
-            return vault_outcome(true, 0, "")
+    if std.os.linux() {
+        if backend == "secret-service" {
+            if ss_put(cfg.clone(), account.clone(), text.clone()) {
+                return vault_outcome(true, 0, "")
+            }
+            // Keyring refused or locked: keep the value in the owner-only
+            // encrypted file so nothing is lost; vault_get checks both.
         }
-        // Keyring refused or locked: keep the value in the owner-only encrypted
-        // file so nothing is lost; vault_get checks both.
     }
     let res = crypt_fv_set_lib(cfg.crypto_lib.clone(), cfg.dir.clone(), cfg.file.clone(), cfg.key_file.clone(), account.clone(), text.clone())
     if !res.ok {
@@ -143,15 +149,17 @@ fn vault_get(cfg: VaultCfg, account: str) -> VaultValue needs { std.sys.Fs, std.
             .None => return VaultValue { ok: true, found: false },
         }
     }
-    if backend == "secret-service" {
-        let (ok, found, text) = ss_get(cfg.clone(), account.clone())
-        if found {
-            return VaultValue { ok: true, found: true, value: std.bytes.of_str(text.clone()) }
+    if std.os.linux() {
+        if backend == "secret-service" {
+            let (ok, found, text) = ss_get(cfg.clone(), account.clone())
+            if found {
+                return VaultValue { ok: true, found: true, value: std.bytes.of_str(text.clone()) }
+            }
+            if !ok {
+                return VaultValue { ok: false, found: false, message: "Secret Service returned an oversized value" }
+            }
+            // Not in the keyring: fall through to the encrypted-file fallback.
         }
-        if !ok {
-            return VaultValue { ok: false, found: false, message: "Secret Service returned an oversized value" }
-        }
-        // Not in the keyring: fall through to the encrypted-file fallback.
     }
     let res = crypt_fv_get_lib(cfg.crypto_lib.clone(), cfg.dir.clone(), cfg.file.clone(), cfg.key_file.clone(), account.clone())
     if !res.ok {
@@ -172,13 +180,15 @@ fn vault_delete(cfg: VaultCfg, account: str) -> VaultOutcome needs { std.sys.Fs,
         let _ = gone
         return vault_outcome(true, 0, "")
     }
-    if backend == "secret-service" {
-        let _ = ss_delete(cfg.clone(), account.clone())
-        // Also remove a file-fallback copy if one exists; a vault that was
-        // never written reports "not found" rather than an error.
-        let res = crypt_fv_delete_lib(cfg.crypto_lib.clone(), cfg.dir.clone(), cfg.file.clone(), cfg.key_file.clone(), account.clone())
-        let _ = res
-        return vault_outcome(true, 0, "")
+    if std.os.linux() {
+        if backend == "secret-service" {
+            let _ = ss_delete(cfg.clone(), account.clone())
+            // Also remove a file-fallback copy if one exists; a vault that was
+            // never written reports "not found" rather than an error.
+            let res = crypt_fv_delete_lib(cfg.crypto_lib.clone(), cfg.dir.clone(), cfg.file.clone(), cfg.key_file.clone(), account.clone())
+            let _ = res
+            return vault_outcome(true, 0, "")
+        }
     }
     let res = crypt_fv_delete_lib(cfg.crypto_lib.clone(), cfg.dir.clone(), cfg.file.clone(), cfg.key_file.clone(), account.clone())
     if !res.ok {
@@ -194,7 +204,10 @@ priv fn vault_ready(cfg: VaultCfg) -> bool needs { std.Unsafe, SystemCryptoOs } 
         return std.os.macos() && kc_open() is .Some
     }
     if backend == "secret-service" {
-        return SystemCryptoOs.ss_available() == 1u64
+        if std.os.linux() {
+            return SystemCryptoOs.ss_available() == 1u64
+        }
+        return false
     }
     crypt_fv_ready_lib(cfg.crypto_lib.clone(), cfg.dir.clone(), cfg.file.clone(), cfg.key_file.clone())
 }
