@@ -25,12 +25,11 @@ service CoreApprover {
 // can assert exactly which requests reached the person prompt.
 layer CoreApprover.Fake(move allow: bool, move log_path: str): CoreApprover needs { std.sys.Fs, std.sys.Env } {
     fn approve(reason: str, digest: str) -> CoreApproval {
-        let _ = reason
         // An empty path means the test names it in BLOODYAGENT_TEST_APPROVAL_LOG.
         let path = if log_path.is_empty() { std.sys.Env.var_non_empty("BLOODYAGENT_TEST_APPROVAL_LOG") ?? "" } else { log_path.clone() }
         if !path.is_empty() {
             let old = std.sys.Fs.read_text(path.clone()) ?? ""
-            let _ = std.sys.write_text(path.clone(), "${old}${digest}\n".clone()) ?? ()
+            let _ = std.sys.write_text(path.clone(), "${old}${digest} ${reason}\n") ?? ()
         }
         if allow {
             return CoreApproval { ok: true, method: "fake".clone() }
@@ -237,7 +236,9 @@ shareable extern service CoreObjc {
     @indirect fn msg4(fp: u64, obj: u64, sel: u64, a: u64, b: u64, c: u64, d: u64) -> u64;
 }
 
-const CORE_PROMPT_READ_FD: i32 = 196i32
+// LAPolicyDeviceOwnerAuthentication: Touch ID, or the login password. 1 would
+// be Touch ID only, which a Mac without a sensor can never answer.
+const CORE_LA_POLICY: u64 = 2u64
 const CORE_PROMPT_WRITE_FD: i32 = 197i32
 
 // Block invoke function for the LocalAuthentication reply block. It has no
@@ -247,7 +248,7 @@ const CORE_PROMPT_WRITE_FD: i32 = 197i32
 pub fn core_prompt_done(block: u64, success: u64, error: u64) {
     let _ = block
     let _ = error
-    let byte: [u8] = [if success != 0u64 { 1u8 } else { 0u8 }]
+    let byte: [u8] = [if (success & 255u64) != 0u64 { 1u8 } else { 0u8 }]
     provide { std.os.Libc } {
         let _ = try { std.os.Libc.write(CORE_PROMPT_WRITE_FD, byte)? } catch { std.os.Errno { .. } => 0i64 }
     }
@@ -263,9 +264,12 @@ fn core_prompt_block(isa: u64) -> u64 needs { std.Unsafe, CoreSys, CorePrompt } 
     let m = std.ffi.MutPtr<u64>.from_raw(raw)
     m.write_at(0u64, isa)
     m.write_at(1u64, 0x1000_0000u64)
-    m.write_at(2u64, 0u64)
-    m.write_at(3u64, CorePrompt.done_fn().raw())
+    // flags and reserved share the second word; invoke is the third, the
+    // descriptor (reserved, size of the literal) the fourth.
+    m.write_at(2u64, CorePrompt.done_fn().raw())
+    m.write_at(3u64, raw + 32u64)
     m.write_at(4u64, 0u64)
+    m.write_at(5u64, 32u64)
     raw
 }
 
@@ -275,77 +279,104 @@ fn core_prompt_block(isa: u64) -> u64 needs { std.Unsafe, CoreSys, CorePrompt } 
 // as the account owner (or run bots as a separate user).
 layer CoreApprover.Live: CoreApprover needs { SystemCryptoOs, std.Unsafe, std.os.Libc, CoreSys, CorePrompt, CoreObjc } {
     fn approve(reason: str, digest: str) -> CoreApproval {
-        let _ = reason
         let _ = digest
-        if !std.os.macos() {
-            return CoreApproval { ok: false, code: "approval_unavailable".clone(), method: "" }
+        core_ask_system(reason, true)
+    }
+}
+
+// With show off, macOS puts nothing on screen and answers "no" at once. Tests
+// use that to run the real request and its reply without a person.
+fn core_ask_system(reason: str, show: bool) -> CoreApproval needs { SystemCryptoOs, std.Unsafe, std.os.Libc, CoreSys, CorePrompt, CoreObjc } {
+    if !std.os.macos() {
+        return CoreApproval { ok: false, code: "approval_unavailable".clone(), method: "not-macos" }
+    }
+    let objc = SystemCryptoOs.dlopen(c"/usr/lib/libobjc.A.dylib", 2i32)
+    let la = SystemCryptoOs.dlopen(c"/System/Library/Frameworks/LocalAuthentication.framework/LocalAuthentication", 2i32)
+    if objc == 0u64 || la == 0u64 {
+        if objc != 0u64 { let _ = SystemCryptoOs.dlclose(objc) }
+        if la != 0u64 { let _ = SystemCryptoOs.dlclose(la) }
+        return CoreApproval { ok: false, code: "approval_unavailable".clone(), method: "load-framework" }
+    }
+    defer SystemCryptoOs.dlclose(la)
+    defer SystemCryptoOs.dlclose(objc)
+    let f_class = SystemCryptoOs.dlsym(objc, c"objc_getClass")
+    let f_sel = SystemCryptoOs.dlsym(objc, c"sel_registerName")
+    let f_msg = SystemCryptoOs.dlsym(objc, c"objc_msgSend")
+    if f_class == 0u64 || f_sel == 0u64 || f_msg == 0u64 {
+        return CoreApproval { ok: false, code: "approval_unavailable".clone(), method: "find-symbols" }
+    }
+    let la_cls = CoreObjc.get_class(f_class, c"LAContext")
+    if la_cls == 0u64 {
+        return CoreApproval { ok: false, code: "approval_unavailable".clone(), method: "find-class" }
+    }
+    let s_alloc = CoreObjc.sel(f_sel, c"alloc")
+    let s_init = CoreObjc.sel(f_sel, c"init")
+    let s_can = CoreObjc.sel(f_sel, c"canEvaluatePolicy:error:")
+    let s_eval = CoreObjc.sel(f_sel, c"evaluatePolicy:localizedReason:reply:")
+    let ctx = CoreObjc.msg0(f_msg, CoreObjc.msg0(f_msg, la_cls, s_alloc), s_init)
+    if ctx == 0u64 {
+        return CoreApproval { ok: false, code: "approval_unavailable".clone(), method: "make-context" }
+    }
+    if !show {
+        let _ = CoreObjc.msg1(f_msg, ctx, CoreObjc.sel(f_sel, c"setInteractionNotAllowed:"), 1u64)
+    }
+    let can = CoreObjc.msg2(f_msg, ctx, s_can, CORE_LA_POLICY, 0u64)
+    // BOOL is one byte; the rest of the register is not defined.
+    if (can & 255u64) == 0u64 {
+        return CoreApproval { ok: false, code: "approval_unavailable".clone(), method: "cannot-evaluate" }
+    }
+    let isa = SystemCryptoOs.dlsym(objc, c"_NSConcreteGlobalBlock")
+    if isa == 0u64 {
+        let libsystem = SystemCryptoOs.dlopen(c"/usr/lib/libSystem.B.dylib", 2i32)
+        if libsystem != 0u64 {
+            isa = SystemCryptoOs.dlsym(libsystem, c"_NSConcreteGlobalBlock")
+            let _ = SystemCryptoOs.dlclose(libsystem)
         }
-        let objc = SystemCryptoOs.dlopen(c"/usr/lib/libobjc.A.dylib", 2i32)
-        let la = SystemCryptoOs.dlopen(c"/System/Library/Frameworks/LocalAuthentication.framework/LocalAuthentication", 2i32)
-        if objc == 0u64 || la == 0u64 {
-            if objc != 0u64 { let _ = SystemCryptoOs.dlclose(objc) }
-            if la != 0u64 { let _ = SystemCryptoOs.dlclose(la) }
-            return CoreApproval { ok: false, code: "approval_unavailable".clone(), method: "" }
+    }
+    if isa == 0u64 {
+        return CoreApproval { ok: false, code: "approval_unavailable".clone(), method: "block-class" }
+    }
+    let block = core_prompt_block(isa)
+    if block == 0u64 {
+        return CoreApproval { ok: false, code: "approval_unavailable".clone(), method: "block-memory" }
+    }
+    let fds = Vec.filled<i32>(2u64, 0i32)
+    if CoreSys.pipe(mut fds.slice_mut(0u64, 2u64)) != 0i32 {
+        return CoreApproval { ok: false, code: "approval_unavailable".clone(), method: "pipe" }
+    }
+    let rfd = fds[0]
+    let wfd = fds[1]
+    let _ = CoreSys.dup2(wfd, CORE_PROMPT_WRITE_FD)
+    let _ = CoreSys.close_fd(wfd)
+    let s_reason = CoreObjc.sel(f_sel, c"stringWithUTF8String:")
+    let ns_cls = CoreObjc.get_class(f_class, c"NSString")
+    let ns_reason = 0u64
+    provide { std.mem.Arena } {
+        let why = std.ffi.CStr.from_str(reason) ?? c""
+        ns_reason = CoreObjc.msg1(f_msg, ns_cls, s_reason, std.ffi.CStr.as_ptr(why))
+    }
+    // evaluatePolicy:localizedReason:reply: — the block invokes core_prompt_done.
+    let _ = CoreObjc.msg3(f_msg, ctx, s_eval, CORE_LA_POLICY, ns_reason, block)
+    let byte = Vec.filled<u8>(1u64, 0u8)
+    let n = try { std.os.Libc.read(rfd, mut byte.slice_mut(0u64, 1u64))? } catch { std.os.Errno { .. } => -1i64 }
+    let _ = CoreSys.close_fd(rfd)
+    let _ = CoreSys.close_fd(CORE_PROMPT_WRITE_FD)
+    if n == 1i64 && byte[0] == 1u8 {
+        return CoreApproval { ok: true, method: "local-authentication".clone() }
+    }
+    CoreApproval { ok: false, code: "denied".clone(), method: "local-authentication".clone() }
+}
+
+@target(os: "macos")
+test "the real macOS request gets its answer back, and no answer is never a yes" {
+    provide { SystemCryptoOs, std.Unsafe, std.os.Libc, CoreSys, CorePrompt, CoreObjc } {
+        // Twice: the first request must leave nothing behind for the next.
+        for _ in 0..2 {
+            let r = core_ask_system("check its own sign-in request", false)
+            assert !r.ok
+            // A machine without an account password has nobody to ask; any
+            // other early exit means our request is broken.
+            assert r.code == "denied" || r.method == "cannot-evaluate"
         }
-        defer SystemCryptoOs.dlclose(la)
-        defer SystemCryptoOs.dlclose(objc)
-        let f_class = SystemCryptoOs.dlsym(objc, c"objc_getClass")
-        let f_sel = SystemCryptoOs.dlsym(objc, c"sel_registerName")
-        let f_msg = SystemCryptoOs.dlsym(objc, c"objc_msgSend")
-        if f_class == 0u64 || f_sel == 0u64 || f_msg == 0u64 {
-            return CoreApproval { ok: false, code: "approval_unavailable".clone(), method: "" }
-        }
-        let la_cls = CoreObjc.get_class(f_class, c"LAContext")
-        if la_cls == 0u64 {
-            return CoreApproval { ok: false, code: "approval_unavailable".clone(), method: "" }
-        }
-        let s_alloc = CoreObjc.sel(f_sel, c"alloc")
-        let s_init = CoreObjc.sel(f_sel, c"init")
-        let s_can = CoreObjc.sel(f_sel, c"canEvaluatePolicy:error:")
-        let s_eval = CoreObjc.sel(f_sel, c"evaluatePolicy:localizedReason:reply:")
-        let ctx = CoreObjc.msg0(f_msg, CoreObjc.msg0(f_msg, la_cls, s_alloc), s_init)
-        if ctx == 0u64 {
-            return CoreApproval { ok: false, code: "approval_unavailable".clone(), method: "" }
-        }
-        // LAPolicyDeviceOwnerAuthentication (1): Touch ID, or the login password.
-        let can = CoreObjc.msg2(f_msg, ctx, s_can, 1u64, 0u64)
-        if can == 0u64 {
-            return CoreApproval { ok: false, code: "approval_unavailable".clone(), method: "" }
-        }
-        let isa = SystemCryptoOs.dlsym(objc, c"_NSConcreteGlobalBlock")
-        if isa == 0u64 {
-            let libsystem = SystemCryptoOs.dlopen(c"/usr/lib/libSystem.B.dylib", 2i32)
-            if libsystem != 0u64 {
-                isa = SystemCryptoOs.dlsym(libsystem, c"_NSConcreteGlobalBlock")
-                let _ = SystemCryptoOs.dlclose(libsystem)
-            }
-        }
-        if isa == 0u64 {
-            return CoreApproval { ok: false, code: "approval_unavailable".clone(), method: "" }
-        }
-        let block = core_prompt_block(isa)
-        if block == 0u64 {
-            return CoreApproval { ok: false, code: "approval_unavailable".clone(), method: "" }
-        }
-        let fds = Vec.filled<i32>(2u64, 0i32)
-        if CoreSys.pipe(mut fds.slice_mut(0u64, 2u64)) != 0i32 {
-            return CoreApproval { ok: false, code: "approval_unavailable".clone(), method: "" }
-        }
-        let rfd = fds[0]
-        let wfd = fds[1]
-        let _ = CoreSys.dup2(wfd, CORE_PROMPT_WRITE_FD)
-        let _ = CoreSys.close_fd(wfd)
-        let s_reason = CoreObjc.sel(f_sel, c"stringWithUTF8String:")
-        let ns_cls = CoreObjc.get_class(f_class, c"NSString")
-        let ns_reason = CoreObjc.msg1(f_msg, ns_cls, s_reason, std.ffi.CStr.as_ptr(c"Confirm this change in bloodyagent"))
-        // evaluatePolicy:localizedReason:reply: — the block invokes core_prompt_done.
-        let _ = CoreObjc.msg3(f_msg, ctx, s_eval, 1u64, ns_reason, block)
-        let byte = Vec.filled<u8>(1u64, 0u8)
-        let n = try { std.os.Libc.read(CORE_PROMPT_READ_FD, mut byte.slice_mut(0u64, 1u64))? } catch { std.os.Errno { .. } => -1i64 }
-        let _ = CoreSys.close_fd(rfd)
-        if n == 1i64 && byte[0] == 1u8 {
-            return CoreApproval { ok: true, method: "local-authentication".clone() }
-        }
-        CoreApproval { ok: false, code: "denied".clone(), method: "local-authentication".clone() }
     }
 }

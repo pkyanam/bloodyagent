@@ -180,7 +180,7 @@ fn monid_outcome_text(out: MonidRunOutcome) -> str {
 
 // ---- connect / disconnect / status ----
 
-fn monid_cli_connect(home: str, rest: Vec<str>, json: bool) needs {bloodyagent.NetworkNative,  std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Net, McpSecrets, SystemCrypto } fails { std.sys.IoError } {
+fn monid_cli_connect(home: str, rest: Vec<str>, json: bool) needs {CoreApprover, bloodyagent.NetworkNative,  std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Net, McpSecrets, SystemCrypto } fails { std.sys.IoError } {
     let use_oauth = monid_cli_flag(rest.clone(), "--oauth")
     let use_stdin = monid_cli_flag(rest.clone(), "--key-stdin")
     if !use_oauth && !use_stdin {
@@ -618,7 +618,7 @@ fn monid_cli_activity(home: str, json: bool) needs { std.sys.Stdio, std.sys.Fs, 
     }
 }
 
-fn monid_cli_limits(home: str, rest: Vec<str>, json: bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Dns, std.sys.Net, McpSecrets, SystemCrypto } fails { std.sys.IoError } {
+fn monid_cli_limits(home: str, rest: Vec<str>, json: bool) needs { CoreApprover, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Dns, std.sys.Net, McpSecrets, SystemCrypto } fails { std.sys.IoError } {
     let cfg = monid_config_load(home.clone()) ?? MonidConfig {}
     let mut_cfg = cfg.clone()
     let changed = false
@@ -697,6 +697,13 @@ fn monid_cli_limits(home: str, rest: Vec<str>, json: bool) needs { std.sys.Stdio
         }
         i += 1u64
     }
+    if changed && monid_limits_raised(cfg, mut_cfg) {
+        let no = person_confirm("raise what bots may spend with Monid to ${monid_limits_words(mut_cfg)}")
+        if !no.is_empty() {
+            monid_cli_err(json, no)?
+            std.sys.Process.exit(1)
+        }
+    }
     if changed {
         let saved = try { monid_config_save(home.clone(), mut_cfg.clone())? } catch {
             MonidFailure { message, .. } => {
@@ -721,6 +728,48 @@ fn monid_cli_limits(home: str, rest: Vec<str>, json: bool) needs { std.sys.Stdio
     }
 }
 
+// True when any cap is higher than before, for everyone or for one bot.
+fn monid_limits_raised(old: MonidConfig, new: MonidConfig) -> bool {
+    if new.per_call_micros > old.per_call_micros || new.per_day_micros > old.per_day_micros || new.per_bot_micros > old.per_bot_micros {
+        return true
+    }
+    for b in new.bots {
+        if b.micros > monid_bot_limit(old, b.bot) {
+            return true
+        }
+    }
+    false
+}
+
+fn monid_limits_words(cfg: MonidConfig) -> str {
+    let s = "${monid_limit_words(cfg.per_call_micros)} per call, ${monid_limit_words(cfg.per_day_micros)} per day, ${monid_limit_words(cfg.per_bot_micros)} per bot"
+    for b in cfg.bots {
+        s.push(", ${monid_limit_words(b.micros)} for ${person_quote(b.bot)}")
+    }
+    s
+}
+
+fn monid_limit_words(m: u64) -> str {
+    if m == MONID_NO_LIMIT { "no limit" } else { monid_usd(m) }
+}
+
+test "raising any Monid limit is noticed, lowering is not, and the words name every limit" {
+    let old = MonidConfig { per_call_micros: 50_000u64, per_day_micros: 1_000_000u64, per_bot_micros: 500_000u64 }
+    assert !monid_limits_raised(old, old)
+    let lower = old.clone()
+    lower.per_day_micros = 10_000u64
+    assert !monid_limits_raised(old, lower)
+    let free = old.clone()
+    free.per_call_micros = MONID_NO_LIMIT
+    assert monid_limits_raised(old, free) && monid_limits_words(free).starts_with("no limit per call, ")
+    let one = old.clone()
+    one.bots.push(MonidBotLimit { bot: "ivy", micros: 600_000u64 })
+    assert monid_limits_raised(old, one) && monid_limits_words(one).contains("for \"ivy\"")
+    let less = old.clone()
+    less.bots.push(MonidBotLimit { bot: "ivy", micros: 400_000u64 })
+    assert !monid_limits_raised(old, less)
+}
+
 fn monid_parse_limit_arg(raw: str) -> Option<u64> {
     let text = raw.trim()
     if text == "none" || text == "off" {
@@ -729,7 +778,7 @@ fn monid_parse_limit_arg(raw: str) -> Option<u64> {
     monid_decimal_micros(text.clone(), false)
 }
 
-fn monid_cli(args: Vec<str>) needs {bloodyagent.NetworkNative,  std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Dns, std.sys.Net, McpSecrets, SystemCrypto } fails { std.sys.IoError } {
+fn monid_cli(args: Vec<str>) needs {CoreApprover, bloodyagent.NetworkNative,  std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.sys.Dns, std.sys.Net, McpSecrets, SystemCrypto } fails { std.sys.IoError } {
     let sub = args.get_cloned(1).unwrap_or("".clone())
     let rest = if args.len() > 2u64 { args[2..].to_vec() } else { Vec.new<str>() }
     let json = monid_cli_flag(rest.clone(), "--json")

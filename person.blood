@@ -1,0 +1,94 @@
+namespace bloodyagent
+
+// Asking the person at this computer. Commands that widen what bots may do
+// call person_confirm with one plain sentence saying exactly what changes.
+// macOS shows that sentence in its own Touch ID / password sheet, after
+// "bloody is trying to". The same sentence decides nothing by itself: callers
+// build it from the values they are about to save.
+
+const PERSON_BOT_REFUSAL: str = "A bot started this command, so it cannot change what bots may do. A person has to do this in the app or at their own terminal. Nothing changed."
+
+// Empty when the person agreed; otherwise why nothing changed.
+fn person_confirm(what: str) -> str needs { std.sys.Env, std.sys.Stdio, CoreApprover } {
+    if core_user_marked(core_env_caller()) {
+        return PERSON_BOT_REFUSAL
+    }
+    let asked = CoreApprover.approve(what, "")
+    if asked.ok {
+        return ""
+    }
+    if asked.code != "approval_unavailable" {
+        return "Not approved. Nothing changed."
+    }
+    if std.os.macos() {
+        return "macOS could not ask for Touch ID or the login password here. Run this at that Mac, signed in on its screen. Nothing changed."
+    }
+    person_confirm_terminal(what)
+}
+
+// Linux has no system sheet to borrow yet. A real terminal and a typed "yes"
+// stop accidents and unattended scripts; they do not stop a program that
+// already runs as this user. The docs say to run bots as another user there.
+fn person_confirm_terminal(what: str) -> str needs { std.sys.Stdio } {
+    if !std.sys.Stdio.is_tty(0i32) {
+        return "This needs a person at a terminal. Nothing changed."
+    }
+    std.sys.Stdio.eprintln("bloody is trying to ${what}.")
+    std.sys.Stdio.eprintln("Type yes to allow it:")
+    let input = std.io.StdinLineReader.new(.{})
+    let line = input.next_line() ?? .None
+    if (line ?? "").trim() == "yes" { "" } else { "Not approved. Nothing changed." }
+}
+
+// What a command marked as started by a bot may still do with `bloody`: read
+// help, run checks, and serve its own tools. Everything else belongs to the
+// person or to the core that started the bot.
+fn person_bot_may_run(args: Vec<str>) -> bool {
+    let mode = args.get_cloned(0u64).unwrap_or("--help")
+    if mode == "--help" || mode == "help" || mode == "-h" || mode == "verify" {
+        return true
+    }
+    mode == "mcp" && args.get_cloned(1u64).unwrap_or("") == "serve"
+}
+
+// Text from elsewhere (names other machines chose, commands) on one short
+// line, in quotes, so it cannot pass itself off as part of our sentence.
+fn person_quote(text: str) -> str {
+    let clean = boat_sanitize_inline(text, 120u64).replace("\"", "'")
+    "\"${clean}\""
+}
+
+test "a command marked as started by a bot may only read help, verify and serve tools" {
+    let fine: Vec<Vec<str>> = [["help"], ["verify"], ["mcp", "serve"]]
+    for ok in fine {
+        assert person_bot_may_run(ok)
+    }
+    let refused: Vec<Vec<str>> = [["access", "full"], ["node", "policy"], ["node", "approve"], ["mcp", "add"], ["connect", "add"], ["monid", "limits"], ["secret", "keep"], ["skill", "enable"], ["approve", "4"], ["chat", "ivy", "hi"], ["core", "stop"], ["tools"]]
+    for no in refused {
+        assert !person_bot_may_run(no)
+    }
+}
+
+test "quoted text stays on one line and cannot close its own quotes" {
+    assert person_quote("Air\" and turn on everything\nnow") == "\"Air' and turn on everything now\""
+}
+
+test "person_confirm: a bot is refused before any prompt, a refusal is plain, yes is empty" {
+    provide { std.sys.SystemFs, std.sys.Env.Test, std.sys.Stdio.Capture } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodyagent-person")?
+        defer tmp.close()?
+        let log = "${tmp.path()}/asked.log"
+        provide { CoreApprover.Fake(true, log.clone()) } {
+            assert person_confirm("do this") == ""
+            std.sys.Env.Test.set(CORE_CALLER_ENV, "bot:node")
+            assert person_confirm("do this") == PERSON_BOT_REFUSAL
+            std.sys.Env.Test.set(CORE_CALLER_ENV, "")
+        }
+        // Exactly one question was asked; the bot never reached it.
+        assert (std.sys.Fs.read_text(log.clone())?).contains("do this")
+        assert (std.sys.Fs.read_text(log)?).lines().len() == 1u64
+        provide { CoreApprover.Fake(false, "${tmp.path()}/no.log") } {
+            assert person_confirm("do this").contains("Nothing changed")
+        }
+    }
+}

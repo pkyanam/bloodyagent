@@ -86,6 +86,106 @@ fn core_access_needs_power(argv: Vec<str>) -> bool {
     false
 }
 
+fn core_power_value_ok(v: str) -> bool {
+    if v.is_empty() || v.len() > 24u64 || v.starts_with("-") {
+        return false
+    }
+    for b in std.bytes.of_str(v.clone()) {
+        let fine = (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || b == 46u8
+        if !fine {
+            return false
+        }
+    }
+    true
+}
+
+// The sentence the person reads, after "bloody is trying to". It is parsed
+// the way the command itself parses, and a command line it cannot describe
+// fully is refused, so nothing is ever approved that was not shown.
+fn core_power_describe(action: str, argv: Vec<str>, id: str) -> Option<str> {
+    if action == "secret.keep" {
+        return .Some("keep the secret ${person_quote(id)} with no expiry")
+    }
+    if argv.len() < 2u64 {
+        return .None
+    }
+    let words: Vec<str> = []
+    for a in argv[2..] {
+        if a != "--json" {
+            words.push(a.clone())
+        }
+    }
+    let (scope, bot, rest) = try { access_parse_scope(words)? } catch { CompFailure { .. } => return .None }
+    let who = if scope == "bot" { "the bot ${person_quote(bot)}" } else { "every bot" }
+    if action == "access.full" {
+        if scope.is_empty() {
+            return .None
+        }
+        let until = ""
+        let others = ""
+        let i = 0u64
+        while i < rest.len() {
+            let a = rest[i]
+            if a == "--until" && i + 1u64 < rest.len() {
+                until = rest[i + 1u64].clone()
+                i += 1u64
+            } else if a.starts_with("--until=") {
+                until = a[8u64..].clone()
+            } else if a == "--include-others" {
+                others = ", also for work other people start"
+            } else if a != "--confirm" && a != "--yes" {
+                return .None
+            }
+            i += 1u64
+        }
+        until = std.text.ascii_lower_str(until.trim())
+        let how_long = if until == "1h" || until == "hour" {
+            "for one hour"
+        } else if until == "quit" {
+            "until bloodyagent quits"
+        } else if until == "off" || until == "until-off" || until == "until_off" || until == "on" {
+            "until you turn it off"
+        } else {
+            return .None
+        }
+        return .Some("turn on Full Access for ${who} ${how_long}${others}. It will act without asking you")
+    }
+    if action == "access.limits" {
+        let parts: Vec<str> = []
+        let names = ["--daily-dollars", "--call-dollars", "--computers", "--steps", "--turn-seconds", "--output-bytes"]
+        let labels = ["dollars per day", "dollars per call", "computers", "steps per turn", "seconds per turn", "bytes of output"]
+        let i = 0u64
+        while i < rest.len() {
+            let a = rest[i]
+            let eq = a.find("=") ?? a.len()
+            let at = 0u64
+            while at < names.len() && names[at] != a[0..eq] {
+                at += 1u64
+            }
+            if at == names.len() {
+                return .None
+            }
+            let value = ""
+            if eq < a.len() {
+                value = a[eq + 1u64..].clone()
+            } else {
+                i += 1u64
+                value = rest.get_cloned(i).unwrap_or("")
+            }
+            if !core_power_value_ok(value) {
+                return .None
+            }
+            parts.push("${labels[at]} ${value}")
+            i += 1u64
+        }
+        if parts.is_empty() {
+            return .None
+        }
+        return .Some("change the limits for ${who}: ${std.text.join(parts, ", ")}")
+    }
+    .None
+}
+
 // Runs the real access command and captures its stdout/stderr without ever
 // letting its error path reach Process.exit.
 fn core_access_capture(home: str, argv: Vec<str>, g_json: bool) -> CorePowerOut needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
@@ -179,6 +279,17 @@ fn core_power_execute(mut srv: CoreSrv, action: str, argv: Vec<str>, id_in: str)
     if action == "secret.reveal" || action == "secret.read" {
         return CorePowerOut { code: "forbidden".clone(), message: "There is no command that reveals a saved secret. The value stays in the vault." }
     }
+    // Turning Full Access off is always instant: it only takes power away.
+    if action == "access.off" {
+        let off = core_access_capture(srv.home.clone(), mut_argv.clone(), core_argv_has_flag(mut_argv.clone(), "--json"))
+        if off.ok {
+            let _ = core_access_sealed_after_save(srv.home.clone())
+        }
+        return off
+    }
+    let what = core_power_describe(action.clone(), mut_argv.clone(), id_in.clone()) ?? return CorePowerOut {
+        code: "bad_request".clone(), message: "These options are not clear enough to ask about. See: bloody access help. Nothing changed.",
+    }
     let now = core_now_ms()
     let expires_ms = now + CORE_APPROVAL_TTL_MS
     let nonce = core_random_nonce()
@@ -189,8 +300,7 @@ fn core_power_execute(mut srv: CoreSrv, action: str, argv: Vec<str>, id_in: str)
     if digest.is_empty() {
         return CorePowerOut { code: "approval_unavailable".clone(), message: "Could not bind the request for approval." }
     }
-    let tense = if action == "secret.keep" { "keep this secret" } else { "raise access" }
-    let approval = CoreApprover.approve("Confirm this change in bloodyagent: ${tense}".clone(), digest.clone())
+    let approval = CoreApprover.approve(what, digest.clone())
     srv.approval_calls += 1u64
     srv.last_approval_digest = digest.clone()
     srv.last_approval_until_ms = expires_ms
@@ -247,7 +357,7 @@ test "approval is single use, bound to the digest and only valid for seconds" {
     assert !core_approval_usable(d, d, 1_000u64, true, 999u64)
     assert !core_approval_usable(d, "other", 1_000u64, false, 999u64)
     assert !core_approval_usable("", d, 1_000u64, false, 999u64)
-    assert CORE_APPROVAL_TTL_MS > 0u64 && CORE_APPROVAL_TTL_MS <= 30_000u64
+    assert CORE_APPROVAL_TTL_MS > 0u64 && CORE_APPROVAL_TTL_MS <= 120_000u64
 }
 
 test "access calls split into ordinary previews and raising changes" {
@@ -264,4 +374,29 @@ test "access calls split into ordinary previews and raising changes" {
     assert core_power_action_of_argv(["access", "off", "--workspace"]) == "access.off"
     assert core_power_action_of_argv(["access", "limits", "--steps", "5"]) == "access.limits"
     assert core_power_action_of_argv(["agent", "list"]) == ""
+}
+
+priv fn core_power_say(argv: Vec<str>) -> str {
+    core_power_describe(core_power_action_of_argv(argv), argv, "") ?? "none"
+}
+
+test "the approval sheet says exactly what changes, and unclear requests are refused" {
+    assert core_power_say(["access", "full", "--bot", "ivy", "--until", "1h", "--confirm"]) == "turn on Full Access for the bot \"ivy\" for one hour. It will act without asking you"
+    assert core_power_say(["access", "full", "--workspace", "--until=off", "--include-others", "--confirm", "--json"]) == "turn on Full Access for every bot until you turn it off, also for work other people start. It will act without asking you"
+    // The last scope wins in the command, so it must win in the sentence.
+    assert core_power_say(["access", "full", "--bot", "ivy", "--workspace", "--until", "quit", "--confirm"]).contains("every bot until bloodyagent quits")
+    assert core_power_say(["access", "limits", "--steps", "50", "--daily-dollars=none"]) == "change the limits for every bot: steps per turn 50, dollars per day none"
+    let unclear: Vec<Vec<str>> = [
+        ["access", "full", "--until", "1h", "--confirm"],
+        ["access", "full", "--workspace", "--confirm"],
+        ["access", "full", "--workspace", "--until", "forever", "--confirm"],
+        ["access", "full", "--bot", "Ivy; harmless", "--until", "1h", "--confirm"],
+        ["access", "limits", "--steps", "--daily-dollars", "5"],
+        ["access", "limits", "--steps", "5 (safe)"],
+        ["access", "limits", "--surprise", "5"],
+    ]
+    for bad in unclear {
+        assert core_power_say(bad) == "none"
+    }
+    assert core_power_describe("secret.keep", [], "gh") == .Some("keep the secret \"gh\" with no expiry")
 }

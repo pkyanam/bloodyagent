@@ -134,7 +134,8 @@ power is the `power` op (and anything `power.*`):
 
 | action | used by |
 | --- | --- |
-| `access.full`, `access.off`, `access.limits` | `bloody access full --confirm`, `off`, `limits` with a limit flag |
+| `access.full`, `access.limits` | `bloody access full --confirm`, `limits` with a limit flag |
+| `access.off` | `bloody access off`: done by the core at once, never asks, because it only takes power away |
 | `access.policy`, `pair.device`, `server.local`, `source.grant`, `source.reenable` | defined; reply `not_implemented` until their commands move into the core |
 | `secret.keep` | `keep` of a saved secret; `secret.reveal`/`secret.read` are always refused |
 
@@ -144,7 +145,7 @@ power is the `power` op (and anything `power.*`):
    the protection: a bot that clears its environment still meets step 2.
 2. **Person approval.** The core itself calls `CoreApprover.approve`, bound to
    a digest of `action`, exact `argv`, a fresh 128-bit nonce and an expiry
-   15 s ahead (`CORE_APPROVAL_TTL_MS`). On macOS the live approver asks
+   two minutes ahead (`CORE_APPROVAL_TTL_MS`, which includes the time to read the sheet). On macOS the live approver asks
    LocalAuthentication (`LAContext`, `LAPolicyDeviceOwnerAuthentication`:
    Touch ID or the login password) in the core process. The approval is
    consumed once, immediately, and only if digest, nonce and time still
@@ -171,9 +172,28 @@ core; replay asks again; approval single-use and time-bound; seals fail closed.
 Not guaranteed: code already running as the same user can read the seal key
 file or call the socket; the seal and the mark stop workspace edits, accidents
 and bot-launched commands, not a same-uid attacker with full control. On
-Linux nothing here isolates two bots of the same user. The live Touch ID path
-cannot be exercised by automated tests and is unverified end to end in this
-branch (it compiles and links; the protocol around it is tested with the fake).
+Linux nothing here isolates two bots of the same user. The live request and
+its reply are tested with macOS told to show nothing (it answers "no" at
+once); a person saying yes can only be checked by hand.
+
+### Commands outside the core that also ask
+
+`person_confirm` (`person.blood`) asks the same system sheet, in the command's
+own process, before these raise anything: `bloody node approve DEVICE`,
+`bloody node policy` (a higher level, `full-access on`, `allow-exec`,
+`allow-write`, a `reset` that switches something back on), `bloody mcp add
+--stdio --approve-command`, higher `bloody monid limits`, and `bloody secret
+keep`. Lowering never asks. The sheet names the exact change; text that came
+from elsewhere is quoted on one line. Over SSH, or with nobody signed in on
+the screen, macOS cannot ask and nothing changes.
+
+On Linux there is no system sheet yet: these commands want a real terminal and
+a typed `yes`. That stops accidents and scripts, not a program already running
+as the same user. Run bots as another user there.
+
+Programs started for a bot (commands on a node, local MCP servers) carry
+`BLOODYAGENT_CALLER=bot:...`. With that mark `bloody` only prints help, runs
+`verify` and serves `bloody mcp serve`.
 
 ## What the core does not do yet
 

@@ -404,13 +404,18 @@ fn exec_env_name_of(entry: str) -> str {
 fn exec_env_pairs(extra: Vec<str>) -> Vec<str> needs { std.sys.Env } {
     let drop_names: Vec<str> = []
     for e in extra { drop_names.push(exec_env_name_of(e.clone())) }
+    drop_names.push(CORE_CALLER_ENV.clone())
     let out: Vec<str> = []
     for raw in std.os.environ_bytes() {
         let s = std.text.from_utf8_slice(raw.view_of()) ?? ""
         if s.is_empty() { continue }
         if !drop_names.contains(exec_env_name_of(s.clone())) { out.push(s) }
     }
-    for e in extra { out.push(e.clone()) }
+    for e in extra {
+        if exec_env_name_of(e.clone()) != CORE_CALLER_ENV { out.push(e.clone()) }
+    }
+    // A command a bot runs cannot use `bloody` to change what bots may do.
+    out.push("${CORE_CALLER_ENV}=bot:node")
     out
 }
 
@@ -423,8 +428,7 @@ fn spawn_exec(argv: Vec<str>, cwd: str, env: Vec<str>, has_stdin: bool) -> Optio
         i += 1u64
     }
     if !cwd.is_empty() { std.sys.in_dir(mut cmd, cwd.clone()) }
-    // An empty extra env keeps the inherited environment (no cmd.env set).
-    if !env.is_empty() { cmd.env = .Some(exec_env_pairs(env)) }
+    cmd.env = .Some(exec_env_pairs(env))
     let stdin_mode = if has_stdin { std.sys.StdinMode.Pipe } else { std.sys.StdinMode.Null }
     let opts = std.sys.SpawnOptions { stdin: stdin_mode, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: true }
     let child = try { std.sys.spawn_io(cmd, opts)? } catch { std.sys.IoError { .. } => return .None }
