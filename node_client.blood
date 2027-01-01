@@ -20,7 +20,7 @@ fn encode_session_open_msg(m: SessionOpen) -> Vec<u8> { encode_session_open(m) }
 
 // Sends SessionOpen and waits for SessionReady. On resume, the caller then
 // reads replayed records with `NodeClient.poll` until the server runs dry.
-fn client_open(fd: std.os.Fd, mut c: NodeClient, resume_token: str, have_sseq: u64, workspace_name: str, requested_caps: u32, workspace_policy: [u8; 4]) -> Option<SessionReady> needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
+priv fn client_open(fd: std.os.Fd, mut c: NodeClient, resume_token: str, have_sseq: u64, workspace_name: str, requested_caps: u32, workspace_policy: [u8; 4]) -> Option<SessionReady> needs { std.sys.Net, std.sys.Clock, std.sys.Poll } {
     let open = SessionOpen { version: NODE_PROTOCOL_VERSION, resume_token: resume_token.clone(), have_sseq, workspace_name: workspace_name.clone(), requested_caps, workspace_policy }
     if !c.channel.send(fd, MSG_SESSION_OPEN, 0u64, encode_session_open(open).view_of()) { return .None }
     let deadline = std.sys.Clock.now() + NODE_HANDSHAKE_TIMEOUT_MS * 1_000_000u64
@@ -48,19 +48,22 @@ fn client_open(fd: std.os.Fd, mut c: NodeClient, resume_token: str, have_sseq: u
     .None
 }
 
-fn NodeClient.begin_request(mut c: NodeClient) -> u64 {
+// Free functions (not associated methods) so sibling test files can call
+// these package-local request helpers by name.
+priv fn node_client_begin_request(mut c: NodeClient) -> u64 {
     let req = c.next_req
     c.next_req = req + 1u64
     req
 }
 
-fn NodeClient.send(mut c: NodeClient, fd: std.os.Fd, msg_type: u8, req: u64, body: [u8]) -> bool needs { std.sys.Net } {
+priv fn node_client_send(mut c: NodeClient, fd: std.os.Fd, msg_type: u8, req: u64, body: [u8]) -> bool needs { std.sys.Net } {
     c.channel.send(fd, msg_type, req, body)
 }
 
 // Receives one record and enforces strictly increasing sseq for numbered
-// server records. Out-of-band records carry app_seq 0.
-fn NodeClient.poll(mut c: NodeClient, fd: std.os.Fd, timeout_ms: i64) -> SealedRead needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+// server records. Out-of-band records carry app_seq 0. A free function rather
+// than a method so both this file and sibling test files can call it.
+priv fn node_client_poll(mut c: NodeClient, fd: std.os.Fd, timeout_ms: i64) -> SealedRead needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let r = c.channel.recv(fd, timeout_ms)
     if r.status != .Record { return r }
     let .Some(m) = r.msg else { return SealedRead { status: .Protocol } }
@@ -92,7 +95,7 @@ fn client_await_req(fd: std.os.Fd, mut c: NodeClient, want_req: u64, timeout_ms:
         let now = std.sys.Clock.now()
         if now >= deadline { return .None }
         let left = ((deadline - now) / 1_000_000u64).to_i64()
-        let r = c.poll(fd, if left > 250i64 { 250i64 } else { left })
+        let r = node_client_poll(mut c, fd, if left > 250i64 { 250i64 } else { left })
         if r.status == .Timeout { continue }
         if r.status != .Record { return .None }
         let .Some(m) = r.msg else { return .None }
@@ -106,11 +109,11 @@ fn client_await_req(fd: std.os.Fd, mut c: NodeClient, want_req: u64, timeout_ms:
 
 // ---------- request helpers ----------
 
-fn client_ping(fd: std.os.Fd, mut c: NodeClient, nonce: u64) -> Option<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    if !c.send(fd, MSG_PING, 0u64, encode_ping(PingMsg { nonce }).view_of()) { return .None }
+priv fn client_ping(fd: std.os.Fd, mut c: NodeClient, nonce: u64) -> Option<u64> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if !node_client_send(mut c, fd, MSG_PING, 0u64, encode_ping(PingMsg { nonce }).view_of()) { return .None }
     let deadline = std.sys.Clock.now() + 5_000_000_000u64
     while std.sys.Clock.now() < deadline {
-        let r = c.poll(fd, 250i64)
+        let r = node_client_poll(mut c, fd, 250i64)
         if r.status == .Timeout { continue }
         if r.status != .Record { return .None }
         let .Some(m) = r.msg else { return .None }
@@ -121,88 +124,94 @@ fn client_ping(fd: std.os.Fd, mut c: NodeClient, nonce: u64) -> Option<u64> need
     .None
 }
 
-fn client_exec_start(fd: std.os.Fd, mut c: NodeClient, req_id: [u8; 16], argv: Vec<str>, cwd: str, timeout_ms: u32, max_output: u32) -> (u64, bool) needs { std.sys.Net } {
-    let req = c.begin_request()
-    let msg = ExecStart { req, req_id, argv: argv.clone(), cwd: cwd.clone(), timeout_ms, max_output }
-    let ok = c.send(fd, MSG_EXEC_START, req, encode_exec_start(msg).view_of())
+priv fn client_exec_start(fd: std.os.Fd, mut c: NodeClient, req_id: [u8; 16], argv: Vec<str>, cwd: str, timeout_ms: u32, max_output: u32) -> (u64, bool) needs { std.sys.Net } {
+    client_exec_start_env(fd, mut c, req_id, argv, cwd, timeout_ms, max_output, [], false, "".clone())
+}
+
+// Runs a command with extra environment entries ("NAME=VALUE") and optional
+// stdin. Both travel inside the ExecStart record, never in argv.
+priv fn client_exec_start_env(fd: std.os.Fd, mut c: NodeClient, req_id: [u8; 16], argv: Vec<str>, cwd: str, timeout_ms: u32, max_output: u32, env: Vec<str>, has_stdin: bool, stdin: str) -> (u64, bool) needs { std.sys.Net } {
+    let req = node_client_begin_request(mut c)
+    let msg = ExecStart { req, req_id, argv: argv.clone(), cwd: cwd.clone(), timeout_ms, max_output, env: env.clone(), has_stdin, stdin: stdin.clone() }
+    let ok = node_client_send(mut c, fd, MSG_EXEC_START, req, encode_exec_start(msg).view_of())
     (req, ok)
 }
 
-fn client_exec_cancel(fd: std.os.Fd, mut c: NodeClient, req_id: [u8; 16]) -> (u64, bool) needs { std.sys.Net } {
-    let req = c.begin_request()
-    let ok = c.send(fd, MSG_EXEC_CANCEL, req, encode_exec_cancel(req, req_id).view_of())
+priv fn client_exec_cancel(fd: std.os.Fd, mut c: NodeClient, req_id: [u8; 16]) -> (u64, bool) needs { std.sys.Net } {
+    let req = node_client_begin_request(mut c)
+    let ok = node_client_send(mut c, fd, MSG_EXEC_CANCEL, req, encode_exec_cancel(req, req_id).view_of())
     (req, ok)
 }
 
-fn client_file_list(fd: std.os.Fd, mut c: NodeClient, path: str) -> (u64, bool) needs { std.sys.Net } {
-    let req = c.begin_request()
-    let ok = c.send(fd, MSG_FILE_LIST, req, encode_file_path_req(req, path).view_of())
+priv fn client_file_list(fd: std.os.Fd, mut c: NodeClient, path: str) -> (u64, bool) needs { std.sys.Net } {
+    let req = node_client_begin_request(mut c)
+    let ok = node_client_send(mut c, fd, MSG_FILE_LIST, req, encode_file_path_req(req, path).view_of())
     (req, ok)
 }
 
-fn client_file_read(fd: std.os.Fd, mut c: NodeClient, path: str, offset: u64, max: u32) -> (u64, bool) needs { std.sys.Net } {
-    let req = c.begin_request()
+priv fn client_file_read(fd: std.os.Fd, mut c: NodeClient, path: str, offset: u64, max: u32) -> (u64, bool) needs { std.sys.Net } {
+    let req = node_client_begin_request(mut c)
     let msg = FileRead { req, path: path.clone(), offset, max }
-    let ok = c.send(fd, MSG_FILE_READ, req, encode_file_read(msg).view_of())
+    let ok = node_client_send(mut c, fd, MSG_FILE_READ, req, encode_file_read(msg).view_of())
     (req, ok)
 }
 
-fn client_file_write(fd: std.os.Fd, mut c: NodeClient, path: str, mode: u8, data: Vec<u8>) -> (u64, bool) needs { std.sys.Net, std.Unsafe, bloodyagent.NodeCryptoDyn } {
-    let req = c.begin_request()
+priv fn client_file_write(fd: std.os.Fd, mut c: NodeClient, path: str, mode: u8, data: Vec<u8>) -> (u64, bool) needs { std.sys.Net, std.Unsafe, bloodyagent.NodeCryptoDyn } {
+    let req = node_client_begin_request(mut c)
     let hash = os_sha256(data.view_of())
     let msg = FileWrite { req, path: path.clone(), mode, data: data.clone(), sha256: hash }
-    let ok = c.send(fd, MSG_FILE_WRITE, req, encode_file_write(msg).view_of())
+    let ok = node_client_send(mut c, fd, MSG_FILE_WRITE, req, encode_file_write(msg).view_of())
     (req, ok)
 }
 
-fn client_file_delete(fd: std.os.Fd, mut c: NodeClient, path: str) -> (u64, bool) needs { std.sys.Net } {
-    let req = c.begin_request()
-    let ok = c.send(fd, MSG_FILE_DELETE, req, encode_file_path_req(req, path).view_of())
+priv fn client_file_delete(fd: std.os.Fd, mut c: NodeClient, path: str) -> (u64, bool) needs { std.sys.Net } {
+    let req = node_client_begin_request(mut c)
+    let ok = node_client_send(mut c, fd, MSG_FILE_DELETE, req, encode_file_path_req(req, path).view_of())
     (req, ok)
 }
 
-fn client_screenshot(fd: std.os.Fd, mut c: NodeClient, quality: u8, max_bytes: u32) -> (u64, bool) needs { std.sys.Net } {
-    let req = c.begin_request()
-    let ok = c.send(fd, MSG_SCREENSHOT, req, encode_screenshot(req, quality, max_bytes).view_of())
+priv fn client_screenshot(fd: std.os.Fd, mut c: NodeClient, quality: u8, max_bytes: u32) -> (u64, bool) needs { std.sys.Net } {
+    let req = node_client_begin_request(mut c)
+    let ok = node_client_send(mut c, fd, MSG_SCREENSHOT, req, encode_screenshot(req, quality, max_bytes).view_of())
     (req, ok)
 }
 
-fn client_watch_start(fd: std.os.Fd, mut c: NodeClient, fps: u8, quality: u8) -> (u64, bool) needs { std.sys.Net } {
-    let req = c.begin_request()
-    let ok = c.send(fd, MSG_WATCH_START, req, encode_watch_start(req, fps, quality).view_of())
+priv fn client_watch_start(fd: std.os.Fd, mut c: NodeClient, fps: u8, quality: u8) -> (u64, bool) needs { std.sys.Net } {
+    let req = node_client_begin_request(mut c)
+    let ok = node_client_send(mut c, fd, MSG_WATCH_START, req, encode_watch_start(req, fps, quality).view_of())
     (req, ok)
 }
 
-fn client_watch_stop(fd: std.os.Fd, mut c: NodeClient) -> (u64, bool) needs { std.sys.Net } {
-    let req = c.begin_request()
-    let ok = c.send(fd, MSG_WATCH_STOP, req, encode_req_only(req).view_of())
+priv fn client_watch_stop(fd: std.os.Fd, mut c: NodeClient) -> (u64, bool) needs { std.sys.Net } {
+    let req = node_client_begin_request(mut c)
+    let ok = node_client_send(mut c, fd, MSG_WATCH_STOP, req, encode_req_only(req).view_of())
     (req, ok)
 }
 
-fn client_input(fd: std.os.Fd, mut c: NodeClient, lease_id: [u8; 16], fencing: u64, kind: u8, a: i64, b: i64, text: str) -> (u64, bool) needs { std.sys.Net } {
-    let req = c.begin_request()
+priv fn client_input(fd: std.os.Fd, mut c: NodeClient, lease_id: [u8; 16], fencing: u64, kind: u8, a: i64, b: i64, text: str) -> (u64, bool) needs { std.sys.Net } {
+    let req = node_client_begin_request(mut c)
     let msg = InputEventMsg { req, lease_id, fencing, kind, a, b, text: text.clone() }
-    let ok = c.send(fd, MSG_INPUT_EVENT, req, encode_input_event(msg).view_of())
+    let ok = node_client_send(mut c, fd, MSG_INPUT_EVENT, req, encode_input_event(msg).view_of())
     (req, ok)
 }
 
-fn client_lease_grant(fd: std.os.Fd, mut c: NodeClient, lease_id: [u8; 16], bot: str, screen: str, reason: str, fencing: u64, expires_ms: u64) -> (u64, bool) needs { std.sys.Net } {
-    let req = c.begin_request()
+priv fn client_lease_grant(fd: std.os.Fd, mut c: NodeClient, lease_id: [u8; 16], bot: str, screen: str, reason: str, fencing: u64, expires_ms: u64) -> (u64, bool) needs { std.sys.Net } {
+    let req = node_client_begin_request(mut c)
     let msg = LeaseGrantMsg { req, lease_id, bot: bot.clone(), screen: screen.clone(), reason: reason.clone(), fencing, expires_ms }
-    let ok = c.send(fd, MSG_LEASE_GRANT, req, encode_lease_grant(msg).view_of())
+    let ok = node_client_send(mut c, fd, MSG_LEASE_GRANT, req, encode_lease_grant(msg).view_of())
     (req, ok)
 }
 
-fn client_lease_release(fd: std.os.Fd, mut c: NodeClient, lease_id: [u8; 16], fencing: u64) -> (u64, bool) needs { std.sys.Net } {
-    let req = c.begin_request()
+priv fn client_lease_release(fd: std.os.Fd, mut c: NodeClient, lease_id: [u8; 16], fencing: u64) -> (u64, bool) needs { std.sys.Net } {
+    let req = node_client_begin_request(mut c)
     let msg = LeaseReleaseMsg { req, lease_id, fencing }
-    let ok = c.send(fd, MSG_LEASE_RELEASE, req, encode_lease_release(msg).view_of())
+    let ok = node_client_send(mut c, fd, MSG_LEASE_RELEASE, req, encode_lease_release(msg).view_of())
     (req, ok)
 }
 
-fn client_lease_revoke(fd: std.os.Fd, mut c: NodeClient, lease_id: [u8; 16], new_fencing: u64, reason: str) -> (u64, bool) needs { std.sys.Net } {
-    let req = c.begin_request()
+priv fn client_lease_revoke(fd: std.os.Fd, mut c: NodeClient, lease_id: [u8; 16], new_fencing: u64, reason: str) -> (u64, bool) needs { std.sys.Net } {
+    let req = node_client_begin_request(mut c)
     let msg = LeaseRevokeMsg { req, lease_id, new_fencing, reason: reason.clone() }
-    let ok = c.send(fd, MSG_LEASE_REVOKE, req, encode_lease_revoke(msg).view_of())
+    let ok = node_client_send(mut c, fd, MSG_LEASE_REVOKE, req, encode_lease_revoke(msg).view_of())
     (req, ok)
 }

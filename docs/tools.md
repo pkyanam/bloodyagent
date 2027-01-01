@@ -113,3 +113,12 @@ Raw tool output and images are never journaled. Lease changes stay `kind:
   `deadline_ns`; a run that may have started must be looked up, never blindly
   repeated.
 - Journal with `tools_journal` (`source` = your source id, `tool` = stable id).
+- Skill `allowed-tools`: the skills side computes the narrowed tool-id list
+  with `skill_narrow_tools(allowed_tools, ids, command)` and the computer loop
+  enforces it through `Turn.allowed_tool_ids` (offered tools are filtered and
+  every named call is re-checked before permissions, approvals, Full access or
+  the provider). The list only narrows; an empty list means no narrowing.
+- The registry helpers that only other package files call (registration,
+  grants, lookup, visibility, result bounding, test helpers) are `priv fn`:
+  available to every file in namespace `bloodyagent`, not exported outside
+  the package.

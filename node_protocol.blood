@@ -99,9 +99,64 @@ fn decode_pair_result(body: [u8]) -> Option<PairResult> {
     let detail = rd_str(mut r, 512u64) ?? return .None
     let node_host_pub = rd_str(mut r, 4096u64) ?? return .None
     let node_id = rd_str(mut r, 64u64) ?? return .None
-    let phrase = rd_str(mut r, 32u64) ?? return .None
+    let phrase = rd_str(mut r, 128u64) ?? return .None
     if !r.is_empty() { return .None }
     .Some(PairResult { status, detail, node_host_pub, node_id, phrase })
+}
+
+// ---------- key upgrade (Ed25519 device key -> ML-DSA device key) ----------
+
+// Sent by an already registered, approved device over its Ed25519 SSH
+// connection when both sides' OpenSSH offers ssh-mldsa44-ed25519. The node
+// records the new key as pending and removes the old one when the operator
+// approves the new key once.
+struct UpgradeRequest {
+    version: u16 = 1u16
+    new_pub: str = ""
+    requested_caps: u32 = 0u32
+}
+
+fn encode_upgrade_request(m: UpgradeRequest) -> Vec<u8> {
+    let b = wb()
+    b.push_u16_be(m.version)
+    push_text(mut b, m.new_pub)
+    b.push_u32_be(m.requested_caps)
+    b.into_vec()
+}
+
+fn decode_upgrade_request(body: [u8]) -> Option<UpgradeRequest> {
+    let r = std.bytes.Reader.new(body)
+    let version = r.u16_be() ?? return .None
+    let new_pub = rd_str(mut r, 4096u64) ?? return .None
+    let requested_caps = r.u32_be() ?? return .None
+    if !r.is_empty() || !cap_mask_valid(requested_caps) || version != NODE_PROTOCOL_VERSION { return .None }
+    .Some(UpgradeRequest { version, new_pub, requested_caps })
+}
+
+struct UpgradeResult {
+    status: u8 = 0u8
+    detail: str = ""
+    new_id: str = ""
+    old_id: str = ""
+}
+
+fn encode_upgrade_result(m: UpgradeResult) -> Vec<u8> {
+    let b = wb()
+    b.push_byte(m.status)
+    push_text(mut b, m.detail)
+    push_text(mut b, m.new_id)
+    push_text(mut b, m.old_id)
+    b.into_vec()
+}
+
+fn decode_upgrade_result(body: [u8]) -> Option<UpgradeResult> {
+    let r = std.bytes.Reader.new(body)
+    let status = r.u8() ?? return .None
+    let detail = rd_str(mut r, 512u64) ?? return .None
+    let new_id = rd_str(mut r, 64u64) ?? return .None
+    let old_id = rd_str(mut r, 64u64) ?? return .None
+    if !r.is_empty() { return .None }
+    .Some(UpgradeResult { status, detail, new_id, old_id })
 }
 
 // ---------- session ----------
@@ -151,6 +206,11 @@ struct SessionReady {
     last_req: u64 = 0u64
     fencing: u64 = 0u64
     lease_active: bool = false
+    // The node's local "allow full access" switch (off by default, changed
+    // only on the node). The workspace promotes to Full only when this is on.
+    allow_full_access: bool = false
+    // True when this node's OpenSSH offers ssh-mldsa44-ed25519 keys.
+    node_pq_signatures: bool = false
 }
 
 fn encode_session_ready(m: SessionReady) -> Vec<u8> {
@@ -166,6 +226,8 @@ fn encode_session_ready(m: SessionReady) -> Vec<u8> {
     b.push_u64_be(m.last_req)
     b.push_u64_be(m.fencing)
     b.push_byte(bool_byte(m.lease_active))
+    b.push_byte(bool_byte(m.allow_full_access))
+    b.push_byte(bool_byte(m.node_pq_signatures))
     b.into_vec()
 }
 
@@ -182,8 +244,10 @@ fn decode_session_ready(body: [u8]) -> Option<SessionReady> {
     let last_req = r.u64_be() ?? return .None
     let fencing = r.u64_be() ?? return .None
     let lease_active = rd_bool(mut r) ?? return .None
+    let allow_full_access = rd_bool(mut r) ?? return .None
+    let node_pq_signatures = rd_bool(mut r) ?? return .None
     if !r.is_empty() { return .None }
-    .Some(SessionReady { state, resumed, resume_token, node_name, granted_caps, offered_caps, approval_needed, effective, last_req, fencing, lease_active })
+    .Some(SessionReady { state, resumed, resume_token, node_name, granted_caps, offered_caps, approval_needed, effective, last_req, fencing, lease_active, allow_full_access, node_pq_signatures })
 }
 
 // ---------- exec ----------
@@ -195,6 +259,42 @@ struct ExecStart {
     cwd: str = ""
     timeout_ms: u32 = 0u32
     max_output: u32 = 0u32
+    // Extra environment for this one command, as validated "NAME=VALUE"
+    // entries, and optional standard input. Secrets reach a node only here;
+    // they are never part of argv, logs or the node's journal.
+    env: Vec<str> = Vec.new<str>()
+    has_stdin: bool = false
+    stdin: str = ""
+}
+
+// Environment names: letters, digits or _, not starting with a digit.
+fn node_env_name_ok(name: str) -> bool {
+    if name.is_empty() || name.len() > 128u64 { return false }
+    let i: u64 = 0u64
+    while i < name.len() {
+        let c = name.byte(i)
+        let digit = c >= 48u8 && c <= 57u8
+        let upper = c >= 65u8 && c <= 90u8
+        let lower = c >= 97u8 && c <= 122u8
+        if i == 0u64 && digit { return false }
+        if !(digit || upper || lower || c == 95u8) { return false }
+        i += 1u64
+    }
+    true
+}
+
+// "NAME=VALUE": valid name, value under 8192 bytes and no NUL.
+fn node_env_entry_ok(entry: str) -> bool {
+    if entry.len() > NODE_EXEC_ENV_ENTRY_MAX { return false }
+    let eq = entry.find("=") ?? entry.len()
+    if eq >= entry.len() { return false }
+    if !node_env_name_ok(entry[0..eq].clone()) { return false }
+    let value = entry[eq + 1u64..entry.len()]
+    if value.len() > 8192u64 { return false }
+    for i in 0u64..value.len() {
+        if value.byte(i) == 0u8 { return false }
+    }
+    true
 }
 
 fn encode_exec_start(m: ExecStart) -> Vec<u8> {
@@ -206,6 +306,10 @@ fn encode_exec_start(m: ExecStart) -> Vec<u8> {
     push_text(mut b, m.cwd)
     b.push_u32_be(m.timeout_ms)
     b.push_u32_be(m.max_output)
+    b.push_u32_be(m.env.len().to_u32())
+    for e in m.env { push_text(mut b, e) }
+    b.push_byte(bool_byte(m.has_stdin))
+    push_text(mut b, m.stdin)
     b.into_vec()
 }
 
@@ -228,9 +332,28 @@ fn decode_exec_start(body: [u8]) -> Option<ExecStart> {
     let cwd = rd_str(mut r, NODE_MAX_PATH) ?? return .None
     let timeout_ms = r.u32_be() ?? return .None
     let max_output = r.u32_be() ?? return .None
+    let envc = (r.u32_be() ?? return .None).to_u64()
+    if envc > NODE_EXEC_ENV_MAX { return .None }
+    let env: Vec<str> = []
+    let env_bytes: u64 = 0u64
+    let j: u64 = 0u64
+    while j < envc {
+        let e = rd_str(mut r, NODE_EXEC_ENV_ENTRY_MAX) ?? return .None
+        if !node_env_entry_ok(e.clone()) { return .None }
+        env_bytes += e.len()
+        if env_bytes > 65_536u64 { return .None }
+        env.push(move e)
+        j += 1u64
+    }
+    let has_stdin = rd_bool(mut r) ?? return .None
+    let stdin = rd_str(mut r, NODE_EXEC_STDIN_MAX) ?? return .None
     if !r.is_empty() { return .None }
     if argv[0].is_empty() { return .None }
-    .Some(ExecStart { req, req_id, argv, cwd, timeout_ms, max_output })
+    if !has_stdin && !stdin.is_empty() { return .None }
+    for k in 0u64..stdin.len() {
+        if stdin.byte(k) == 0u8 { return .None }
+    }
+    .Some(ExecStart { req, req_id, argv, cwd, timeout_ms, max_output, env, has_stdin, stdin })
 }
 
 fn encode_exec_started(req: u64, req_id: [u8; 16]) -> Vec<u8> {
@@ -323,7 +446,7 @@ fn encode_exec_cancel_ack(req: u64, req_id: [u8; 16], found: bool) -> Vec<u8> {
     b.into_vec()
 }
 
-fn decode_exec_cancel_ack(body: [u8]) -> Option<(u64, [u8; 16], bool)> {
+priv fn decode_exec_cancel_ack(body: [u8]) -> Option<(u64, [u8; 16], bool)> {
     let r = std.bytes.Reader.new(body)
     let req = r.u64_be() ?? return .None
     let req_id = rd_fixed16(mut r) ?? return .None
@@ -570,7 +693,7 @@ fn decode_frame(body: [u8]) -> Option<FrameMsg> {
     .Some(FrameMsg { req, seq, captured_ms, width, height, format, data })
 }
 
-fn encode_watch_start(req: u64, fps: u8, quality: u8) -> Vec<u8> {
+priv fn encode_watch_start(req: u64, fps: u8, quality: u8) -> Vec<u8> {
     let b = wb()
     b.push_u64_be(req)
     b.push_byte(fps)
@@ -594,7 +717,7 @@ fn encode_watch_started(req: u64, fps: u8) -> Vec<u8> {
     b.into_vec()
 }
 
-fn decode_watch_started(body: [u8]) -> Option<(u64, u8)> {
+priv fn decode_watch_started(body: [u8]) -> Option<(u64, u8)> {
     let r = std.bytes.Reader.new(body)
     let req = r.u64_be() ?? return .None
     let fps = r.u8() ?? return .None
@@ -620,7 +743,7 @@ fn encode_watch_frame(m: WatchFrameMsg) -> Vec<u8> {
     b.into_vec()
 }
 
-fn decode_watch_frame(body: [u8]) -> Option<WatchFrameMsg> {
+priv fn decode_watch_frame(body: [u8]) -> Option<WatchFrameMsg> {
     let r = std.bytes.Reader.new(body)
     let seq = r.u64_be() ?? return .None
     let captured_ms = r.u64_be() ?? return .None
@@ -751,7 +874,7 @@ struct LeaseReleaseMsg {
     fencing: u64 = 0u64
 }
 
-fn encode_lease_release(m: LeaseReleaseMsg) -> Vec<u8> {
+priv fn encode_lease_release(m: LeaseReleaseMsg) -> Vec<u8> {
     let b = wb()
     b.push_u64_be(m.req)
     b.push_bytes(m.lease_id)
@@ -775,7 +898,7 @@ struct LeaseRevokeMsg {
     reason: str = ""
 }
 
-fn encode_lease_revoke(m: LeaseRevokeMsg) -> Vec<u8> {
+priv fn encode_lease_revoke(m: LeaseRevokeMsg) -> Vec<u8> {
     let b = wb()
     b.push_u64_be(m.req)
     b.push_bytes(m.lease_id)
@@ -816,7 +939,7 @@ fn encode_lease_state(m: LeaseStateMsg) -> Vec<u8> {
     b.into_vec()
 }
 
-fn decode_lease_state(body: [u8]) -> Option<LeaseStateMsg> {
+priv fn decode_lease_state(body: [u8]) -> Option<LeaseStateMsg> {
     let r = std.bytes.Reader.new(body)
     let req = r.u64_be() ?? return .None
     let state = r.u8() ?? return .None
@@ -847,7 +970,7 @@ fn encode_approval_request(m: ApprovalRequestMsg) -> Vec<u8> {
     b.into_vec()
 }
 
-fn decode_approval_request(body: [u8]) -> Option<ApprovalRequestMsg> {
+priv fn decode_approval_request(body: [u8]) -> Option<ApprovalRequestMsg> {
     let r = std.bytes.Reader.new(body)
     let approval_id = rd_fixed16(mut r) ?? return .None
     let req = r.u64_be() ?? return .None

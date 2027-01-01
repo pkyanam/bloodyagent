@@ -61,7 +61,7 @@ fn comp_spend_encode(spend: SpendStatus) -> str {
 // Refreshes cost today across the registry's Boat computers. `max_age_s` = 0
 // forces a fresh read. Never fails: ok=false with a detail when Boat usage
 // could not be read.
-fn comp_spend_status(home: str, reg: ComputerRegistry, api_url: str, org: str, max_age_s: u64) -> SpendStatus needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Net } {
+fn comp_spend_status(home: str, reg: ComputerRegistry, api_url: str, org: str, max_age_s: u64) -> SpendStatus needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let now = comp_unix_now()
     let day = comp_day_start_epoch(now)
     let limit = comp_daily_limit(reg)
@@ -91,7 +91,7 @@ fn comp_spend_status(home: str, reg: ComputerRegistry, api_url: str, org: str, m
         }
         let cs = ComputerSpend { id: entry.id.clone() }
         let ref = ProviderRef { home: home.clone(), computer: entry.clone(), api_url: api_url.clone(), org: org.clone() }
-        let sample_res = try { comp_provider_cost_today(ref, day.clone())? }
+        let sample_res = try { comp_provider_cost_today(ref, day)? }
         let sample = match sample_res {
             .Ok(value) => value
             .Err(e) => CostSample { ok: false, detail: e.message }
@@ -106,7 +106,13 @@ fn comp_spend_status(home: str, reg: ComputerRegistry, api_url: str, org: str, m
             any_fail = true
             last_detail = sample.detail.clone()
         }
-        cs.sandbox_id = try { comp_boat_ref_optional_sandbox_id(ref.clone())? } catch { CompFailure { .. } => "".clone() }
+        let sbx_res = try { comp_boat_ref_optional_sandbox_id(ref.clone())? }
+        cs.sandbox_id = match sbx_res {
+            .Ok(v) => v,
+            // No readable sandbox id means this computer has nothing to price
+            // today (cost 0, no usage call); it is listed by its computer id.
+            .Err(_) => "",
+        }
         out.per_computer.push(cs)
     }
     out.dollars_micros = total

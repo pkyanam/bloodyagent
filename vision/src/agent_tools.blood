@@ -276,7 +276,7 @@ fn agent_build_anthropic(cfg: Config, system: str, msgs: Vec<AgentMsg>, tools: V
                 b.push_byte(44)
             }
             first = false
-            last_role = "assistant".clone()
+            last_role = "assistant"
             b.push_str("{\"role\":\"assistant\",\"content\":[")
             let inner = true
             if !m.text.is_empty() {
@@ -316,7 +316,7 @@ fn agent_build_anthropic(cfg: Config, system: str, msgs: Vec<AgentMsg>, tools: V
                     b.push_byte(44)
                 }
                 first = false
-                last_role = "user".clone()
+                last_role = "user"
                 b.push_str("{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":")
                 b.push_str(std.json.encode(m.call_id))
                 b.push_str(",\"content\":")
@@ -328,7 +328,7 @@ fn agent_build_anthropic(cfg: Config, system: str, msgs: Vec<AgentMsg>, tools: V
                 b.push_byte(44)
             }
             first = false
-            last_role = "user".clone()
+            last_role = "user"
             if !m.image_b64.is_empty() {
                 b.push_str("{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":")
                 b.push_str(std.json.encode(m.text))
@@ -381,7 +381,7 @@ fn agent_text_or_empty(node: std.json.DocNode, key: str) -> str {
             return s
         }
     }
-    "".clone()
+    ""
 }
 
 fn agent_arguments_text(node: std.json.DocNode, key: str) -> str {
@@ -393,7 +393,7 @@ fn agent_arguments_text(node: std.json.DocNode, key: str) -> str {
             return v.encode()
         }
     }
-    "{}".clone()
+    "{}"
 }
 
 pub fn agent_parse_reply(api: Api, status: u16, body: str) -> ModelReply fails { Failure } {
@@ -532,7 +532,7 @@ pub fn agent_parse_reply(api: Api, status: u16, body: str) -> ModelReply fails {
                         }
                         let name = agent_text_or_empty(block, "name")
                         if !name.is_empty() {
-                            let args = if block.get("input") is .Some(inp) { inp.encode() } else { "{}".clone() }
+                            let args = if block.get("input") is .Some(inp) { inp.encode() } else { "{}" }
                             calls.push(ToolCall { id, name, arguments: args })
                         }
                     }
@@ -556,25 +556,25 @@ pub fn agent_complete(cfg: Config, system: str, msgs: Vec<AgentMsg>, tools: Vec<
         req.headers.push(Header { name: "User-Agent", value: "bloodyagent/0.3.0" })
         req.headers.push(Header { name: "x-opencode-session", value: "bloodyagent-computer-${std.perf.now_ns()}" })
     }
-    let response = transport(req, false, 45)?
+    let response = transport_body(req, 45)?
     agent_parse_reply(cfg.api, 200u16, response)?
 }
 
 test "agent tools: tool calls and results serialize for all three provider APIs" {
     let tool = ToolSpec {
-        name: "run_command".clone(),
-        description: "Run a shell command".clone(),
-        parameters_json: "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"]}".clone(),
+        name: "run_command",
+        description: "Run a shell command",
+        parameters_json: "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"]}",
     }
     let msgs: Vec<AgentMsg> = [
-        AgentMsg { role: "user".clone(), text: "list files".clone() },
-        AgentMsg { role: "assistant".clone(), text: "".clone(), calls: [ToolCall { id: "call_1".clone(), name: "run_command".clone(), arguments: "{\"command\":\"ls\"}".clone() }] },
-        AgentMsg { role: "tool".clone(), text: "a.txt\nb.txt".clone(), call_id: "call_1".clone(), name: "run_command".clone() },
+        AgentMsg { role: "user", text: "list files" },
+        AgentMsg { role: "assistant", text: "", calls: [ToolCall { id: "call_1", name: "run_command", arguments: "{\"command\":\"ls\"}" }] },
+        AgentMsg { role: "tool", text: "a.txt\nb.txt", call_id: "call_1", name: "run_command" },
     ]
-    let tools: Vec<ToolSpec> = [tool.clone()]
+    let tools: Vec<ToolSpec> = [tool]
     for api in ["chat", "responses", "anthropic"] {
         let cfg = parse_config("https://example.test/v1", "test-model", "dummy-secret", api, "", "")?
-        let req = agent_request(cfg, "You are a teammate.", msgs.clone(), tools.clone())?
+        let req = agent_request(cfg, "You are a teammate.", msgs, tools)?
         let _ = std.json.Doc.parse(req.body)?
         assert req.body.contains("run_command") && req.body.contains("list files")
         assert req.body.contains("call_1") && req.body.contains("a.txt")
@@ -623,9 +623,9 @@ test "agent tools: replies parse into text and tool calls" {
 test "agent tools: screenshot images attach as user image messages and never as text" {
     let cfg = parse_config("https://example.test/v1", "test-model", "dummy-secret", "anthropic", "", "")?
     let msgs: Vec<AgentMsg> = [
-        AgentMsg { role: "assistant".clone(), text: "".clone(), calls: [ToolCall { id: "c1".clone(), name: "screenshot".clone(), arguments: "{}".clone() }] },
-        AgentMsg { role: "tool".clone(), text: "screenshot 1280x720".clone(), call_id: "c1".clone(), name: "screenshot".clone() },
-        AgentMsg { role: "user".clone(), text: "Screenshot for tool call c1".clone(), image_b64: "iVBORw0KGgo=".clone() },
+        AgentMsg { role: "assistant", text: "", calls: [ToolCall { id: "c1", name: "screenshot", arguments: "{}" }] },
+        AgentMsg { role: "tool", text: "screenshot 1280x720", call_id: "c1", name: "screenshot" },
+        AgentMsg { role: "user", text: "Screenshot for tool call c1", image_b64: "iVBORw0KGgo=" },
     ]
     let no_tools: Vec<ToolSpec> = []
     let req = agent_request(cfg, "sys", msgs, no_tools)?
@@ -634,7 +634,7 @@ test "agent tools: screenshot images attach as user image messages and never as 
     assert req.body.contains("iVBORw0KGgo=")
     let cfg2 = parse_config("https://example.test/v1", "test-model", "dummy-secret", "chat", "", "")?
     let look: Vec<AgentMsg> = [
-        AgentMsg { role: "user".clone(), text: "look".clone(), image_b64: "iVBORw0KGgo=".clone() },
+        AgentMsg { role: "user", text: "look", image_b64: "iVBORw0KGgo=" },
     ]
     let none2: Vec<ToolSpec> = []
     let req2 = agent_request(cfg2, "sys", look.clone(), none2)?

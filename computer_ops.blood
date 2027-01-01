@@ -4,7 +4,6 @@ namespace bloodyagent
 // markers, detached command runs with polling, setup/delete flows and waiting
 // for sandbox states. Everything here uses only documented Boat endpoints.
 
-const COMP_LOCK_WAIT_MS: u64 = 150_000u64
 const COMP_CANCEL_STALE_S: u64 = 120u64
 const COMP_DEFAULT_CAPTURE: u64 = 65_536u64
 
@@ -33,6 +32,11 @@ struct CompRunOptions {
     cancel_from_ns: u64 = 0u64,
     poll_ms: u64 = 150u64,
     tool: str = "run_command",
+    // Optional for this one command only: environment variables and stdin.
+    // Secret values resolved at the last moment travel here, never in command.
+    env: Map<str, str> = Map.new<str, str>(),
+    stdin: str = "",
+    has_stdin: bool = false,
 }
 
 struct CompRunOutcome {
@@ -49,38 +53,6 @@ struct CompRunOutcome {
     command_id: str = "",
     message: str = "",
     oom_killed: bool = false,
-}
-
-fn comp_lock_acquire(dir: str, agent: str, tool: str) -> std.sys.Fs.Lock needs { std.sys.Fs, std.sys.Clock } fails { CompFailure } {
-    comp_ensure_dir(dir)?
-    let lock = try {
-        std.sys.Fs.lock_path_within(comp_lock_path(dir), std.time.millis(COMP_LOCK_WAIT_MS.to_i64()), .Exclusive)?
-    } catch {
-        std.sys.IoError { .. } => fail comp_fail("computer busy: another command holds the shared computer lock; try again", 0, "busy")
-    }
-    comp_save_holder(dir, CompHolder { agent: agent.clone(), tool: tool.clone(), since: comp_unix_now() })
-    lock
-}
-
-fn comp_clear_holder(dir: str) needs { std.sys.Fs } {
-    comp_remove_if_exists(comp_holder_path(dir)) ?? ()
-}
-
-fn comp_lock_is_held(dir: str) -> bool needs { std.sys.Fs } {
-    let path = comp_lock_path(dir)
-    if !(std.sys.Fs.exists(path) ?? false) {
-        return false
-    }
-    let probe = try { std.sys.Fs.try_lock_path(path, .Exclusive)? } catch {
-        std.sys.IoError { .. } => return false
-    }
-    match probe {
-        .Some(lock) => {
-            std.sys.Fs.Lock.release(move lock)
-            false
-        }
-        .None => true
-    }
 }
 
 fn comp_cancel_matches(dir: str, agent: str, since_ns: u64) -> bool needs { std.sys.Fs } {
@@ -155,6 +127,18 @@ fn comp_empty_status(process_id: u64) -> CompProcessStatus {
 // per-command timeout, an optional turn deadline and the workspace cancel
 // marker, killing the remote process through DELETE /commands/{processId}.
 // Returns an outcome instead of failing so the caller can report it.
+// Best effort on purpose: the run is already ending (lost contact, cancel or
+// timeout) and its outcome is reported to the caller. A failed remote kill
+// must not replace that outcome or hide it behind a provider error. Returns
+// whether the provider confirmed the kill.
+fn comp_kill_best_effort(c: CompClient, sandbox_id: str, process_id: u64) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let res = try { comp_command_kill(c, sandbox_id, process_id)? }
+    match res {
+        .Ok(killed) => killed,
+        .Err(_) => false,
+    }
+}
+
 fn comp_run_detached(c: CompClient, dir: str, sandbox_id: str, command: str, opts: CompRunOptions) -> CompRunOutcome needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
     comp_ensure_dir(dir) ?? ()
     // Terminal work is not leased: commands run in parallel across bots and
@@ -163,7 +147,7 @@ fn comp_run_detached(c: CompClient, dir: str, sandbox_id: str, command: str, opt
     if comp_cancel_matches(dir, opts.agent, opts.cancel_from_ns) || comp_stop_active_near(dir, opts.cancel_from_ns) {
         return CompRunOutcome { reason: "cancelled", message: "cancelled before the command started", duration_ms: 0u64 }
     }
-    let started = try { comp_command_detach(c, sandbox_id, command, opts.cwd)? } catch {
+    let started = try { comp_command_detach(c, sandbox_id, command, opts.cwd, opts.env.clone(), opts.stdin.clone(), opts.has_stdin)? } catch {
         CompFailure { message, .. } => return CompRunOutcome { reason: "failed", message, duration_ms: (std.sys.Clock.now() - start) / 1_000_000u64 }
     }
     let process_id = started.process_id
@@ -194,7 +178,7 @@ fn comp_run_detached(c: CompClient, dir: str, sandbox_id: str, command: str, opt
         }
         let duration = (std.sys.Clock.now() - start) / 1_000_000u64
         if poll_failed {
-            try { let _ = comp_command_kill(c, sandbox_id, process_id)? } catch { CompFailure { .. } => {} }
+            let _ = comp_kill_best_effort(c, sandbox_id, process_id)
             return CompRunOutcome {
                 reason: "failed",
                 process_id,
@@ -241,8 +225,8 @@ fn comp_run_detached(c: CompClient, dir: str, sandbox_id: str, command: str, opt
             }
         }
         if !status.running {
-            let reason = if status.status == "lost" { "lost".clone() } else { "exited".clone() }
-            let message = if reason == "lost" { "the sandbox agent lost track of the process; output comes from its on-disk logs".clone() } else { "".clone() }
+            let reason = if status.status == "lost" { "lost" } else { "exited" }
+            let message = if reason == "lost" { "the sandbox agent lost track of the process; output comes from its on-disk logs" } else { "" }
             return CompRunOutcome {
                 reason,
                 exit_code: status.exit_code,
@@ -261,7 +245,7 @@ fn comp_run_detached(c: CompClient, dir: str, sandbox_id: str, command: str, opt
         }
         let now = std.sys.Clock.now()
         if comp_cancel_matches(dir, opts.agent, opts.cancel_from_ns) || comp_stop_active_near(dir, opts.cancel_from_ns) {
-            try { let _ = comp_command_kill(c, sandbox_id, process_id)? } catch { CompFailure { .. } => {} }
+            let _ = comp_kill_best_effort(c, sandbox_id, process_id)
             comp_clear_cancel_for(dir, opts.agent)
             return CompRunOutcome {
                 reason: "cancelled",
@@ -278,7 +262,7 @@ fn comp_run_detached(c: CompClient, dir: str, sandbox_id: str, command: str, opt
             }
         }
         if now >= deadline {
-            try { let _ = comp_command_kill(c, sandbox_id, process_id)? } catch { CompFailure { .. } => {} }
+            let _ = comp_kill_best_effort(c, sandbox_id, process_id)
             return CompRunOutcome {
                 reason: "timeout",
                 process_id,
@@ -321,7 +305,7 @@ fn comp_wait_running(c: CompClient, id: str, timeout_ms: u64, poll_ms: u64) -> B
         return sandbox
     }
     if sandbox.state == "error" || sandbox.state == "cancelled" {
-        let detail = if sandbox.error.is_empty() { "".clone() } else { ": ${boat_sanitize_inline(sandbox.error, 200)}".clone() }
+        let detail = if sandbox.error.is_empty() { "" } else { ": ${boat_sanitize_inline(sandbox.error, 200)}".clone() }
         fail comp_fail("the computer entered state ${sandbox.state}${detail}", 0, sandbox.state)
     }
     fail comp_fail("the computer is still ${sandbox.state} after ${timeout_ms / 1000} s; check bloody computer status", 0, sandbox.state)

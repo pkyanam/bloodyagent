@@ -87,6 +87,16 @@ fn Book.shortcut(b:Book,name:str,msg:str,now:u64) -> Entry fails {std.sys.IoErro
     if op=="/computer" && !key.is_empty() {
         return b.message(name,msg,false)?
     }
+    // `/skill-name [request]`: the daemon checks that the skill is enabled for
+    // this bot and unchanged since review, then loads its instructions.
+    if op.starts_with("/") && op.len()>1u64 && skill_name_reason(op[1..].clone()).is_empty() && !skill_name_reserved(op[1..].clone()) {
+        let sp=msg.find(" ") ?? msg.len()
+        let request=if sp<msg.len() { msg[sp+1u64..].trim().clone() } else { "".clone() }
+        let e=event("skill",name,request)
+        e.key=op[1..].clone()
+        e.trigger="slash".clone()
+        return move e
+    }
     fail team_error("Unknown command. Use /help.")
 }
 
@@ -116,6 +126,7 @@ fn Book.activity(b:Book,e:Entry,name:str) -> Option<Row> {
     if e.kind=="request" { row.text="${e.text}\n/approve ${e.id}  ·  /deny ${e.id}  ·  5 min" }
     if e.kind=="approve" { row.text="Start Control within 60 seconds to run “${e.text}”." }
     if e.kind=="routine" { row.text="Routine ${e.key} saved. Run the daemon to process jobs." }
+    if e.kind=="skill" { row.kind="skill"; row.text=if e.text.is_empty() { "/${e.key}" } else { "/${e.key} ${e.text}" } }
     if e.kind=="claim" || e.kind=="dispatch" || e.kind=="agent" || e.kind=="proposal" || e.kind=="inference" { return .None }
     .Some(move row)
 }
@@ -129,4 +140,14 @@ test "chat commands remain separate from model replies and handoffs" {
     let queued=b.shortcut("atlas","/handoff atlas /approve 5",0)?
     assert queued.kind=="queued" && queued.text=="/approve 5"
     assert (try {b.shortcut("atlas","/approve 4 yes",0)?}).is_err()
+}
+
+test "slash skill routes to a skill turn and is not a builtin command" {
+    let b=fresh_book()
+    let s=b.shortcut("atlas","/pdf-tools merge these two files",0)?
+    assert s.kind=="skill" && s.agent=="atlas" && s.key=="pdf-tools" && s.text=="merge these two files"
+    let plain=b.shortcut("atlas","/notes",0)?
+    assert plain.kind=="skill" && plain.key=="notes" && plain.text.is_empty()
+    // Built-in commands still win.
+    assert (try { b.shortcut("atlas","/approve 1",0)? }).is_err()
 }

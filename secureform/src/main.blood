@@ -1,0 +1,811 @@
+namespace secureform
+
+// secureform — the native secure entry panel for bloodyagent secrets. It is a
+// separate, small AppKit process so it does not depend on the host window's
+// toolkit and can be presented over any host. It talks to the secret broker
+// (bloody secret form) over the owner-only Unix socket and never sees a value
+// except the ones a person types into its NSSecureTextFields.
+//
+// Safety properties:
+//  * Real NSSecureTextField inputs. No plain text copy of a value is kept.
+//  * The window is NSWindowSharingNone (excluded from screen capture and
+//    screen sharing).
+//  * Secure event input (EnableSecureEventInput) is on while the panel is key.
+//  * Key events created by software are ignored: only HID events (source pid 0)
+//    that do not carry the Mac driver's tag are accepted. Cmd/Ctrl shortcuts
+//    (paste, undo, select all) are dropped, so nothing can be pasted in.
+//  * Undo history of the field editor is removed and fields are cleared on
+//    every close, submit or cancel.
+//  * What the panel shows as the bot's words (label, reason, field labels,
+//    destination) is flattened to plain single-line text and quoted; it is
+//    never used as instructions by this program.
+
+@derive(Copy) @repr(transparent)
+struct Id { priv raw: u64 }
+@repr(C) @derive(Copy)
+struct Rect { x: f64, y: f64, w: f64, h: f64 }
+@repr(C) @derive(Copy)
+struct Size { w: f64, h: f64 }
+@repr(C) @derive(Copy)
+struct Point { x: f64, y: f64 }
+
+const DRIVER_TAG: i64 = 0x4241474445534B31i64
+const FLAG_SHIFT: u64 = 1u64 << 17u64
+const FLAG_CTRL: u64 = 1u64 << 18u64
+const FLAG_OPTION: u64 = 1u64 << 19u64
+const FLAG_CMD: u64 = 1u64 << 20u64
+const KEY_RETURN: u64 = 36u64
+const KEY_TAB: u64 = 48u64
+const KEY_ESCAPE: u64 = 53u64
+const KEY_ENTER: u64 = 76u64
+const FIELD_SOURCE_PID: u32 = 41u32
+const FIELD_SOURCE_USER_DATA: u32 = 42u32
+const WINDOW_W: f64 = 560.0
+
+extern service Fw {
+    @objc_class("NSApplication") fn app_class() -> Id
+    @objc_class("NSWindow") fn window_class() -> Id
+    @objc_class("NSView") fn view_class() -> Id
+    @objc_class("NSSecureTextField") fn secure_field_class() -> Id
+    @objc_class("NSTextField") fn text_field_class() -> Id
+    @objc_class("NSButton") fn button_class() -> Id
+    @objc_class("NSColor") fn color_class() -> Id
+    @objc_class("NSFont") fn font_class() -> Id
+    @objc_class("NSString") fn string_class() -> Id
+    @objc_class("NSEvent") fn event_class() -> Id
+    @objc_class("NSDate") fn date_class() -> Id
+    @objc_class("NSImage") fn image_class() -> Id
+
+    @objc("sharedApplication") fn shared_app(c: Id) -> Id
+    @objc("setActivationPolicy:") fn policy(a: Id, p: i64) -> bool
+    @objc("finishLaunching") fn finish(app: Id)
+    @objc("activateIgnoringOtherApps:") fn activate(app: Id, flag: bool)
+    fn pool() -> u64 = "objc_autoreleasePoolPush"
+    fn drain(p: u64) = "objc_autoreleasePoolPop"
+    fn selector(name: std.ffi.CStr) -> u64 = "sel_registerName"
+    fn enable_secure_input() = "EnableSecureEventInput"
+    fn disable_secure_input() = "DisableSecureEventInput"
+    fn cg_field(cg: u64, field: u32) -> i64 = "CGEventGetIntegerValueField"
+
+    @objc("alloc") fn alloc(c: Id) -> Id
+    @objc("init") fn obj_init(o: Id) -> Id
+    @objc("initWithFrame:") fn init_frame(o: Id, move r: Rect) -> Id
+    @objc("initWithContentRect:styleMask:backing:defer:") fn init_window(o: Id, move r: Rect, style: u64, backing: u64, deferred: bool) -> Id
+
+    @objc("setTitle:") fn set_title(o: Id, s: Id)
+    @objc("setOpaque:") fn set_opaque(o: Id, v: bool)
+    @objc("setBackgroundColor:") fn set_background(o: Id, c: Id)
+    @objc("setMovableByWindowBackground:") fn set_movable(o: Id, v: bool)
+    @objc("setLevel:") fn set_level(o: Id, v: i64)
+    @objc("setHidesOnDeactivate:") fn set_hides(o: Id, v: bool)
+    @objc("setReleasedWhenClosed:") fn set_released(o: Id, v: bool)
+    @objc("setSharingType:") fn set_sharing(o: Id, v: u64)
+    @objc("setHasShadow:") fn set_shadow(o: Id, v: bool)
+    @objc("center") fn center(o: Id)
+    @objc("makeKeyAndOrderFront:") fn key_front(o: Id, sender: Option<Id>)
+    @objc("orderFrontRegardless") fn front(o: Id)
+    @objc("makeFirstResponder:") fn first_responder(o: Id, v: Option<Id>) -> bool
+    @objc("orderOut:") fn order_out(o: Id, sender: Option<Id>)
+    @objc("close") fn close_window(o: Id)
+    @objc("isVisible") fn is_visible(o: Id) -> bool
+    @objc("isKeyWindow") fn is_key(o: Id) -> bool
+    @objc("setContentView:") fn set_content(o: Id, v: Id)
+    @objc("contentView") fn content_view(o: Id) -> Id
+    @objc("setFrame:") fn set_frame(o: Id, move r: Rect)
+    @objc("setFrame:display:") fn set_frame_display(o: Id, move r: Rect, d: bool)
+    @objc("firstResponder") fn window_first_responder(o: Id) -> Option<Id>
+
+    @objc("setWantsLayer:") fn wants_layer(o: Id, v: bool)
+    @objc("layer") fn layer_of(o: Id) -> Id
+    @objc("addSubview:") fn add_subview(parent: Id, v: Id)
+    @objc("setHidden:") fn set_hidden(o: Id, v: bool)
+    @objc("CGColor") fn cg_color(o: Id) -> Id
+    @objc("setCornerRadius:") fn set_radius(o: Id, v: f64)
+    @objc("setBorderWidth:") fn set_border(o: Id, v: f64)
+    @objc("setBorderColor:") fn set_border_color(o: Id, c: Id)
+    @objc("setMasksToBounds:") fn set_masks(o: Id, v: bool)
+    @objc("setAlphaValue:") fn set_alpha(o: Id, v: f64)
+
+    @objc("colorWithSRGBRed:green:blue:alpha:") fn rgb(cls: Id, r: f64, g: f64, b: f64, a: f64) -> Id
+    @objc("systemFontOfSize:weight:") fn font(cls: Id, size: f64, weight: f64) -> Id
+    @objc("setFont:") fn set_font(o: Id, f: Id)
+    @objc("setTextColor:") fn set_text_color(o: Id, c: Id)
+    @objc("setAlignment:") fn set_alignment(o: Id, v: i64)
+    @objc("setLineBreakMode:") fn set_break_mode(o: Id, v: i64)
+    @objc("setMaximumNumberOfLines:") fn set_lines(o: Id, v: i64)
+    @objc("cell") fn cell_of(o: Id) -> Id
+    @objc("setWraps:") fn set_wraps(o: Id, v: bool)
+    @objc("setSelectable:") fn set_selectable(o: Id, v: bool)
+    @objc("setEditable:") fn set_editable(o: Id, v: bool)
+    @objc("setBezeled:") fn set_bezeled(o: Id, v: bool)
+    @objc("setBordered:") fn set_bordered(o: Id, v: bool)
+    @objc("setDrawsBackground:") fn set_draws_bg(o: Id, v: bool)
+    @objc("setPlaceholderString:") fn set_placeholder(o: Id, s: Id)
+    @objc("setStringValue:") fn set_value(o: Id, s: Id)
+    @objc("stringValue") fn string_value(o: Id) -> Id
+    @objc("labelWithString:") fn label(cls: Id, s: Id) -> Id
+    @objc("setAccessibilityLabel:") fn set_a11y(o: Id, s: Id)
+    @objc("setToolTip:") fn set_tip(o: Id, s: Id)
+    @objc("setFocusRingType:") fn set_focus_ring(o: Id, v: u64)
+    @objc("setControlSize:") fn set_control_size(o: Id, v: i64)
+
+    @objc("setButtonType:") fn set_button_type(o: Id, v: u64)
+    @objc("setBezelStyle:") fn set_bezel(o: Id, v: i64)
+    @objc("setState:") fn set_state(o: Id, v: i64)
+    @objc("state") fn state(o: Id) -> i64
+    @objc("setKeyEquivalent:") fn set_key_equiv(o: Id, s: Id)
+    @objc("setKeyEquivalentModifierMask:") fn set_key_mask(o: Id, v: u64)
+    @objc("setEnabled:") fn set_enabled(o: Id, v: bool)
+    @objc("setContentTintColor:") fn set_tint(o: Id, c: Id)
+    @objc("imageWithSystemSymbolName:accessibilityDescription:") fn symbol(cls: Id, name: Id, desc: Id) -> Id
+    @objc("setImage:") fn set_image(o: Id, i: Id)
+    @objc("setImageScaling:") fn set_image_scaling(o: Id, v: i64)
+
+    @objc("nextEventMatchingMask:untilDate:inMode:dequeue:") fn next_event(app: Id, mask: u64, dt: Id, mode: Id, pop: bool) -> Option<Id>
+    @objc("sendEvent:") fn send_event(app: Id, ev: Id)
+    @objc("updateWindows") fn update_windows(app: Id)
+    @objc("dateWithTimeIntervalSinceNow:") fn date_now(cls: Id, interval: f64) -> Id
+    @objc("type") fn event_type(ev: Id) -> u64
+    @objc("modifierFlags") fn event_flags(ev: Id) -> u64
+    @objc("keyCode") fn event_key_code(ev: Id) -> u64
+    @objc("CGEvent") fn event_cg(ev: Id) -> Option<Id>
+    @objc("charactersIgnoringModifiers") fn event_chars(ev: Id) -> Id
+    @objc("stringWithUTF8String:") fn ns_string(cls: Id, s: std.ffi.CStr) -> Id
+    @objc("UTF8String") fn utf8(s: Id) -> std.ffi.CStr
+    @objc("undoManager") fn undo_manager(o: Id) -> Option<Id>
+    @objc("removeAllActions") fn remove_all_undo(um: Id)
+    @objc("currentEditor") fn current_editor(o: Id) -> Option<Id>
+}
+
+fn rect(x: f64, y: f64, w: f64, h: f64) -> Rect {
+    Rect { x, y, w, h }
+}
+
+fn ns(s: str) -> Id needs { Fw } {
+    provide { std.mem.Arena } {
+        match (try { std.ffi.CStr.from_str(s.clone())? }) {
+            .Ok(cs) => Fw.ns_string(Fw.string_class(), cs)
+            .Err(_) => Fw.ns_string(Fw.string_class(), c"")
+        }
+    }
+}
+
+fn color(r: f64, g: f64, b: f64, a: f64) -> Id needs { Fw } {
+    Fw.rgb(Fw.color_class(), r, g, b, a)
+}
+
+// ---- Layout data ----
+
+struct ReqField {
+    name: str,
+    label: str,
+    where_text: str,
+    short: str,
+    shared: bool = false,
+    // True when the destination is a paired node: the value will be sent to
+    // that machine (a different computer) over SSH.
+    node: bool = false,
+    machine: str = "",
+}
+
+struct Req {
+    id: str = "",
+    label: str = "",
+    bot: str = "",
+    reason: str = "",
+    single_use: bool = false,
+    kept: bool = false,
+    gone_by: str = "",
+    fields: Vec<ReqField> = [],
+}
+
+struct Form {
+    win: Id,
+    root: Id,
+    fields: Vec<Id>,
+    save: Id,
+    cancel: Id,
+    keep: Id,
+    error: Id,
+    req: Req,
+    focus: u64 = 0u64,
+    secure_on: bool = false,
+    open: bool = false,
+}
+
+// Plain single-line text for anything a bot wrote. Control characters and
+// bidi overrides are dropped, length is bounded; the panel shows it in quotes.
+fn flatten_bot_text(text: str, max_bytes: u64) -> str {
+    let flat = boat_flat(text.clone(), max_bytes)
+    flat
+}
+
+fn boat_flat(text: str, max_bytes: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < text.len() && b.len() < max_bytes {
+        let c = text.byte(i)
+        if c == 10u8 || c == 13u8 || c == 9u8 {
+            b.push_byte(32u8)
+            i += 1u64
+        } else if c < 32u8 || c == 127u8 {
+            i += 1u64
+        } else if c == 0xE2u8 && i + 2u64 < text.len() {
+            let b1 = text.byte(i + 1u64)
+            let b2 = text.byte(i + 2u64)
+            if b1 == 0x80u8 && (b2 == 0xAEu8 || b2 == 0x8Eu8 || b2 == 0x8Fu8 || b2 == 0xAAu8 || b2 == 0xABu8 || b2 == 0xACu8 || b2 == 0xADu8 || b2 == 0x8Bu8 || b2 == 0x8Cu8 || b2 == 0x8Du8 || b2 == 0x8Au8) {
+                i += 3u64
+            } else {
+                b.push_byte(c)
+                i += 1u64
+            }
+        } else {
+            b.push_byte(c)
+            i += 1u64
+        }
+    }
+    b.to_str() ?? ""
+}
+
+fn req_from_json(reply: str) -> Req {
+    let empty = Req {}
+    let doc = try { std.json.Doc.parse(reply.clone())? } catch {
+        std.json.Bad { .. } => return empty
+    }
+    let root = doc.root()
+    let pending = match root.get("pending") {
+        .Some(p) => p
+        .None => return empty,
+    }
+    if !pending.is_object() {
+        return empty
+    }
+    let r = Req {}
+    r.id = json_str(pending, "id")
+    r.label = flatten_bot_text(json_str(pending, "label"), 120u64)
+    r.bot = flatten_bot_text(json_str(pending, "bot"), 40u64)
+    r.reason = flatten_bot_text(json_str(pending, "reason"), 400u64)
+    r.single_use = json_bool(pending, "singleUse", false)
+    r.gone_by = flatten_bot_text(json_str(pending, "goneBy"), 60u64)
+    if pending.get("fields") is .Some(list) {
+        if list.is_array() {
+            let elems = list.elems()
+            loop {
+                let next = elems.next(list)
+                if next is .Some(item) {
+                    let f = ReqField {
+                        name: json_str(item, "name"),
+                        label: flatten_bot_text(json_str(item, "label"), 60u64),
+                        where_text: flatten_bot_text(json_str(item, "where"), 160u64),
+                        short: flatten_bot_text(json_str(item, "short"), 80u64),
+                        shared: json_bool(item, "shared", false),
+                        node: json_bool(item, "node", false),
+                        machine: flatten_bot_text(json_str(item, "machine"), 80u64),
+                    }
+                    if r.fields.len() < 8u64 && !f.name.is_empty() {
+                        r.fields.push(f)
+                    }
+                } else {
+                    break
+                }
+            }
+        }
+    }
+    r
+}
+
+fn json_str(node: std.json.DocNode, key: str) -> str {
+    if node.get(key) is .Some(v) {
+        if v.as_str() is .Some(s) {
+            return s.clone()
+        }
+    }
+    ""
+}
+
+fn json_bool(node: std.json.DocNode, key: str, fallback: bool) -> bool {
+    if node.get(key) is .Some(v) {
+        if v.as_bool() is .Some(b) {
+            return b
+        }
+    }
+    fallback
+}
+
+// ---- Widgets ----
+
+fn make_label(parent: Id, r: Rect, text: str, size: f64, weight: f64, tone: Id) -> Id needs { Fw } {
+    let v = Fw.label(Fw.text_field_class(), ns(text.clone()))
+    Fw.init_frame(v, r)
+    Fw.set_font(v, Fw.font(Fw.font_class(), size, weight))
+    Fw.set_text_color(v, tone)
+    Fw.set_wraps(Fw.cell_of(v), true)
+    Fw.set_selectable(v, false)
+    Fw.set_break_mode(v, 0i64)
+    Fw.add_subview(parent, v)
+    v
+}
+
+fn make_button(parent: Id, r: Rect, title: str, tone: Id, text_tone: Id, primary: bool) -> Id needs { Fw } {
+    let v = Fw.init_frame(Fw.alloc(Fw.button_class()), r)
+    Fw.set_button_type(v, 1u64)
+    Fw.set_bezel(v, 1i64)
+    Fw.set_bordered(v, false)
+    Fw.set_enabled(v, true)
+    Fw.set_title(v, ns(title.clone()))
+    Fw.set_font(v, Fw.font(Fw.font_class(), 13.0, 0.23))
+    Fw.set_a11y(v, ns(title.clone()))
+    if primary {
+        Fw.wants_layer(v, true)
+        let layer = Fw.layer_of(v)
+        Fw.set_radius(layer, 8.0)
+        Fw.set_masks(layer, true)
+        Fw.set_background(v, tone)
+        Fw.set_tint(v, text_tone)
+    }
+    Fw.add_subview(parent, v)
+    v
+}
+
+fn make_secure_field(parent: Id, r: Rect, placeholder: str, a11y: str) -> Id needs { Fw } {
+    let v = Fw.init_frame(Fw.alloc(Fw.secure_field_class()), r)
+    Fw.set_font(v, Fw.font(Fw.font_class(), 14.0, 0.0))
+    Fw.set_placeholder(v, ns(placeholder.clone()))
+    Fw.set_a11y(v, ns(a11y.clone()))
+    Fw.set_focus_ring(v, 0u64)
+    Fw.add_subview(parent, v)
+    v
+}
+
+fn panel_background(parent: Id, r: Rect, dark: bool) -> Id needs { Fw } {
+    let v = Fw.init_frame(Fw.alloc(Fw.view_class()), r)
+    Fw.wants_layer(v, true)
+    let layer = Fw.layer_of(v)
+    Fw.set_radius(layer, 14.0)
+    Fw.set_masks(layer, true)
+    if dark {
+        Fw.set_background(v, color(0.11, 0.11, 0.125, 1.0))
+    } else {
+        Fw.set_background(v, color(0.985, 0.985, 0.978, 1.0))
+    }
+    Fw.add_subview(parent, v)
+    v
+}
+
+// ---- Panel ----
+
+fn clear_panel(mut form: Form) needs { Fw } {
+    // Drop undo history of the active field editor, then wipe every value.
+    match Fw.window_first_responder(form.win) {
+        .Some(fr) => {
+            match Fw.undo_manager(fr) {
+                .Some(um) => Fw.remove_all_undo(um),
+                .None => {}
+            }
+        }
+        .None => {}
+    }
+    for i in 0u64..form.fields.len() {
+        Fw.set_value(form.fields[i], ns(""))
+        match Fw.current_editor(form.fields[i]) {
+            .Some(ed) => {
+                match Fw.undo_manager(ed) {
+                    .Some(um) => Fw.remove_all_undo(um),
+                    .None => {}
+                }
+            }
+            .None => {}
+        }
+    }
+    if form.secure_on {
+        Fw.disable_secure_input()
+        form.secure_on = false
+    }
+    Fw.first_responder(form.win, Option.None)
+    Fw.order_out(form.win, Option.None)
+    Fw.close_window(form.win)
+    form.fields = Vec.new<Id>()
+    form.open = false
+}
+
+fn build_form(app: Id, req: Req, dark: bool) -> Form needs { Fw } {
+    let n = req.fields.len()
+    let field_block = 86.0
+    let warn_block = 22.0
+    let mut_warn_lines: u64 = 0u64
+    for f in req.fields {
+        if f.shared { mut_warn_lines += 1u64 }
+        if f.node { mut_warn_lines += 1u64 }
+    }
+    let head = 196.0
+    let foot = 70.0
+    let h = head + field_block * n.to_f64() + warn_block * mut_warn_lines.to_f64() + (if mut_warn_lines > 0u64 { 4.0 } else { 0.0 }) + foot
+    let win = Fw.init_window(Fw.alloc(Fw.window_class()), rect(0.0, 0.0, WINDOW_W, h), 3u64, 2u64, false)
+    Fw.set_title(win, ns("bloodyagent secret"))
+    Fw.set_released(win, false)
+    Fw.set_sharing(win, 0u64) // NSWindowSharingNone: excluded from screen capture and sharing
+    Fw.set_level(win, 3i64) // float above the host window
+    Fw.set_hides(win, false)
+    Fw.set_shadow(win, true)
+    Fw.set_movable(win, true)
+    let root = Fw.content_view(win)
+    Fw.wants_layer(root, true)
+    if dark {
+        Fw.set_background(root, color(0.11, 0.11, 0.125, 1.0))
+    } else {
+        Fw.set_background(root, color(0.985, 0.985, 0.978, 1.0))
+    }
+    let text = if dark { color(0.95, 0.95, 0.96, 1.0) } else { color(0.10, 0.10, 0.11, 1.0) }
+    let secondary = if dark { color(0.66, 0.66, 0.69, 1.0) } else { color(0.42, 0.42, 0.45, 1.0) }
+    let accent = color(0.957, 0.165, 0.275, 1.0)
+    let on_accent = color(1.0, 1.0, 1.0, 1.0)
+    let warn = if dark { color(1.0, 0.62, 0.30, 1.0) } else { color(0.72, 0.34, 0.05, 1.0) }
+    let error_ink = if dark { color(1.0, 0.42, 0.48, 1.0) } else { color(0.85, 0.18, 0.23, 1.0) }
+
+    let y = h
+    // Header: what this is, and who is asking.
+    y -= 34.0
+    let _ = make_label(root, rect(24.0, y, WINDOW_W - 48.0, 18.0), "BLOODYAGENT · SECURE SECRET REQUEST", 11.0, 0.3, secondary)
+    y -= 34.0
+    let _ = make_label(root, rect(24.0, y, WINDOW_W - 48.0, 30.0), "@${req.bot} is asking for a secret", 20.0, 0.4, text)
+    y -= 24.0
+    let _ = make_label(root, rect(24.0, y, WINDOW_W - 48.0, 20.0), "\"${req.label}\"", 13.0, 0.23, text)
+    y -= 38.0
+    let why_view = make_label(root, rect(24.0, y, WINDOW_W - 48.0, 34.0), "@${req.bot} says: \"${req.reason}\"", 12.0, 0.0, secondary)
+    Fw.set_lines(why_view, 2i64)
+    y -= 14.0
+    let _ = make_label(root, rect(24.0, y - 6.0, WINDOW_W - 48.0, 16.0), "Gone by ${req.gone_by} · ${if req.single_use { "single use, then destroyed" } else { "reusable until it expires or is deleted" }}", 11.5, 0.0, secondary)
+
+    let fields: Vec<Id> = []
+    y -= 18.0
+    let fi: u64 = 0u64
+    for f in req.fields {
+        y -= 18.0
+        let _ = make_label(root, rect(24.0, y, WINDOW_W - 48.0, 16.0), "${f.label}  ·  for ${f.where_text}", 12.0, 0.23, text)
+        y -= 20.0
+        if f.shared {
+            let _ = make_label(root, rect(24.0, y, WINDOW_W - 48.0, 16.0), "Warning: this value will enter a shared computer that other bots can read.", 11.5, 0.23, warn)
+            y -= warn_block
+        }
+        if f.node {
+            let machine = if f.machine.is_empty() { "a paired node" } else { f.machine.clone() }
+            let _ = make_label(root, rect(24.0, y, WINDOW_W - 48.0, 16.0), "This value goes to ${machine}, a paired node on another machine, over SSH.", 11.5, 0.23, warn)
+            y -= warn_block
+        }
+        if !f.shared && !f.node {
+            y -= 4.0
+        }
+        let fid = make_secure_field(root, rect(24.0, y - 30.0, WINDOW_W - 48.0, 30.0), "Type ${f.label} for ${f.short}", "Secret ${f.label} for ${f.short}")
+        fields.push(fid)
+        y -= 36.0
+        fi += 1u64
+    }
+    let _ = fi
+    // Keep checkbox and buttons.
+    let keep = Fw.init_frame(Fw.alloc(Fw.button_class()), rect(24.0, 52.0, WINDOW_W - 48.0, 22.0))
+    Fw.set_button_type(keep, 3u64)
+    Fw.set_title(keep, ns("Keep as a saved sign-in (no expiry, reusable until I delete it)"))
+    Fw.set_font(keep, Fw.font(Fw.font_class(), 12.0, 0.0))
+    Fw.set_state(keep, 0i64)
+    Fw.add_subview(root, keep)
+    let error = make_label(root, rect(24.0, 88.0, WINDOW_W - 48.0, 18.0), "", 12.0, 0.23, error_ink)
+    let cancel = make_button(root, rect(WINDOW_W - 248.0, 16.0, 100.0, 32.0), "Cancel", color(0.5, 0.5, 0.52, 0.15), text, false)
+    let save = make_button(root, rect(WINDOW_W - 140.0, 16.0, 116.0, 32.0), "Save secret", accent, on_accent, true)
+    let form = Form { win, root, fields: fields.clone(), save, cancel, keep, error, req: req.clone(), focus: 0u64, secure_on: false, open: true }
+    if !fields.is_empty() {
+        let _ = Fw.first_responder(win, Option.Some(fields[0]))
+    }
+    form
+}
+
+fn form_focus(mut form: Form, index: u64) needs { Fw } {
+    if form.fields.is_empty() {
+        return
+    }
+    form.focus = index % form.fields.len()
+    let _ = Fw.first_responder(form.win, Option.Some(form.fields[form.focus]))
+}
+
+fn form_set_error(form: Form, text: str) needs { Fw } {
+    Fw.set_value(form.error, ns(text.clone()))
+}
+
+// ---- Socket client ----
+
+fn sock_path(home: str) -> str {
+    std.path.join(home.clone(), "secret.sock")
+}
+
+fn broker_call(home: str, line: str) -> Option<str> needs { std.sys.Fs, std.sys.Unix, std.os.Libc } {
+    let path = sock_path(home.clone())
+    if !(std.sys.Fs.exists(path.clone()) ?? false) {
+        return .None
+    }
+    let fd = match (try { std.sys.Unix.connect(path.clone())? }) {
+        .Ok(f) => f
+        .Err(_) => return .None,
+    }
+    defer std.os.close_quiet(move fd)
+    let bytes = std.bytes.of_str("${line}\n".clone())
+    try { std.os.write_all(fd, bytes.view_of())? } catch {
+        std.os.Errno { .. } => return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    let one = std.bytes.Bytes.with_capacity(1u64)
+    one.push_byte(0u8)
+    loop {
+        let sl = one.slice_mut(0u64, 1u64)
+        let n = try { std.os.Fd.read(fd, mut sl)? } catch {
+            std.os.Errno { .. } => break
+        }
+        if n == 0u64 {
+            break
+        }
+        let c = one.view_of()[0u64]
+        if c == 10u8 {
+            break
+        }
+        if out.len() >= 1_048_576u64 {
+            break
+        }
+        out.push_byte(c)
+    }
+    let text = out.to_str() ?? ""
+    if text.is_empty() {
+        .None
+    } else {
+        .Some(text)
+    }
+}
+
+fn field_text(f: Id) -> str needs { Fw } {
+    let s = Fw.utf8(Fw.string_value(f))
+    let v = try { s.to_str()? } catch {
+        std.Malformed { .. } => return ""
+    }
+    v.clone()
+}
+
+fn json_escape(text: str) -> str {
+    std.json.encode(text.clone())
+}
+
+fn extract_error(reply: str) -> str {
+    let doc = try { std.json.Doc.parse(reply.clone())? } catch {
+        std.json.Bad { .. } => return "The secret was not saved."
+    }
+    let root = doc.root()
+    let msg = json_str(root, "error")
+    if msg.is_empty() {
+        "The secret was not saved."
+    } else {
+        flatten_bot_text(msg, 200u64)
+    }
+}
+
+fn home_from_args(args: Vec<str>) -> str needs { std.sys.Env } {
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i] == "--home" && i + 1u64 < args.len() {
+            return args[i + 1u64].clone()
+        }
+        if args[i].starts_with("--home=") {
+            return args[i][7u64..].clone()
+        }
+        i += 1u64
+    }
+    match std.sys.Env.var_non_empty("BLOODYAGENT_HOME") {
+        .Some(v) => return v.clone(),
+        .None => {}
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if std.os.macos() {
+        "${home}/Library/Application Support/bloodyagent/team".clone()
+    } else {
+        std.path.join(home.clone(), ".bloodyagent")
+    }
+}
+
+pub fn main() {
+    provide { std.sys.Host, std.os.Libc, std.Unsafe, Fw } {
+        let args = std.os.args()
+        let once = false
+        for a in args {
+            if a == "--once" {
+                once = true
+            }
+        }
+        let home = home_from_args(args.clone())
+        let app = Fw.shared_app(Fw.app_class())
+        let _ = Fw.policy(app, 1i64)
+        Fw.finish(app)
+        let dark = true
+        let form = Form { win: Fw.alloc(Fw.window_class()), root: Fw.alloc(Fw.window_class()), fields: Vec.new<Id>(), save: Fw.alloc(Fw.window_class()), cancel: Fw.alloc(Fw.window_class()), keep: Fw.alloc(Fw.window_class()), error: Fw.alloc(Fw.window_class()), req: Req {}, open: false }
+        let mut_form = form
+        let polls: u64 = 0u64
+        loop {
+            let pool = Fw.pool()
+            defer Fw.drain(pool)
+            if mut_form.open {
+                // Reflect focus state: secure event input only while the panel is key.
+                let key = Fw.is_key(mut_form.win)
+                if key && !mut_form.secure_on {
+                    Fw.enable_secure_input()
+                    mut_form.secure_on = true
+                } else if !key && mut_form.secure_on {
+                    Fw.disable_secure_input()
+                    mut_form.secure_on = false
+                }
+            }
+            polls += 1u64
+            let do_submit = false
+            let do_cancel = false
+            // 1. Poll the broker for the oldest pending request.
+            if polls % 3u64 == 1u64 {
+                match broker_call(home, "{\"op\":\"next\"}") {
+                    .Some(reply) => {
+                        let req = req_from_json(reply)
+                        if req.id.is_empty() {
+                            if mut_form.open {
+                                // Filled elsewhere, cancelled or expired: close quietly.
+                                clear_panel(mut mut_form)
+                            }
+                        } else if !mut_form.open || mut_form.req.id != req.id {
+                            if mut_form.open {
+                                clear_panel(mut mut_form)
+                            }
+                            mut_form = build_form(app, req, dark)
+                            Fw.center(mut_form.win)
+                            Fw.activate(app, true)
+                            Fw.front(mut_form.win)
+                            Fw.key_front(mut_form.win, Option.None)
+                            Fw.first_responder(mut_form.win, if mut_form.fields.is_empty() { Option.None } else { Option.Some(mut_form.fields[0]) })
+                            Fw.update_windows(app)
+                        } else if !Fw.is_visible(mut_form.win) && Fw.is_key(mut_form.win) {
+                            // Hidden (minimized or app switched away); bring it back when needed.
+                            Fw.front(mut_form.win)
+                        }
+                    }
+                    .None => {
+                        if once {
+                            if mut_form.open {
+                                clear_panel(mut mut_form)
+                            }
+                            return
+                        }
+                        // Broker is gone: close and leave.
+                        return
+                    }
+                }
+            }
+            // 2. Pump events, dropping anything not typed by a person.
+            if mut_form.open {
+                let win = mut_form.win
+                loop {
+                    let next_ev = Fw.next_event(app, std.u64.MAX, Fw.date_now(Fw.date_class(), 0.03), ns("kCFRunLoopDefaultMode"), true)
+                    let ev = match next_ev {
+                        .Some(e) => e
+                        .None => break,
+                    }
+                    let et = Fw.event_type(ev)
+                    let mut_drop = false
+                    if et == 10u64 && Fw.is_key(win) && Fw.is_visible(win) {
+                        // keyCode and modifierFlags are only read for key-down events.
+                        let flags = Fw.event_flags(ev)
+                        let keycode = Fw.event_key_code(ev)
+                        let mut_pid: i64 = -1i64
+                        let mut_ud: i64 = 0i64
+                        match Fw.event_cg(ev) {
+                            .Some(cg) => {
+                                mut_pid = Fw.cg_field(cg.raw, FIELD_SOURCE_PID)
+                                mut_ud = Fw.cg_field(cg.raw, FIELD_SOURCE_USER_DATA)
+                            }
+                            .None => {}
+                        }
+                        // Only hardware key events (source pid 0, no driver tag).
+                        let hardware = mut_pid == 0i64 && mut_ud != DRIVER_TAG
+                        let shortcut = (flags & (FLAG_CMD | FLAG_CTRL)) != 0u64
+                        if !hardware || shortcut {
+                            mut_drop = true
+                        } else if keycode == KEY_ESCAPE {
+                            mut_drop = true
+                            do_cancel = true
+                        } else if keycode == KEY_RETURN || keycode == KEY_ENTER {
+                            mut_drop = true
+                            do_submit = true
+                        } else if keycode == KEY_TAB {
+                            mut_drop = true
+                            let back = (flags & FLAG_SHIFT) != 0u64
+                            if back {
+                                let next_i = if mut_form.focus == 0u64 { mut_form.fields.len() - 1u64 } else { mut_form.focus - 1u64 }
+                                form_focus(mut mut_form, next_i)
+                            } else {
+                                form_focus(mut mut_form, mut_form.focus + 1u64)
+                            }
+                        }
+                    }
+                    if !mut_drop {
+                        Fw.send_event(app, ev)
+                    }
+                }
+                // Buttons are polled like the rest of our windows; no actions are sent to bots.
+                if Fw.state(mut_form.save) != 0i64 {
+                    Fw.set_state(mut_form.save, 0i64)
+                    do_submit = true
+                }
+                if Fw.state(mut_form.cancel) != 0i64 {
+                    Fw.set_state(mut_form.cancel, 0i64)
+                    do_cancel = true
+                }
+                if !Fw.is_visible(win) && !do_submit && !do_cancel {
+                    // The person closed the panel with the red button: cancel the request.
+                    do_cancel = true
+                }
+            }
+            // 3. Submit or cancel.
+            if do_submit && mut_form.open {
+                let b = std.bytes.Bytes.new()
+                b.push_str("{\"op\":\"submit\",\"id\":${json_escape(mut_form.req.id.clone())},\"values\":{")
+                let vi: u64 = 0u64
+                let first_empty: Option<u64> = .None
+                for f in mut_form.req.fields {
+                    let val = field_text(mut_form.fields[vi])
+                    if val.is_empty() {
+                        if first_empty is .None {
+                            first_empty = .Some(vi)
+                        }
+                    }
+                    if vi > 0u64 {
+                        b.push_byte(44)
+                    }
+                    b.push_str(json_escape(f.name.clone()))
+                    b.push_byte(58)
+                    b.push_str(json_escape(val))
+                    // Overwrite our temporary copy as soon as it is serialized.
+                    val = ""
+                    vi += 1u64
+                }
+                b.push_byte(125)
+                b.push_byte(125)
+                match first_empty {
+                    .Some(idx) => {
+                        form_focus(mut mut_form, idx)
+                        form_set_error(mut_form, "Fill in every field before saving.")
+                    }
+                    .None => {
+                        let payload = b.to_str() ?? ""
+                        let keep_it = Fw.state(mut_form.keep) == 1i64
+                        match broker_call(home, payload.clone()) {
+                            .Some(reply) => {
+                                if reply.contains("\"ok\":true") {
+                                    let id = mut_form.req.id.clone()
+                                    if keep_it {
+                                        let _ = broker_call(home, "{\"op\":\"keep\",\"id\":${json_escape(id)}}".clone())
+                                    }
+                                    // Success: wipe the fields, undo history and close.
+                                    clear_panel(mut mut_form)
+                                    if once {
+                                        return
+                                    }
+                                } else {
+                                    form_set_error(mut_form, extract_error(reply.clone()))
+                                }
+                            }
+                            .None => form_set_error(mut_form, "Lost contact with bloodyagent. Nothing was saved."),
+                        }
+                        let _ = payload
+                    }
+                }
+            }
+            if do_cancel && mut_form.open {
+                let _ = broker_call(home, "{\"op\":\"cancel\",\"id\":${json_escape(mut_form.req.id.clone())}}".clone())
+                clear_panel(mut mut_form)
+                if once {
+                    return
+                }
+            }
+            // Short pause so we do not spin.
+            std.sys.Clock.sleep(std.time.millis(20i64))
+        }
+    }
+}

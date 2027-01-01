@@ -10,8 +10,6 @@ const COMP_CONFIG_FILE: str = "config.json"
 const COMP_STATE_FILE: str = "state.json"
 const COMP_PENDING_FILE: str = "pending-create.json"
 const COMP_CANCEL_FILE: str = "cancel.json"
-const COMP_HOLDER_FILE: str = "holder.json"
-const COMP_LOCK_FILE: str = "exec.lock"
 const COMP_LABEL_WORKSPACE: str = "bloodyagent-workspace"
 
 const COMP_TTL_DEFAULT: u64 = 3600u64
@@ -88,12 +86,6 @@ struct CompCancel {
     agent: str = "*",
     ns: u64 = 0u64,
     at: u64 = 0u64,
-}
-
-struct CompHolder {
-    agent: str = "",
-    tool: str = "",
-    since: u64 = 0u64,
 }
 
 struct CompPrice {
@@ -1203,26 +1195,6 @@ fn comp_encode_cancel(cancel: CompCancel) -> str {
     "{\"agent\":${std.json.encode(cancel.agent)},\"ns\":${cancel.ns},\"at\":${cancel.at}}\n"
 }
 
-fn comp_decode_holder(text: str) -> CompHolder {
-    let holder = CompHolder {}
-    match (try { std.json.Doc.parse(text)? }) {
-        .Err(_) => {}
-        .Ok(doc) => {
-            let root = doc.root()
-            if root.is_object() {
-                holder.agent = comp_doc_str(root, "agent") ?? ""
-                holder.tool = comp_doc_str(root, "tool") ?? ""
-                holder.since = comp_doc_u64(root, "since") ?? 0
-            }
-        }
-    }
-    holder
-}
-
-fn comp_encode_holder(holder: CompHolder) -> str {
-    "{\"agent\":${std.json.encode(holder.agent)},\"tool\":${std.json.encode(holder.tool)},\"since\":${holder.since}}\n"
-}
-
 fn comp_config_path(dir: str) -> str {
     std.path.join(dir, COMP_CONFIG_FILE)
 }
@@ -1237,14 +1209,6 @@ fn comp_pending_path(dir: str) -> str {
 
 fn comp_cancel_path(dir: str) -> str {
     std.path.join(dir, COMP_CANCEL_FILE)
-}
-
-fn comp_holder_path(dir: str) -> str {
-    std.path.join(dir, COMP_HOLDER_FILE)
-}
-
-fn comp_lock_path(dir: str) -> str {
-    std.path.join(dir, COMP_LOCK_FILE)
 }
 
 fn comp_load_config(dir: str) -> Option<CompConfig> needs { std.sys.Fs } fails { CompFailure } {
@@ -1313,31 +1277,30 @@ fn comp_save_cancel(dir: str, cancel: CompCancel) needs { std.sys.Fs } fails { C
     comp_write_private(comp_cancel_path(dir), comp_encode_cancel(cancel))?
 }
 
+// Best-effort helpers for cleanup and advisory state. They report whether the
+// write/removal succeeded instead of silently swallowing a failure; callers
+// below either check the result or discard it with a comment explaining why.
+fn comp_try_remove(path: str) -> bool needs { std.sys.Fs } {
+    let res = try { comp_remove_if_exists(path)? }
+    match res {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+fn comp_try_write_private(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let res = try { comp_write_private(path, text)? }
+    match res {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
 fn comp_clear_cancel(dir: str) needs { std.sys.Fs } {
-    try { comp_remove_if_exists(comp_cancel_path(dir))? } catch {
-        CompFailure { .. } => {}
-    }
-}
-
-fn comp_save_holder(dir: str, holder: CompHolder) needs { std.sys.Fs } {
-    try { comp_write_private(comp_holder_path(dir), comp_encode_holder(holder))? } catch {
-        CompFailure { .. } => {}
-    }
-}
-
-fn comp_load_holder(dir: str) -> Option<CompHolder> needs { std.sys.Fs } {
-    let text = try { comp_read_text(comp_holder_path(dir))? } catch {
-        CompFailure { .. } => return .None
-    }
-    if text is .None {
-        return .None
-    }
-    let raw = text ?? ""
-    let holder = comp_decode_holder(raw)
-    if holder.agent.is_empty() {
-        return .None
-    }
-    .Some(holder)
+    // Best effort: an unremoved cancel marker only stays active for the current
+    // run start time (and goes stale after 120 s), so a failed removal cannot
+    // cancel a later turn. The bool result is intentionally not reported.
+    let _ = comp_try_remove(comp_cancel_path(dir))
 }
 
 fn comp_mills_json(mills: u64) -> str {
@@ -1458,15 +1421,8 @@ fn comp_price_text(price: CompPrice) -> str {
 
 fn comp_state_cancel_json(cancel: Option<CompCancel>) -> str {
     match cancel {
-        .None => "{\"pending\":false,\"agent\":null,\"at\":null}".clone()
+        .None => "{\"pending\":false,\"agent\":null,\"at\":null}"
         .Some(c) => "{\"pending\":true,\"agent\":${std.json.encode(c.agent)},\"at\":${c.at}}"
-    }
-}
-
-fn comp_state_holder_json(holder: Option<CompHolder>) -> str {
-    match holder {
-        .None => "{\"held\":false,\"agent\":null,\"tool\":null,\"since\":null}".clone()
-        .Some(h) => "{\"held\":true,\"agent\":${std.json.encode(h.agent)},\"tool\":${std.json.encode(h.tool)},\"since\":${h.since}}"
     }
 }
 
@@ -1562,8 +1518,6 @@ test "computer state, pending create and cancel files round trip" {
     let cancel = CompCancel { agent: "ivy", ns: 999, at: 5 }
     let c2 = comp_decode_cancel(comp_encode_cancel(cancel))?
     assert c2.agent == "ivy" && c2.ns == 999
-    let holder = comp_decode_holder(comp_encode_holder(CompHolder { agent: "ivy", tool: "run_command", since: 8 }))
-    assert holder.agent == "ivy" && holder.tool == "run_command"
     assert comp_workspace_id("/tmp/a") != comp_workspace_id("/tmp/b")
     assert comp_valid_snapshot_name("daily-1") && !comp_valid_snapshot_name("latest")
     assert comp_valid_from("bsh_abcd1234")

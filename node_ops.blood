@@ -18,7 +18,7 @@ fn sys_lstat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
         let s = std.sys.Fs.lstat(path)?;
         .Some(s)
     } catch {
-        _ => .None
+        std.sys.IoError { .. } => .None
     }
 }
 
@@ -64,7 +64,7 @@ fn read_bounded_no_follow(path: str, max: u64) -> Option<Vec<u8>> needs { std.sy
         let b = std.sys.Fs.read_regular_bounded_nofollow(path, max)?
         .Some(b.into_vec())
     } catch {
-        _ => .None
+        std.sys.IoError { .. } => .None
     }
 }
 
@@ -132,7 +132,7 @@ fn op_file_write(roots: Vec<str>, raw: str, mode: u8, data: [u8], sha256: [u8; 3
         let current = (sys_lstat(path) ?? std.sys.Stat { kind: .File, len: 0u64, modified: std.time.Timestamp { ns: 0i64 }, inode: 0u64 }).len
         if current + data.len() > NODE_FILE_READ_MAX { return .Err(nerr(NODE_E_TOO_LARGE, "append would exceed 8 MiB")) }
         let fd = try { std.sys.Fs.open(path, std.sys.OpenHow.Append)? } catch { _ => return .Err(nerr(NODE_E_IO, "cannot open file for append")) }
-        let wrote = try { std.sys.Fs.write_all(fd, data)?; true } catch { _ => false }
+        let wrote = try { std.sys.Fs.write_all(fd, data)?; true } catch { std.sys.IoError { .. } => false }
         std.sys.Fs.close_quiet(move fd)
         if !wrote { return .Err(nerr(NODE_E_IO, "write failed")) }
         return .Ok(current + data.len())
@@ -144,15 +144,15 @@ fn op_file_write(roots: Vec<str>, raw: str, mode: u8, data: [u8], sha256: [u8; 3
     let fd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), std.sys.OpenHow.ReadWriteCreateNew, 384u32)? } catch {
         _ => return .Err(nerr(NODE_E_IO, "cannot create temporary file"))
     }
-    let wrote = try { std.sys.Fs.write_all(fd, data)?; true } catch { _ => false }
+    let wrote = try { std.sys.Fs.write_all(fd, data)?; true } catch { std.sys.IoError { .. } => false }
     std.sys.Fs.close_quiet(move fd)
     if !wrote {
-        let _ = try { std.sys.Fs.remove(tmp)?; true } catch { _ => false }
+        let _ = try { std.sys.Fs.remove(tmp)?; true } catch { std.sys.IoError { .. } => false }
         return .Err(nerr(NODE_E_IO, "write failed"))
     }
-    let renamed = try { std.sys.Fs.rename(tmp, path)?; true } catch { _ => false }
+    let renamed = try { std.sys.Fs.rename(tmp, path)?; true } catch { std.sys.IoError { .. } => false }
     if !renamed {
-        let _ = try { std.sys.Fs.remove(tmp)?; true } catch { _ => false }
+        let _ = try { std.sys.Fs.remove(tmp)?; true } catch { std.sys.IoError { .. } => false }
         return .Err(nerr(NODE_E_IO, "cannot replace file"))
     }
     .Ok(data.len())
@@ -174,7 +174,7 @@ fn op_file_delete(roots: Vec<str>, raw: str) -> Result<(), NodeError> needs { st
     if res.path == res.root { return .Err(nerr(NODE_E_BAD_REQUEST, "cannot delete a root directory")) }
     let .Some(st) = sys_lstat(res.path) else { return .Err(nerr(NODE_E_NOT_FOUND, "no such file")) }
     if st.kind != std.sys.FileKind.File { return .Err(nerr(NODE_E_BAD_REQUEST, "only regular files can be deleted")) }
-    let gone = try { std.sys.Fs.remove(res.path)?; true } catch { _ => false }
+    let gone = try { std.sys.Fs.remove(res.path)?; true } catch { std.sys.IoError { .. } => false }
     if !gone { return .Err(nerr(NODE_E_IO, "cannot delete file")) }
     .Ok(())
 }
@@ -235,8 +235,8 @@ fn input_argv(helper: str, m: InputEventMsg) -> Vec<str> {
 fn InputSink.apply(s: InputSink, m: InputEventMsg) -> bool needs { std.sys.Fs, std.sys.Process } {
     if s.kind == "fake" {
         let line = "{\"kind\":${m.kind},\"a\":${m.a},\"b\":${m.b},\"fencing\":${m.fencing},\"text\":${std.json.encode(m.text)}}\n"
-        let fd = try { std.sys.Fs.open(s.fake_file, std.sys.OpenHow.Append)? } catch { _ => return false }
-        let ok = try { std.sys.Fs.write_all(fd, std.bytes.of_str(line))?; true } catch { _ => false }
+        let fd = try { std.sys.Fs.open(s.fake_file, std.sys.OpenHow.Append)? } catch { std.sys.IoError { .. } => return false }
+        let ok = try { std.sys.Fs.write_all(fd, std.bytes.of_str(line))?; true } catch { std.sys.IoError { .. } => false }
         std.sys.Fs.close_quiet(move fd)
         return ok
     }
@@ -245,7 +245,7 @@ fn InputSink.apply(s: InputSink, m: InputEventMsg) -> bool needs { std.sys.Fs, s
         let cmd = std.sys.command(s.helper.clone())
         for a in input_argv(s.helper, m) { std.sys.arg(mut cmd, a) }
         cmd.timeout_ns = 5_000_000_000u64
-        let out = try { std.sys.Process.run_status(cmd)? } catch { _ => return false }
+        let out = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => return false }
         if out.timed_out { return false }
         return out.status == (std.sys.Exit.Code { code: 0 })
     }
@@ -265,7 +265,7 @@ fn watcher_start(helper: str) -> LocalWatcher needs { std.sys.Process } {
     let cmd = std.sys.command(helper.clone())
     std.sys.arg(mut cmd, "watch")
     let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
-    let child = try { std.sys.spawn_io(cmd, opts)? } catch { _ => return LocalWatcher {} }
+    let child = try { std.sys.spawn_io(cmd, opts)? } catch { std.sys.IoError { .. } => return LocalWatcher {} }
     LocalWatcher { children: [child], partial: "".clone(), active: true }
 }
 
@@ -273,9 +273,9 @@ fn watcher_start(helper: str) -> LocalWatcher needs { std.sys.Process } {
 fn LocalWatcher.poll(mut w: LocalWatcher) -> Vec<str> needs { std.sys.Process } {
     let lines: Vec<str> = []
     if !w.active { return lines }
-    let c = try { w.children.pop()? } catch { _ => { w.active = false; return lines } }
+    let c = try { w.children.pop()? } catch { std.NotFound { .. } => { w.active = false; return lines } }
     let buf = std.bytes.Bytes.with_capacity(4096u64)
-    let n = try { c.read_stdout_within(mut buf, 0u64)? } catch { _ => 0u64 }
+    let n = try { c.read_stdout_within(mut buf, 0u64)? } catch { std.sys.IoError { .. } => 0u64 }
     let acc = std.bytes.Bytes.new()
     acc.push_str(w.partial)
     acc.push_bytes(buf.view_of())
@@ -292,7 +292,7 @@ fn LocalWatcher.poll(mut w: LocalWatcher) -> Vec<str> needs { std.sys.Process } 
     let done = false
     if n == 0u64 {
         // Either nothing right now or the helper closed stdout. Check exit.
-        let exited = try { c.wait_within(0u64)? } catch { _ => .Some(std.sys.Exit.Unknown) }
+        let exited = try { c.wait_within(0u64)? } catch { std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown) }
         if exited is .Some { done = true }
     }
     if done {
@@ -361,7 +361,7 @@ fn jpeg_dimensions(data: [u8]) -> (u32, u32) {
 // Lists *.jpg / *.jpeg in a directory, sorted by name.
 fn list_test_frames(dir: str) -> Vec<str> needs { std.sys.Fs } {
     let out: Vec<str> = []
-    let entries = try { std.sys.Fs.list(dir)? } catch { _ => return out }
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return out }
     for e in entries {
         let lower = std.text.lower(e.name)
         if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
@@ -401,7 +401,7 @@ fn FrameSource.next_test(mut s: FrameSource, now_ms: u64) -> Option<FrameData> n
 
 // Creates one valid JPEG variant from a recorded seed by inserting a JPEG
 // comment segment right after SOI. Used for synthetic frame benchmarks.
-fn jpeg_comment_variant(seed: [u8], label: str) -> Vec<u8> {
+priv fn jpeg_comment_variant(seed: [u8], label: str) -> Vec<u8> {
     let out = std.bytes.Bytes.new()
     if seed.len() >= 2u64 && seed[0] == 0xFFu8 && seed[1] == 0xD8u8 {
         out.push_byte(0xFFu8)
@@ -425,7 +425,7 @@ fn FrameSource.start_mac(mut s: FrameSource, helper: str, path: str, interval_ms
     let cmd = std.sys.command(helper.clone())
     for a in ["stream".clone(), path.clone(), "${interval_ms}", "${quality}"] { std.sys.arg(mut cmd, a) }
     let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
-    let child = try { std.sys.spawn_io(cmd, opts)? } catch { _ => return false }
+    let child = try { std.sys.spawn_io(cmd, opts)? } catch { std.sys.IoError { .. } => return false }
     s.kind = "mac".clone()
     s.helpers.push(move child)
     s.helper_path = path.clone()
@@ -438,7 +438,7 @@ fn FrameSource.start_mac(mut s: FrameSource, helper: str, path: str, interval_ms
 // Waits up to timeout_ms for the helper to publish a changed frame.
 fn FrameSource.next_mac(mut s: FrameSource, now_ms: u64, timeout_ms: u64) -> Option<FrameData> needs { std.sys.Process, std.sys.Fs } {
     if !s.active || s.helpers.is_empty() { return .None }
-    let c = try { s.helpers.pop()? } catch { _ => { s.active = false; return .None } }
+    let c = try { s.helpers.pop()? } catch { std.NotFound { .. } => { s.active = false; return .None } }
     let buf = std.bytes.Bytes.with_capacity(4096u64)
     let ended = false
     let n = try { c.read_stdout_within(mut buf, timeout_ms * 1_000_000u64)? } catch {
@@ -478,7 +478,7 @@ fn FrameSource.next_mac(mut s: FrameSource, now_ms: u64, timeout_ms: u64) -> Opt
     }
     s.partial = last
     if !ended && n == 0u64 {
-        let st = try { c.wait_within(0u64)? } catch { _ => .None }
+        let st = try { c.wait_within(0u64)? } catch { std.sys.IoError { .. } => .None }
         if st is .Some { ended = true }
     }
     if ended {
@@ -492,7 +492,7 @@ fn FrameSource.next_mac(mut s: FrameSource, now_ms: u64, timeout_ms: u64) -> Opt
 
 fn FrameSource.stop(mut s: FrameSource) needs { std.sys.Process } {
     while s.helpers.len() > 0u64 {
-        let c = try { s.helpers.pop()? } catch { _ => break }
+        let c = try { s.helpers.pop()? } catch { std.NotFound { .. } => break }
         std.sys.IoChild.abort(move c)
     }
     s.active = false

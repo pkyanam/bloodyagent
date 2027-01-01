@@ -5,7 +5,7 @@ namespace bloodyagent
 // exist only on the node side and only change local files.
 
 fn cli_out(s: str) needs { std.sys.Stdio } {
-    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(s))?; true } catch { _ => false }
+    let _ = try { std.sys.Stdio.write_out(std.bytes.of_str(s))?; true } catch { std.sys.IoError { .. } => false }
 }
 
 fn cli_outln(s: str) needs { std.sys.Stdio } {
@@ -89,7 +89,7 @@ fn cmd_node_pair() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys
 
 fn node_host_pub_file(home: str) -> Option<(str, str)> needs { std.sys.Fs } {
     let dir = node_ssh_dir(home)
-    let entries = try { std.sys.Fs.list(dir)? } catch { _ => return .None }
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return .None }
     for e in entries {
         if e.name.starts_with("ssh_host_") && e.name.ends_with(".pub") {
             let .Some(text) = read_opt("${node_ssh_dir(home)}/${e.name}") else { continue }
@@ -359,7 +359,7 @@ fn cmd_node_pending() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     0u8
 }
 
-fn cmd_node_bridge(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.os.Libc, std.sys.Stdio, NodeCryptoDyn, std.Unsafe, std.sys.Net } {
+fn cmd_node_bridge(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Poll, std.os.Libc, NodeCryptoDyn, std.Unsafe, std.sys.Net } {
     let home = cli_flag(args.clone(), "--home")
     let mode = cli_flag(args.clone(), "--mode")
     if home.is_empty() || (mode != "loopback" && mode != "tailnet") {
@@ -404,7 +404,7 @@ fn parse_workspace_policy(text: str) -> [u8; 4] {
     let out = workspace_policy_full()
     if text == "all" { return [LEVEL_OFF, LEVEL_OFF, LEVEL_OFF, LEVEL_OFF] }
     for part in text.split(",") {
-        let eq = try { part.find("=")? } catch { _ => continue }
+        let eq = try { part.find("=")? } catch { std.NotFound { .. } => continue }
         let cap = part[0..eq].trim()
         let .Some(level) = parse_level(part[eq + 1u64..part.len()]) else { continue }
         if cap == "exec" { out[0] = level }
@@ -418,9 +418,9 @@ fn parse_workspace_policy(text: str) -> [u8; 4] {
 // Adds (or updates) the computer in the core workspace registry as kind
 // "node", so the app, bots and the tool loop see it like any other computer.
 fn register_node_computer(ws_home: str, id: str, display_name: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
-    let lock = try { comp_registry_lock(ws_home)? } catch { _ => return false }
+    let lock = try { comp_registry_lock(ws_home)? } catch { CompFailure { .. } => return false }
     defer std.sys.Fs.Lock.release(move lock)
-    let reg = try { comp_registry_load(ws_home)? } catch { _ => return false }
+    let reg = try { comp_registry_load(ws_home)? } catch { CompFailure { .. } => return false }
     let i: u64 = 0u64
     let found = false
     while i < reg.computers.len() {
@@ -431,11 +431,11 @@ fn register_node_computer(ws_home: str, id: str, display_name: str) -> bool need
         reg.computers.push(ComputerEntry { id: id.clone(), kind: COMP_KIND_NODE.clone(), name: display_name.clone(), created_at: comp_unix_now() })
     }
     if reg.shared.is_empty() { reg.shared = id.clone() }
-    let ok = try { comp_registry_save(ws_home, reg)?; true } catch { _ => false }
+    let ok = try { comp_registry_save(ws_home, reg)?; true } catch { CompFailure { .. } => false }
     ok
 }
 
-fn cmd_computer_add(args: Vec<str>, ws_home: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, NodeCryptoDyn, std.Unsafe } {
+fn cmd_computer_add(args: Vec<str>, ws_home: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, NodeCryptoDyn, std.Unsafe } {
     let name = cli_flag(args.clone(), "--name")
     let addr = cli_flag(args.clone(), "--addr")
     let port_raw = cli_flag(args.clone(), "--port")
@@ -510,7 +510,7 @@ fn cmd_computer_add(args: Vec<str>, ws_home: str) -> u8 needs { std.sys.Env, std
 
 fn cmd_computer_list(ws_home: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let f = node_links_load(ws_home.clone())
-    let reg = try { comp_registry_load(ws_home)? } catch { _ => comp_registry_default() }
+    let reg = try { comp_registry_load(ws_home)? } catch { CompFailure { .. } => comp_registry_default() }
     if f.links.is_empty() && reg.computers.is_empty() {
         cli_outln("no computers yet; add a node with `bloody computer add-node`")
         return 0u8
@@ -549,11 +549,21 @@ fn session_state_name(state: u8) -> str {
     else { "unknown" }
 }
 
-fn cmd_computer_ping(args: Vec<str>, ws_home: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, std.Unsafe, bloodyagent.NodeCryptoDyn } {
+fn cmd_computer_ping(args: Vec<str>, ws_home: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Stdio, std.Unsafe, bloodyagent.NodeCryptoDyn } {
     let name = cli_arg(args.clone(), 2)
-    let .Some(entry) = find_node_link(node_links_load(ws_home.clone()), name.clone()) else {
+    let .Some(entry0) = find_node_link(node_links_load(ws_home.clone()), name.clone()) else {
         cli_errln("bloody computer: no computer named ${name}")
         return 1u8
+    }
+    // When both sides' OpenSSH has ML-DSA, this asks the node for the one-time
+    // key upgrade and switches to the new key once it is approved there.
+    let up = ws_upgrade_step(ws_home.clone(), entry0.clone())
+    let entry = if up.changed {
+        let _ = node_links_upsert(ws_home.clone(), up.link.clone())
+        if !up.note.is_empty() { cli_outln("upgrade    ${up.note}") }
+        up.link.clone()
+    } else {
+        entry0.clone()
     }
     let ws_policy = workspace_policy_from_entry(entry.clone())
     let opened = ssh_open_session(ws_home.clone(), entry.addr.clone(), entry.port, entry.user.clone(), entry.node_host_pub.clone(), false, "".clone(), 0u64, ws_policy)
@@ -611,7 +621,7 @@ fn ws_home_or_none() -> Option<str> needs { std.sys.Env } {
     .Some("${home}/.bloodyagent")
 }
 
-fn computer_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, NodeCryptoDyn, std.Unsafe } {
+fn node_computer_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, NodeCryptoDyn, std.Unsafe } {
     let sub = cli_arg(args.clone(), 1)
     if sub == "help" || sub == "--help" || sub == "-h" || sub.is_empty() {
         computer_help()

@@ -43,18 +43,18 @@ struct BridgePeer {
 
 // Blocks until `fd` is readable or writable, or the timeout expires. Returns
 // false on timeout or polling failure.
-fn wait_fd(fd: std.os.Fd, want_write: bool, timeout_ms: i64) -> bool needs { std.sys.Poll, std.sys.Net } {
-    let poller = try { std.sys.Poll.open()? } catch { _ => return false }
+fn wait_fd(fd: std.os.Fd, want_write: bool, timeout_ms: i64) -> bool needs { std.sys.Poll } {
+    let poller = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => return false }
     let interest = if want_write { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
-    let reg = try { std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1u64 }, interest)?; true } catch { _ => false }
+    let reg = try { std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1u64 }, interest)?; true } catch { std.sys.IoError { .. } => false }
     if !reg {
-        let _ = try { std.sys.Poll.close(mut poller)?; true } catch { _ => false }
+        let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
         return false
     }
     let events: Vec<std.sys.PollEvent> = []
     let timeout_ns: Option<u64> = if timeout_ms < 0 { .None } else { .Some(timeout_ms.to_u64() * 1_000_000u64) }
-    let ready = try { std.sys.Poll.wait(mut poller, mut events, timeout_ns)? } catch { _ => 0u64 }
-    let _ = try { std.sys.Poll.close(mut poller)?; true } catch { _ => false }
+    let ready = try { std.sys.Poll.wait(mut poller, mut events, timeout_ns)? } catch { std.sys.IoError { .. } => 0u64 }
+    let _ = try { std.sys.Poll.close(mut poller)?; true } catch { std.sys.IoError { .. } => false }
     ready > 0u64
 }
 
@@ -63,7 +63,7 @@ fn wait_fd(fd: std.os.Fd, want_write: bool, timeout_ms: i64) -> bool needs { std
 fn fill_inbox(fd: std.os.Fd, mut inbox: std.bytes.Bytes, timeout_ms: i64) -> i32 needs { std.sys.Net, std.sys.Poll } {
     if !wait_fd(fd, false, timeout_ms) { return -1i32 }
     let chunk = std.bytes.Bytes.with_capacity(65_536u64)
-    let got = try { std.sys.Net.recv_upto(fd, mut chunk, 65_536u64)? } catch { _ => return 0i32 }
+    let got = try { std.sys.Net.recv_upto(fd, mut chunk, 65_536u64)? } catch { std.sys.IoError { .. } => return 0i32 }
     if got == 0u64 { return 0i32 }
     inbox.push_bytes(chunk.view_of())
     got.to_i32()
@@ -129,7 +129,7 @@ fn build_record(kind: u8, payload: [u8]) -> Vec<u8> {
 fn write_raw_record(fd: std.os.Fd, kind: u8, payload: [u8]) -> bool needs { std.sys.Net } {
     if payload.len() > NODE_MAX_RECORD { return false }
     let rec = build_record(kind, payload)
-    try { std.sys.Net.send(fd, rec)?; true } catch { _ => false }
+    try { std.sys.Net.send(fd, rec)?; true } catch { std.sys.IoError { .. } => false }
 }
 
 // ---------- channel ----------
@@ -158,10 +158,10 @@ fn Channel.recv(mut ch: Channel, fd: std.os.Fd, timeout_ms: i64) -> SealedRead n
     SealedRead { status: .Record, msg: .Some(SealedMessage { msg_type, app_seq, body }) }
 }
 
-fn connect_tcp(addr: str, timeout_ms: i64) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Process } {
-    let sa = try { std.sys.SocketAddr.parse(addr)? } catch { _ => return .None }
+fn connect_tcp(addr: str, timeout_ms: i64) -> Option<std.os.Fd> needs { std.sys.Net } {
+    let sa = try { std.sys.SocketAddr.parse(addr)? } catch { std.Malformed { .. } => return .None }
     let ts: Option<std.os.Timespec> = if timeout_ms < 0 { .None } else { .Some(std.os.Timespec { sec: 2i64, nsec: 0i64 }) }
-    let fd = try { std.sys.Net.connect(sa, ts)? } catch { _ => return .None }
+    let fd = try { std.sys.Net.connect(sa, ts)? } catch { std.sys.IoError { .. } => return .None }
     .Some(fd)
 }
 
@@ -170,14 +170,14 @@ fn connect_tcp(addr: str, timeout_ms: i64) -> Option<std.os.Fd> needs { std.sys.
 // Short private socket path: Unix socket paths are limited to ~104 bytes, so
 // the daemon socket lives in a per-node folder under TMPDIR (mode 0700) named
 // from a hash of the node home, never inside the long node folder itself.
-fn node_sock_dir(home: str) -> str needs { NodeCryptoDyn, std.Unsafe, std.sys.Env } {
+fn node_sock_dir(home: str) -> str needs { NodeCryptoDyn, std.Unsafe } {
     let h = os_sha256(std.bytes.of_str(home))
     let tag = std.enc.hex_str(h)
     // /tmp is short and always present; sshd's forced command has no TMPDIR.
     "/tmp/bloody-node-${tag[0..12]}"
 }
 
-fn node_sock_path(home: str) -> str needs { NodeCryptoDyn, std.Unsafe, std.sys.Env } {
+fn node_sock_path(home: str) -> str needs { NodeCryptoDyn, std.Unsafe } {
     "${node_sock_dir(home)}/n.sock"
 }
 
@@ -186,7 +186,7 @@ fn connect_unix(path: str) -> Option<std.os.Fd> needs { std.sys.Unix } {
         let fd = std.sys.Unix.connect(path)?
         .Some(fd)
     } catch {
-        _ => .None
+        std.sys.IoError { .. } => .None
     }
 }
 

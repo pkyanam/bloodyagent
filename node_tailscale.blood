@@ -31,7 +31,7 @@ fn run_read_only(bin: str, args: Vec<str>) -> Option<str> needs { std.sys.Proces
     let cmd = std.sys.command(bin)
     for a in args { std.sys.arg(mut cmd, a) }
     cmd.timeout_ns = 5_000_000_000u64
-    let out = try { std.sys.Process.run_status(cmd)? } catch { _ => return .None }
+    let out = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => return .None }
     if out.timed_out { return .None }
     if out.status != (std.sys.Exit.Code { code: 0 }) { return .None }
     .Some(out.stdout.trim().clone())
@@ -39,7 +39,7 @@ fn run_read_only(bin: str, args: Vec<str>) -> Option<str> needs { std.sys.Proces
 
 // JSON object lookup with a Null fallback; parsing failures fall back to Null.
 fn jfield(v: std.json.Value, key: str) -> std.json.Value {
-    let got = try { v.get(key)? } catch { _ => return std.json.Value.Null }
+    let got = try { v.get(key)? } catch { std.NotFound { .. } => return std.json.Value.Null }
     got
 }
 
@@ -55,13 +55,13 @@ fn jbool(v: std.json.Value, key: str) -> bool {
     jfield(v, key).as_bool() ?? false
 }
 
-fn parse_json_value(text: str) -> Option<std.json.Value> {
-    let v = try { std.json.Value.parse(text)? } catch { _ => return .None }
+fn node_parse_json_value(text: str) -> Option<std.json.Value> {
+    let v = try { std.json.Value.parse(text)? } catch { std.json.Bad { .. } => return .None }
     .Some(v)
 }
 
 fn parse_tailscale_status(json_text: str) -> Option<TailscaleSelf> {
-    let v = parse_json_value(json_text) ?? return .None
+    let v = node_parse_json_value(json_text) ?? return .None
     if !v.is_object() { return .None }
     let backend = jstr(v.clone(), "BackendState")
     if backend != "Running" { return .None }
@@ -93,7 +93,7 @@ fn parse_tailscale_status(json_text: str) -> Option<TailscaleSelf> {
 }
 
 fn parse_whois(json_text: str) -> Option<PeerIdentity> {
-    let v = parse_json_value(json_text) ?? return .None
+    let v = node_parse_json_value(json_text) ?? return .None
     if !v.is_object() { return .None }
     let node = jfield(v.clone(), "Node")
     let user = jfield(v, "User")
@@ -125,13 +125,13 @@ fn tailscale_self(bin: str) -> Option<TailscaleSelf> needs { std.sys.Process } {
 // ---------- addresses ----------
 
 fn is_tailnet_ipv4(ip: str) -> bool {
-    let addr = try { std.sys.Ipv4Addr.parse(ip)? } catch { _ => return false }
+    let addr = try { std.sys.Ipv4Addr.parse(ip)? } catch { std.Malformed { .. } => return false }
     let o = addr.octets()
     o[0] == 100u8 && o[1] >= 64u8 && o[1] <= 127u8
 }
 
 fn is_tailnet_ipv6(ip: str) -> bool {
-    let addr = try { std.sys.Ipv6Addr.parse(ip)? } catch { _ => return false }
+    let addr = try { std.sys.Ipv6Addr.parse(ip)? } catch { std.Malformed { .. } => return false }
     addr.hi >> 16u64 == 0xfd7a_115c_a1e0u64
 }
 
@@ -217,7 +217,7 @@ fn funnel_flag_on(v: std.json.Value, port: u16, under_allow: bool) -> bool {
 }
 
 fn text_funnel_on(text: str, port: u16) -> bool {
-    let v = parse_json_value(text) ?? return false
+    let v = node_parse_json_value(text) ?? return false
     funnel_flag_on(v, port, false)
 }
 

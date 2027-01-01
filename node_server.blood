@@ -28,6 +28,9 @@ struct ExecRun {
     timeout_ns: u64 = 0u64
     max_output: u64 = 0u64
     kill_sent: bool = false
+    stdin_pending: Vec<u8> = Vec.new<u8>()
+    stdin_off: u64 = 0u64
+    stdin_closed: bool = false
 }
 
 struct SessionState {
@@ -78,6 +81,8 @@ struct NodeRuntime {
     status_fencing: u64 = 0u64
     status_bot: str = ""
     status_device: str = ""
+    // True when this node's OpenSSH offers ssh-mldsa44-ed25519 device keys.
+    pq_signatures: bool = false
 }
 
 fn rt_log(s: str) needs { std.sys.Stdio } {
@@ -108,7 +113,7 @@ fn kill_run(move run: ExecRun) needs { std.sys.Process, NodeOs } {
     let pid = run.pid
     if pid != 0u32 && !run.finished {
         let _ = kill_process_group(pid)
-        let _ = try { std.sys.Process.kill(pid.to_u64(), std.sys.SIGKILL)?; true } catch { _ => false }
+        let _ = try { std.sys.Process.kill(pid.to_u64(), std.sys.SIGKILL)?; true } catch { std.os.Errno { .. } => false }
     }
     let kids = run.children
     for c in move kids {
@@ -134,7 +139,7 @@ fn runtime_close(move rt: NodeRuntime) needs { std.sys.Process, NodeOs } {
 // Removes a session from the runtime, killing any live command.
 fn drop_session(mut rt: NodeRuntime, idx: u64) needs { std.sys.Process, NodeOs } {
     if idx >= rt.sessions.len() { return }
-    let gone = try { rt.sessions.swap_remove(idx)? } catch { _ => return }
+    let gone = try { rt.sessions.swap_remove(idx)? } catch { std.NotFound { .. } => return }
     release_session(gone)
     if rt.live_idx is .Some(li) {
         if li == idx { rt.live_idx = .None }
@@ -171,15 +176,15 @@ fn rt_error(fd: std.os.Fd, mut ch: Channel, mut rt: NodeRuntime, idx: u64, req: 
 
 fn record_watch_event(rt: NodeRuntime, what: str) needs { std.sys.Fs } {
     if rt.watch_events_file.is_empty() { return }
-    let fd = try { std.sys.Fs.open(rt.watch_events_file, std.sys.OpenHow.Append)? } catch { _ => return }
-    let _ = try { std.sys.Fs.write_all(fd, std.bytes.of_str("${what}\n"))?; true } catch { _ => false }
+    let fd = try { std.sys.Fs.open(rt.watch_events_file, std.sys.OpenHow.Append)? } catch { std.sys.IoError { .. } => return }
+    let _ = try { std.sys.Fs.write_all(fd, std.bytes.of_str("${what}\n"))?; true } catch { std.sys.IoError { .. } => false }
     std.sys.Fs.close_quiet(move fd)
 }
 
 // Polls the local watcher and stop requests. A "pause" line (real mouse or
 // keyboard activity, own posted events excluded by bagdesktop) takes over a
 // live lease; "stop" or "toggle" stops the node immediately.
-fn status_refresh(mut rt: NodeRuntime) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } {
+fn status_refresh(mut rt: NodeRuntime) needs { std.sys.Fs, std.sys.Random, std.sys.Process } {
     if rt.port == 0u16 { return }
     let dev = if rt.live_idx is .Some(i) { if i < rt.sessions.len() { rt.sessions[i].device_id.clone() } else { "".clone() } } else { "".clone() }
     if rt.status_state == rt.lease.state && rt.status_fencing == rt.lease.high_water && rt.status_bot == rt.lease.bot && rt.status_device == dev { return }
@@ -195,7 +200,7 @@ fn status_refresh(mut rt: NodeRuntime) needs { std.sys.Fs, std.sys.Random, std.s
     })
 }
 
-fn periodic_local(mut rt: NodeRuntime, now_ms: u64) needs { std.sys.Fs, std.sys.Process, NodeOs, std.sys.Net, std.sys.Stdio, std.sys.Random, std.sys.Clock } {
+fn periodic_local(mut rt: NodeRuntime, now_ms: u64) needs { std.sys.Fs, std.sys.Process, NodeOs, std.sys.Stdio, std.sys.Random } {
     if stop_check(rt.home) { rt.stop_now = true }
     // Expired or consumed pairing codes close the SSH pairing window.
     if pairing_load(rt.home) is .Some(pf) {
@@ -384,7 +389,28 @@ fn exit_code_of(exit: std.sys.Exit) -> i32 {
     }
 }
 
-fn spawn_exec(argv: Vec<str>, cwd: str) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+fn exec_env_name_of(entry: str) -> str {
+    let eq = entry.find("=") ?? entry.len()
+    entry[0..eq].clone()
+}
+
+// The daemon's inherited environment with the request's entries replacing
+// same-named variables. Secret values only ever live in the child's
+// environment, never in argv or a shell command string.
+fn exec_env_pairs(extra: Vec<str>) -> Vec<str> needs { std.sys.Env } {
+    let drop_names: Vec<str> = []
+    for e in extra { drop_names.push(exec_env_name_of(e.clone())) }
+    let out: Vec<str> = []
+    for raw in std.os.environ_bytes() {
+        let s = std.text.from_utf8_slice(raw.view_of()) ?? ""
+        if s.is_empty() { continue }
+        if !drop_names.contains(exec_env_name_of(s.clone())) { out.push(s) }
+    }
+    for e in extra { out.push(e.clone()) }
+    out
+}
+
+fn spawn_exec(argv: Vec<str>, cwd: str, env: Vec<str>, has_stdin: bool) -> Option<std.sys.IoChild> needs { std.sys.Process, std.sys.Env } {
     if argv.is_empty() { return .None }
     let cmd = std.sys.command(argv[0].clone())
     let i: u64 = 1u64
@@ -393,8 +419,11 @@ fn spawn_exec(argv: Vec<str>, cwd: str) -> Option<std.sys.IoChild> needs { std.s
         i += 1u64
     }
     if !cwd.is_empty() { std.sys.in_dir(mut cmd, cwd.clone()) }
-    let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: true }
-    let child = try { std.sys.spawn_io(cmd, opts)? } catch { _ => return .None }
+    // An empty extra env keeps the inherited environment (no cmd.env set).
+    if !env.is_empty() { cmd.env = .Some(exec_env_pairs(env)) }
+    let stdin_mode = if has_stdin { std.sys.StdinMode.Pipe } else { std.sys.StdinMode.Null }
+    let opts = std.sys.SpawnOptions { stdin: stdin_mode, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: true }
+    let child = try { std.sys.spawn_io(cmd, opts)? } catch { std.sys.IoError { .. } => return .None }
     .Some(child)
 }
 
@@ -412,7 +441,40 @@ fn pump_run(fd: std.os.Fd, mut ch: Channel, mut rt: NodeRuntime, idx: u64, ri: u
         let ex = ExecExit { req_id, code: -1i32, cancelled: rt.sessions[idx].runs[ri].cancelled, truncated: rt.sessions[idx].runs[ri].truncated }
         return rt_send(fd, mut ch, mut rt, idx, MSG_EXEC_EXIT, encode_exec_exit(ex).view_of())
     }
-    let c = try { rt.sessions[idx].runs[ri].children.pop()? } catch { _ => return true }
+    let c = try { rt.sessions[idx].runs[ri].children.pop()? } catch { std.NotFound { .. } => return true }
+    // Feed pending standard input through the pipe without ever blocking the
+    // daemon: write_some on the child's non-blocking pipe returns WouldBlock
+    // when the pipe is full, and the next pump call retries. The value is
+    // never logged or placed in argv.
+    if !rt.sessions[idx].runs[ri].stdin_closed {
+        let off = rt.sessions[idx].runs[ri].stdin_off
+        let total = rt.sessions[idx].runs[ri].stdin_pending.len()
+        if off >= total {
+            c.close_stdin()
+            rt.sessions[idx].runs[ri].stdin_closed = true
+        } else {
+            let room = total - off
+            let n_try = if room > 16_384u64 { 16_384u64 } else { room }
+            let chunk = rt.sessions[idx].runs[ri].stdin_pending.view_of()[off..off + n_try].to_vec()
+            let fatal = false
+            let wrote: u64 = try { c.write_some(chunk.view_of())? } catch {
+                std.sys.IoError { kind, .. } => {
+                    if kind != .WouldBlock { fatal = true }
+                    0u64
+                }
+            }
+            if fatal {
+                c.close_stdin()
+                rt.sessions[idx].runs[ri].stdin_closed = true
+            } else if wrote > 0u64 {
+                rt.sessions[idx].runs[ri].stdin_off = off + wrote
+                if rt.sessions[idx].runs[ri].stdin_off >= total {
+                    c.close_stdin()
+                    rt.sessions[idx].runs[ri].stdin_closed = true
+                }
+            }
+        }
+    }
     // Timeout?
     let now_ns = std.sys.Clock.now()
     if !rt.sessions[idx].runs[ri].kill_sent && now_ns - rt.sessions[idx].runs[ri].started_ns >= rt.sessions[idx].runs[ri].timeout_ns {
@@ -420,7 +482,7 @@ fn pump_run(fd: std.os.Fd, mut ch: Channel, mut rt: NodeRuntime, idx: u64, ri: u
         rt.sessions[idx].runs[ri].kill_sent = true
         let pid = rt.sessions[idx].runs[ri].pid
         let _ = kill_process_group(pid)
-        let _ = try { std.sys.Process.kill(pid.to_u64(), std.sys.SIGKILL)?; true } catch { _ => false }
+        let _ = try { std.sys.Process.kill(pid.to_u64(), std.sys.SIGKILL)?; true } catch { std.os.Errno { .. } => false }
     }
     let buf = std.bytes.Bytes.with_capacity(NODE_EXEC_CHUNK)
     let eof = false
@@ -452,17 +514,17 @@ fn pump_run(fd: std.os.Fd, mut ch: Channel, mut rt: NodeRuntime, idx: u64, ri: u
                     rt.sessions[idx].runs[ri].kill_sent = true
                     let pid = rt.sessions[idx].runs[ri].pid
                     let _ = kill_process_group(pid)
-                    let _ = try { std.sys.Process.kill(pid.to_u64(), std.sys.SIGKILL)?; true } catch { _ => false }
+                    let _ = try { std.sys.Process.kill(pid.to_u64(), std.sys.SIGKILL)?; true } catch { std.os.Errno { .. } => false }
                 }
             }
         }
         // Check for exit before deciding whether more buffered pipe data exists.
         if exit_now is .None {
-            exit_now = try { c.wait_within(0u64)? } catch { _ => .None }
+            exit_now = try { c.wait_within(0u64)? } catch { std.sys.IoError { .. } => .None }
         }
         if n == 0u64 {
             if exit_now is .None && (eof || rt.sessions[idx].runs[ri].kill_sent) {
-                exit_now = try { c.wait_within(50_000_000u64)? } catch { _ => .None }
+                exit_now = try { c.wait_within(50_000_000u64)? } catch { std.sys.IoError { .. } => .None }
             }
             reading = false
         } else if exit_now is .Some {
@@ -542,7 +604,7 @@ fn any_run_active(rt: NodeRuntime, idx: u64) -> bool {
     false
 }
 
-fn handle_exec_start(fd: std.os.Fd, mut ch: Channel, mut rt: NodeRuntime, idx: u64, req: u64, body: [u8]) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Poll, std.sys.Clock, NodeOs, std.sys.Stdio, std.sys.Random } {
+fn handle_exec_start(fd: std.os.Fd, mut ch: Channel, mut rt: NodeRuntime, idx: u64, req: u64, body: [u8]) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Poll, std.sys.Clock, NodeOs, std.sys.Stdio, std.sys.Random } {
     let .Some(m) = decode_exec_start(body) else {
         return rt_error(fd, mut ch, mut rt, idx, req, NODE_E_BAD_REQUEST, "malformed exec request")
     }
@@ -577,15 +639,17 @@ fn handle_exec_start(fd: std.os.Fd, mut ch: Channel, mut rt: NodeRuntime, idx: u
     }
     let timeout_ms = if m.timeout_ms == 0u32 { NODE_DEFAULT_EXEC_TIMEOUT_MS } else { std.num.min(m.timeout_ms, NODE_MAX_EXEC_TIMEOUT_MS) }
     let max_output = if m.max_output == 0u32 { NODE_DEFAULT_OUTPUT_LIMIT } else { std.num.min(m.max_output, NODE_MAX_OUTPUT_LIMIT) }
-    let .Some(child) = spawn_exec(m.argv.clone(), resolved.path.clone()) else {
+    let .Some(child) = spawn_exec(m.argv.clone(), resolved.path.clone(), m.env.clone(), m.has_stdin) else {
         return rt_error(fd, mut ch, mut rt, idx, req, NODE_E_IO, "could not start command")
     }
     let pid = child.pid()
+    let stdin_pending: Vec<u8> = if m.has_stdin { std.bytes.of_str(m.stdin.clone()) } else { Vec.new<u8>() }
     let run = ExecRun {
         req_id: m.req_id, children: [child], pid, output: std.bytes.Bytes.new(), emitted: 0u64,
         finished: false, cancelled: false, truncated: false, timed_out: false, exit_code: 0i32,
         started_ns: std.sys.Clock.now(), timeout_ns: timeout_ms.to_u64() * 1_000_000u64,
         max_output: max_output.to_u64(), kill_sent: false,
+        stdin_pending, stdin_off: 0u64, stdin_closed: !m.has_stdin,
     }
     rt.sessions[idx].runs.push(run)
     let ri = rt.sessions[idx].runs.len() - 1u64
@@ -607,7 +671,7 @@ fn handle_exec_cancel(fd: std.os.Fd, mut ch: Channel, mut rt: NodeRuntime, idx: 
             rt.sessions[idx].runs[ri].kill_sent = true
             let pid = rt.sessions[idx].runs[ri].pid
             let _ = kill_process_group(pid)
-            let _ = try { std.sys.Process.kill(pid.to_u64(), std.sys.SIGKILL)?; true } catch { _ => false }
+            let _ = try { std.sys.Process.kill(pid.to_u64(), std.sys.SIGKILL)?; true } catch { std.os.Errno { .. } => false }
         }
     }
     rt_send(fd, mut ch, mut rt, idx, MSG_EXEC_CANCEL_ACK, encode_exec_cancel_ack(req, req_id, found).view_of())
@@ -703,7 +767,7 @@ fn frame_source_close(move s: FrameSource) needs { std.sys.Process } {
     }
 }
 
-fn capture_screenshot(mut rt: NodeRuntime, now_ms: u64, quality: u8, max_bytes: u32) -> Option<FrameData> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+fn capture_screenshot(mut rt: NodeRuntime, now_ms: u64, quality: u8, max_bytes: u32) -> Option<FrameData> needs { std.sys.Fs, std.sys.Process } {
     if !rt.screen_test_dir.is_empty() {
         let src = frame_test_source(rt.screen_test_dir)
         let shot = src.next_test(now_ms)
@@ -758,7 +822,7 @@ fn watch_begin(mut rt: NodeRuntime, fps: u8, quality: u8) -> FrameSource needs {
 
 // ---------- request dispatch ----------
 
-fn dispatch_request(fd: std.os.Fd, mut ch: Channel, mut rt: NodeRuntime, idx: u64, msg: SealedMessage) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Poll, std.sys.Clock, NodeOs, std.sys.Stdio, std.sys.Random, std.Unsafe, bloodyagent.NodeCryptoDyn } {
+fn dispatch_request(fd: std.os.Fd, mut ch: Channel, mut rt: NodeRuntime, idx: u64, msg: SealedMessage) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Poll, std.sys.Clock, NodeOs, std.sys.Stdio, std.sys.Random, std.Unsafe, bloodyagent.NodeCryptoDyn, std.sys.Env } {
     let req = msg.app_seq
     let msg_type = msg.msg_type
     let body = msg.body
@@ -789,7 +853,7 @@ fn refresh_session(mut rt: NodeRuntime, idx: u64) -> bool needs { std.sys.Fs } {
 
 // Handles a numbered request already validated for ordering. Returns false
 // when the connection should close.
-fn handle_request(fd: std.os.Fd, mut ch: Channel, mut rt: NodeRuntime, idx: u64, m: SealedMessage) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Poll, std.sys.Clock, NodeOs, std.sys.Stdio, std.sys.Random, std.Unsafe, bloodyagent.NodeCryptoDyn } {
+fn handle_request(fd: std.os.Fd, mut ch: Channel, mut rt: NodeRuntime, idx: u64, m: SealedMessage) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Poll, std.sys.Clock, NodeOs, std.sys.Stdio, std.sys.Random, std.Unsafe, bloodyagent.NodeCryptoDyn, std.sys.Env } {
     let req = m.app_seq
     if req == 0u64 || req != rt.sessions[idx].last_req + 1u64 {
         // Gap or out-of-order request: the transport is fine but ordering is
@@ -819,11 +883,14 @@ struct OpenOutcome {
     state: u8 = SESSION_NEEDS_PAIR
 }
 
-fn send_session_ready(fd: std.os.Fd, mut ch: Channel, rt: NodeRuntime, idx: u64, state: u8, resumed: bool, token: str, granted: u32, offered: u32, needed: u32, effective: [u8; 4], last_req: u64) -> bool needs { std.sys.Net } {
+fn send_session_ready(fd: std.os.Fd, mut ch: Channel, rt: NodeRuntime, idx: u64, state: u8, resumed: bool, token: str, granted: u32, offered: u32, needed: u32, effective: [u8; 4], last_req: u64) -> bool needs { std.sys.Net, std.sys.Fs } {
+    let policy_now = node_policy_load(rt.home.clone(), rt.user_home.clone())
     let ready = SessionReady {
         state, resumed, resume_token: token.clone(), node_name: rt.name.clone(),
         granted_caps: granted, offered_caps: offered, approval_needed: needed, effective,
         last_req, fencing: rt.lease.high_water, lease_active: rt.lease.state == LEASE_ACTIVE,
+        allow_full_access: policy_now.allow_full_access,
+        node_pq_signatures: rt.pq_signatures,
     }
     ch.send(fd, MSG_SESSION_READY, 0u64, encode_session_ready(ready).view_of())
 }
@@ -933,6 +1000,54 @@ fn open_session(fd: std.os.Fd, mut ch: Channel, mut rt: NodeRuntime, peer_id: st
     OpenOutcome { ok: true, idx, state: SESSION_READY }
 }
 
+// Post-quantum device-key upgrade: an approved Ed25519 device asks, over its
+// authenticated Ed25519 session, to replace its key with an ML-DSA key. The
+// new key is recorded as pending; approving it once on the node removes the
+// old Ed25519 device and key. No pairing code is involved or needed.
+fn upgrade_refuse(fd: std.os.Fd, mut ch: Channel, peer_id: str, status: u8, detail: str) -> bool needs { std.sys.Net } {
+    let res = UpgradeResult { status, detail: detail.clone(), new_id: "".clone(), old_id: peer_id.clone() }
+    ch.send(fd, MSG_UPGRADE_RESULT, 0u64, encode_upgrade_result(res).view_of())
+}
+
+fn handle_upgrade_request(fd: std.os.Fd, mut ch: Channel, mut rt: NodeRuntime, peer_id: str, body: [u8]) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, NodeCryptoDyn, std.Unsafe, std.sys.Stdio } {
+    let old_opt = device_by_id(rt.home.clone(), peer_id.clone())
+    let .Some(old) = old_opt else {
+        return upgrade_refuse(fd, mut ch, peer_id, UPGRADE_REFUSED, "this device is not registered on the node".clone())
+    }
+    if old.status != "approved" {
+        return upgrade_refuse(fd, mut ch, peer_id, UPGRADE_REFUSED, "this device is not approved on the node".clone())
+    }
+    if ssh_pubkey_type(old.client_pub.clone()) != "ssh-ed25519" {
+        return upgrade_refuse(fd, mut ch, peer_id, UPGRADE_REFUSED, "this device does not use an Ed25519 key".clone())
+    }
+    if !rt.pq_signatures {
+        return upgrade_refuse(fd, mut ch, peer_id, UPGRADE_UNSUPPORTED, "this node's OpenSSH does not offer ssh-mldsa44-ed25519; upgrade OpenSSH on the node first".clone())
+    }
+    let .Some(m) = decode_upgrade_request(body) else {
+        return upgrade_refuse(fd, mut ch, peer_id, UPGRADE_REFUSED, "malformed upgrade request".clone())
+    }
+    let new_type = ssh_pubkey_type(m.new_pub.clone())
+    if new_type != SSH_PUB_MLDSA && new_type != SSH_PUB_MLDSA_KEY {
+        return upgrade_refuse(fd, mut ch, peer_id, UPGRADE_REFUSED, "the new key must be an ssh-mldsa44-ed25519 key".clone())
+    }
+    let .Some(new_id) = ssh_pubkey_id(m.new_pub.clone()) else {
+        return upgrade_refuse(fd, mut ch, peer_id, UPGRADE_REFUSED, "cannot fingerprint the new key".clone())
+    }
+    if new_id == peer_id {
+        return upgrade_refuse(fd, mut ch, peer_id, UPGRADE_REFUSED, "the new key is the same as the old key".clone())
+    }
+    let label = "${old.name} (ML-DSA key)".clone()
+    let .Some(pending) = device_register_upgrade(rt.home.clone(), peer_id.clone(), new_id.clone(), m.new_pub.clone(), label, m.requested_caps, now_ms_fn()) else {
+        return upgrade_refuse(fd, mut ch, peer_id, UPGRADE_REFUSED, "could not record the new key".clone())
+    }
+    let _ = ssh_sync_authorized_keys(rt.home.clone())
+    let res = UpgradeResult { status: UPGRADE_PENDING, detail: "new ML-DSA key recorded; approve it once on the node".clone(), new_id: new_id.clone(), old_id: peer_id.clone() }
+    rt_log("post-quantum key upgrade requested by ${old.name} (${device_id_short(peer_id.clone())})")
+    rt_log("  approve the new ML-DSA key once: bloody node approve ${device_id_short(new_id.clone())} --caps ${cap_names(pending.requested)}")
+    rt_log("  approving it removes the old Ed25519 key")
+    ch.send(fd, MSG_UPGRADE_RESULT, 0u64, encode_upgrade_result(res).view_of())
+}
+
 // Pairing: the workspace's SSH connection was allowed by the pairing window
 // in the node's AuthorizedKeysCommand. The code authenticates this first key
 // exchange; the node records the workspace's OpenSSH public key (the exact
@@ -983,7 +1098,7 @@ fn handle_pair_request(fd: std.os.Fd, mut ch: Channel, mut rt: NodeRuntime, peer
 // frames, sent as out-of-band WatchFrame records (sseq 0, never replayed).
 // Control requests (ping, watch stop, input, leases, exec cancel) are handled
 // while waiting, so input and cancellation keep working during a watch.
-fn handle_watch(fd: std.os.Fd, mut ch: Channel, mut rt: NodeRuntime, idx: u64, req: u64, body: [u8]) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Poll, std.sys.Clock, NodeOs, std.sys.Stdio, std.sys.Random, std.Unsafe, bloodyagent.NodeCryptoDyn } {
+fn handle_watch(fd: std.os.Fd, mut ch: Channel, mut rt: NodeRuntime, idx: u64, req: u64, body: [u8]) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Poll, std.sys.Clock, NodeOs, std.sys.Stdio, std.sys.Random, std.Unsafe, bloodyagent.NodeCryptoDyn, std.sys.Env } {
     let .Some((rq, fps_req, quality)) = decode_watch_start(body) else {
         return rt_error(fd, mut ch, mut rt, idx, req, NODE_E_BAD_REQUEST, "malformed watch request")
     }
@@ -1066,7 +1181,7 @@ fn handle_watch(fd: std.os.Fd, mut ch: Channel, mut rt: NodeRuntime, idx: u64, r
 
 // ---------- connection loop ----------
 
-fn serve_connection(fd: std.os.Fd, mut rt: NodeRuntime, peer_id: str, incoming: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Poll, std.sys.Clock, NodeOs, std.sys.Stdio, std.sys.Random, std.Unsafe, bloodyagent.NodeCryptoDyn } {
+fn serve_connection(fd: std.os.Fd, mut rt: NodeRuntime, peer_id: str, incoming: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Poll, std.sys.Clock, NodeOs, std.sys.Stdio, std.sys.Random, std.Unsafe, bloodyagent.NodeCryptoDyn, std.sys.Env } {
     let ch = channel_new()
     ch.inbox = incoming.clone()
     // Phase 1: wait for SessionOpen, PairRequest or Ping. The connection has
@@ -1088,6 +1203,10 @@ fn serve_connection(fd: std.os.Fd, mut rt: NodeRuntime, peer_id: str, incoming: 
         }
         if m.msg_type == MSG_PAIR_REQUEST && m.app_seq == 0u64 {
             let _ = handle_pair_request(fd, mut ch, mut rt, peer_id.clone(), m.body.view_of())
+            return true
+        }
+        if m.msg_type == MSG_UPGRADE_REQUEST && m.app_seq == 0u64 {
+            let _ = handle_upgrade_request(fd, mut ch, mut rt, peer_id.clone(), m.body.view_of())
             return true
         }
         if m.msg_type == MSG_SESSION_OPEN && m.app_seq == 0u64 {

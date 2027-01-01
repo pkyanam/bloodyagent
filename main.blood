@@ -80,7 +80,7 @@ fn probe(cfg: Setup, path: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clo
     log("Processed ${sent} frames offline. No desktop input.")
 }
 
-fn cli() needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc, NodeOs, std.sys.Unix, std.Unsafe, bloodyagent.NodeCryptoDyn } fails { std.sys.IoError } {
+fn cli() needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Tty, std.sys.Unix, std.os.Libc, std.Unsafe, NodeOs, NodeCryptoDyn, McpSecrets, SystemCrypto, SystemCryptoOs } fails { std.sys.IoError } {
     let args = std.os.args()
     if args.len()==2 && args[0]=="chat-stdin" {
         let raw=std.sys.Stdio.read_all_bytes(4096)?
@@ -89,6 +89,7 @@ fn cli() needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std
     }
     let mode = args.get_cloned(0).unwrap_or("--help")
     if mode=="--help" || mode=="help" || mode=="-h" { std.sys.Stdio.write_out(TEAM_HELP)?; return }
+    if mode=="mcp" { mcp_cli(args)?; return }
     if mode=="boat" { boat_cli(args)?; return }
     if mode=="node" {
         let code = node_cli(args)
@@ -96,10 +97,20 @@ fn cli() needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std
         return
     }
     if mode=="computer" {
-        let code = computer_cli(args)
-        if code != 0u8 { std.sys.Process.exit(code) }
+        try { computer_cli(args)? } catch {
+            std.sys.IoError { kind, path } => {
+                log("bloody computer failed · ${path} · ${std.text.show(kind)}")
+                std.sys.Process.exit(1)
+            }
+        }
         return
     }
+    if mode=="access" { access_cli(args)?; return }
+    if mode=="secret" || mode=="secrets" { secret_cli(args)?; return }
+    if mode=="skill" { skill_cli(args)?; return }
+    if mode=="monid" { monid_cli(args)?; return }
+    if mode=="connect" { connect_cli(args)?; return }
+    if mode=="tools" { tools_cli(args)?; return }
     if mode=="video" {
         if args.len()!=3 {
             log("Usage: bloody video FILE.mp4 'Question' · sends the entire clip to MiMo via OpenCode Go")
@@ -159,7 +170,7 @@ fn cli() needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std
 }
 
 pub fn main() {
-    provide { std.sys.Host, std.os.Libc, NodeOs, std.Unsafe, NodeCryptoDyn } {
+    provide { std.sys.Host, std.os.Libc, NodeOs, std.Unsafe, NodeCryptoDyn, SystemCryptoOs, SystemCrypto.Live, SystemSecrets.Live, McpSecrets.Live } {
         try { cli()? } catch {
             std.sys.IoError { kind, path } => {
                 log("bloodyagent could not continue · ${path} · ${std.text.show(kind)}")

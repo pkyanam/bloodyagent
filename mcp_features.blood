@@ -1,0 +1,810 @@
+namespace bloodyagent
+
+// Client features over the common exchange: tools, resources and templates,
+// prompts, completion, caching hints, subscriptions, Tasks, Skills and Events.
+
+struct McpTool {
+    name: str,
+    title: str,
+    description: str,
+    input_schema_json: str,
+    output_schema_json: str = "",
+    annotations_json: str = "{}",
+    icons_json: str = "[]",
+    raw_json: str,
+    fingerprint: str,
+    header_params: Vec<McpHeaderParam> = [],
+}
+
+struct McpToolList {
+    tools: Vec<McpTool> = [],
+    ttl_ms: u64 = 0,
+    cache_scope: str = "private",
+    skipped: u64 = 0,
+}
+
+struct McpResource {
+    uri: str,
+    name: str,
+    title: str,
+    description: str,
+    mime_type: str,
+    raw_json: str,
+}
+
+struct McpResourceList {
+    resources: Vec<McpResource> = [],
+    ttl_ms: u64 = 0,
+    cache_scope: str = "private",
+}
+
+struct McpResourceTemplate {
+    uri_template: str,
+    name: str,
+    title: str,
+    description: str,
+    mime_type: str,
+    raw_json: str,
+}
+
+struct McpTemplateList {
+    templates: Vec<McpResourceTemplate> = [],
+    ttl_ms: u64 = 0,
+    cache_scope: str = "private",
+}
+
+struct McpResourceRead {
+    outcome: McpCallOutcome,
+    contents_json: str = "[]",
+    text: str = "",
+    blob_count: u64 = 0,
+    ttl_ms: u64 = 0,
+    cache_scope: str = "private",
+}
+
+struct McpPrompt {
+    name: str,
+    title: str,
+    description: str,
+    arguments_json: str = "[]",
+    raw_json: str,
+}
+
+struct McpPromptList {
+    prompts: Vec<McpPrompt> = [],
+    ttl_ms: u64 = 0,
+    cache_scope: str = "private",
+}
+
+struct McpPromptGet {
+    outcome: McpCallOutcome,
+    description: str = "",
+    messages_json: str = "[]",
+    text: str = "",
+}
+
+struct McpCompletion {
+    outcome: McpCallOutcome,
+    values: Vec<str> = [],
+    total: u64 = 0,
+    has_more: bool = false,
+}
+
+struct McpToolResult {
+    outcome: McpCallOutcome,
+    is_error: bool = false,
+    text: str = "",
+    content_json: str = "[]",
+    structured_json: str = "",
+    raw_result_json: str = "",
+}
+
+fn mcp_error_message(rpc: McpRpcResult) -> str {
+    let prefix = if rpc.error_code != 0 { "JSON-RPC error ${rpc.error_code}: " } else { "server error: " }
+    "${prefix}${mcp_sanitize(rpc.error_message, 300)}"
+}
+
+fn mcp_result_ttl(root: std.json.DocNode) -> (u64, str) {
+    let ttl: u64 = 0
+    let scope = "private".clone()
+    if root.get("ttlMs") is .Some(v) {
+        if v.as_i64() is .Some(n) {
+            if n > 0 { ttl = n.to_u64() }
+        }
+    }
+    if root.get("cacheScope") is .Some(s) {
+        if s.as_str() is .Some(text) {
+            if text == "public" || text == "private" { scope = text.clone() }
+        }
+    }
+    (ttl, scope)
+}
+
+// ---- Cache -----------------------------------------------------------------
+
+fn mcp_cache_auth_tag(server: McpServer, root: str) -> str needs { McpSecrets, SystemCrypto } fails { McpFailure } {
+    let token = if server.auth == "oauth" || server.auth == "device_code" || server.auth == "enterprise" || server.auth == "client_credentials" {
+        mcp_secret_get(server.id, "access_token")? ?? ""
+    } else if server.auth == "api_key" || server.auth == "bearer" {
+        mcp_secret_get(server.id, "api_key")? ?? ""
+    } else { server.auth.clone() }
+    let material = "${server.id}\n${server.url}\n${server.issuer}\n${token}"
+    mcp_sha256_hex(material)?
+}
+
+fn mcp_cache_path(root: str, server_id: str, key: str) -> str {
+    "${root}/cache/${server_id}/${key}.json"
+}
+
+fn mcp_cache_get(root: str, server_id: str, key: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { McpFailure } {
+    let path = mcp_cache_path(root, server_id, key)
+    if !mcp_fs_exists(path)? { return .None }
+    let text = mcp_fs_read_text(path)?
+    let doc = try { std.json.Doc.parse(text) ? } catch { std.json.Bad { .. } => return .None }
+    let root_node = doc.root()
+    if !root_node.is_object() { return .None }
+    let stored = mcp_json_u64_field(root_node, "storedMs") ?? 0u64
+    let ttl = mcp_json_u64_field(root_node, "ttlMs") ?? 0u64
+    if ttl == 0u64 { return .None }
+    let now = mcp_now_ms()
+    if now < stored || now - stored >= ttl { return .None }
+    if mcp_json_object_field(root_node, "resultJson") is .Some(result) {
+        return .Some(result)
+    }
+    .None
+}
+
+fn mcp_cache_put(
+    root: str,
+    server_id: str,
+    key: str,
+    result_json: str,
+    ttl_ms: u64,
+    scope: str,
+) needs { std.sys.Fs, std.sys.Clock } fails { McpFailure } {
+    if ttl_ms == 0u64 { return }
+    let dir = "${root}/cache/${server_id}"
+    mcp_private_dir(dir)?
+    let b = std.bytes.Bytes.new()
+    b.push_byte(123)
+    mcp_put_u64(mut b, "storedMs", mcp_now_ms())
+    b.push_byte(44)
+    mcp_put_u64(mut b, "ttlMs", ttl_ms)
+    b.push_byte(44)
+    mcp_put_str(mut b, "cacheScope", scope)
+    b.push_byte(44)
+    mcp_put_str(mut b, "resultJson", result_json)
+    b.push_byte(125)
+    mcp_fs_write_private(mcp_cache_path(root, server_id, key), b.to_str() ?? "", 384u32)?
+}
+
+fn mcp_cache_clear(root: str, server_id: str) needs { std.sys.Fs } fails { McpFailure } {
+    let dir = "${root}/cache/${server_id}"
+    if !mcp_fs_exists(dir)? { return }
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return }
+    for e in entries {
+        if e.kind == .File {
+            let _ = try { std.sys.Fs.remove("${dir}/${e.name}")?; 0u64 } catch { std.sys.IoError { .. } => 0u64 }
+        }
+    }
+}
+
+fn mcp_cache_key(server: McpServer, root: str, method: str, params: str) -> str needs { SystemCrypto, McpSecrets } fails { McpFailure } {
+    let tag = mcp_cache_auth_tag(server, root)?
+    mcp_sha256_hex("${method}\n${params}\n${tag}")?
+}
+
+// ---- Tools -----------------------------------------------------------------
+
+fn mcp_parse_tool(server: McpServer, raw: str) -> Option<McpTool> needs { SystemCrypto } {
+    let doc = try { std.json.Doc.parse(raw) ? } catch { std.json.Bad { .. } => return .None }
+    let node = doc.root()
+    if !node.is_object() { return .None }
+    let name = mcp_json_object_field(node, "name") ?? ""
+    if name.is_empty() || name.len() > 256 { return .None }
+    let input_node = node.get("inputSchema") ?? return .None
+    let input_raw = std.text.from_utf8_slice(input_node.raw_bytes()) ?? return .None
+    try { mcp_check_schema(input_raw, true)? } catch { McpFailure { .. } => return .None }
+    let output_raw = ""
+    if node.get("outputSchema") is .Some(out) {
+        output_raw = std.text.from_utf8_slice(out.raw_bytes()) ?? return .None
+        try { mcp_check_schema(output_raw, false)? } catch { McpFailure { .. } => return .None }
+    }
+    let header_params = Vec.new<McpHeaderParam>()
+    if server.transport == "http" {
+        header_params = try { mcp_tool_header_params(input_raw)? } catch { McpFailure { .. } => return .None }
+    }
+    let fp = try { mcp_tool_fingerprint(raw)? } catch { McpFailure { .. } => return .None }
+    let title = mcp_sanitize(mcp_json_object_field(node, "title") ?? "", 200)
+    let description = mcp_describe(mcp_json_object_field(node, "description") ?? "")
+    let annotations = if node.get("annotations") is .Some(a) { std.text.from_utf8_slice(a.raw_bytes()) ?? "{}" } else { "{}".clone() }
+    let icons = if node.get("icons") is .Some(i) { std.text.from_utf8_slice(i.raw_bytes()) ?? "[]" } else { "[]".clone() }
+    .Some(McpTool {
+        name,
+        title,
+        description,
+        input_schema_json: input_raw,
+        output_schema_json: output_raw,
+        annotations_json: annotations,
+        icons_json: icons,
+        raw_json: raw.clone(),
+        fingerprint: fp,
+        header_params,
+    })
+}
+
+fn mcp_tools_list_request_params(cursor: str, has_cursor: bool) -> str {
+    if !has_cursor { return "{}".clone() }
+    let b = std.bytes.Bytes.new()
+    b.push_byte(123)
+    mcp_put_str(mut b, "cursor", cursor)
+    b.push_byte(125)
+    b.to_str() ?? "{}"
+}
+
+fn mcp_list_tools(
+    server: McpServer,
+    root: str,
+    ctx: McpRequestContext,
+) -> McpToolList needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, McpSecrets, SystemCrypto } fails { McpFailure } {
+    let out = McpToolList {}
+    let cursor = ""
+    let has_cursor = false
+    let page: u64 = 0
+    while page < 100u64 {
+        let params = mcp_tools_list_request_params(cursor.clone(), has_cursor)
+        let key = mcp_cache_key(server, root, "tools/list", params)?
+        let cached = mcp_cache_get(root, server.id.clone(), key)?
+        let from_cache = cached is .Some
+        let result_json = if cached is .Some(r) {
+            r.clone()
+        } else {
+            let outcome = mcp_client_exchange(server.clone(), root, "tools/list", params, ctx.clone())?
+            if outcome.needs_person { fail mcp_failure(outcome.message) }
+            if outcome.limit_reached { fail mcp_failure(outcome.message) }
+            if !outcome.rpc.ok { fail mcp_failure(mcp_error_message(outcome.rpc)) }
+            outcome.rpc.result_json
+        }
+        let doc = try { std.json.Doc.parse(result_json)? } catch { std.json.Bad { .. } => fail mcp_failure("tools/list result is invalid JSON") }
+        let droot = doc.root()
+        let (ttl, scope) = mcp_result_ttl(droot)
+        if !from_cache { mcp_cache_put(root, server.id.clone(), key, result_json.clone(), ttl, scope.clone())? }
+        out.ttl_ms = ttl
+        out.cache_scope = scope
+        if droot.get("tools") is .Some(arr) {
+            if !arr.is_array() { fail mcp_failure("tools/list tools is not an array") }
+            let elems = arr.elems()
+            loop {
+                let next = elems.next(arr)
+                if next is .Some(item) {
+                    let raw = std.text.from_utf8_slice(item.raw_bytes()) ?? ""
+                    if mcp_parse_tool(server, raw) is .Some(tool) {
+                        out.tools.push(tool)
+                    } else {
+                        out.skipped += 1
+                    }
+                } else { break }
+            }
+        }
+        if droot.get("nextCursor") is .Some(nc) {
+            if nc.as_str() is .Some(next) {
+                cursor = next.clone()
+                has_cursor = true
+                page += 1
+                continue
+            }
+        }
+        break
+    }
+    out
+}
+
+fn mcp_find_tool(tools: Vec<McpTool>, name: str) -> Option<McpTool> {
+    for t in tools {
+        if t.name == name { return .Some(t.clone()) }
+    }
+    .None
+}
+
+fn mcp_header_arg_value(arguments_json: str, path: Vec<str>, kind: str) -> Option<str> {
+    let val = try { std.json.Value.parse(arguments_json)? } catch { std.json.Bad { .. } => return .None }
+    let current = val
+    for seg in path {
+        if current.get_view(seg) is .Some(next) {
+            current = next.to_owned()
+        } else {
+            return .Some("<missing>".clone())
+        }
+    }
+    if current.is_null() { return .None }
+    if kind == "string" {
+        if current.as_str() is .Some(s) { return .Some(mcp_header_value_encode(s)) }
+        return .None
+    }
+    if kind == "boolean" {
+        if current.as_bool() is .Some(b) { return .Some(if b { "true".clone() } else { "false".clone() }) }
+        return .None
+    }
+    if kind == "integer" {
+        if current.as_i64() is .Some(n) {
+            if n > 9_007_199_254_740_991i64 || n < -9_007_199_254_740_991i64 { return .None }
+            return .Some("${n}")
+        }
+        return .None
+    }
+    .None
+}
+
+fn mcp_tool_param_headers(tool: McpTool, arguments_json: str) -> Vec<McpHeader> fails { McpFailure } {
+    let headers = Vec.new<McpHeader>()
+    if tool.header_params.is_empty() { return headers }
+    let doc = try { std.json.Doc.parse(arguments_json)? } catch { std.json.Bad { .. } => fail mcp_failure("tool arguments are not valid JSON") }
+    if !doc.root().is_object() { fail mcp_failure("tool arguments must be a JSON object") }
+    for hp in tool.header_params {
+        let found = mcp_header_arg_value(arguments_json, hp.path.clone(), hp.kind.clone())
+        if found is .Some(v) {
+            if v == "<missing>" { continue }
+            headers.push(mcp_header("Mcp-Param-${hp.header}", v))
+        } else {
+            fail mcp_failure("tool argument for header ${hp.header} is missing or has the wrong type")
+        }
+    }
+    headers
+}
+
+fn mcp_call_tool_once(
+    server: McpServer,
+    root: str,
+    tool: McpTool,
+    arguments_json: str,
+    base_ctx: McpRequestContext,
+) -> McpToolResult needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, McpSecrets, SystemCrypto } fails { McpFailure } {
+    let headers = mcp_tool_param_headers(tool, arguments_json)?
+    let ctx = base_ctx.clone()
+    let merged = Vec.new<McpHeader>()
+    for h in base_ctx.extra_headers { merged.push(h.clone()) }
+    for h in headers { merged.push(h.clone()) }
+    ctx.extra_headers = merged
+    let pb = std.bytes.Bytes.new()
+    pb.push_byte(123)
+    mcp_put_str(mut pb, "name", tool.name)
+    pb.push_byte(44)
+    mcp_put_raw(mut pb, "arguments", arguments_json)
+    pb.push_byte(125)
+    let raw_outcome = mcp_client_exchange(server.clone(), root, "tools/call", pb.to_str() ?? "{}", ctx.clone())?
+    let outcome = if raw_outcome.rpc.ok && raw_outcome.rpc.result_type == "task" {
+        if !mcp_extensions_enabled(server.clone()).contains("io.modelcontextprotocol/tasks") {
+            fail mcp_failure("server returned a task; enable the Tasks extension to consume it")
+        }
+        mcp_tasks_wait(server.clone(), root, raw_outcome.rpc.result_json.clone(), ctx.clone())?
+    } else {
+        raw_outcome.clone()
+    }
+    let result = McpToolResult { outcome: outcome.clone() }
+    if outcome.needs_person || outcome.limit_reached || !outcome.rpc.ok {
+        return result
+    }
+    let doc = try { std.json.Doc.parse(outcome.rpc.result_json)? } catch { std.json.Bad { .. } => fail mcp_failure("tool result is invalid JSON") }
+    let droot = doc.root()
+    result.is_error = mcp_json_bool_field(droot, "isError") ?? false
+    result.raw_result_json = outcome.rpc.result_json.clone()
+    if droot.get("content") is .Some(content) {
+        result.content_json = std.text.from_utf8_slice(content.raw_bytes()) ?? "[]"
+        if content.is_array() {
+            let text = std.bytes.Bytes.new()
+            let elems = content.elems()
+            loop {
+                let next = elems.next(content)
+                if next is .Some(item) {
+                    if item.is_object() {
+                        if mcp_json_object_field(item, "type") is .Some(t) && t == "text" {
+                            if mcp_json_object_field(item, "text") is .Some(s) {
+                                if text.len() < 1_048_576u64 {
+                                    if text.len() > 0 { text.push_byte(10) }
+                                    text.push_str(mcp_sanitize(s, 1_048_576u64))
+                                }
+                            }
+                        }
+                    }
+                } else { break }
+            }
+            result.text = text.to_str() ?? ""
+        }
+    }
+    if droot.get("structuredContent") is .Some(sc) {
+        result.structured_json = std.text.from_utf8_slice(sc.raw_bytes()) ?? ""
+        if result.structured_json.len() > MCP_MAX_RESPONSE { fail mcp_failure("structuredContent exceeded the size limit") }
+    }
+    result
+}
+
+fn mcp_call_tool(
+    server_in: McpServer,
+    root: str,
+    tool_name: str,
+    arguments_json: str,
+    ctx: McpRequestContext,
+) -> McpToolResult needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, McpSecrets, SystemCrypto } fails { McpFailure } {
+    let server = mcp_reload_server(root, server_in.id)?
+    if arguments_json.trim().is_empty() { fail mcp_failure("tool arguments must be a JSON object") }
+    let args_doc = try { std.json.Doc.parse(arguments_json)? } catch { std.json.Bad { .. } => fail mcp_failure("tool arguments are not valid JSON") }
+    if !args_doc.root().is_object() { fail mcp_failure("tool arguments must be a JSON object") }
+    if arguments_json.len() > 262_144u64 { fail mcp_failure("tool arguments are too large") }
+    let list = mcp_list_tools(server.clone(), root, ctx.clone())?
+    let tool = mcp_find_tool(list.tools, tool_name) ?? fail mcp_failure("unknown tool ${tool_name} on ${server.id}")
+    // Fingerprint approval is settings-only, even in full access.
+    if !mcp_tool_approved(server.clone(), tool.name, tool.fingerprint) {
+        fail mcp_failure("needs a person: tool ${server.id}/${tool.name} is not approved or changed; run bloody mcp tools ${server.id} --approve")
+    }
+    let first = mcp_call_tool_once(server.clone(), root, tool.clone(), arguments_json, ctx.clone())?
+    if first.outcome.rpc.error_code == -32020 {
+        // Header mismatch: refresh the tool definition and retry once.
+        let fresh_list = mcp_list_tools(server.clone(), root, ctx.clone())?
+        let fresh = mcp_find_tool(fresh_list.tools, tool_name) ?? fail mcp_failure("tool disappeared after header mismatch")
+        if !mcp_tool_approved(server.clone(), fresh.name, fresh.fingerprint) {
+            fail mcp_failure("needs a person: tool ${server.id}/${fresh.name} changed after approval")
+        }
+        return mcp_call_tool_once(server.clone(), root, fresh, arguments_json, ctx.clone())?
+    }
+    first
+}
+
+// ---- Resources, templates, prompts, completion -----------------------------
+
+fn mcp_list_resources(
+    server: McpServer,
+    root: str,
+    ctx: McpRequestContext,
+) -> McpResourceList needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, McpSecrets, SystemCrypto } fails { McpFailure } {
+    let out = McpResourceList {}
+    let cursor = ""
+    let has_cursor = false
+    let page: u64 = 0
+    while page < 100u64 {
+        let params = mcp_tools_list_request_params(cursor.clone(), has_cursor)
+        let key = mcp_cache_key(server, root, "resources/list", params)?
+        let cached = mcp_cache_get(root, server.id.clone(), key)?
+        let from_cache = cached is .Some
+        let result_json = if cached is .Some(r) { r.clone() } else {
+            let outcome = mcp_client_exchange(server.clone(), root, "resources/list", params, ctx.clone())?
+            if outcome.needs_person { fail mcp_failure(outcome.message) }
+            if outcome.limit_reached { fail mcp_failure(outcome.message) }
+            if !outcome.rpc.ok { fail mcp_failure(mcp_error_message(outcome.rpc)) }
+            outcome.rpc.result_json
+        }
+        let doc = try { std.json.Doc.parse(result_json)? } catch { std.json.Bad { .. } => fail mcp_failure("resources/list result is invalid JSON") }
+        let droot = doc.root()
+        let (ttl, scope) = mcp_result_ttl(droot)
+        if !from_cache { mcp_cache_put(root, server.id.clone(), key, result_json.clone(), ttl, scope.clone())? }
+        out.ttl_ms = ttl
+        out.cache_scope = scope
+        if droot.get("resources") is .Some(arr) {
+            if arr.is_array() {
+                let elems = arr.elems()
+                loop {
+                    let next = elems.next(arr)
+                    if next is .Some(item) {
+                        if item.is_object() {
+                            let uri = mcp_json_object_field(item, "uri") ?? ""
+                            if !uri.is_empty() && uri.len() <= 2048 {
+                                out.resources.push(McpResource {
+                                    uri,
+                                    name: mcp_sanitize(mcp_json_object_field(item, "name") ?? "", 200),
+                                    title: mcp_sanitize(mcp_json_object_field(item, "title") ?? "", 200),
+                                    description: mcp_describe(mcp_json_object_field(item, "description") ?? ""),
+                                    mime_type: mcp_sanitize(mcp_json_object_field(item, "mimeType") ?? "", 100),
+                                    raw_json: std.text.from_utf8_slice(item.raw_bytes()) ?? "",
+                                })
+                            }
+                        }
+                    } else { break }
+                }
+            }
+        }
+        if droot.get("nextCursor") is .Some(nc) {
+            if nc.as_str() is .Some(next) {
+                cursor = next.clone()
+                has_cursor = true
+                page += 1
+                continue
+            }
+        }
+        break
+    }
+    out
+}
+
+fn mcp_list_resource_templates(
+    server: McpServer,
+    root: str,
+    ctx: McpRequestContext,
+) -> McpTemplateList needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, McpSecrets, SystemCrypto } fails { McpFailure } {
+    let out = McpTemplateList {}
+    let cursor = ""
+    let has_cursor = false
+    let page: u64 = 0
+    while page < 100u64 {
+        let params = mcp_tools_list_request_params(cursor.clone(), has_cursor)
+        let key = mcp_cache_key(server, root, "resources/templates/list", params)?
+        let cached = mcp_cache_get(root, server.id.clone(), key)?
+        let from_cache = cached is .Some
+        let result_json = if cached is .Some(r) { r.clone() } else {
+            let outcome = mcp_client_exchange(server.clone(), root, "resources/templates/list", params, ctx.clone())?
+            if outcome.needs_person { fail mcp_failure(outcome.message) }
+            if outcome.limit_reached { fail mcp_failure(outcome.message) }
+            if !outcome.rpc.ok { fail mcp_failure(mcp_error_message(outcome.rpc)) }
+            outcome.rpc.result_json
+        }
+        let doc = try { std.json.Doc.parse(result_json)? } catch { std.json.Bad { .. } => fail mcp_failure("resource templates result is invalid JSON") }
+        let droot = doc.root()
+        let (ttl, scope) = mcp_result_ttl(droot)
+        if !from_cache { mcp_cache_put(root, server.id.clone(), key, result_json.clone(), ttl, scope.clone())? }
+        out.ttl_ms = ttl
+        out.cache_scope = scope
+        if droot.get("resourceTemplates") is .Some(arr) {
+            if arr.is_array() {
+                let elems = arr.elems()
+                loop {
+                    let next = elems.next(arr)
+                    if next is .Some(item) {
+                        if item.is_object() {
+                            let t = mcp_json_object_field(item, "uriTemplate") ?? ""
+                            if !t.is_empty() && t.len() <= 2048 {
+                                out.templates.push(McpResourceTemplate {
+                                    uri_template: t,
+                                    name: mcp_sanitize(mcp_json_object_field(item, "name") ?? "", 200),
+                                    title: mcp_sanitize(mcp_json_object_field(item, "title") ?? "", 200),
+                                    description: mcp_describe(mcp_json_object_field(item, "description") ?? ""),
+                                    mime_type: mcp_sanitize(mcp_json_object_field(item, "mimeType") ?? "", 100),
+                                    raw_json: std.text.from_utf8_slice(item.raw_bytes()) ?? "",
+                                })
+                            }
+                        }
+                    } else { break }
+                }
+            }
+        }
+        if droot.get("nextCursor") is .Some(nc) {
+            if nc.as_str() is .Some(next) {
+                cursor = next.clone()
+                has_cursor = true
+                page += 1
+                continue
+            }
+        }
+        break
+    }
+    out
+}
+
+fn mcp_read_resource(
+    server: McpServer,
+    root: str,
+    uri: str,
+    ctx: McpRequestContext,
+) -> McpResourceRead needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, McpSecrets, SystemCrypto } fails { McpFailure } {
+    if uri.is_empty() || uri.len() > 2048 { fail mcp_failure("resource URI is empty or too long") }
+    let pb = std.bytes.Bytes.new()
+    pb.push_byte(123)
+    mcp_put_str(mut pb, "uri", uri)
+    pb.push_byte(125)
+    let params = pb.to_str() ?? "{}"
+    let key = mcp_cache_key(server, root, "resources/read", params)?
+    let cached = mcp_cache_get(root, server.id.clone(), key)?
+    let from_cache = cached is .Some
+    let outcome = if cached is .Some(r) {
+        McpCallOutcome { rpc: McpRpcResult { ok: true, result_json: r.clone(), result_type: "complete".clone() }, version: server.cached_version.clone(), era: if mcp_modern(server.cached_version) { .Modern } else { .Legacy } }
+    } else {
+        let o = mcp_client_exchange(server.clone(), root, "resources/read", params, ctx.clone())?
+        o
+    }
+    let result = McpResourceRead { outcome: outcome.clone() }
+    if outcome.needs_person || outcome.limit_reached || !outcome.rpc.ok {
+        return result
+    }
+    let doc = try { std.json.Doc.parse(outcome.rpc.result_json)? } catch { std.json.Bad { .. } => fail mcp_failure("resources/read result is invalid JSON") }
+    let droot = doc.root()
+    let (ttl, scope) = mcp_result_ttl(droot)
+    result.ttl_ms = ttl
+    result.cache_scope = scope.clone()
+    if !from_cache { mcp_cache_put(root, server.id.clone(), key, outcome.rpc.result_json.clone(), ttl, scope.clone())? }
+    if droot.get("contents") is .Some(contents) {
+        if !contents.is_array() { fail mcp_failure("resources/read contents is not an array") }
+        result.contents_json = std.text.from_utf8_slice(contents.raw_bytes()) ?? "[]"
+        let text = std.bytes.Bytes.new()
+        let elems = contents.elems()
+        loop {
+            let next = elems.next(contents)
+            if next is .Some(item) {
+                if item.is_object() {
+                    if mcp_json_object_field(item, "text") is .Some(t) {
+                        if text.len() < 1_048_576u64 {
+                            if text.len() > 0 { text.push_byte(10) }
+                            text.push_str(mcp_sanitize(t, 1_048_576u64))
+                        }
+                    }
+                    if item.get("blob") is .Some { result.blob_count += 1 }
+                }
+            } else { break }
+        }
+        result.text = text.to_str() ?? ""
+    }
+    result
+}
+
+fn mcp_list_prompts(
+    server: McpServer,
+    root: str,
+    ctx: McpRequestContext,
+) -> McpPromptList needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, McpSecrets, SystemCrypto } fails { McpFailure } {
+    let out = McpPromptList {}
+    let cursor = ""
+    let has_cursor = false
+    let page: u64 = 0
+    while page < 100u64 {
+        let params = mcp_tools_list_request_params(cursor.clone(), has_cursor)
+        let key = mcp_cache_key(server, root, "prompts/list", params)?
+        let cached = mcp_cache_get(root, server.id.clone(), key)?
+        let from_cache = cached is .Some
+        let result_json = if cached is .Some(r) { r.clone() } else {
+            let outcome = mcp_client_exchange(server.clone(), root, "prompts/list", params, ctx.clone())?
+            if outcome.needs_person { fail mcp_failure(outcome.message) }
+            if outcome.limit_reached { fail mcp_failure(outcome.message) }
+            if !outcome.rpc.ok { fail mcp_failure(mcp_error_message(outcome.rpc)) }
+            outcome.rpc.result_json
+        }
+        let doc = try { std.json.Doc.parse(result_json)? } catch { std.json.Bad { .. } => fail mcp_failure("prompts/list result is invalid JSON") }
+        let droot = doc.root()
+        let (ttl, scope) = mcp_result_ttl(droot)
+        if !from_cache { mcp_cache_put(root, server.id.clone(), key, result_json.clone(), ttl, scope.clone())? }
+        out.ttl_ms = ttl
+        out.cache_scope = scope
+        if droot.get("prompts") is .Some(arr) {
+            if arr.is_array() {
+                let elems = arr.elems()
+                loop {
+                    let next = elems.next(arr)
+                    if next is .Some(item) {
+                        if item.is_object() {
+                            let name = mcp_json_object_field(item, "name") ?? ""
+                            if !name.is_empty() && name.len() <= 256 {
+                                out.prompts.push(McpPrompt {
+                                    name,
+                                    title: mcp_sanitize(mcp_json_object_field(item, "title") ?? "", 200),
+                                    description: mcp_describe(mcp_json_object_field(item, "description") ?? ""),
+                                    arguments_json: if item.get("arguments") is .Some(a) { std.text.from_utf8_slice(a.raw_bytes()) ?? "[]" } else { "[]".clone() },
+                                    raw_json: std.text.from_utf8_slice(item.raw_bytes()) ?? "",
+                                })
+                            }
+                        }
+                    } else { break }
+                }
+            }
+        }
+        if droot.get("nextCursor") is .Some(nc) {
+            if nc.as_str() is .Some(next) {
+                cursor = next.clone()
+                has_cursor = true
+                page += 1
+                continue
+            }
+        }
+        break
+    }
+    out
+}
+
+fn mcp_get_prompt(
+    server: McpServer,
+    root: str,
+    name: str,
+    arguments_json: str,
+    ctx: McpRequestContext,
+) -> McpPromptGet needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, McpSecrets, SystemCrypto } fails { McpFailure } {
+    if arguments_json.len() > 262_144u64 { fail mcp_failure("prompt arguments are too large") }
+    let pb = std.bytes.Bytes.new()
+    pb.push_byte(123)
+    mcp_put_str(mut pb, "name", name)
+    pb.push_byte(44)
+    let args_raw = if arguments_json.trim().is_empty() { "{}".clone() } else { arguments_json.clone() }
+    let adoc = try { std.json.Doc.parse(args_raw)? } catch { std.json.Bad { .. } => fail mcp_failure("prompt arguments are not valid JSON") }
+    if !adoc.root().is_object() { fail mcp_failure("prompt arguments must be an object") }
+    mcp_put_raw(mut pb, "arguments", args_raw)
+    pb.push_byte(125)
+    let outcome = mcp_client_exchange(server.clone(), root, "prompts/get", pb.to_str() ?? "{}", ctx.clone())?
+    let result = McpPromptGet { outcome: outcome.clone() }
+    if outcome.needs_person || outcome.limit_reached || !outcome.rpc.ok { return result }
+    let doc = try { std.json.Doc.parse(outcome.rpc.result_json)? } catch { std.json.Bad { .. } => fail mcp_failure("prompts/get result is invalid JSON") }
+    let droot = doc.root()
+    result.description = mcp_describe(mcp_json_object_field(droot, "description") ?? "")
+    if droot.get("messages") is .Some(msgs) {
+        result.messages_json = std.text.from_utf8_slice(msgs.raw_bytes()) ?? "[]"
+        let text = std.bytes.Bytes.new()
+        if msgs.is_array() {
+            let elems = msgs.elems()
+            loop {
+                let next = elems.next(msgs)
+                if next is .Some(m) {
+                    if m.is_object() {
+                        if m.get("content") is .Some(content_node) {
+                            if content_node.is_object() {
+                                if mcp_json_object_field(content_node, "text") is .Some(t) {
+                                    if text.len() < 1_048_576u64 {
+                                        if text.len() > 0 { text.push_byte(10) }
+                                        text.push_str(mcp_sanitize(t, 1_048_576u64))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else { break }
+            }
+        }
+        result.text = text.to_str() ?? ""
+    }
+    result
+}
+
+fn mcp_complete(
+    server: McpServer,
+    root: str,
+    ref_json: str,
+    argument_name: str,
+    argument_value: str,
+    context_args_json: str,
+    ctx: McpRequestContext,
+) -> McpCompletion needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, McpSecrets, SystemCrypto } fails { McpFailure } {
+    let ref_doc = try { std.json.Doc.parse(ref_json)? } catch { std.json.Bad { .. } => fail mcp_failure("completion ref is not valid JSON") }
+    let ref = ref_doc.root()
+    if !ref.is_object() { fail mcp_failure("completion ref must be an object") }
+    let ref_type = mcp_json_object_field(ref, "type") ?? ""
+    if ref_type != "ref/prompt" && ref_type != "ref/resource" {
+        fail mcp_failure("completion ref type must be ref/prompt or ref/resource")
+    }
+    let pb = std.bytes.Bytes.new()
+    pb.push_byte(123)
+    mcp_put_raw(mut pb, "ref", ref_json)
+    pb.push_byte(44)
+    mcp_put_key(mut pb, "argument")
+    pb.push_byte(123)
+    mcp_put_str(mut pb, "name", argument_name)
+    pb.push_byte(44)
+    mcp_put_str(mut pb, "value", mcp_sanitize(argument_value, 4096))
+    pb.push_byte(125)
+    if !context_args_json.trim().is_empty() && context_args_json.trim() != "{}" {
+        let cdoc = try { std.json.Doc.parse(context_args_json)? } catch { std.json.Bad { .. } => fail mcp_failure("completion context arguments are not valid JSON") }
+        if cdoc.root().is_object() {
+            pb.push_byte(44)
+            mcp_put_key(mut pb, "context")
+            pb.push_byte(123)
+            mcp_put_raw(mut pb, "arguments", context_args_json)
+            pb.push_byte(125)
+        }
+    }
+    pb.push_byte(125)
+    let outcome = mcp_client_exchange(server.clone(), root, "completion/complete", pb.to_str() ?? "{}", ctx.clone())?
+    let result = McpCompletion { outcome: outcome.clone() }
+    if outcome.needs_person || outcome.limit_reached || !outcome.rpc.ok { return result }
+    let doc = try { std.json.Doc.parse(outcome.rpc.result_json)? } catch { std.json.Bad { .. } => fail mcp_failure("completion result is invalid JSON") }
+    let droot = doc.root()
+    if droot.get("completion") is .Some(comp) {
+        if comp.is_object() {
+            result.total = mcp_json_u64_field(comp, "total") ?? 0u64
+            result.has_more = mcp_json_bool_field(comp, "hasMore") ?? false
+            if comp.get("values") is .Some(values) {
+                if values.is_array() {
+                    let elems = values.elems()
+                    loop {
+                        let next = elems.next(values)
+                        if next is .Some(v) {
+                            if v.as_str() is .Some(s) {
+                                if result.values.len() < 100u64 { result.values.push(mcp_sanitize(s, 200)) }
+                            }
+                        } else { break }
+                    }
+                }
+            }
+        }
+    }
+    result
+}

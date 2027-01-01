@@ -1,0 +1,268 @@
+namespace bloodyagent
+
+// `bloody mcp serve`: a read-and-ask stdio MCP server for the local workspace.
+// It exposes list_bots, ask_bot and read_answer. It cannot approve requests,
+// change policy, touch secrets or run desktop input.
+
+const MCP_SERVE_HOME: str = ""
+
+fn mcp_serve_tools_json() -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("[")
+    b.push_str("{\"name\":\"list_bots\",\"title\":\"List bots\",\"description\":\"List the teammates in this workspace with their role and description.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}}")
+    b.push_str(",{\"name\":\"ask_bot\",\"title\":\"Ask a bot\",\"description\":\"Queue a message for a teammate and return its request id. A running daemon processes it; use read_answer to read the reply.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"bot\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"}},\"required\":[\"bot\",\"message\"],\"additionalProperties\":false}}")
+    b.push_str(",{\"name\":\"read_answer\",\"title\":\"Read an answer\",\"description\":\"Read the latest reply or error for a teammate after an optional request id.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"bot\":{\"type\":\"string\"},\"after\":{\"type\":\"integer\"}},\"required\":[\"bot\"],\"additionalProperties\":false}}")
+    b.push_str("]")
+    b.to_str() ?? "[]"
+}
+
+fn mcp_serve_tool_call(name: str, args_json: str, home_override: str) -> (bool, str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    // returns (is_error, text, structured_json)
+    let doc = try { std.json.Doc.parse(args_json) ? } catch { std.json.Bad { .. } => return (true, "arguments are not valid JSON".clone(), "".clone()) }
+    let root = doc.root()
+    if !root.is_object() { return (true, "arguments must be an object".clone(), "".clone()) }
+    let home = if home_override.is_empty() { team_home()? } else { home_override.clone() }
+    let path = journal_path(home)?
+    let b = fresh_book()
+    if std.sys.Fs.exists(path) ?? false {
+        b.replay(try { std.sys.Fs.read_text(path)? } catch { std.Malformed { .. } => fail team_error("Invalid journal text"), std.sys.IoError { .. } => fail team_error("Could not read journal") })?
+    }
+    if name == "list_bots" {
+        let out = std.bytes.Bytes.new()
+        out.push_byte(91)
+        let first = true
+        for key in b.agents.keys_view() {
+            let e = b.agents.lookup(key) ?? continue
+            if !first { out.push_byte(44) }
+            out.push_byte(123)
+            mcp_put_str(mut out, "name", key)
+            out.push_byte(44)
+            mcp_put_str(mut out, "role", e.text)
+            out.push_byte(44)
+            mcp_put_str(mut out, "description", e.description)
+            out.push_byte(125)
+            first = false
+        }
+        out.push_byte(93)
+        let json = out.to_str() ?? "[]"
+        return (false, json.clone(), json)
+    }
+    if name == "ask_bot" {
+        let bot = mcp_json_object_field(root, "bot") ?? ""
+        let message = mcp_json_object_field(root, "message") ?? ""
+        if !b.agents.contains(bot) { return (true, "unknown bot ${bot}".clone(), "".clone()) }
+        if message.trim().is_empty() || message.len() > 4096 || message.contains("\x00") {
+            return (true, "message must be 1-4096 bytes".clone(), "".clone())
+        }
+        let lock = std.sys.Fs.lock_path(path)?
+        defer std.sys.Fs.Lock.release(move lock)
+        b.refresh(path)?
+        let e = event("queued", bot, message.trim())
+        b.append(path, move e)?
+        let id = b.entries[b.entries.len() - 1].id
+        let sb = std.bytes.Bytes.new()
+        sb.push_byte(123)
+        mcp_put_key(mut sb, "requestId")
+        sb.push_u64(id)
+        sb.push_byte(44)
+        mcp_put_str(mut sb, "status", "queued")
+        sb.push_byte(125)
+        let sj = sb.to_str() ?? "{}"
+        return (false, "queued request ${id} for ${bot}".clone(), sj)
+    }
+    if name == "read_answer" {
+        let bot = mcp_json_object_field(root, "bot") ?? ""
+        if !b.agents.contains(bot) { return (true, "unknown bot ${bot}".clone(), "".clone()) }
+        let after = mcp_json_u64_field(root, "after") ?? 0u64
+        let found = false
+        let kind = ""
+        let text = ""
+        let id: u64 = 0
+        let at: u64 = 0
+        let i = b.entries.len()
+        while i > 0u64 {
+            i -= 1
+            let e = b.entries[i]
+            if e.id <= after { break }
+            if e.agent == bot && (e.kind == "reply" || e.kind == "error" || e.kind == "result") {
+                found = true
+                kind = e.kind.clone()
+                text = e.text.clone()
+                id = e.id
+                at = e.at
+                break
+            }
+        }
+        if !found {
+            let sb = std.bytes.Bytes.new()
+            sb.push_str("{\"found\":false}")
+            return (false, "no reply yet for ${bot}".clone(), sb.to_str() ?? "{}")
+        }
+        let sb = std.bytes.Bytes.new()
+        sb.push_byte(123)
+        mcp_put_key(mut sb, "found")
+        sb.push_str("true")
+        sb.push_byte(44)
+        mcp_put_str(mut sb, "bot", bot)
+        sb.push_byte(44)
+        mcp_put_str(mut sb, "kind", kind)
+        sb.push_byte(44)
+        mcp_put_key(mut sb, "id")
+        sb.push_u64(id)
+        sb.push_byte(44)
+        mcp_put_key(mut sb, "at")
+        sb.push_u64(at)
+        sb.push_byte(125)
+        return (false, text.clone(), sb.to_str() ?? "{}")
+    }
+    (true, "unknown tool ${name}".clone(), "".clone())
+}
+
+struct McpServeState {
+    modern_seen: bool = false,
+    legacy_version: str = "2025-11-25",
+    initialized: bool = false,
+}
+
+fn mcp_serve_id_raw(node: std.json.DocNode) -> str {
+    if node.get("id") is .Some(id) {
+        if id.as_u64() is .Some(n) { return "${n}" }
+        if id.as_str() is .Some(s) { return std.json.encode(s) }
+    }
+    "null".clone()
+}
+
+fn mcp_serve_result(id_raw: str, result_json: str, modern: bool) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    b.push_str(id_raw)
+    b.push_byte(44)
+    if modern && result_json.starts_with("{") && result_json != "{}" {
+        let inner = result_json[1..result_json.len() - 1].trim()
+        let with_type = if inner.is_empty() { "{\"resultType\":\"complete\"}" } else { "{\"resultType\":\"complete\",${inner}}" }
+        mcp_put_raw(mut b, "result", with_type)
+    } else if modern && result_json == "{}" {
+        mcp_put_raw(mut b, "result", "{\"resultType\":\"complete\"}")
+    } else {
+        mcp_put_raw(mut b, "result", result_json)
+    }
+    b.push_byte(125)
+    b.to_str() ?? ""
+}
+
+fn mcp_serve_error(id_raw: str, code: i64, message: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    b.push_str(id_raw)
+    b.push_str(",\"error\":{\"code\":")
+    b.push_i64(code)
+    b.push_byte(44)
+    mcp_put_str(mut b, "message", message)
+    b.push_str("}}")
+    b.to_str() ?? ""
+}
+
+// Handles one JSON-RPC line. Returns empty when the message is a notification.
+fn mcp_serve_handle(line: str, home_override: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let doc = std.json.Doc.parse(line) ?? return mcp_serve_error("null", -32700i64, "parse error")
+    let node = doc.root()
+    if !node.is_object() { return mcp_serve_error("null", -32600i64, "invalid request") }
+    let id_raw = mcp_serve_id_raw(node)
+    if node.get("id") is .None { return "" }
+    let method = mcp_json_object_field(node, "method") ?? ""
+    let params = node.get("params")
+    let modern = false
+    if params is .Some(p) {
+        if p.get("_meta") is .Some(meta) {
+            if meta.get("io.modelcontextprotocol/protocolVersion") is .Some(v) {
+                if v.as_str() is .Some(s) {
+                    if s == MCP_VERSION_2026 { modern = true }
+                    else if !mcp_known_version(s) || mcp_modern(s) {
+                        let b = std.bytes.Bytes.new()
+                        b.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+                        b.push_str(id_raw)
+                        b.push_str(",\"error\":{\"code\":-32022,\"message\":\"Unsupported protocol version\",\"data\":{\"supported\":[\"2026-07-28\"],\"requested\":")
+                        b.push_str(std.json.encode(s))
+                        b.push_str("}}}")
+                        return b.to_str() ?? ""
+                    }
+                }
+            }
+        }
+    }
+    if method == "server/discover" {
+        if !modern { return mcp_serve_error(id_raw, -32601i64, "server/discover requires protocolVersion 2026-07-28") }
+        let b = std.bytes.Bytes.new()
+        b.push_str("{\"supportedVersions\":[\"2026-07-28\"],\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"bloodyagent\",\"version\":\"${MCP_CLIENT_VERSION}\"},\"instructions\":\"Read the local workspace: list_bots, ask_bot, read_answer. Ask only; never approves or changes policy.\",\"ttlMs\":0,\"cacheScope\":\"private\"}")
+        return mcp_serve_result(id_raw, b.to_str() ?? "{}", true)
+    }
+    if method == "initialize" {
+        let requested = if params is .Some(p) { mcp_json_object_field(p, "protocolVersion") ?? "" } else { "" }
+        let chosen = if requested == MCP_VERSION_2024_11 || requested == MCP_VERSION_2025_03
+            || requested == MCP_VERSION_2025_06 || requested == MCP_VERSION_2025_11 {
+            requested.clone()
+        } else { MCP_VERSION_2025_11.clone() }
+        let b = std.bytes.Bytes.new()
+        b.push_str("{\"protocolVersion\":${std.json.encode(chosen)},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"bloodyagent\",\"version\":\"${MCP_CLIENT_VERSION}\"},\"instructions\":\"Read the local workspace: list_bots, ask_bot, read_answer. Ask only; never approves or changes policy.\"}")
+        return mcp_serve_result(id_raw, b.to_str() ?? "{}", false)
+    }
+    if method == "notifications/initialized" { return "" }
+    if method == "ping" { return mcp_serve_result(id_raw, "{}", modern) }
+    if method == "tools/list" {
+        let result = "{\"tools\":${mcp_serve_tools_json()}}"
+        return mcp_serve_result(id_raw, result, modern)
+    }
+    if method == "tools/call" {
+        let p = params ?? return mcp_serve_error(id_raw, -32602i64, "missing params")
+        let name = mcp_json_object_field(p, "name") ?? ""
+        let args = if p.get("arguments") is .Some(a) { std.text.from_utf8_slice(a.raw_bytes()) ?? "{}" } else { "{}".clone() }
+        let (is_error, text, structured) = mcp_serve_tool_call(name, args, home_override)?
+        let b = std.bytes.Bytes.new()
+        b.push_byte(123)
+        mcp_put_key(mut b, "content")
+        b.push_byte(91)
+        b.push_str("{\"type\":\"text\",\"text\":${std.json.encode(text)}}")
+        b.push_byte(93)
+        if !structured.is_empty() {
+            b.push_byte(44)
+            mcp_put_raw(mut b, "structuredContent", structured)
+        }
+        if is_error {
+            b.push_byte(44)
+            mcp_put_key(mut b, "isError")
+            b.push_str("true")
+        }
+        b.push_byte(125)
+        return mcp_serve_result(id_raw, b.to_str() ?? "{}", modern)
+    }
+    mcp_serve_error(id_raw, -32601i64, "method not found")
+}
+
+fn mcp_serve() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.new()
+    let stopped = false
+    while !stopped {
+        chunk.clear()
+        let n = std.sys.Stdio.read_in(mut chunk)?
+        if n == 0 { stopped = true; break }
+        buf.push_bytes(chunk.view_of())
+        if buf.len() > MCP_MAX_RESPONSE { fail std.sys.IoError { kind: .Invalid, path: "mcp serve line too large" } }
+        loop {
+            let bytes = buf.view_of()
+            let nl = mcp_find_bytes(bytes, "\n", 0)
+            if nl >= bytes.len() { break }
+            let line_bytes = bytes[0..nl]
+            let line = std.text.from_utf8_slice(line_bytes) ?? ""
+            let rest = std.bytes.Bytes.new()
+            if nl + 1 < bytes.len() { rest.push_bytes(bytes[nl + 1..]) }
+            buf = rest
+            let trimmed = line.trim()
+            if trimmed.is_empty() { continue }
+            let reply = mcp_serve_handle(trimmed, "")?
+            if !reply.is_empty() {
+                std.sys.Stdio.write_out(std.bytes.of_str("${reply}\n").view_of())?
+            }
+        }
+    }
+}

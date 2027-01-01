@@ -1,0 +1,850 @@
+namespace bloodyagent
+
+// Shared MCP model: protocol versions, errors, JSON helpers, URL/address safety,
+// fingerprints and bounded JSON Schema checks. Pure; no I/O beyond DNS helpers.
+
+const MCP_VERSION_2026: str = "2026-07-28"
+const MCP_VERSION_2025_11: str = "2025-11-25"
+const MCP_VERSION_2025_06: str = "2025-06-18"
+const MCP_VERSION_2025_03: str = "2025-03-26"
+const MCP_VERSION_2024_11: str = "2024-11-05"
+const MCP_CLIENT_ID: str = "https://bloodyagent.com/oauth/client.json"
+const MCP_CLIENT_NAME: str = "bloodyagent"
+const MCP_CLIENT_VERSION: str = "0.3.0"
+
+const MCP_MAX_RESPONSE: u64 = 4_194_304u64
+const MCP_MAX_STREAM: u64 = 1_048_576u64
+const MCP_MAX_DESCRIPTION: u64 = 16_384u64
+const MCP_MAX_SCHEMA_BYTES: u64 = 262_144u64
+const MCP_MAX_SCHEMA_DEPTH: u64 = 32u64
+const MCP_MAX_SCHEMA_NODES: u64 = 4_096u64
+const MCP_MAX_SCHEMA_COMPOSITION: u64 = 256u64
+const MCP_MAX_SCHEMA_REFS: u64 = 64u64
+const MCP_MAX_REDIRECTS: u64 = 5u64
+const MCP_DEFAULT_TIMEOUT_MS: u64 = 30_000u64
+const MCP_MAX_TIMEOUT_MS: u64 = 120_000u64
+
+@derive(Show)
+struct McpFailure {
+    message: str,
+}
+
+fn mcp_failure(message: str) -> McpFailure {
+    McpFailure { message: message.clone() }
+}
+
+fn mcp_known_version(v: str) -> bool {
+    v == MCP_VERSION_2026 || v == MCP_VERSION_2025_11 || v == MCP_VERSION_2025_06
+        || v == MCP_VERSION_2025_03 || v == MCP_VERSION_2024_11
+}
+
+fn mcp_modern(v: str) -> bool {
+    v == MCP_VERSION_2026
+}
+
+fn mcp_version_order() -> Vec<str> {
+    [
+        MCP_VERSION_2026.clone()
+        MCP_VERSION_2025_11.clone()
+        MCP_VERSION_2025_06.clone()
+        MCP_VERSION_2025_03.clone()
+        MCP_VERSION_2024_11.clone()
+    ]
+}
+
+fn mcp_json_quote(s: str) -> str {
+    std.json.encode(s)
+}
+
+fn mcp_put_key(mut b: std.bytes.Bytes, key: str) {
+    b.push_str(std.json.encode(key))
+    b.push_byte(58)
+}
+
+fn mcp_put_str(mut b: std.bytes.Bytes, key: str, value: str) {
+    mcp_put_key(mut b, key)
+    b.push_str(std.json.encode(value))
+}
+
+fn mcp_put_raw(mut b: std.bytes.Bytes, key: str, raw: str) {
+    mcp_put_key(mut b, key)
+    b.push_str(raw)
+}
+
+fn mcp_put_bool(mut b: std.bytes.Bytes, key: str, value: bool) {
+    mcp_put_key(mut b, key)
+    b.push_str(if value { "true" } else { "false" })
+}
+
+fn mcp_put_u64(mut b: std.bytes.Bytes, key: str, value: u64) {
+    mcp_put_key(mut b, key)
+    b.push_u64(value)
+}
+
+fn mcp_json_object_field(node: std.json.DocNode, key: str) -> Option<str> {
+    if node.get(key) is .Some(v) {
+        if v.as_str() is .Some(s) { return .Some(s) }
+    }
+    .None
+}
+
+fn mcp_json_bool_field(node: std.json.DocNode, key: str) -> Option<bool> {
+    if node.get(key) is .Some(v) { return v.as_bool() }
+    .None
+}
+
+fn mcp_json_u64_field(node: std.json.DocNode, key: str) -> Option<u64> {
+    if node.get(key) is .Some(v) { return v.as_u64() }
+    .None
+}
+
+fn mcp_json_i64_field(node: std.json.DocNode, key: str) -> Option<i64> {
+    if node.get(key) is .Some(v) { return v.as_i64() }
+    .None
+}
+
+fn mcp_parse_doc(text: str) -> std.json.Doc fails { McpFailure } {
+    try { std.json.Doc.parse(text)? } catch {
+        std.json.Bad { .. } => fail mcp_failure("server returned invalid JSON")
+    }
+}
+
+fn mcp_sanitize(text: str, max_bytes: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    let limit = if text.len() < max_bytes { text.len() } else { max_bytes }
+    let n = std.text.floor_char_boundary(text, limit)
+    let i: u64 = 0
+    while i < n {
+        let c = text.byte(i)
+        if c == 10 || c == 13 || c == 9 {
+            b.push_byte(32)
+        } else if c < 32 || c == 127 {
+            b.push_byte(63)
+        } else {
+            b.push_byte(c)
+        }
+        i += 1
+    }
+    b.to_str() ?? ""
+}
+
+fn mcp_describe(text: str) -> str {
+    mcp_sanitize(text, MCP_MAX_DESCRIPTION)
+}
+
+// ---- URL and address safety -------------------------------------------------
+
+struct McpUrl {
+    text: str,
+    scheme: str,
+    host: str,
+    port: u16,
+    path: str,
+    query: str,
+}
+
+fn mcp_url_parse(raw: str) -> McpUrl fails { McpFailure } {
+    if raw.is_empty() || raw.len() > 2048 {
+        fail mcp_failure("URL is empty or too long")
+    }
+    let i: u64 = 0
+    while i < raw.len() {
+        let c = raw.byte(i)
+        if c < 33 || c > 126 || c == 34 || c == 92 {
+            fail mcp_failure("URL contains unsupported characters")
+        }
+        i += 1
+    }
+    let u = try { std.url.parse(raw)? } catch {
+        std.Malformed { .. } => fail mcp_failure("URL is not valid")
+    }
+    if !u.userinfo.is_empty() {
+        fail mcp_failure("URL must not contain user information")
+    }
+    let port: u16 = if u.port is .Some(p) { p } else if u.scheme == "https" { 443u16 } else { 80u16 }
+    McpUrl {
+        text: u.text.clone(),
+        scheme: u.scheme.clone(),
+        host: u.host.clone(),
+        port,
+        path: if u.path.is_empty() { "/".clone() } else { u.path.clone() },
+        query: if u.query is .Some(q) { q.clone() } else { "" },
+    }
+}
+
+fn mcp_url_is_loopback_host(host_raw: str) -> bool {
+    let host = std.text.ascii_lower_str(host_raw.trim())
+    if host == "localhost" || host == "localhost." || host == "::1" || host == "[::1]" {
+        return true
+    }
+    if host.starts_with("127.") {
+        return true
+    }
+    false
+}
+
+fn mcp_ipv4_is_private(bits: u32) -> bool {
+    let a = (bits >> 24) & 255u32
+    let b = (bits >> 16) & 255u32
+    if a == 0u32 || a == 10u32 || a == 127u32 { return true }
+    if a == 100u32 && b >= 64u32 && b <= 127u32 { return true }
+    if a == 169u32 && b == 254u32 { return true }
+    if a == 172u32 && b >= 16u32 && b <= 31u32 { return true }
+    if a == 192u32 && b == 168u32 { return true }
+    if a == 192u32 && b == 0u32 { return true }
+    if a == 192u32 && b == 0u32 { return true }
+    if a == 198u32 && (b == 18u32 || b == 19u32) { return true }
+    if a >= 224u32 { return true }
+    false
+}
+
+fn mcp_ip_text_is_private(raw: str) -> bool {
+    let addr = raw.trim()
+    if addr.contains(":") {
+        let low = std.text.ascii_lower_str(addr)
+        if low == "::" || low == "::1" || low == "0:0:0:0:0:0:0:1" || low == "0:0:0:0:0:0:0:0" {
+            return true
+        }
+        // IPv4-mapped IPv6 (::ffff:127.0.0.1 or ::ffff:7f00:1).
+        if low.starts_with("::ffff:") {
+            let rest = low[7..]
+            if rest.contains(".") { return mcp_ip_text_is_private(rest) }
+        }
+        let first = low.byte(0)
+        // fc00::/7 (unique local), fe80::/10 (link local), ff00::/8 (multicast).
+        if first == 102u8 || first == 70u8 { // 'f'
+            if low.starts_with("f") { return true }
+        }
+        if low.starts_with("fc") || low.starts_with("fd") || low.starts_with("fe8")
+            || low.starts_with("fe9") || low.starts_with("fea") || low.starts_with("feb")
+            || low.starts_with("ff") {
+            return true
+        }
+        return false
+    }
+    let ip = try { std.sys.Ipv4Addr.parse(addr)? } catch {
+        std.Malformed { .. } => return false
+    }
+    mcp_ipv4_is_private(ip.bits())
+}
+
+fn mcp_host_allowed_without_resolution(host_raw: str) -> bool {
+    let host = std.text.ascii_lower_str(host_raw.trim())
+    if host.is_empty() || host.len() > 253 { return false }
+    if host.starts_with("[") { return true }
+    let i: u64 = 0
+    while i < host.len() {
+        let c = host.byte(i)
+        let ok = (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 45u8
+            || c == 46u8 || c == 95u8
+        if !ok { return false }
+        i += 1
+    }
+    if host == "localhost" || host.ends_with(".localhost") { return true }
+    if host.ends_with(".local") || host.ends_with(".internal") || host.ends_with(".lan") {
+        return true
+    }
+    // Names with no dot are local intranet hostnames.
+    if !host.contains(".") { return true }
+    let is_ip = try { let _ = std.sys.Ipv4Addr.parse(host)?; true } catch { std.Malformed { .. } => false }
+    if is_ip { return true }
+    false
+}
+
+fn mcp_validate_host(host_raw: str, allow_local: bool) -> bool fails { McpFailure } {
+    let host = host_raw.trim()
+    if host.is_empty() || host.len() > 253 || host.contains("/") || host.contains("@") {
+        fail mcp_failure("URL host is invalid")
+    }
+    if !mcp_host_allowed_without_resolution(host) {
+        fail mcp_failure("URL host is invalid")
+    }
+    if mcp_ip_text_is_private(host) || mcp_url_is_loopback_host(host) || host.contains("localhost") {
+        if !allow_local {
+            fail mcp_failure("refusing private or loopback address ${host}")
+        }
+    }
+    true
+}
+
+// Checks a URL and every resolved address. Returns the pinned address to use
+// with curl --resolve when the host is a DNS name.
+fn mcp_validate_url(raw: str, allow_private: bool) -> McpUrl
+    needs { std.sys.Dns } fails { McpFailure } {
+    let u = mcp_url_parse(raw)?
+    if u.scheme != "https" && u.scheme != "http" {
+        fail mcp_failure("URL must be http or https")
+    }
+    let local_ok = mcp_url_is_loopback_host(u.host)
+    if u.scheme == "http" && !local_ok {
+        fail mcp_failure("URL must use https (http is allowed only for loopback)")
+    }
+    if !local_ok && !allow_private {
+        mcp_validate_host(u.host, false)?
+    } else if !allow_private && local_ok {
+        fail mcp_failure("refusing loopback address unless explicitly added")
+    } else if !allow_private {
+        mcp_validate_host(u.host, false)?
+    }
+    let host_bare = if u.host.starts_with("[") {
+        u.host[1..u.host.len() - 1].clone()
+    } else {
+        u.host.clone()
+    }
+    // Literal IP addresses need no resolution.
+    let is_ipv4 = try { let _ = std.sys.Ipv4Addr.parse(host_bare)?; true } catch { std.Malformed { .. } => false }
+    if is_ipv4 || host_bare.contains(":") {
+        if mcp_ip_text_is_private(host_bare) && !allow_private {
+            fail mcp_failure("refusing private address ${host_bare}")
+        }
+        return u
+    }
+    let resolved = try { std.sys.Dns.resolve(host_bare)? } catch {
+        _ => fail mcp_failure("could not resolve ${host_bare}")
+    }
+    if resolved.len() == 0 {
+        fail mcp_failure("could not resolve ${host_bare}")
+    }
+    for addr in resolved {
+        if mcp_ip_text_is_private(addr) && !allow_private {
+            fail mcp_failure("${host_bare} resolves to a private address")
+        }
+        if !allow_private && mcp_url_is_loopback_host(addr) {
+            fail mcp_failure("${host_bare} resolves to a loopback address")
+        }
+    }
+    u
+}
+
+fn mcp_redirect_target(current: McpUrl, location: str) -> str fails { McpFailure } {
+    let next = try { std.url.resolve(current.text, location)? } catch {
+        std.Malformed { .. } => fail mcp_failure("redirect Location is invalid")
+    }
+    next.text.clone()
+}
+
+// ---- Protocol versions and capabilities -------------------------------------
+
+@derive(Copy, Eq)
+enum McpEra { Modern, Legacy }
+
+struct McpServerInfo {
+    name: str = "",
+    version: str = "",
+    title: str = "",
+    description: str = "",
+    instructions: str = "",
+    protocol_version: str = MCP_VERSION_2026,
+    supported_versions: Vec<str> = [],
+    capabilities_json: str = "{}",
+    server_info_json: str = "{}",
+    ttl_ms: u64 = 0,
+    cache_scope: str = "private",
+}
+
+fn mcp_server_info_from_doc(root: std.json.DocNode) -> McpServerInfo {
+    let info = McpServerInfo {}
+    if root.get("serverInfo") is .Some(si) {
+        if si.is_object() {
+            info.name = mcp_json_object_field(si, "name") ?? ""
+            info.version = mcp_json_object_field(si, "version") ?? ""
+            info.title = mcp_json_object_field(si, "title") ?? ""
+            info.description = mcp_json_object_field(si, "description") ?? ""
+            info.server_info_json = mcp_sanitize(
+                std.text.from_utf8_slice(si.raw_bytes()) ?? "{}", 4096)
+        }
+    }
+    if info.name.is_empty() && root.get("_meta") is .Some(meta) {
+        if meta.get("io.modelcontextprotocol/serverInfo") is .Some(si) {
+            if si.is_object() {
+                info.name = mcp_json_object_field(si, "name") ?? ""
+                info.version = mcp_json_object_field(si, "version") ?? ""
+                info.title = mcp_json_object_field(si, "title") ?? ""
+                info.description = mcp_json_object_field(si, "description") ?? ""
+                info.server_info_json = mcp_sanitize(
+                    std.text.from_utf8_slice(si.raw_bytes()) ?? "{}", 4096)
+            }
+        }
+    }
+    info.instructions = mcp_describe(mcp_json_object_field(root, "instructions") ?? "")
+    if root.get("capabilities") is .Some(c) {
+        if c.is_object() {
+            info.capabilities_json = mcp_sanitize(
+                std.text.from_utf8_slice(c.raw_bytes()) ?? "{}", 65_536)
+        }
+    }
+    if root.get("supportedVersions") is .Some(arr) {
+        if arr.is_array() {
+            let elems = arr.elems()
+            loop {
+                let next = elems.next(arr)
+                if next is .Some(item) {
+                    if item.as_str() is .Some(v) { info.supported_versions.push(v.clone()) }
+                } else { break }
+            }
+        }
+    }
+    if root.get("ttlMs") is .Some(v) {
+        if v.as_u64() is .Some(ttl) { info.ttl_ms = ttl }
+    }
+    if root.get("cacheScope") is .Some(v) {
+        if v.as_str() is .Some(scope) { info.cache_scope = scope.clone() }
+    }
+    info
+}
+
+priv fn mcp_capabilities_has(caps_json: str, name: str) -> bool {
+    let doc = try { std.json.Doc.parse(caps_json) ? } catch {
+        std.json.Bad { .. } => return false
+    }
+    let root = doc.root()
+    root.get(name) is .Some
+}
+
+priv fn mcp_capability_flag(caps_json: str, cap: str, flag: str) -> bool {
+    let doc = try { std.json.Doc.parse(caps_json) ? } catch {
+        std.json.Bad { .. } => return false
+    }
+    let root = doc.root()
+    if root.get(cap) is .Some(c) {
+        if c.get(flag) is .Some(v) {
+            return v.as_bool() ?? false
+        }
+    }
+    false
+}
+
+priv fn mcp_extension_supported(caps_json: str, ext: str) -> bool {
+    let doc = try { std.json.Doc.parse(caps_json) ? } catch {
+        std.json.Bad { .. } => return false
+    }
+    let root = doc.root()
+    if root.get("extensions") is .Some(exts) {
+        return exts.get(ext) is .Some
+    }
+    false
+}
+
+// ---- Fingerprints and schema bounds -----------------------------------------
+
+fn mcp_sha256_hex(text: str) -> str needs { SystemCrypto } fails { McpFailure } {
+    let digest = try { SystemCrypto.sha256(std.bytes.of_str(text).view_of())? } catch {
+        CryptFailure { message } => fail mcp_failure(message)
+    }
+    let bytes: [u8] = digest
+    std.enc.hex_str(bytes)
+}
+
+fn mcp_value_canonical(raw: str) -> str {
+    let parsed = try { std.json.Value.parse(raw)? } catch {
+        std.json.Bad { .. } => return raw.trim().clone()
+    }
+    parsed.encode()
+}
+
+fn mcp_tool_fingerprint(raw_tool_json: str) -> str needs { SystemCrypto } fails { McpFailure } {
+    let doc = mcp_parse_doc(raw_tool_json)?
+    let root = doc.root()
+    if !root.is_object() { fail mcp_failure("tool definition is not an object") }
+    let b = std.bytes.Bytes.new()
+    b.push_str("mcp-tool-v1\n")
+    for key in ["name", "title", "description"] {
+        let val = mcp_json_object_field(root, key) ?? ""
+        b.push_str(key)
+        b.push_byte(58)
+        b.push_str(std.json.encode(val))
+        b.push_byte(10)
+    }
+    for key in ["inputSchema", "outputSchema", "annotations", "icons", "_meta"] {
+        if root.get(key) is .Some(v) {
+            let raw = std.text.from_utf8_slice(v.raw_bytes()) ?? "{}"
+            b.push_str(key)
+            b.push_byte(58)
+            b.push_str(mcp_value_canonical(raw))
+            b.push_byte(10)
+        }
+    }
+    mcp_sha256_hex(b.to_str() ?? "")?
+}
+
+struct McpSchemaStats {
+    nodes: u64 = 0,
+    depth: u64 = 0,
+    composition: u64 = 0,
+    refs: u64 = 0,
+}
+
+fn mcp_schema_ref_is_local(ref: str) -> bool {
+    ref.starts_with("#")
+}
+
+fn mcp_check_schema_node(
+    node: std.json.DocNode,
+    depth: u64,
+    mut stats: McpSchemaStats,
+    allow_network_refs: bool,
+) fails { McpFailure } {
+    if depth > MCP_MAX_SCHEMA_DEPTH {
+        fail mcp_failure("schema is nested too deeply")
+    }
+    stats.nodes += 1
+    if stats.nodes > MCP_MAX_SCHEMA_NODES {
+        fail mcp_failure("schema has too many nodes")
+    }
+    if depth > stats.depth { stats.depth = depth }
+    if node.is_object() {
+        if node.get("$$ref") is .Some(r) {
+            if r.as_str() is .Some(ref) {
+                stats.refs += 1
+                if stats.refs > MCP_MAX_SCHEMA_REFS {
+                    fail mcp_failure("schema has too many $$ref values")
+                }
+                if !mcp_schema_ref_is_local(ref) && !allow_network_refs {
+                    fail mcp_failure("schema uses an unresolved external $$ref")
+                }
+            } else {
+                fail mcp_failure("schema $$ref must be a string")
+            }
+        }
+        let composition = ["anyOf", "oneOf", "allOf", "not", "if", "then", "else",
+            "$$defs", "definitions", "dependentSchemas", "patternProperties"]
+        for key in composition {
+            if node.get(key) is .Some(v) {
+                stats.composition += 1
+                if stats.composition > MCP_MAX_SCHEMA_COMPOSITION {
+                    fail mcp_failure("schema uses too many composition keywords")
+                }
+                if v.is_object() || v.is_array() {
+                    // The recursive field walk below covers children.
+                } else {
+                    fail mcp_failure("schema composition keyword ${key} must be an object or array")
+                }
+            }
+        }
+        let fields = node.fields()
+        loop {
+            let next = fields.next(node)
+            if next is .Some(f) {
+                let value = f.value
+                if value.is_object() || value.is_array() {
+                    mcp_check_schema_node(value, depth + 1, mut stats, allow_network_refs)?
+                }
+            } else { break }
+        }
+    } else if node.is_array() {
+        let elems = node.elems()
+        loop {
+            let next = elems.next(node)
+            if next is .Some(item) {
+                if item.is_object() || item.is_array() {
+                    mcp_check_schema_node(item, depth + 1, mut stats, allow_network_refs)?
+                }
+            } else { break }
+        }
+    }
+}
+
+fn mcp_check_schema(raw: str, require_object_root: bool) fails { McpFailure } {
+    if raw.len() > MCP_MAX_SCHEMA_BYTES {
+        fail mcp_failure("schema is too large")
+    }
+    let doc = mcp_parse_doc(raw)?
+    let root = doc.root()
+    if !root.is_object() {
+        fail mcp_failure("schema must be a JSON object")
+    }
+    if require_object_root {
+        if root.get("type") is .Some(t) {
+            if t.as_str() is .Some(s) {
+                if s != "object" { fail mcp_failure("tool inputSchema type must be object") }
+            } else if t.is_array() {
+                let has_object = false
+                let elems = t.elems()
+                loop {
+                    let next = elems.next(t)
+                    if next is .Some(item) {
+                        if item.as_str() is .Some(s) && s == "object" { has_object = true }
+                    } else { break }
+                }
+                if !has_object { fail mcp_failure("tool inputSchema must allow object") }
+            } else {
+                fail mcp_failure("schema type is invalid")
+            }
+        }
+    }
+    if root.get("$$schema") is .Some(s) {
+        if s.as_str() is .None { fail mcp_failure("schema $$schema must be a string") }
+    }
+    let stats = McpSchemaStats {}
+    mcp_check_schema_node(root, 0, mut stats, false)?
+}
+
+// x-mcp-header names allowed on a tool schema for Streamable HTTP. Rejects a tool
+// whose annotations violate the spec constraints.
+struct McpHeaderParam {
+    header: str,
+    path: Vec<str>,
+    kind: str,
+}
+
+fn mcp_header_token_ok(s: str) -> bool {
+    if s.is_empty() || s.len() > 128 { return false }
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        let alpha = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+        let digit = c >= 48u8 && c <= 57u8
+        let allowed = alpha || digit || c == 33u8 || c == 35u8 || c == 36u8 || c == 37u8
+            || c == 38u8 || c == 39u8 || c == 42u8 || c == 43u8 || c == 45u8
+            || c == 46u8 || c == 94u8 || c == 95u8 || c == 96u8 || c == 124u8 || c == 126u8
+        if !allowed { return false }
+        i += 1
+    }
+    true
+}
+
+fn mcp_header_eq_ci(a: str, b: str) -> bool {
+    std.text.eq_ignore_ascii_case(a, b)
+}
+
+fn mcp_schema_header_check(
+    raw: str,
+    node: std.json.DocNode,
+    depth: u64,
+    mut seen: Vec<str>,
+    mut out: Vec<McpHeaderParam>,
+) fails { McpFailure } {
+    if depth > MCP_MAX_SCHEMA_DEPTH { fail mcp_failure("schema is nested too deeply") }
+    if !node.is_object() { return }
+    if node.get("x-mcp-header") is .Some(h) {
+        if h.as_str() is .None { fail mcp_failure("x-mcp-header must be a string") }
+        let name = h.as_str() ?? ""
+        if !mcp_header_token_ok(name) {
+            fail mcp_failure("x-mcp-header is not a valid header token")
+        }
+        for old in seen {
+            if mcp_header_eq_ci(old, name) {
+                fail mcp_failure("x-mcp-header names must be unique")
+            }
+        }
+        seen.push(name.clone())
+        if node.get("type") is .Some(t) {
+            if t.as_str() is .Some(ty) {
+                if ty != "string" && ty != "integer" && ty != "boolean" {
+                    fail mcp_failure("x-mcp-header is only valid on string, integer or boolean")
+                }
+            } else { fail mcp_failure("x-mcp-header property type is invalid") }
+        } else {
+            fail mcp_failure("x-mcp-header property must declare a primitive type")
+        }
+    }
+    // Reject x-mcp-header on anything other than a properties chain.
+    let fields = node.fields()
+    loop {
+        let next = fields.next(node)
+        if next is .Some(f) {
+            let key = f.key_str()
+            let value = f.value
+            if key == "properties" && value.is_object() {
+                let props = value.fields()
+                loop {
+                    let p = props.next(value)
+                    if p is .Some(pf) {
+                        let pname = pf.key_str()
+                        let pvalue = pf.value
+                        let path = Vec.new<str>()
+                        path.push(pname.clone())
+                        mcp_schema_header_walk(raw, pvalue, depth + 1, mut seen, mut out, path)?
+                    } else { break }
+                }
+            } else if key == "x-mcp-header" {
+                // handled above
+            } else if value.is_object() || value.is_array() {
+                // Any x-mcp-header nested under non-properties is invalid.
+                mcp_schema_reject_headers(value)?
+            }
+        } else { break }
+    }
+}
+
+fn mcp_schema_walk_any(node: std.json.DocNode) fails { McpFailure } {
+    if node.is_object() {
+        if node.get("x-mcp-header") is .Some { fail mcp_failure("x-mcp-header must be statically reachable via properties") }
+        let fields = node.fields()
+        loop {
+            let next = fields.next(node)
+            if next is .Some(f) {
+                let v = f.value
+                if v.is_object() || v.is_array() { mcp_schema_reject_headers(v)? }
+            } else { break }
+        }
+    } else if node.is_array() {
+        let elems = node.elems()
+        loop {
+            let next = elems.next(node)
+            if next is .Some(v) {
+                if v.is_object() || v.is_array() { mcp_schema_reject_headers(v)? }
+            } else { break }
+        }
+    }
+}
+
+fn mcp_schema_header_walk(
+    raw: str,
+    node: std.json.DocNode,
+    depth: u64,
+    mut seen: Vec<str>,
+    mut out: Vec<McpHeaderParam>,
+    path: Vec<str>,
+) fails { McpFailure } {
+    if depth > MCP_MAX_SCHEMA_DEPTH { fail mcp_failure("schema is nested too deeply") }
+    if !node.is_object() { return }
+    if node.get("x-mcp-header") is .Some(h) {
+        if h.as_str() is .None { fail mcp_failure("x-mcp-header must be a string") }
+        let name = h.as_str() ?? ""
+        if !mcp_header_token_ok(name) { fail mcp_failure("x-mcp-header is not a valid header token") }
+        for old in seen {
+            if mcp_header_eq_ci(old, name) { fail mcp_failure("x-mcp-header names must be unique") }
+        }
+        seen.push(name.clone())
+        let kind = if node.get("type") is .Some(t) {
+            match t.as_str() {
+                .Some("string") => "string",
+                .Some("integer") => "integer",
+                .Some("boolean") => "boolean",
+                _ => fail mcp_failure("x-mcp-header is only valid on string, integer or boolean"),
+            }
+        } else {
+            fail mcp_failure("x-mcp-header property must declare a primitive type")
+        }
+        out.push(McpHeaderParam { header: name.clone(), path: path.clone(), kind: kind.clone() })
+    }
+    let fields = node.fields()
+    loop {
+        let next = fields.next(node)
+        if next is .Some(f) {
+            let key = f.key_str()
+            let value = f.value
+            if key == "properties" && value.is_object() {
+                let props = value.fields()
+                loop {
+                    let p = props.next(value)
+                    if p is .Some(pf) {
+                        let pname = pf.key_str()
+                        let pvalue = pf.value
+                        let child = Vec.new<str>()
+                        for seg in path { child.push(seg.clone()) }
+                        child.push(pname.clone())
+                        mcp_schema_header_walk(raw, pvalue, depth + 1, mut seen, mut out, child)?
+                    } else { break }
+                }
+            } else if key == "x-mcp-header" {
+                // handled above
+            } else if value.is_object() || value.is_array() {
+                mcp_schema_reject_headers(value)?
+            }
+        } else { break }
+    }
+}
+
+fn mcp_schema_reject_headers(node: std.json.DocNode) fails { McpFailure } {
+    if node.is_object() {
+        if node.get("x-mcp-header") is .Some {
+            fail mcp_failure("x-mcp-header must be statically reachable via properties")
+        }
+        let fields = node.fields()
+        loop {
+            let next = fields.next(node)
+            if next is .Some(f) {
+                let v = f.value
+                if v.is_object() || v.is_array() { mcp_schema_reject_headers(v)? }
+            } else { break }
+        }
+    } else if node.is_array() {
+        let elems = node.elems()
+        loop {
+            let next = elems.next(node)
+            if next is .Some(v) {
+                if v.is_object() || v.is_array() { mcp_schema_reject_headers(v)? }
+            } else { break }
+        }
+    }
+}
+
+fn mcp_tool_header_params(schema_raw: str) -> Vec<McpHeaderParam> fails { McpFailure } {
+    let doc = mcp_parse_doc(schema_raw)?
+    let root = doc.root()
+    let seen = Vec.new<str>()
+    let out = Vec.new<McpHeaderParam>()
+    mcp_schema_header_check(schema_raw, root, 0, mut seen, mut out)?
+    out
+}
+
+fn mcp_base64url_encode(bytes: [u8]) -> str {
+    let b64 = std.enc.base64_str(bytes, .UrlNoPad)
+    b64
+}
+
+priv fn mcp_base64url_decode(text: str) -> Vec<u8> fails { McpFailure } {
+    try { std.enc.base64_decode_vec(text, .UrlNoPad) ? } catch {
+        std.Malformed { .. } => fail mcp_failure("invalid base64url value")
+    }
+}
+
+test "MCP protocol versions and capability parsing" {
+    assert mcp_known_version("2026-07-28")
+    assert mcp_known_version("2024-11-05")
+    assert !mcp_known_version("1900-01-01")
+    assert mcp_modern("2026-07-28") && !mcp_modern("2025-11-25")
+    let caps = r#"{"tools":{"listChanged":true},"extensions":{"io.modelcontextprotocol/tasks":{}}}"#
+    assert mcp_capabilities_has(caps, "tools")
+    assert mcp_capability_flag(caps, "tools", "listChanged")
+    assert mcp_extension_supported(caps, "io.modelcontextprotocol/tasks")
+    assert !mcp_extension_supported(caps, "io.modelcontextprotocol/ui")
+}
+
+test "MCP URL and private address safety" {
+    assert mcp_url_is_loopback_host("127.0.0.1")
+    assert mcp_url_is_loopback_host("localhost")
+    assert mcp_url_is_loopback_host("[::1]")
+    assert mcp_ip_text_is_private("10.0.0.1")
+    assert mcp_ip_text_is_private("192.168.1.2")
+    assert mcp_ip_text_is_private("172.16.0.1")
+    assert mcp_ip_text_is_private("169.254.1.1")
+    assert mcp_ip_text_is_private("100.64.0.1")
+    assert mcp_ip_text_is_private("::1")
+    assert mcp_ip_text_is_private("fd00::1")
+    assert mcp_ip_text_is_private("fe80::1")
+    assert !mcp_ip_text_is_private("8.8.8.8")
+    assert !mcp_ip_text_is_private("1.1.1.1")
+    assert mcp_parse_doc("{\"a\":1}")?.root().is_object()
+    assert (try { mcp_parse_doc("{bad")? }).is_err()
+    let u = mcp_url_parse("https://example.com/mcp?x=1")?
+    assert u.host == "example.com" && u.port == 443 && u.path == "/mcp" && u.query == "x=1"
+    assert (try { mcp_url_parse("https://user:pass@example.com/mcp")? }).is_err()
+}
+
+test "MCP schema bounds reject deep, oversized and external refs" {
+    assert (try { mcp_check_schema("{\"type\":\"object\"}", true)?; true }).is_ok()
+    assert (try { mcp_check_schema("{\"type\":\"string\"}", true)?; true }).is_err()
+    assert (try { mcp_check_schema("{\"type\":\"object\",\"$$ref\":\"https://evil.example/s.json\"}", false)?; true }).is_err()
+    assert (try { mcp_check_schema("{\"type\":\"object\",\"$$defs\":{\"a\":{\"type\":\"object\"}}}", true)?; true }).is_ok()
+    let deep = "{\"type\":\"object\""
+    for i in 0..40 { deep = "{\"type\":\"object\",\"properties\":{\"x\":${deep}}}" }
+    deep = "${deep}}"
+    assert (try { mcp_check_schema(deep, true)?; true }).is_err()
+}
+
+test "MCP x-mcp-header validation accepts reachable primitives and rejects others" {
+    let ok = r#"{"type":"object","properties":{"region":{"type":"string","x-mcp-header":"Region"}}}"#
+    let params = mcp_tool_header_params(ok)?
+    assert params.len() == 1 && params[0].header == "Region" && params[0].path == ["region"]
+    let bad_num = r#"{"type":"object","properties":{"amount":{"type":"number","x-mcp-header":"Amount"}}}"#
+    assert (try { mcp_tool_header_params(bad_num)?; true }).is_err()
+    let bad_array = r#"{"type":"object","properties":{"items":{"type":"array","items":{"type":"string","x-mcp-header":"Item"}}}}"#
+    assert (try { mcp_tool_header_params(bad_array)?; true }).is_err()
+    let bad_dup = r#"{"type":"object","properties":{"a":{"type":"string","x-mcp-header":"X"},"b":{"type":"string","x-mcp-header":"x"}}}"#
+    assert (try { mcp_tool_header_params(bad_dup)?; true }).is_err()
+    let bad_inj = r#"{"type":"object","properties":{"a":{"type":"string","x-mcp-header":"X\r\nY"}}}"#
+    assert (try { mcp_tool_header_params(bad_inj)?; true }).is_err()
+}

@@ -40,18 +40,18 @@ fn e2e_cli(base: str) -> Option<str> needs { std.sys.Env, std.sys.Process, std.s
     let cmd = std.sys.command("blood")
     for a in ["build".clone(), "--release".clone(), "--opt".clone(), "z".clone(), "-o".clone(), out.clone()] { std.sys.arg(mut cmd, a) }
     cmd.timeout_ns = 180_000_000_000u64
-    let _ = try { std.sys.Process.run_status(cmd)?; true } catch { _ => false }
+    let _ = try { std.sys.Process.run_status(cmd)?; true } catch { std.sys.IoError { .. } => false }
     if exists_opt(out.clone()) { .Some(out) } else { .None }
 }
 
-fn e2e_free_port() -> u16 needs { std.sys.Net, std.sys.Process } {
-    let listener = try { std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })? } catch { _ => return 0u16 }
-    let port = try { std.sys.Net.local_port(listener)? } catch { _ => 0u16 }
+fn e2e_free_port() -> u16 needs { std.sys.Net } {
+    let listener = try { std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 4 })? } catch { std.sys.IoError { .. } => return 0u16 }
+    let port = try { std.sys.Net.local_port(listener)? } catch { std.sys.IoError { .. } => 0u16 }
     std.sys.Net.close_quiet(move listener)
     port
 }
 
-fn e2e_env(base: str, cli: str, seed: str) -> E2eEnv needs { std.sys.Fs, std.sys.Net, std.sys.Process } {
+fn e2e_env(base: str, cli: str, seed: str) -> E2eEnv needs { std.sys.Fs, std.sys.Net } {
     let root = "${base}/${seed}"
     let node_home = "${root}/node"
     let ws_home = "${root}/ws"
@@ -91,20 +91,20 @@ fn e2e_command(env: E2eEnv, args: Vec<str>, extra: Vec<(str, str)>) -> std.sys.C
 fn e2e_cli_output(env: E2eEnv, args: Vec<str>) -> std.sys.Output needs { std.sys.Process, std.sys.Env } {
     let cmd = e2e_command(env, args, [])
     cmd.timeout_ns = 20_000_000_000u64
-    try { std.sys.Process.run_status(cmd)? } catch { _ => std.sys.Output { status: std.sys.Exit.Code { code: 255u8 }, stdout: "".clone(), stderr: "spawn failed".clone(), timed_out: false, elapsed_ms: 0u64 } }
+    try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => std.sys.Output { status: std.sys.Exit.Code { code: 255u8 }, stdout: "".clone(), stderr: "spawn failed".clone(), timed_out: false, elapsed_ms: 0u64 } }
 }
 
-fn e2e_spawn(env: E2eEnv, extra: Vec<(str, str)>) -> Option<std.sys.IoChild> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Env } {
+fn e2e_spawn(env: E2eEnv, extra: Vec<(str, str)>) -> Option<std.sys.IoChild> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Env } {
     let cmd = e2e_command(env, ["node".clone(), "run".clone(), "--port".clone(), "${env.port}".clone(), "--name".clone(), "e2e-node".clone()], extra)
     let opts = std.sys.SpawnOptions { stdin: .Null, stdout: .File { path: env.log_path.clone(), append: false }, stderr: .MergeStdout, own_group: true, reset_sigpipe: true }
-    let child = try { std.sys.spawn_io(cmd, opts)? } catch { _ => return .None }
+    let child = try { std.sys.spawn_io(cmd, opts)? } catch { std.sys.IoError { .. } => return .None }
     let i: u64 = 0u64
     while i < 240u64 {
         let st = status_load(env.node_home.clone())
         if st is .Some(s) {
             if s.pid == child.pid() && pid_alive(s.pid) { return .Some(child) }
         }
-        let exited = try { child.try_wait()? } catch { _ => .Some(std.sys.Exit.Unknown) }
+        let exited = try { child.try_wait()? } catch { std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown) }
         if exited is .Some { return .Some(child) }
         std.sys.Clock.sleep(std.time.millis(25i64))
         i += 1u64
@@ -120,12 +120,18 @@ fn e2e_stop_node(move child: std.sys.IoChild, home: str) needs { std.sys.Fs, std
     let _ = stop_request(home)
     let i: u64 = 0u64
     while i < 60u64 {
-        let exited = try { child.try_wait()? } catch { _ => .Some(std.sys.Exit.Unknown) }
+        let exited = try { child.try_wait()? } catch { std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown) }
         if exited is .Some { break }
         std.sys.Clock.sleep(std.time.millis(50i64))
         i += 1u64
     }
     std.sys.IoChild.abort(move child)
+}
+
+// Waits inside a test for an external process (node or child) to reach a
+// state; wrapped here so the wait is explicit rather than a bare sleep.
+fn e2e_pause(ms: i64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(ms))
 }
 
 fn e2e_log_text(env: E2eEnv) -> str needs { std.sys.Fs } {
@@ -144,7 +150,7 @@ fn e2e_gen_key(dir: str, name: str) -> Option<(str, str)> needs { std.sys.Fs, st
     let cmd = std.sys.command(SSH_KEYGEN_BIN.clone())
     for a in ["-q".clone(), "-t".clone(), "ed25519".clone(), "-N".clone(), "".clone(), "-C".clone(), name.clone(), "-f".clone(), path.clone()] { std.sys.arg(mut cmd, a) }
     cmd.timeout_ns = 10_000_000_000u64
-    let res = try { std.sys.Process.run_status(cmd)? } catch { _ => return .None }
+    let res = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => return .None }
     if res.status != (std.sys.Exit.Code { code: 0u8 }) { return .None }
     let .Some(pub) = read_opt("${path}.pub") else { return .None }
     .Some((path, pub.trim().clone()))
@@ -162,11 +168,11 @@ fn e2e_ws_id(env: E2eEnv) -> str needs { std.sys.Fs, std.sys.Process, NodeCrypto
 
 // Direct bridge-socket connection (same-user Unix socket) with a preamble that
 // names the peer device ID, used for the protocol-level tests.
-fn e2e_connect(env: E2eEnv, peer_id: str) -> Option<(std.os.Fd, Channel)> needs { std.sys.Unix, std.sys.Net, std.sys.Env, NodeCryptoDyn, std.Unsafe } {
+fn e2e_connect(env: E2eEnv, peer_id: str) -> Option<(std.os.Fd, Channel)> needs { std.sys.Unix, std.sys.Net, NodeCryptoDyn, std.Unsafe } {
     let sockp = node_sock_path(env.node_home.clone())
     let .Some(fd) = connect_unix(sockp.clone()) else { return .None }
     let line = "BLOODY-BRIDGE 1 loopback 127.0.0.1 0 127.0.0.1 0 ${peer_id}\n"
-    if !(try { std.sys.Net.send(fd, std.bytes.of_str(line))?; true } catch { _ => false }) {
+    if !(try { std.sys.Net.send(fd, std.bytes.of_str(line))?; true } catch { std.sys.IoError { .. } => false }) {
         std.sys.Net.close_quiet(move fd)
         return .None
     }
@@ -179,7 +185,7 @@ struct E2ePairRes {
     res: PairResult = PairResult {}
 }
 
-fn e2e_pair(env: E2eEnv, pub_line: str, code: str) -> E2ePair needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, NodeCryptoDyn, std.Unsafe, std.sys.Fs, std.sys.Env } {
+fn e2e_pair(env: E2eEnv, pub_line: str, code: str) -> E2ePair needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, NodeCryptoDyn, std.Unsafe } {
     let id = ssh_pubkey_id(pub_line.clone()) ?? ""
     let .Some((fd, ch)) = e2e_connect(env.clone(), id.clone()) else {
         return E2ePair { detail: "cannot connect to the node socket".clone() }
@@ -205,7 +211,7 @@ fn e2e_pair(env: E2eEnv, pub_line: str, code: str) -> E2ePair needs { std.sys.Un
     out
 }
 
-fn e2e_must_open(env: E2eEnv, peer_id: str, ws_policy: [u8; 4], token: str, have_sseq: u64) -> (std.os.Fd, NodeClient, SessionReady) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Env, std.Unsafe, bloodyagent.NodeCryptoDyn } fails { std.Malformed } {
+fn e2e_must_open(env: E2eEnv, peer_id: str, ws_policy: [u8; 4], token: str, have_sseq: u64) -> (std.os.Fd, NodeClient, SessionReady) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.Unsafe, bloodyagent.NodeCryptoDyn } fails { std.Malformed } {
     let .Some((fd, ch)) = e2e_connect(env, peer_id) else { fail std.Malformed { at: 0u64 } }
     let c = NodeClient { channel: ch }
     let .Some(ready) = client_open(fd, mut c, token, have_sseq, "e2e-workspace".clone(), CAP_ALL, ws_policy) else {
@@ -219,7 +225,7 @@ fn e2e_drain(fd: std.os.Fd, mut c: NodeClient, wait_ms: u64) -> Vec<SealedMessag
     let out: Vec<SealedMessage> = []
     let start = std.sys.Clock.now()
     while std.sys.Clock.now() - start < wait_ms * 1_000_000u64 {
-        let r = c.poll(fd, 40i64)
+        let r = node_client_poll(mut c, fd, 40i64)
         if r.status == .Record {
             let .Some(m) = r.msg else { break }
             out.push(m)
@@ -240,7 +246,7 @@ struct Reply {
 fn e2e_await(fd: std.os.Fd, mut c: NodeClient, want_req: u64, timeout_ms: u64, mut seen: Vec<SealedMessage>) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
     while std.sys.Clock.now() < deadline {
-        let r = c.poll(fd, 100i64)
+        let r = node_client_poll(mut c, fd, 100i64)
         if r.status == .Timeout { continue }
         if r.status != .Record { return Reply { found: false } }
         let .Some(m) = r.msg else { return Reply { found: false } }
@@ -280,8 +286,8 @@ fn e2e_seed_jpeg() -> Vec<u8> needs { std.sys.Fs } {
 }
 
 fn e2e_write_exec_script(path: str, text: str) -> bool needs { std.sys.Fs } {
-    let fd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.ReadWriteCreateNew, 493u32)? } catch { _ => return false }
-    let ok = try { std.sys.Fs.write_all(fd, std.bytes.of_str(text))?; true } catch { _ => false }
+    let fd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.ReadWriteCreateNew, 493u32)? } catch { std.sys.IoError { .. } => return false }
+    let ok = try { std.sys.Fs.write_all(fd, std.bytes.of_str(text))?; true } catch { std.sys.IoError { .. } => false }
     std.sys.Fs.close_quiet(move fd)
     ok
 }
@@ -313,7 +319,6 @@ test "node e2e: pairing codes, device approval, capability approval, growth and 
         let node_key = try_load_node_host_pub(env.clone())
 
         // Wrong code is refused and does not pair the device.
-        let good = e2e_code(env.clone())
         let wrong = e2e_pair(env.clone(), ws_pub.clone(), "AAAA-AAAA".clone())
         assert !wrong.ok && wrong.status == PAIR_BAD_CODE
         assert devices_load(env.node_home.clone()).devices.is_empty()
@@ -329,13 +334,13 @@ test "node e2e: pairing codes, device approval, capability approval, growth and 
         assert pairing_load(env.node_home.clone()).is_none()
 
         // Five wrong attempts destroy the code; even the right code then fails.
-        let good = e2e_code(env.clone())
+        let _good = e2e_code(env.clone())
         assert (e2e_pair(env.clone(), ws_pub.clone(), "CCCC-CCCC".clone())).status == PAIR_BAD_CODE
         assert (e2e_pair(env.clone(), ws_pub.clone(), "CCCC-CCCC".clone())).status == PAIR_BAD_CODE
         assert (e2e_pair(env.clone(), ws_pub.clone(), "CCCC-CCCC".clone())).status == PAIR_BAD_CODE
         assert (e2e_pair(env.clone(), ws_pub.clone(), "CCCC-CCCC".clone())).status == PAIR_BAD_CODE
         assert (e2e_pair(env.clone(), ws_pub.clone(), "CCCC-CCCC".clone())).status == PAIR_TOO_MANY
-        assert (e2e_pair(env.clone(), ws_pub.clone(), good)).status == PAIR_BAD_CODE
+        assert (e2e_pair(env.clone(), ws_pub.clone(), _good)).status == PAIR_BAD_CODE
 
         // A fresh code pairs once. The result carries the node's host key,
         // its device ID and the phrase both screens show.
@@ -344,7 +349,7 @@ test "node e2e: pairing codes, device approval, capability approval, growth and 
         assert ok.ok && ok.status == PAIR_PENDING_DEVICE
         assert ok.node_host_pub == node_key.1
         assert ok.node_id == (ssh_pubkey_id(node_key.1.clone()) ?? "")
-        assert ok.phrase == pairing_phrase(ws_pub.clone(), node_key.1.clone()) && ok.phrase.len() == 9u64
+        assert ok.phrase == pairing_phrase(ws_pub.clone(), node_key.1.clone()) && ok.phrase.split("-").len() == 6u64
         let reused = e2e_pair(env.clone(), ws_pub.clone(), code)
         assert !reused.ok && reused.status == PAIR_BAD_CODE
 
@@ -438,7 +443,7 @@ test "node e2e: pairing codes, device approval, capability approval, growth and 
     }
 }
 
-fn try_load_node_host_pub(env: E2eEnv) -> (str, str) needs { std.sys.Fs, std.sys.Env } {
+fn try_load_node_host_pub(env: E2eEnv) -> (str, str) needs { std.sys.Fs } {
     let .Some(hp) = node_host_pub_file(env.node_home.clone()) else { return ("".clone(), "".clone()) }
     hp
 }
@@ -493,7 +498,7 @@ fn e2e_exec(fd: std.os.Fd, mut c: NodeClient, env: E2eEnv, req_id: [u8; 16], arg
     let t0 = std.sys.Clock.now()
     let deadline = t0 + limit_ms * 1_000_000u64
     while !outcome.done && !outcome.lost && std.sys.Clock.now() < deadline {
-        let r = c.poll(fd, 50i64)
+        let r = node_client_poll(mut c, fd, 50i64)
         if r.status == .Timeout { continue }
         if r.status != .Record { outcome.lost = true; break }
         let .Some(m) = r.msg else { outcome.lost = true; break }
@@ -544,7 +549,7 @@ fn e2e_collect_exec(fd: std.os.Fd, mut c: NodeClient, req_id: [u8; 16], limit_ms
     let outcome = ExecOutcome {}
     let deadline = std.sys.Clock.now() + limit_ms * 1_000_000u64
     while !outcome.done && !outcome.lost && std.sys.Clock.now() < deadline {
-        let r = c.poll(fd, 50i64)
+        let r = node_client_poll(mut c, fd, 50i64)
         if r.status == .Timeout { continue }
         if r.status != .Record { outcome.lost = true; break }
         let .Some(m) = r.msg else { outcome.lost = true; break }
@@ -622,21 +627,21 @@ test "node e2e: protocol rejects gaps, malformed frames and oversized input; dup
         // Oversized type text, out-of-range click and an unknown message type
         // are answered with errors, not crashes.
         let huge = "x".repeat(5000u64)
-        let ireq = c1.begin_request()
+        let ireq = node_client_begin_request(mut c1)
         let ibody = encode_input_event(InputEventMsg { req: ireq, lease_id: [1u8; 16], fencing: 1u64, kind: INPUT_TYPE, a: 0i64, b: 0i64, text: huge })
         assert c1.channel.send(fd1, MSG_INPUT_EVENT, ireq, ibody.view_of())
         let irep = e2e_await1(fd1, mut c1, ireq, 3000u64)
         assert irep.found && irep.reply.msg_type == MSG_ERROR
         let (icode, _it) = e2e_error_of(irep.reply)
         assert icode == NODE_E_BAD_REQUEST
-        let creq = c1.begin_request()
+        let creq = node_client_begin_request(mut c1)
         let cbody = encode_input_event(InputEventMsg { req: creq, lease_id: [1u8; 16], fencing: 1u64, kind: INPUT_CLICK, a: 5000i64, b: 0i64, text: "".clone() })
         assert c1.channel.send(fd1, MSG_INPUT_EVENT, creq, cbody.view_of())
         let crep = e2e_await1(fd1, mut c1, creq, 3000u64)
         assert crep.found && crep.reply.msg_type == MSG_ERROR
         let (ccode, _ct) = e2e_error_of(crep.reply)
         assert ccode == NODE_E_BAD_REQUEST
-        let ureq = c1.begin_request()
+        let ureq = node_client_begin_request(mut c1)
         assert c1.channel.send(fd1, 0x7Fu8, ureq, [])
         let urep = e2e_await1(fd1, mut c1, ureq, 3000u64)
         assert urep.found && urep.reply.msg_type == MSG_ERROR
@@ -649,7 +654,7 @@ test "node e2e: protocol rejects gaps, malformed frames and oversized input; dup
         hdr.push_byte(NODE_RECORD_MESSAGE)
         hdr.push_u32_be((NODE_MAX_RECORD + 100u64).to_u32())
         hdr.push_bytes([0u8; 32])
-        assert try { std.sys.Net.send(fd1, hdr.view_of())?; true } catch { _ => false }
+        assert try { std.sys.Net.send(fd1, hdr.view_of())?; true } catch { std.sys.IoError { .. } => false }
         let closed = c1.channel.recv(fd1, 1500i64)
         assert closed.status != .Record
         std.sys.Net.close_quiet(move fd1)
@@ -796,7 +801,7 @@ test "node e2e: exec streams, cancels, survives a slow reader and resumes after 
         let saw_begin = false
         let t0 = std.sys.Clock.now()
         while !saw_begin && std.sys.Clock.now() - t0 < 4_000_000_000u64 {
-            let r = c.poll(fd, 50i64)
+            let r = node_client_poll(mut c, fd, 50i64)
             if r.status != .Record { continue }
             let .Some(m) = r.msg else { continue }
             if m.msg_type == MSG_EXEC_OUTPUT {
@@ -814,7 +819,7 @@ test "node e2e: exec streams, cancels, survives a slow reader and resumes after 
         let cancelled = false
         let code = 0i32
         while !exit_done && std.sys.Clock.now() - tc < 4_000_000_000u64 {
-            let r = c.poll(fd, 50i64)
+            let r = node_client_poll(mut c, fd, 50i64)
             if r.status != .Record { continue }
             let .Some(m) = r.msg else { continue }
             if m.msg_type == MSG_EXEC_CANCEL_ACK {
@@ -839,13 +844,13 @@ test "node e2e: exec streams, cancels, survives a slow reader and resumes after 
         let rid2 = rand16() ?? [0u8; 16]
         let (sreq2, sent2) = client_exec_start(fd, mut c, rid2, ["/bin/sh".clone(), "-c".clone(), "dd if=/dev/zero bs=16384 count=24 2>/dev/null".clone()].to_vec(), "".clone(), 10000u32, 1_000_000u32)
         assert sent2
-        std.sys.Clock.sleep(std.time.millis(600i64))
+        e2e_pause(600i64)
         let slow_out = std.bytes.Bytes.new()
         let slow_done = false
         let slow_code = 0i32
         let ts = std.sys.Clock.now()
         while !slow_done && std.sys.Clock.now() - ts < 12_000_000_000u64 {
-            let r = c.poll(fd, 50i64)
+            let r = node_client_poll(mut c, fd, 50i64)
             if r.status == .Timeout { continue }
             if r.status != .Record { break }
             let .Some(m) = r.msg else { break }
@@ -871,7 +876,7 @@ test "node e2e: exec streams, cancels, survives a slow reader and resumes after 
         let have_started: u64 = 0u64
         let tdrop = std.sys.Clock.now()
         while !seen_first && std.sys.Clock.now() - tdrop < 2_000_000_000u64 {
-            let r = c.poll(fd, 50i64)
+            let r = node_client_poll(mut c, fd, 50i64)
             if r.status != .Record { continue }
             let .Some(m) = r.msg else { continue }
             if message_req_of(m.msg_type, m.body.view_of()) is .Some(srq) && srq == r3req && m.msg_type == MSG_EXEC_STARTED { have_started = c.last_sseq }
@@ -884,7 +889,7 @@ test "node e2e: exec streams, cancels, survives a slow reader and resumes after 
         let token = c.token.clone()
         let have_before = have_started
         std.sys.Net.close_quiet(move fd)
-        std.sys.Clock.sleep(std.time.millis(1300i64))
+        e2e_pause(1300i64)
 
         let (fd2, c2, r2) = e2e_must_open(env.clone(), ws_dev.clone(), full, token.clone(), have_before)?
         assert r2.resumed && r2.last_req == r3req
@@ -904,7 +909,7 @@ test "node e2e: exec streams, cancels, survives a slow reader and resumes after 
         assert lsent && lreq == r3req + 1u64
         let lrep = e2e_await1(fd2, mut c2, lreq, 4000u64)
         assert lrep.found && lrep.reply.msg_type == MSG_FILE_LIST_RESULT
-        std.sys.Clock.sleep(std.time.millis(200i64))
+        e2e_pause(200i64)
         assert read_opt(runs).unwrap_or("".clone()).lines().len() == 2u64
         std.sys.Net.close_quiet(move fd2)
 
@@ -922,7 +927,7 @@ test "node e2e: exec streams, cancels, survives a slow reader and resumes after 
 fn e2e_approve_pending_reply(fd: std.os.Fd, mut c: NodeClient, env: E2eEnv, want_req: u64, limit_ms: u64) -> Reply needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env } {
     let deadline = std.sys.Clock.now() + limit_ms * 1_000_000u64
     while std.sys.Clock.now() < deadline {
-        let r = c.poll(fd, 100i64)
+        let r = node_client_poll(mut c, fd, 100i64)
         if r.status == .Timeout { continue }
         if r.status != .Record { return Reply { found: false } }
         let .Some(m) = r.msg else { return Reply { found: false } }
@@ -997,7 +1002,7 @@ test "node e2e: files stay inside roots and reject traversal, symlinks, bad hash
         assert !exists_opt("${env.root}/escape.txt")
 
         // A symlink inside the root pointing outside is never followed.
-        let _ = try { std.sys.Fs.symlink("/etc".clone(), "${env.work}/link".clone())?; true } catch { _ => false }
+        let _ = try { std.sys.Fs.symlink("/etc".clone(), "${env.work}/link".clone())?; true } catch { std.sys.IoError { .. } => false }
         let (sreq, _) = client_file_read(fd, mut c, "${env.work}/link/hosts".clone(), 0u64, 100u32)
         let srep = e2e_await1(fd, mut c, sreq, 4000u64)
         assert srep.found && srep.reply.msg_type == MSG_ERROR
@@ -1006,7 +1011,7 @@ test "node e2e: files stay inside roots and reject traversal, symlinks, bad hash
         remove_quiet("${env.work}/link".clone())
 
         // A write whose SHA-256 does not match its data is refused.
-        let hreq = c.begin_request()
+        let hreq = node_client_begin_request(mut c)
         let hbody = encode_file_write(FileWrite { req: hreq, path: "${env.work}/bad.txt".clone(), mode: 0u8, data: std.bytes.of_str("evil"), sha256: os_sha256(std.bytes.of_str("other")) })
         assert c.channel.send(fd, MSG_FILE_WRITE, hreq, hbody.view_of())
         let hrep = e2e_await1(fd, mut c, hreq, 4000u64)
@@ -1176,7 +1181,7 @@ test "node e2e: leases, stale fencing, real-input takeover and local stop" {
         let stop = e2e_cli_output(env.clone(), ["node".clone(), "stop".clone()])
         assert stop.status == (std.sys.Exit.Code { code: 0u8 })
         assert stop.stdout.contains("stopped")
-        let exited = try { child.wait_within(4_000_000_000u64)? } catch { _ => .None }
+        let exited = try { child.wait_within(4_000_000_000u64)? } catch { std.sys.IoError { .. } => .None }
         assert exited is .Some
         assert !pid_alive(status_load(env.node_home.clone()).unwrap_or(NodeStatusFile {}).pid)
 
@@ -1190,7 +1195,7 @@ test "node e2e: leases, stale fencing, real-input takeover and local stop" {
         let .Some(child2) = e2e_spawn(env2.clone(), [("BLOODYAGENT_NODE_WATCH_HELPER".clone(), script2.clone())]) else { assert false }
         defer e2e_stop_node(move child2, env2.node_home.clone())
         let _ = write_private_text("${env2.root}/stopwatch", "1");
-        let exited2 = try { child2.wait_within(5_000_000_000u64)? } catch { _ => .None }
+        let exited2 = try { child2.wait_within(5_000_000_000u64)? } catch { std.sys.IoError { .. } => .None }
         assert exited2 is .Some
         if exited2 is .Some(ex) { assert ex == (std.sys.Exit.Code { code: 0u8 }) }
     }
@@ -1198,7 +1203,7 @@ test "node e2e: leases, stale fencing, real-input takeover and local stop" {
 
 // ---------- test 7: synthetic screen frames ----------
 
-fn e2e_watch_collect(fd: std.os.Fd, mut c: NodeClient, env: E2eEnv, want_req: u64, first_wait_ms: u64, collect_ms: u64) -> (bool, u32, Vec<u64>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Env } {
+fn e2e_watch_collect(fd: std.os.Fd, mut c: NodeClient, env: E2eEnv, want_req: u64, first_wait_ms: u64, collect_ms: u64) -> (bool, u32, Vec<u64>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let _ = env
     let ack = e2e_await1(fd, mut c, want_req, first_wait_ms)
     let ack_ok = ack.found && ack.reply.msg_type == MSG_WATCH_STARTED
@@ -1207,7 +1212,7 @@ fn e2e_watch_collect(fd: std.os.Fd, mut c: NodeClient, env: E2eEnv, want_req: u6
     let _ = null
     let deadline = std.sys.Clock.now() + collect_ms * 1_000_000u64
     while std.sys.Clock.now() < deadline {
-        let r = c.poll(fd, 30i64)
+        let r = node_client_poll(mut c, fd, 30i64)
         if r.status == .Timeout { continue }
         if r.status != .Record { break }
         let .Some(m) = r.msg else { break }
@@ -1228,7 +1233,7 @@ fn e2e_watch_frames(fd: std.os.Fd, mut c: NodeClient, collect_ms: u64) -> u32 ne
     let count: u32 = 0u32
     let deadline = std.sys.Clock.now() + collect_ms * 1_000_000u64
     while std.sys.Clock.now() < deadline {
-        let r = c.poll(fd, 30i64)
+        let r = node_client_poll(mut c, fd, 30i64)
         if r.status == .Timeout { continue }
         if r.status != .Record { break }
         let .Some(m) = r.msg else { break }
@@ -1384,10 +1389,12 @@ test "node e2e: OpenSSH transport enforces ML-KEM-768, pins keys, refuses classi
         let marker = "PAIRING PHRASE: "
         let at = add.stdout.find(marker.clone()) ?? 0u64
         assert at > 0u64
-        let phrase = add.stdout[at + marker.len()..at + marker.len() + 9u64].clone()
+        let after = add.stdout[at + marker.len()..add.stdout.len()].clone()
+        let nl = after.find("\n") ?? return
+        let phrase = after[0..nl].trim().clone()
         let ws_pub = e2e_ws_key(env.clone()).1
         let ws_dev = ssh_pubkey_id(ws_pub.clone()) ?? ""
-        assert phrase == pairing_phrase(ws_pub.clone(), host_pub.clone())
+        assert phrase == pairing_phrase(ws_pub.clone(), host_pub.clone()) && phrase.split("-").len() == 6u64
         // The node shows the same phrase in the pending device record.
         let pend = device_by_id(env.node_home.clone(), ws_dev.clone()) ?? DeviceJson {}
         assert pend.status == "pending" && pend.phrase == phrase && pend.client_pub == ws_pub
@@ -1399,7 +1406,7 @@ test "node e2e: OpenSSH transport enforces ML-KEM-768, pins keys, refuses classi
         assert !exists_opt("${env.home_dir}/.ssh")
         assert exists_opt(ws_ssh_key(env.ws_home.clone())) && exists_opt("${env.node_home}/ssh/ssh_host_ed25519_key")
         // The core workspace registry knows the computer as kind node.
-        let reg2 = try { comp_registry_load(env.ws_home.clone())? } catch { _ => comp_registry_default() }
+        let reg2 = try { comp_registry_load(env.ws_home.clone())? } catch { CompFailure { .. } => comp_registry_default() }
         assert reg2.computers.len() >= 1u64
 
         // Before approval, ping reports pending_device and never pings.
@@ -1444,7 +1451,7 @@ test "node e2e: OpenSSH transport enforces ML-KEM-768, pins keys, refuses classi
         let classical = std.sys.command(SSH_BIN.clone())
         for a in ["-F".clone(), "/dev/null".clone(), "-T".clone(), "-i".clone(), ws_key_path.clone(), "-o".clone(), "IdentitiesOnly=yes".clone(), "-o".clone(), "IdentityAgent=none".clone(), "-o".clone(), "StrictHostKeyChecking=yes".clone(), "-o".clone(), "UserKnownHostsFile=${ws_known_hosts(env.ws_home.clone())}".clone(), "-o".clone(), "KexAlgorithms=curve25519-sha256".clone(), "-o".clone(), "Ciphers=aes256-gcm@openssh.com".clone(), "-o".clone(), "HostKeyAlgorithms=ssh-ed25519".clone(), "-o".clone(), "BatchMode=yes".clone(), "-p".clone(), "${env.port}".clone(), "${user}@127.0.0.1".clone()] { std.sys.arg(mut classical, a) }
         classical.timeout_ns = 10_000_000_000u64
-        let cres = try { std.sys.Process.run_status(classical)? } catch { _ => std.sys.Output { status: std.sys.Exit.Code { code: 255u8 }, stdout: "".clone(), stderr: "spawn failed".clone(), timed_out: false, elapsed_ms: 0u64 } }
+        let cres = try { std.sys.Process.run_status(classical)? } catch { std.sys.IoError { .. } => std.sys.Output { status: std.sys.Exit.Code { code: 255u8 }, stdout: "".clone(), stderr: "spawn failed".clone(), timed_out: false, elapsed_ms: 0u64 } }
         assert cres.status != (std.sys.Exit.Code { code: 0u8 })
         let ctext = "${cres.stdout}${cres.stderr}"
         assert ctext.contains("no matching key exchange method found")
@@ -1498,7 +1505,7 @@ test "node e2e: OpenSSH transport enforces ML-KEM-768, pins keys, refuses classi
 fn e2e_cli_output_cmd(env: E2eEnv, args: Vec<str>, extra: Vec<(str, str)>) -> std.sys.Output needs { std.sys.Process, std.sys.Env } {
     let cmd = e2e_command(env, args, extra)
     cmd.timeout_ns = 12_000_000_000u64
-    try { std.sys.Process.run_status(cmd)? } catch { _ => std.sys.Output { status: std.sys.Exit.Code { code: 255u8 }, stdout: "".clone(), stderr: "spawn failed".clone(), timed_out: false, elapsed_ms: 0u64 } }
+    try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => std.sys.Output { status: std.sys.Exit.Code { code: 255u8 }, stdout: "".clone(), stderr: "spawn failed".clone(), timed_out: false, elapsed_ms: 0u64 } }
 }
 
 // ---------- benchmark: real SSH loopback, synthetic frames, CPU ----------
@@ -1570,7 +1577,7 @@ fn bench_tree_cpu_ms(roots: Vec<u32>) -> BenchCpu needs { std.sys.Process } {
     let cmd = std.sys.command("/bin/ps".clone())
     for a in ["-axo".clone(), "pid=,ppid=,time=".clone()] { std.sys.arg(mut cmd, a) }
     cmd.timeout_ns = 5_000_000_000u64
-    let res = try { std.sys.Process.run_status(cmd)? } catch { _ => return BenchCpu {} }
+    let res = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => return BenchCpu {} }
     let pids: Vec<u32> = []
     let ppids: Vec<u32> = []
     let cpus: Vec<u64> = []
@@ -1670,7 +1677,7 @@ fn bench_one(label: str, env: E2eEnv, node_pid: u32, fps: u8, seconds: u64) need
     let ready = opened.ready
     assert ready.effective == [LEVEL_OFF, LEVEL_OFF, LEVEL_WATCH, LEVEL_OFF]
     let ssh = opened.ssh
-    let ssh_pid = ssh.child_pid()
+    let ssh_pid = std.sys.IoChild.pid(ssh.children[0])
     assert ssh_pid != 0u32
 
     // Ping RTT over the live SSH connection (8 pings), in microseconds.
@@ -1789,5 +1796,268 @@ test "node bench: real SSH loopback frame rate, delay and CPU (set BLOODYAGENT_N
             defer e2e_stop_node(move child, env.node_home.clone())
             bench_one(label, env, node_pid, 15u8, 5u64)
         }
+    }
+}
+
+// ---------- test 9: secrets reach a command through env and stdin only ----------
+
+fn e2e_exec_with_env(fd: std.os.Fd, mut c: NodeClient, req_id: [u8; 16], argv: Vec<str>, env: Vec<str>, has_stdin: bool, stdin: str, limit_ms: u64) -> ExecOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let outcome = ExecOutcome {}
+    let (start_req, sent) = client_exec_start_env(fd, mut c, req_id, argv, "".clone(), 15_000u32, 65_536u32, env, has_stdin, stdin)
+    if !sent { outcome.lost = true; return outcome }
+    let deadline = std.sys.Clock.now() + limit_ms * 1_000_000u64
+    while !outcome.done && !outcome.lost && std.sys.Clock.now() < deadline {
+        let r = node_client_poll(mut c, fd, 50i64)
+        if r.status == .Timeout { continue }
+        if r.status != .Record { outcome.lost = true; break }
+        let .Some(m) = r.msg else { outcome.lost = true; break }
+        if m.msg_type == MSG_EXEC_STARTED { outcome.started = true; continue }
+        if m.msg_type == MSG_ERROR {
+            let .Some((rq, code, text)) = decode_error(m.body.view_of()) else { continue }
+            if rq == start_req { outcome.error_code = code; outcome.error_text = text; outcome.done = true }
+            continue
+        }
+        if m.msg_type == MSG_EXEC_OUTPUT {
+            let .Some(d) = decode_exec_output(m.body.view_of()) else { continue }
+            if d.req_id != req_id { continue }
+            let already = outcome.output.len() - d.offset
+            if d.data.len() > already { outcome.output.push_bytes(d.data.view_of()[already..d.data.len()]) }
+            continue
+        }
+        if m.msg_type == MSG_EXEC_EXIT {
+            let .Some(ex) = decode_exec_exit(m.body.view_of()) else { continue }
+            if ex.req_id != req_id { continue }
+            outcome.code = ex.code; outcome.cancelled = ex.cancelled; outcome.truncated = ex.truncated; outcome.done = true
+        }
+    }
+    outcome
+}
+
+test "node e2e: env and stdin secrets stay out of argv, logs, process list and workspace files; output is redactable" {
+    provide { std.sys.Host, std.Unsafe, NodeCryptoDyn } {
+        let tmp = std.r#test.TempDir.with_prefix("node-e2e-secrets")?
+        defer tmp.close()?
+        let .Some(cli) = e2e_cli(tmp.path()) else { assert false }
+        let env = e2e_env(tmp.path(), cli.clone(), "secrets".clone())
+        e2e_write_policy(env.clone(), "full", "off", "off", "off", false, "")
+        let .Some(child) = e2e_spawn(env.clone(), [("BLOODYAGENT_NODE_TEST_NO_TAKEOVER".clone(), "1".clone())]) else { assert false }
+        defer e2e_stop_node(move child, env.node_home.clone())
+        let ws_pub = e2e_ws_key(env.clone()).1
+        let ws_dev = ssh_pubkey_id(ws_pub.clone()) ?? ""
+        let paired = e2e_pair(env.clone(), ws_pub.clone(), e2e_code(env.clone()))
+        assert paired.ok
+        let _ = device_approve(env.node_home.clone(), ws_dev.clone(), CAP_ALL, now_ms())
+        let full = workspace_policy_full()
+        let (fd, c, ready) = e2e_must_open(env.clone(), ws_dev.clone(), full, "".clone(), 0u64)?
+        assert ready.effective[0] == LEVEL_FULL
+
+        let canary_env = "CANARY-NODE-ENV-6f2a9c41d7"
+        let canary_stdin = "CANARY-NODE-STDIN-93b8e5f10a"
+        // The script text contains neither value. It checks its own process
+        // list with shell patterns (so the search itself does not put the
+        // values in argv), reads stdin, and prints both.
+        let script = "out=$$(/bin/ps -axo command=); case \"$$out\" in *\"$$NODE_TEST_TOKEN\"*) echo LEAK_ENV;; esac; s=$$(cat); case \"$$out\" in *\"$$s\"*) echo LEAK_STDIN;; esac; printf 'env=%s stdin=%s' \"$$NODE_TEST_TOKEN\" \"$$s\""
+        let rid = rand16() ?? [0u8; 16]
+        let o = e2e_exec_with_env(fd, mut c, rid, ["/bin/sh".clone(), "-c".clone(), script.clone()], ["NODE_TEST_TOKEN=${canary_env}".clone()], true, canary_stdin.clone(), 8000u64)
+        assert o.done && !o.lost && o.code == 0i32
+        let text = std.text.from_utf8_slice(o.output.view_of()) ?? ""
+        assert text == "env=${canary_env} stdin=${canary_stdin}"
+        assert !text.contains("LEAK")
+
+        // Inheritance still works beside the extra variable, and NO_STDIN means EOF.
+        let rid2 = rand16() ?? [0u8; 16]
+        let script2 = "printf '%s|%s' \"$${HOME:+home}\" \"$$(cat | wc -c | tr -d ' ')\""
+        let o2 = e2e_exec_with_env(fd, mut c, rid2, ["/bin/sh".clone(), "-c".clone(), script2.clone()], [], false, "".clone(), 8000u64)
+        let text2 = if o2.done { std.text.from_utf8_slice(o2.output.view_of()) ?? "" } else { "not done".clone() }
+        assert o2.done && o2.code == 0i32 && text2 == "home|0"
+
+        // 60 KiB of stdin to a child that never reads it must not block the
+        // node: the write is non-blocking and the child still exits.
+        let big = std.bytes.Bytes.with_capacity(60_000u64)
+        let bi: u64 = 0u64
+        while bi < 60_000u64 { big.push_byte(120u8); bi += 1u64 }
+        let big_text = big.to_str() ?? ""
+        let rid3 = rand16() ?? [0u8; 16]
+        let o3 = e2e_exec_with_env(fd, mut c, rid3, ["/bin/sh".clone(), "-c".clone(), "sleep 0.3; echo done".clone()], [], true, big_text.clone(), 8000u64)
+        let text3 = if o3.done { std.text.from_utf8_slice(o3.output.view_of()) ?? "" } else { "not done".clone() }
+        assert o3.done && !o3.lost && o3.code == 0i32 && text3 == "done\n"
+        std.sys.Net.close_quiet(move fd)
+
+        // The canaries never reached the node log, sshd log, authorized keys,
+        // the workspace home or the node home. Only the tool output above had
+        // them, in memory.
+        let node_log = read_opt(env.log_path.clone()).unwrap_or("".clone())
+        assert !node_log.contains(canary_env) && !node_log.contains(canary_stdin)
+        assert st_files_containing(env.node_home.clone(), canary_env.clone()).is_empty()
+        assert st_files_containing(env.node_home.clone(), canary_stdin.clone()).is_empty()
+        assert st_files_containing(env.ws_home.clone(), canary_env.clone()).is_empty()
+        assert st_files_containing(env.ws_home.clone(), canary_stdin.clone()).is_empty()
+
+    }
+}
+
+// ---------- test 10: post-quantum key upgrade pieces and fake ssh -Q choice ----------
+
+test "node: ssh -Q chooses ML-DSA when offered, Ed25519 otherwise; upgrade replaces old key on approval" {
+    provide { std.sys.Host, std.Unsafe, NodeCryptoDyn } {
+        let tmp = std.r#test.TempDir.with_prefix("node-upgrade")?
+        defer tmp.close()?
+        let bindir = "${tmp.path()}/bin".clone()
+        ensure_dir(bindir.clone())
+        // Fake ssh answering only -Q sig and -Q key.
+        let fake_pq = "${bindir}/ssh-pq".clone()
+        let pq_text = "#!/bin/sh\nif [ \"$$1\" = \"-Q\" ] && [ \"$$2\" = \"sig\" ]; then printf 'ssh-ed25519\\nssh-mldsa44-ed25519@openssh.com\\n'; exit 0; fi\nif [ \"$$1\" = \"-Q\" ] && [ \"$$2\" = \"key\" ]; then printf 'ssh-ed25519\\nssh-mldsa44-ed25519\\n'; exit 0; fi\nexit 1\n"
+        assert e2e_write_exec_script(fake_pq.clone(), pq_text)
+        let fake_old = "${bindir}/ssh-old".clone()
+        let old_text = "#!/bin/sh\nif [ \"$$1\" = \"-Q\" ] && [ \"$$2\" = \"sig\" ]; then printf 'ssh-ed25519\\n'; exit 0; fi\nif [ \"$$1\" = \"-Q\" ] && [ \"$$2\" = \"key\" ]; then printf 'ssh-ed25519\\n'; exit 0; fi\nexit 1\n"
+        assert e2e_write_exec_script(fake_old.clone(), old_text)
+        let a_pq = ssh_algos_from(fake_pq.clone())
+        assert a_pq.pq_signatures && a_pq.host_key_type == "ssh-mldsa44-ed25519" && a_pq.host_key_alg == "ssh-mldsa44-ed25519@openssh.com"
+        assert a_pq.kex == "mlkem768x25519-sha256"
+        let a_old = ssh_algos_from(fake_old.clone())
+        assert !a_old.pq_signatures && a_old.host_key_type == "ed25519" && a_old.host_key_alg == "ssh-ed25519"
+        // Half-answers are not enough: sig without key (or key without sig).
+        let fake_half = "${bindir}/ssh-half".clone()
+        assert e2e_write_exec_script(fake_half.clone(), "#!/bin/sh\nif [ \"$$1\" = \"-Q\" ] && [ \"$$2\" = \"sig\" ]; then printf 'ssh-mldsa44-ed25519@openssh.com\\n'; exit 0; fi\nif [ \"$$1\" = \"-Q\" ] && [ \"$$2\" = \"key\" ]; then printf 'ssh-ed25519\\n'; exit 0; fi\nexit 1\n")
+        assert !ssh_algos_from(fake_half).pq_signatures
+
+        // Device upgrade in the node store: new ML-DSA key is pending until
+        // approved once; approval grants it and removes the old Ed25519 device
+        // and its authorized_keys line in the same write.
+        let home = "${tmp.path()}/node".clone()
+        ensure_dir(home.clone())
+        let now = 2_000_000u64
+        assert pairing_create(home.clone(), now).is_some()
+        let ws_pub = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl old-device"
+        let old_id = ssh_pubkey_id(ws_pub.clone()) ?? ""
+        let reg = device_register_pair(home.clone(), old_id.clone(), ws_pub.clone(), "p", "studio".clone(), CAP_ALL, "", "", now)
+        assert reg is .Some
+        let appr = device_approve(home.clone(), old_id.clone(), CAP_ALL, now + 1u64)
+        assert appr is .Some && device_by_id(home.clone(), old_id.clone()).unwrap_or(DeviceJson {}).status == "approved"
+        // Fabricated ML-DSA public key (the real OpenSSH must offer the type;
+        // its wire blob format is opaque to us, only the hash matters here).
+        let new_pub = "ssh-mldsa44-ed25519@openssh.com AAAAC3NzaC1rbWwtZHMtYTQ0LWVkMjU1MTkAAAAA new-device"
+        let new_id = ssh_pubkey_id(new_pub.clone()) ?? ""
+        assert new_id.len() == 64u64 && new_id != old_id
+        let up = device_register_upgrade(home.clone(), old_id.clone(), new_id.clone(), new_pub.clone(), "studio (ML-DSA key)".clone(), CAP_ALL, now + 2u64)
+        assert up is .Some && (up ?? DeviceJson {}).status == "pending" && (up ?? DeviceJson {}).upgrade_from == old_id
+        let _ = ssh_sync_authorized_keys(home.clone())
+        let ak1 = read_opt(authorized_keys_path(home.clone())).unwrap_or("".clone())
+        assert ak1.contains("AAAAC3NzaC1lZDI1NTE5") && ak1.contains("AAAAC3NzaC1rbWwtZHMtYTQ0") && devices_use_ed25519(home.clone())
+        // Not approved yet: the new key is not approved on its own.
+        assert device_by_id(home.clone(), new_id.clone()).unwrap_or(DeviceJson {}).status == "pending"
+        let appr2 = device_approve(home.clone(), new_id.clone(), CAP_ALL, now + 3u64)
+        assert appr2 is .Some
+        let nd = device_by_id(home.clone(), new_id.clone()).unwrap_or(DeviceJson {})
+        assert nd.status == "approved" && nd.granted == CAP_ALL && nd.upgrade_from == old_id
+        assert device_by_id(home.clone(), old_id.clone()).is_none()
+        assert !devices_use_ed25519(home.clone())
+        let _ = ssh_sync_authorized_keys(home.clone())
+        let ak2 = read_opt(authorized_keys_path(home.clone())).unwrap_or("".clone())
+        assert ak2.contains("AAAAC3NzaC1rbWwtZHMtYTQ0") && !ak2.contains("AAAAC3NzaC1lZDI1NTE5")
+        // A second registration cannot revive the removed old device.
+        assert device_register_upgrade(home.clone(), old_id.clone(), "ff".repeat(32u64), new_pub.clone(), "x".clone(), CAP_ALL, now + 4u64).is_none()
+    }
+}
+
+test "node e2e: upgrade request is refused clearly on a node whose OpenSSH has no ML-DSA" {
+    provide { std.sys.Host, std.Unsafe, NodeCryptoDyn } {
+        let tmp = std.r#test.TempDir.with_prefix("node-e2e-upgrade")?
+        defer tmp.close()?
+        let .Some(cli) = e2e_cli(tmp.path()) else { assert false }
+        let env = e2e_env(tmp.path(), cli.clone(), "upgrade".clone())
+        e2e_write_policy(env.clone(), "off", "off", "off", "off", false, "")
+        let .Some(child) = e2e_spawn(env.clone(), []) else { assert false }
+        defer e2e_stop_node(move child, env.node_home.clone())
+        let ws_pub = e2e_ws_key(env.clone()).1
+        let ws_dev = ssh_pubkey_id(ws_pub.clone()) ?? ""
+        let paired = e2e_pair(env.clone(), ws_pub.clone(), e2e_code(env.clone()))
+        assert paired.ok
+        let _ = device_approve(env.node_home.clone(), ws_dev.clone(), CAP_ALL, now_ms())
+        let .Some((fd, ch)) = e2e_connect(env.clone(), ws_dev.clone()) else { assert false }
+        let new_pub = "ssh-mldsa44-ed25519@openssh.com AAAAC3NzaC1rbWwtZHMtYTQ0LWVkMjU1MTkAAAAA new-device"
+        let req = UpgradeRequest { version: NODE_PROTOCOL_VERSION, new_pub, requested_caps: CAP_ALL }
+        assert ch.send(fd, MSG_UPGRADE_REQUEST, 0u64, encode_upgrade_request(req).view_of())
+        let res: Option<UpgradeResult> = .None
+        let deadline = std.sys.Clock.now() + 5_000_000_000u64
+        while res is .None && std.sys.Clock.now() < deadline {
+            let r = ch.recv(fd, 200i64)
+            if r.status == .Timeout { continue }
+            if r.status != .Record { break }
+            let .Some(m) = r.msg else { break }
+            if m.msg_type == MSG_UPGRADE_RESULT {
+                if decode_upgrade_result(m.body.view_of()) is .Some(u) { res = .Some(u) }
+            }
+        }
+        std.sys.Net.close_quiet(move fd)
+        let .Some(u) = res else { assert false }
+        // On a machine whose OpenSSH offers ML-DSA the node is post-quantum
+        // ready and records the key as pending; otherwise it says so plainly.
+        let algos = ssh_algos()
+        if algos.pq_signatures {
+            assert u.status == UPGRADE_PENDING && u.new_id.len() == 64u64 && u.old_id == ws_dev
+            let pend = device_by_id(env.node_home.clone(), u.new_id.clone()).unwrap_or(DeviceJson {})
+            assert pend.status == "pending" && pend.upgrade_from == ws_dev
+        } else {
+            assert u.status == UPGRADE_UNSUPPORTED && u.detail.contains("does not offer ssh-mldsa44-ed25519")
+            assert device_by_id(env.node_home.clone(), ws_dev.clone()).is_some()
+        }
+    }
+}
+
+// ---------- test 11: provider exec carries env/stdin and the local Full switch ----------
+
+test "node e2e: provider exec passes secrets only through the protocol; node Full switch is reported to the workspace" {
+    provide { std.sys.Host, std.Unsafe, NodeCryptoDyn } {
+        let tmp = std.r#test.TempDir.with_prefix("node-e2e-provider")?
+        defer tmp.close()?
+        let .Some(cli) = e2e_cli(tmp.path()) else { assert false }
+        let env = e2e_env(tmp.path(), cli.clone(), "provider".clone())
+        e2e_write_policy(env.clone(), "full", "off", "off", "off", false, "")
+        let .Some(child) = e2e_spawn(env.clone(), [("BLOODYAGENT_NODE_TEST_NO_TAKEOVER".clone(), "1".clone())]) else { assert false }
+        defer e2e_stop_node(move child, env.node_home.clone())
+        let ws_pub = e2e_ws_key(env.clone()).1
+        let ws_dev = ssh_pubkey_id(ws_pub.clone()) ?? ""
+        let paired = e2e_pair(env.clone(), ws_pub.clone(), e2e_code(env.clone()))
+        assert paired.ok
+        let _ = device_approve(env.node_home.clone(), ws_dev.clone(), CAP_ALL, now_ms())
+        assert ssh_sync_authorized_keys(env.node_home.clone())
+        assert ws_known_hosts_pin(env.ws_home.clone(), "127.0.0.1".clone(), env.port, paired.node_host_pub.clone())
+        let user = env_or_empty("USER")
+        let algos = ssh_algos()
+        let link = NodeLinkEntry {
+            name: "studio".clone(), message: "".clone(), node_host_pub: paired.node_host_pub.clone(), node_id: paired.node_id.clone(),
+            addr: "127.0.0.1".clone(), port: env.port, user: user.clone(), created_ms: now_ms(),
+            policy: [LEVEL_FULL.to_u32(), 0u32, 0u32, 0u32].to_vec(), full_access: false, pq_signin: algos.pq_signatures, pending_pq_pub: "",
+        }
+        assert node_links_upsert(env.ws_home.clone(), link)
+        assert register_node_computer(env.ws_home.clone(), "studio".clone(), "studio".clone())
+        let reg = try { comp_registry_load(env.ws_home.clone())? } catch { CompFailure { .. } => comp_registry_default() }
+        let .Some(entry) = comp_find_computer(reg, "studio".clone()) else { assert false }
+        let ref = ProviderRef { home: env.ws_home.clone(), computer: entry.clone(), api_url: "".clone(), org: "".clone(), full_access: false }
+
+        let canary_env = "CANARY-PROVIDER-ENV-3d7e1b"
+        let canary_stdin = "CANARY-PROVIDER-STDIN-8a2c4f"
+        let script = "out=$$(/bin/ps -axo command=); case \"$$out\" in *\"$$NODE_TEST_TOKEN\"*) echo LEAK_ENV;; esac; s=$$(cat); case \"$$out\" in *\"$$s\"*) echo LEAK_STDIN;; esac; printf 'env=%s stdin=%s' \"$$NODE_TEST_TOKEN\" \"$$s\""
+        let env_map = Map.new<str, str>()
+        env_map.insert("NODE_TEST_TOKEN".clone(), canary_env.clone())
+        let outcome = try { node_provider_exec(ref.clone(), "ivy".clone(), script.clone(), "".clone(), 15_000u64, 32_768u64, 0u64, 0u64, env_map, canary_stdin.clone(), true)? } catch { CompFailure { message, .. } => CompRunOutcome { reason: "failed: ${message}".clone() } }
+        assert outcome.reason == "exited" && outcome.exit_code == .Some(0i64)
+        assert outcome.stdout == "env=${canary_env} stdin=${canary_stdin}"
+        assert !outcome.stdout.contains("LEAK")
+        assert !e2e_log_text(env.clone()).contains(canary_env) && !e2e_log_text(env.clone()).contains(canary_stdin)
+        assert st_files_containing(env.node_home.clone(), canary_env.clone()).is_empty()
+        assert st_files_containing(env.node_home.clone(), canary_stdin.clone()).is_empty()
+        assert st_files_containing(env.ws_home.clone(), canary_env.clone()).is_empty()
+        assert st_files_containing(env.ws_home.clone(), canary_stdin.clone()).is_empty()
+
+        // The node's local "allow full access" switch is read from the node
+        // over SSH, never decided by the workspace: off by default, on only in
+        // the node's own policy file.
+        assert !node_provider_allows_full(env.ws_home.clone(), entry.clone())
+        e2e_write_policy(env.clone(), "full", "off", "off", "off", true, "")
+        assert node_provider_allows_full(env.ws_home.clone(), entry.clone())
+        e2e_write_policy(env.clone(), "full", "off", "off", "off", false, "")
+        assert !node_provider_allows_full(env.ws_home.clone(), entry.clone())
     }
 }

@@ -559,8 +559,8 @@ fn comp_exec_sync(c: CompClient, id: str, req: CompCommandRequest) -> CompExecRe
     comp_parse_exec_result(resp)?
 }
 
-fn comp_command_detach(c: CompClient, id: str, command: str, cwd: str) -> CompStarted needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { CompFailure } {
-    let req = CompCommandRequest { command: command.clone(), cwd: cwd.clone(), timeout_s: 30u64 }
+fn comp_command_detach(c: CompClient, id: str, command: str, cwd: str, env: Map<str, str>, stdin: str, has_stdin: bool) -> CompStarted needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { CompFailure } {
+    let req = CompCommandRequest { command: command.clone(), cwd: cwd.clone(), timeout_s: 30u64, env: env.clone(), stdin: stdin.clone(), has_stdin }
     let body = comp_command_body(req, true, false)
     let resp = comp_api(c, CompCall {
         method: "POST",
@@ -641,7 +641,7 @@ fn comp_command_kill(c: CompClient, id: str, process_id: u64) -> bool needs { st
     comp_doc_bool(doc.root(), "signaled", false)
 }
 
-fn comp_parse_command_record(node: std.json.DocNode) -> CompCommandRecord fails { CompFailure } {
+fn comp_parse_command_record(node: std.json.DocNode) -> CompCommandRecord {
     let signal = comp_doc_str(node, "signal") ?? ""
     let process_id: Option<u64> = .None
     if node.get("processId") is .Some(v) {
@@ -694,7 +694,7 @@ fn comp_command_history(c: CompClient, id: str, limit: u64, cursor: str, mode: s
     loop {
         let next = elems.next(list_node)
         if next is .Some(item) {
-            out.push(comp_parse_command_record(item)?)
+            out.push(comp_parse_command_record(item))
         } else {
             break
         }

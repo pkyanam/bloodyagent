@@ -1,0 +1,261 @@
+namespace bloodyagent
+
+// Registry adapter for COMPUTER's one tool registry (tools.blood). MCP tools
+// enter as source `mcp:<server-id>`, all at level ask, read_only only a display
+// hint. The effective level always asks COMPUTER's access_effective first; in
+// Full access a granted MCP tool call never prompts. Tool fingerprints are
+// still approved only by a person in settings (bloody mcp tools --approve).
+
+fn mcp_tools_source_id(server_id: str) -> str {
+    "mcp:${server_id}"
+}
+
+fn mcp_tools_registry_name(name: str) -> str needs { SystemCrypto } fails { McpFailure } {
+    let b = std.bytes.Bytes.new()
+    let lower = std.text.ascii_lower_str(name)
+    let i: u64 = 0
+    while i < lower.len() && b.len() < 64u64 {
+        let c = lower.byte(i)
+        let ok = (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 46u8 || c == 95u8 || c == 45u8
+        if ok {
+            b.push_byte(c)
+        } else if b.len() > 0 && b.byte(b.len() - 1) != 45u8 {
+            b.push_byte(45u8)
+        }
+        i += 1
+    }
+    let cleaned = b.to_str() ?? ""
+    let valid = cleaned.len() > 0 && cleaned.len() <= 64u64 && {
+        let c0 = cleaned.byte(0)
+        (c0 >= 97u8 && c0 <= 122u8) || (c0 >= 48u8 && c0 <= 57u8)
+    }
+    if valid && cleaned == name {
+        return cleaned.clone()
+    }
+    let hash = mcp_sha256_hex(name)?
+    let suffix = hash[0..8].clone()
+    let base = if cleaned.is_empty() { "tool".clone() } else { cleaned.clone() }
+    let keep: u64 = if base.len() + 9u64 > 64u64 { 64u64 - 9u64 } else { base.len() }
+    "${base[0..keep]}-${suffix}"
+}
+
+fn mcp_tool_read_only_hint(annotations_json: str) -> bool {
+    let doc = try { std.json.Doc.parse(annotations_json) ? } catch { std.json.Bad { .. } => return false }
+    let root = doc.root()
+    if root.get("readOnlyHint") is .Some(v) {
+        if v.as_bool() is .Some(b) { return b }
+    }
+    false
+}
+
+fn mcp_tools_source(
+    home: str,
+    root: str,
+    server: McpServer,
+    ctx: McpRequestContext,
+) -> ToolSource needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, McpSecrets, SystemCrypto } fails { McpFailure } {
+    let list = mcp_list_tools(server.clone(), root, ctx)?
+    let source_id = mcp_tools_source_id(server.id.clone())
+    let defs = Vec.new<ToolDef>()
+    let seen = Vec.new<str>()
+    let version = if !server.cached_version.is_empty() { server.cached_version.clone() } else { "1".clone() }
+    for tool in list.tools {
+        let reg_name = mcp_tools_registry_name(tool.name.clone())?
+        if seen.contains(reg_name.clone()) { continue }
+        let schema = if tool.input_schema_json.len() > TOOL_MAX_SCHEMA_BYTES {
+            "{\"type\":\"object\",\"properties\":{}}".clone()
+        } else { tool.input_schema_json.clone() }
+        let title = if tool.title.is_empty() { tool.name.clone() } else { tool.title.clone() }
+        let description = if tool.description.is_empty() { title.clone() } else { tool.description.clone() }
+        let read_only = mcp_tool_read_only_hint(tool.annotations_json.clone())
+        let def = try {
+            tools_make_def(source_id.clone(), "mcp", reg_name.clone(), title, description, schema, "ask", read_only, version.clone())?
+        } catch {
+            CompFailure { .. } => continue
+        }
+        seen.push(reg_name)
+        defs.push(def)
+    }
+    let source = try {
+        tools_make_source(source_id, "mcp", server.name.clone(), true, version, defs)?
+    } catch {
+        CompFailure { message } => fail mcp_failure("could not build MCP tool source: ${message}")
+    }
+    try { tools_register_source(home, source.clone())? } catch {
+        CompFailure { message } => fail mcp_failure("could not register MCP tool source: ${message}")
+    }
+    source
+}
+
+fn mcp_tools_register_only(home: str, server: McpServer, source_tools: Vec<ToolDef>) -> ToolSource needs { std.sys.Clock, std.sys.Fs } fails { McpFailure } {
+    let source_id = mcp_tools_source_id(server.id.clone())
+    let version = if !server.cached_version.is_empty() { server.cached_version.clone() } else { "1".clone() }
+    let source = try { tools_make_source(source_id, "mcp", server.name.clone(), true, version, source_tools)? } catch {
+        CompFailure { message } => fail mcp_failure(message)
+    }
+    try { tools_register_source(home, source.clone())? } catch {
+        CompFailure { message } => fail mcp_failure(message)
+    }
+    source
+}
+
+fn mcp_tools_map_name(server: McpServer, root: str, reg_name: str, ctx: McpRequestContext) -> Option<str> needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, McpSecrets, SystemCrypto } fails { McpFailure } {
+    let list = mcp_list_tools(server, root, ctx)?
+    for tool in list.tools {
+        if mcp_tools_registry_name(tool.name.clone())? == reg_name {
+            return .Some(tool.name.clone())
+        }
+    }
+    .None
+}
+
+fn mcp_tools_result(status: str, message: str) -> ToolResult {
+    ToolResult { ok: false, status: status.clone(), text: message.clone(), truncated: false, bytes: message.len(), artifact_path: "", image_b64: "", duration_ms: 0u64, message: message.clone() }
+}
+
+fn mcp_tools_call(
+ home: str,
+ root: str,
+ bot: str,
+ origin: str,
+ request: ToolCallRequest,
+ ctx_in: McpRequestContext,
+) -> ToolResult needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, McpSecrets, SystemCrypto, std.Unsafe, SystemCryptoOs } {
+    let started = std.sys.Clock.now()
+    let file = try { tools_load(home)? } catch { CompFailure { .. } => return mcp_tools_result("error", "could not load tools.json") }
+    let source_id = if request.tool.contains("/") {
+        let slash = std.text.find_byte_in(request.tool, 0, request.tool.len(), 47)
+        request.tool[0..slash].clone()
+    } else { "".clone() }
+    if !source_id.starts_with("mcp:") {
+        return mcp_tools_result("error", "not an MCP tool")
+    }
+    let def = match tools_find_in(file.clone(), request.tool.clone()) {
+        .Some(d) => d,
+        .None => return mcp_tools_result("denied", "unknown or disabled tool"),
+    }
+    // Registry check first: deny/ask/allow and explicit policy/grants.
+    let decision = tools_check(file.clone(), bot.clone(), request.tool.clone(), "", request.direct, .Full)
+    if decision.kind == "deny" {
+        return mcp_tools_result("denied", decision.reason.clone())
+    }
+    let server_id = source_id[4..].clone()
+    let servers = try { mcp_load_servers(root)? } catch { McpFailure { message } => return mcp_tools_result("error", message) }
+    let server = match mcp_find_server(servers, server_id.clone()) {
+        .Some(s) => s,
+        .None => return mcp_tools_result("denied", "MCP server is not configured"),
+    }
+    // Per-bot legacy enable is also required (kept in sync with registry grants).
+    let enabled = try { mcp_bot_enabled(root, bot.clone(), server_id.clone())? } catch { McpFailure { .. } => false }
+    if !enabled {
+        return mcp_tools_result("denied", "MCP server is off for ${bot}")
+    }
+    // Ask COMPUTER's effective-level function for every call.
+    let now_s = (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u64()
+    let normal = if decision.kind == "allow" { Perm.Full } else { Perm.Ask }
+    let access_state = try { access_load(home)? } catch { CompFailure { .. } => return mcp_tools_result("error", "could not load access state") }
+    let reg = try { comp_registry_load(home)? } catch { CompFailure { .. } => return mcp_tools_result("error", "could not load computer registry") }
+    let run_id = access_current_run_id(home)
+    let effective = access_effective(access_state, reg, bot.clone(), origin.clone(), normal, true, now_s, run_id)
+    if effective.level == .Off {
+        return mcp_tools_result("denied", if effective.reason.is_empty() { "tool is off".clone() } else { effective.reason.clone() })
+    }
+    let full_access = effective.level == .Full
+    let action_hash = tools_action_hash(def.clone(), request.args_json.clone(), "")
+    let approved = false
+    if full_access && decision.kind == "allow" {
+        approved = true
+    } else if effective.level == .Full {
+        // Full access with a normal Ask grant never prompts.
+        approved = true
+    } else if decision.kind == "allow" {
+        approved = true
+    } else {
+        // ask/rules without a saved match: request a person, polling with bounds.
+        let req_id = tools_append_request(home, bot.clone(), "", def.clone(), action_hash.clone(), request.args_json.clone(), "MCP tool ${request.tool}")
+        let deadline = request.deadline_ns
+        let waited = false
+        while !waited {
+            if tools_expired(deadline, std.sys.Clock.now()) {
+                return mcp_tools_result("timeout", "approval request ${req_id} timed out")
+            }
+            if request.cancel_ns > 0u64 && std.sys.Clock.now() >= request.cancel_ns {
+                return mcp_tools_result("cancelled", "approval request ${req_id} was cancelled")
+            }
+            let decision_text = tools_poll_decision(home, req_id)
+            if decision_text == "approved" {
+                if tools_approval_binding_ok(home, req_id, def.clone(), action_hash.clone()) {
+                    approved = true
+                } else {
+                    return mcp_tools_result("void", "approval no longer matches the current tool fingerprint and arguments")
+                }
+                waited = true
+            } else if decision_text == "denied" {
+                return mcp_tools_result("denied", "a person denied ${request.tool}")
+            } else if decision_text == "void" {
+                return mcp_tools_result("void", "approval is void for ${request.tool}")
+            } else {
+                std.sys.Clock.sleep(std.time.millis(50))
+            }
+        }
+    }
+    if !approved { return mcp_tools_result("denied", "not approved") }
+    // Map registry name to original MCP tool name.
+    let original = try { mcp_tools_map_name(server.clone(), root, def.name.clone(), ctx_in.clone())? } catch {
+        McpFailure { message } => return mcp_tools_result("error", message)
+    }
+    let found = match original {
+        .Some(n) => n,
+        .None => return mcp_tools_result("error", "tool ${def.name} is no longer offered by ${server_id}"),
+    }
+    let ctx = ctx_in.clone()
+    ctx.bot = bot.clone()
+    ctx.origin = origin.clone()
+    ctx.full_access = full_access
+    let result = try { mcp_call_tool(server.clone(), root, found, if request.args_json.trim().is_empty() { "{}".clone() } else { request.args_json.clone() }, ctx)? } catch {
+        McpFailure { message } => {
+            let elapsed = (std.sys.Clock.now() - started) / 1_000_000u64
+            let _ = tools_journal(home, bot, 0, source_id, request.tool, "denied", message.clone(), "", "", elapsed, action_hash, 0, "")
+            return mcp_tools_result("denied", message)
+        }
+    }
+    let elapsed = (std.sys.Clock.now() - started) / 1_000_000u64
+    let out = ToolResult { ok: false, status: "error", text: "", truncated: false, bytes: 0u64, artifact_path: "", image_b64: "", duration_ms: elapsed, message: "" }
+    if result.outcome.needs_person {
+        out.status = "needs_person"
+        out.text = result.outcome.message.clone()
+        out.message = result.outcome.message.clone()
+        out.bytes = out.text.len()
+    } else if result.outcome.limit_reached {
+        out.status = "limit"
+        out.text = result.outcome.message.clone()
+        out.message = result.outcome.message.clone()
+        out.bytes = out.text.len()
+    } else if !result.outcome.rpc.ok {
+        out.status = "error"
+        out.text = mcp_error_message(result.outcome.rpc)
+        out.message = out.text.clone()
+        out.bytes = out.text.len()
+    } else {
+        out.ok = !result.is_error
+        out.status = if result.is_error { "error" } else { "ok" }
+        out.text = result.text.clone()
+        out.bytes = result.text.len()
+        out.message = if result.is_error { "tool returned an execution error" } else { "".clone() }
+        if result.text.is_empty() && !result.structured_json.is_empty() { out.text = result.structured_json.clone(); out.bytes = out.text.len() }
+    }
+    let bounded = tools_bound_result(out.clone(), TOOL_MAX_RESULT_BYTES)
+    let final = bounded.0.clone()
+    let _ = tools_journal_access(home, bot, 0, source_id, request.tool, final.status.clone(), final.text.clone(), "", "MCP ${def.name}", elapsed, action_hash, 0, "", full_access)
+    final
+}
+
+test "MCP registry tool names are valid and deterministic" {
+    provide { SystemCrypto.Live, SystemCryptoOs, std.Unsafe } {
+        assert mcp_tools_registry_name("create_issue")? == "create_issue"
+        assert mcp_tools_registry_name("Create Issue")? != "Create Issue"
+        assert tools_valid_tool_name(mcp_tools_registry_name("Create Issue")?)
+        assert tools_valid_tool_name(mcp_tools_registry_name("weird/name with spaces")?)
+        assert mcp_tools_registry_name("Create Issue")? == mcp_tools_registry_name("Create Issue")?
+    }
+}

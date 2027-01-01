@@ -1,0 +1,128 @@
+namespace bloodyagent
+
+// Connector recipes: the data file is checked here so a bad edit fails a test.
+
+fn ct_host(url: str) -> str {
+    let rest = url[8..].clone()
+    let slash = rest.find("/") ?? rest.len()
+    let host = if slash < rest.len() { rest[0..slash].clone() } else { rest.clone() }
+    let colon = host.find(":") ?? host.len()
+    if colon < host.len() { host[0..colon].clone() } else { host.clone() }
+}
+
+fn ct_parse_err(text: str) -> bool {
+    let r = try { connectors_parse(text.clone())? } catch { ConnectorError { .. } => return true }
+    let _ = r
+    false
+}
+
+test "connectors: the checked recipes cover the expected official endpoints and start on Ask" {
+    provide { std.sys.Host } {
+    let list = connectors_load()?
+    assert list.len() == 16u64
+    // id -> the host its official endpoint must be on (confirmed in provider docs on 2026-12-31)
+    let expected: Vec<(str, str)> = [
+        ("github", "api.githubcopilot.com"), ("linear", "mcp.linear.app"), ("notion", "mcp.notion.com"),
+        ("slack", "mcp.slack.com"), ("figma", "mcp.figma.com"), ("sentry", "mcp.sentry.dev"),
+        ("vercel", "mcp.vercel.com"), ("cloudflare", "mcp.cloudflare.com"), ("stripe", "mcp.stripe.com"),
+        ("posthog", "mcp.posthog.com"), ("huggingface", "huggingface.co"), ("exa", "mcp.exa.ai"),
+        ("context7", "mcp.context7.com"), ("monid", "mcp.monid.ai"), ("supabase", "mcp.supabase.com"),
+    ].to_vec()
+    let dirs = ["mcp.so", "smithery.ai", "glama.ai", "mcpservers.org", "gist.github.com"].to_vec()
+    for pair in expected {
+        let (id, host) = pair
+        let r = connector_find(list.clone(), id.clone()) ?? return
+        assert ct_host(r.endpoint.clone()) == host
+        assert r.tools_start == "ask"
+        assert r.checked == "2026-12-31"
+        assert r.auth != "varies" && r.auth != ""
+        assert r.source.starts_with("https://") && !r.sign_in.is_empty() && !r.scopes.is_empty() && !r.leaves.is_empty()
+        // The page checked is the provider's own, not a directory.
+        for d in dirs.clone() {
+            assert ct_host(r.source.clone()) != d
+        }
+    }
+    // "custom" has no fixed endpoint and is the only one like that.
+    let custom = connector_find(list.clone(), "custom".clone()) ?? return
+    assert custom.endpoint.is_empty() && custom.transport == "custom" && custom.tools_start == "ask"
+    let fixed_count = 0u64
+    for r in list.clone() {
+        if !r.endpoint.is_empty() {
+            fixed_count += 1u64
+            assert r.transport == "streamable-http"
+        }
+    }
+    assert fixed_count == 15u64
+    }
+}
+
+test "connectors: bad or misleading recipes are refused" {
+    let good = "{\"version\":1,\"connectors\":[{\"id\":\"acme\",\"name\":\"Acme\",\"endpoint\":\"https://mcp.acme.test/mcp\",\"transport\":\"streamable-http\",\"auth\":\"oauth\",\"sign_in\":\"Acme sign-in\",\"scopes\":\"read\",\"tools_start\":\"ask\",\"source\":\"https://docs.acme.test/mcp\",\"checked\":\"2026-12-31\",\"leaves\":\"Queries go to Acme.\"}]}"
+    let parsed = connectors_parse(good.clone())?
+    assert parsed.len() == 1u64 && parsed[0].id == "acme"
+    // Tools may not start above Ask (full / rules / watch are not recipes).
+    for level in ["full", "rules", "watch", "on", ""] {
+        let bad = good.replace("\"ask\"".clone(), "\"${level}\"".clone())
+        assert ct_parse_err(bad)
+    }
+    // Only https endpoints, and only provider pages as the source.
+    assert ct_parse_err(good.replace("https://mcp.acme.test/mcp".clone(), "http://mcp.acme.test/mcp".clone()))
+    assert ct_parse_err(good.replace("https://docs.acme.test/mcp".clone(), "http://docs.acme.test/mcp".clone()))
+    assert ct_parse_err(good.replace("https://mcp.acme.test/mcp".clone(), "https://mcp.so/server/acme".clone())) == false
+    // A date must be present and YYYY-MM-DD.
+    assert ct_parse_err(good.replace("2026-12-31".clone(), "".clone()))
+    assert ct_parse_err(good.replace("2026-12-31".clone(), "31/12/2026".clone()))
+    // Unknown sign-in kinds, missing fields and duplicates are refused.
+    assert ct_parse_err(good.replace("\"oauth\"".clone(), "\"magic\"".clone()))
+    assert ct_parse_err(good.replace("\"read\"".clone(), "\"\"".clone()))
+    assert ct_parse_err(good.replace("\"Queries go to Acme.\"".clone(), "\"\"".clone()))
+    let lb = good.find("[") ?? 0u64
+    let inner = good[lb + 1u64..good.len() - 2u64].clone()
+    let twice = "{\"version\":1,\"connectors\":[${inner},${inner}]}"
+    assert ct_parse_err(twice)
+    // "custom" must not carry a fixed endpoint.
+    let custom_bad = "{\"version\":1,\"connectors\":[{\"id\":\"custom\",\"name\":\"Custom\",\"endpoint\":\"https://mcp.acme.test/mcp\",\"transport\":\"streamable-http\",\"auth\":\"oauth\",\"sign_in\":\"x\",\"scopes\":\"x\",\"tools_start\":\"ask\",\"source\":\"https://acme.test\",\"checked\":\"2026-12-31\",\"leaves\":\"x\"}]}"
+    assert ct_parse_err(custom_bad)
+}
+
+test "connectors: added connectors persist, and their tools register on Ask only" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodyagent-connect")?
+        defer comp_test_cleanup(move tmp)
+        let home = st_home(tmp.path())
+        // No added connectors yet.
+        assert connectors_added_load(home.clone())?.connectors.is_empty()
+        let file = ConnectorFile { version: 1u64, connectors: [
+            ConnectorAdded { id: "github".clone(), recipe: "github".clone(), name: "GitHub".clone(), endpoint: "https://api.githubcopilot.com/mcp/".clone(), transport: "streamable-http".clone(), auth: "oauth-or-token".clone(), bots: ["atlas".clone()].to_vec(), added_at: 1u64, source: "https://docs.github.com/x".clone() },
+            ConnectorAdded { id: "my-server".clone(), recipe: "custom".clone(), name: "My Server".clone(), endpoint: "https://mcp.example.test/mcp".clone(), transport: "streamable-http".clone(), auth: "oauth".clone(), bots: Vec.new<str>(), added_at: 2u64, source: "".clone() },
+        ] }
+        connectors_added_save(home.clone(), file.clone())?
+        let back = connectors_added_load(home.clone())?
+        assert back.connectors.len() == 2u64 && back.connectors[1].id == "my-server" && back.connectors[0].bots == ["atlas".clone()].to_vec()
+        // The stored file is owner-only.
+        let st = std.sys.Fs.stat(connectors_added_path(home.clone()))?
+        assert (st.mode & 63u16) == 0u16
+        // MCP registers connected tools through connectors_register_source. Even if a
+        // server claims level "full", connector tools are stored at Ask, and a bot
+        // still needs a grant before tools_check lets them through.
+        let claimed = tools_make_def("connector:github".clone(), "connector".clone(), "create_issue".clone(), "Create issue".clone(), "Open a new issue.".clone(), "{\"type\":\"object\"}".clone(), "full".clone(), false, "v1".clone())?
+        connectors_register_source(home.clone(), "github".clone(), "GitHub".clone(), "v1".clone(), [claimed].to_vec())?
+        let tools = tools_load(home.clone())?
+        assert tools_find_source(tools.clone(), "connector:github".clone()) is .Some
+        let def = tools_find_in(tools.clone(), "connector:github/create_issue".clone()) ?? return
+        assert def.level == "ask" && def.source == "connector:github"
+        // No grant: denied (nothing is on for every bot by accident).
+        let no_grant = tools_check(tools.clone(), "ivy".clone(), "connector:github/create_issue".clone(), "".clone(), true, .Full)
+        assert no_grant.kind == "deny"
+        // Granted at Ask: the check asks a person.
+        tools_set_grant(home.clone(), "atlas".clone(), "connector:github".clone(), "ask".clone())?
+        let tools2 = tools_load(home.clone())?
+        let ask = tools_check(tools2.clone(), "atlas".clone(), "connector:github/create_issue".clone(), "".clone(), true, .Full)
+        assert ask.kind == "ask"
+        // A Full grant on the source still yields a tool whose own level is Ask, so
+        // the strictest rule (Ask) wins: a connector cannot become Full by itself.
+        tools_set_grant(home.clone(), "atlas".clone(), "connector:github".clone(), "full".clone())?
+        let tools3 = tools_load(home.clone())?
+        assert tools_check(tools3.clone(), "atlas".clone(), "connector:github/create_issue".clone(), "".clone(), true, .Full).kind == "ask"
+    }
+}

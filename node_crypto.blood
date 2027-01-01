@@ -96,9 +96,11 @@ fn ssh_pubkey_id(line: str) -> Option<str> needs { NodeCryptoDyn, std.Unsafe } {
     .Some(std.enc.hex_str(os_sha256(blob.view_of())))
 }
 
-// Short phrase both screens show during pairing: 8 hex characters derived
-// from both pinned public keys, grouped XXXX-XXXX. A person compares them; a
-// mismatch means the connection was intercepted or the code went elsewhere.
+// Phrase both screens show during pairing: six words from a fixed 2048-word
+// list (6 x 11 = 66 bits) derived from both pinned public keys. A person
+// compares the words; a mismatch means the connection was intercepted or the
+// code went elsewhere. 66 bits replaces the earlier 32-bit hex phrase, which
+// someone in the middle could match by generating keys for minutes.
 fn pairing_phrase(client_pub: str, host_pub: str) -> str needs { NodeCryptoDyn, std.Unsafe } {
     let .Some(cid) = ssh_pubkey_id(client_pub) else { return "".clone() }
     let .Some(hid) = ssh_pubkey_id(host_pub) else { return "".clone() }
@@ -107,8 +109,21 @@ fn pairing_phrase(client_pub: str, host_pub: str) -> str needs { NodeCryptoDyn, 
     msg.push_str(cid)
     msg.push_str(hid)
     let h = os_sha256(msg.view_of())
-    let full = std.enc.hex_str(h)
-    "${full[0..4]}-${full[4..8]}"
+    let words = NODE_PHRASE_WORDS.split(" ")
+    if words.len() != NODE_PHRASE_WORD_COUNT { return "".clone() }
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < NODE_PHRASE_WORDS_SHOWN {
+        if i > 0u64 { out.push_byte(45u8) }
+        let bit = i * 11u64
+        let b = bit / 8u64
+        let r = bit % 8u64
+        let v24 = (h[b].to_u64() << 16) | (h[b + 1u64].to_u64() << 8) | h[b + 2u64].to_u64()
+        let idx = (v24 >> (13u64 - r)) & 0x7ffu64
+        out.push_str(words[idx])
+        i += 1u64
+    }
+    out.to_str() ?? ""
 }
 
 test "pairing codes still normalize and hash through the OS SHA-256" {
@@ -141,7 +156,12 @@ test "OpenSSH public keys give stable device IDs and a shared pairing phrase" {
         assert ssh_pubkey_id("not a key").is_none()
         assert ssh_pubkey_id("ssh-ed25519 !!!notbase64!!!").is_none()
         let p1 = pairing_phrase(k1, k2)
-        assert p1.len() == 9u64 && p1.byte(4u64) == 45u8
+        // Six words from the fixed list: 66 bits shown for people to compare.
+        let pw = p1.split("-")
+        assert pw.len() == NODE_PHRASE_WORDS_SHOWN && NODE_PHRASE_WORDS_SHOWN * 11u64 >= NODE_PHRASE_BITS
+        let word_list = NODE_PHRASE_WORDS.split(" ")
+        for w in pw { assert word_list.contains(w) }
+        assert pairing_phrase("not a key", k2).is_empty()
         // Both sides compute the same phrase from the two public keys; swapping
         // roles (client vs host) changes it, so the roles are bound.
         assert pairing_phrase(k1, k2) == p1

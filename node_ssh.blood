@@ -28,12 +28,12 @@ struct SshAlgos {
     macs: str = SSH_MACS
 }
 
-fn ssh_query(flag: str) -> Vec<str> needs { std.sys.Process } {
+fn ssh_query_from(bin: str, flag: str) -> Vec<str> needs { std.sys.Process } {
     let out: Vec<str> = []
-    let cmd = std.sys.command(SSH_BIN.clone())
+    let cmd = std.sys.command(bin.clone())
     for a in ["-Q".clone(), flag.clone()] { std.sys.arg(mut cmd, a) }
     cmd.timeout_ns = 5_000_000_000u64
-    let res = try { std.sys.Process.run_status(cmd)? } catch { _ => return out }
+    let res = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => return out }
     for line in res.stdout.lines() {
         let t = line.trim()
         if !t.is_empty() { out.push(t.clone()) }
@@ -41,9 +41,15 @@ fn ssh_query(flag: str) -> Vec<str> needs { std.sys.Process } {
     out
 }
 
-fn ssh_algos() -> SshAlgos needs { std.sys.Process } {
-    let sigs = ssh_query("sig".clone())
-    let keys = ssh_query("key".clone())
+fn ssh_query(flag: str) -> Vec<str> needs { std.sys.Process } {
+    ssh_query_from(SSH_BIN.clone(), flag)
+}
+
+// Chooses the device/host key type from what `ssh -Q sig` and `ssh -Q key`
+// report. Takes the ssh binary so tests can drive it with a fake `ssh -Q`.
+fn ssh_algos_from(bin: str) -> SshAlgos needs { std.sys.Process } {
+    let sigs = ssh_query_from(bin.clone(), "sig".clone())
+    let keys = ssh_query_from(bin.clone(), "key".clone())
     let has_sig = false
     for s in sigs { if s == SSH_PQ_SIG { has_sig = true } }
     let has_key = false
@@ -52,6 +58,10 @@ fn ssh_algos() -> SshAlgos needs { std.sys.Process } {
         return SshAlgos { pq_signatures: true, host_key_type: SSH_PQ_KEYTYPE.clone(), host_key_alg: SSH_PQ_SIG.clone(), kex: SSH_KEX.clone(), ciphers: SSH_CIPHERS.clone(), macs: SSH_MACS.clone() }
     }
     SshAlgos { pq_signatures: false, host_key_type: "ed25519".clone(), host_key_alg: "ssh-ed25519".clone(), kex: SSH_KEX.clone(), ciphers: SSH_CIPHERS.clone(), macs: SSH_MACS.clone() }
+}
+
+fn ssh_algos() -> SshAlgos needs { std.sys.Process } {
+    ssh_algos_from(SSH_BIN.clone())
 }
 
 fn ssh_mac_available(mac: str) -> bool needs { std.sys.Process } {
@@ -67,19 +77,21 @@ fn ssh_effective_macs() -> str needs { std.sys.Process } {
 // sshd_config for our own sshd instance, run as the normal user on loopback
 // (plus one explicit tailnet address in tailnet mode). No shell for clients,
 // no forwarding, no agent, no environment, no TTY, one forced command.
-fn sshd_config_text(home: str, user: str, port: u16, listen_addrs: Vec<str>, host_key_path: str, cli: str, mode: str, algos: SshAlgos) -> str {
+fn sshd_config_text(home: str, user: str, port: u16, listen_addrs: Vec<str>, host_keys: Vec<str>, host_key_algs: str, pubkey_algs: str, pair_pat: str, cli: str, mode: str, algos: SshAlgos) -> str {
     let b = std.bytes.Bytes.new()
     b.push_str("Port ${port}\n")
     for a in listen_addrs {
         if a == "127.0.0.1" || a == "::1" || is_tailnet_ip(a.clone()) { b.push_str("ListenAddress ${a}\n") }
     }
-    b.push_str("HostKey ${host_key_path}\n")
+    // Primary host key first, then the legacy Ed25519 key while an Ed25519
+    // device or pairing window still needs it.
+    for hk in host_keys { b.push_str("HostKey ${hk}\n") }
     b.push_str("PidFile ${home}/ssh/sshd.pid\n")
     b.push_str("KexAlgorithms ${algos.kex}\n")
     b.push_str("Ciphers ${algos.ciphers}\n")
     b.push_str("MACs ${algos.macs}\n")
-    b.push_str("HostKeyAlgorithms ${algos.host_key_alg}\n")
-    b.push_str("PubkeyAcceptedAlgorithms ${algos.host_key_alg}\n")
+    b.push_str("HostKeyAlgorithms ${host_key_algs}\n")
+    b.push_str("PubkeyAcceptedAlgorithms ${pubkey_algs}\n")
     b.push_str("PubkeyAuthentication yes\n")
     b.push_str("PasswordAuthentication no\n")
     b.push_str("KbdInteractiveAuthentication no\n")
@@ -91,7 +103,7 @@ fn sshd_config_text(home: str, user: str, port: u16, listen_addrs: Vec<str>, hos
     // pairing code is active (pairing.open exists), any allowed-type key for
     // the code-authenticated pairing exchange.
     b.push_str("AuthorizedKeysFile none\n")
-    b.push_str("AuthorizedKeysCommand /bin/sh -c 'D=${home}/ssh; if [ -s \"$$D/authorized_keys\" ]; then cat \"$$D/authorized_keys\"; fi; if [ -f \"$$D/pairing.open\" ]; then case \"$$1\" in ssh-ed25519|ssh-mldsa44-ed25519*) echo \"restrict $$1 $$2 bloody-pairing\";; esac; fi' sh %t %k\n")
+    b.push_str("AuthorizedKeysCommand /bin/sh -c 'D=${home}/ssh; if [ -s \"$$D/authorized_keys\" ]; then cat \"$$D/authorized_keys\"; fi; if [ -f \"$$D/pairing.open\" ]; then case \"$$1\" in ${pair_pat}) echo \"restrict $$1 $$2 bloody-pairing\";; esac; fi' sh %t %k\n")
     b.push_str("AuthorizedKeysCommandUser ${user}\n")
     b.push_str("StrictModes no\n")
     b.push_str("UseDNS no\n")
@@ -122,15 +134,15 @@ fn sshd_config_check(config_path: str) -> bool needs { std.sys.Process } {
     let cmd = std.sys.command(SSHD_BIN.clone())
     for a in ["-t".clone(), "-f".clone(), config_path.clone()] { std.sys.arg(mut cmd, a) }
     cmd.timeout_ns = 5_000_000_000u64
-    let res = try { std.sys.Process.run_status(cmd)? } catch { _ => return false }
+    let res = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => return false }
     res.status == (std.sys.Exit.Code { code: 0u8 })
 }
 
-fn sshd_effective(config_path: str, key: str) -> str needs { std.sys.Process } {
+priv fn sshd_effective(config_path: str, key: str) -> str needs { std.sys.Process } {
     let cmd = std.sys.command(SSHD_BIN.clone())
     for a in ["-T".clone(), "-f".clone(), config_path.clone()] { std.sys.arg(mut cmd, a) }
     cmd.timeout_ns = 5_000_000_000u64
-    let res = try { std.sys.Process.run_status(cmd)? } catch { _ => return "".clone() }
+    let res = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => return "".clone() }
     for line in res.stdout.lines() {
         if line.starts_with("${key} ") { return line.trim()[key.len() + 1u64..line.trim().len()].clone() }
     }
@@ -141,31 +153,34 @@ fn sshd_effective(config_path: str, key: str) -> str needs { std.sys.Process } {
 
 fn ws_ssh_dir(ws_home: str) -> str { "${ws_home}/ssh" }
 fn ws_ssh_key(ws_home: str) -> str { "${ws_home}/ssh/id_bloody" }
+fn ws_ssh_next_key(ws_home: str) -> str { "${ws_home}/ssh/id_bloody_next" }
 fn ws_known_hosts(ws_home: str) -> str { "${ws_home}/ssh/known_hosts" }
 fn ws_ssh_log(ws_home: str) -> str { "${ws_home}/ssh/ssh.log" }
 
 fn ssh_ensure_dir(path: str) needs { std.sys.Fs } {
-    let _ = try { std.sys.Fs.make_dir_all(path.clone())?; true } catch { _ => false }
+    let _ = try { std.sys.Fs.make_dir_all(path.clone())?; true } catch { std.sys.IoError { .. } => false }
     // Best-effort private mode through a freshly created marker file's directory.
     let _ = path
 }
 
 // Creates the workspace device key (Ed25519 or ML-DSA+Ed25519 depending on
 // this OpenSSH) inside <ws>/ssh if missing. Returns (key_path, public line).
-fn ws_ssh_ensure_key(ws_home: str, algos: SshAlgos) -> Option<(str, str)> needs { std.sys.Fs, std.sys.Process } {
-    let dir = ws_ssh_dir(ws_home)
-    ssh_ensure_dir(dir.clone())
-    let key_path = ws_ssh_key(ws_home)
+fn ws_ssh_ensure_key_at(ws_home: str, key_path: str, comment: str, algos: SshAlgos) -> Option<(str, str)> needs { std.sys.Fs, std.sys.Process } {
+    ssh_ensure_dir(ws_ssh_dir(ws_home))
     let pub_path = "${key_path}.pub"
     if !exists_opt(key_path.clone()) {
         let cmd = std.sys.command(SSH_KEYGEN_BIN.clone())
-        for a in ["-q".clone(), "-t".clone(), algos.host_key_type.clone(), "-N".clone(), "".clone(), "-C".clone(), "bloody-workspace".clone(), "-f".clone(), key_path.clone()] { std.sys.arg(mut cmd, a) }
+        for a in ["-q".clone(), "-t".clone(), algos.host_key_type.clone(), "-N".clone(), "".clone(), "-C".clone(), comment.clone(), "-f".clone(), key_path.clone()] { std.sys.arg(mut cmd, a) }
         cmd.timeout_ns = 10_000_000_000u64
-        let res = try { std.sys.Process.run_status(cmd)? } catch { _ => return .None }
+        let res = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => return .None }
         if res.status != (std.sys.Exit.Code { code: 0u8 }) { return .None }
     }
     let .Some(pub) = read_opt(pub_path) else { return .None }
-    .Some((key_path, pub.trim().clone()))
+    .Some((key_path.clone(), pub.trim().clone()))
+}
+
+fn ws_ssh_ensure_key(ws_home: str, algos: SshAlgos) -> Option<(str, str)> needs { std.sys.Fs, std.sys.Process } {
+    ws_ssh_ensure_key_at(ws_home.clone(), ws_ssh_key(ws_home), "bloody-workspace".clone(), algos)
 }
 
 fn known_hosts_name(addr: str, port: u16) -> str {
@@ -189,7 +204,7 @@ fn ws_known_hosts_pin(ws_home: str, addr: str, port: u16, host_pub: str) -> bool
 
 // True when our known_hosts pins exactly this host key (type + blob) for the
 // address, and nothing else for it.
-fn ws_known_hosts_matches(ws_home: str, addr: str, port: u16, host_pub: str) -> bool needs { std.sys.Fs } {
+priv fn ws_known_hosts_matches(ws_home: str, addr: str, port: u16, host_pub: str) -> bool needs { std.sys.Fs } {
     let .Some(text) = read_opt(ws_known_hosts(ws_home)) else { return false }
     let want = known_hosts_line(addr, port, host_pub)
     let want_fields = want.split(" ")
@@ -275,7 +290,7 @@ fn ssh_spawn(ws_home: str, addr: str, port: u16, user: str, host_alg: str, key_p
         stdin: .Pipe, stdout: .Capture, stderr: .File { path: ws_ssh_log(ws_home), append: false },
         own_group: true, reset_sigpipe: true,
     }
-    try { let c = std.sys.spawn_io(cmd, opts)?; .Some(c) } catch { _ => .None }
+    try { let c = std.sys.spawn_io(cmd, opts)?; .Some(c) } catch { std.sys.IoError { .. } => .None }
 }
 
 // ---------- NodeSsh: the protocol over an ssh child's stdin/stdout ----------
@@ -293,13 +308,6 @@ struct NodeSsh {
     ready: bool = false
 }
 
-// OS pid of the running ssh client child (0 when there is none); used by the
-// loopback benchmark to attribute CPU time to the workspace side.
-fn NodeSsh.child_pid(s: NodeSsh) -> u32 {
-    if s.children.len() == 0u64 { return 0u32 }
-    std.sys.IoChild.pid(s.children[0])
-}
-
 fn NodeSsh.begin_request(mut s: NodeSsh) -> u64 {
     let req = s.next_req
     s.next_req = req + 1u64
@@ -313,8 +321,8 @@ fn NodeSsh.send(mut s: NodeSsh, msg_type: u8, app_seq: u64, body: [u8]) -> bool 
     payload.push_u64_be(app_seq)
     payload.push_bytes(body)
     let rec = build_record(NODE_RECORD_MESSAGE, payload.view_of())
-    let c = try { s.children.pop()? } catch { _ => { s.ready = false; return false } }
-    let ok = try { c.write_all(rec.view_of())?; true } catch { _ => false }
+    let c = try { s.children.pop()? } catch { std.NotFound { .. } => { s.ready = false; return false } }
+    let ok = try { c.write_all(rec.view_of())?; true } catch { std.sys.IoError { .. } => false }
     if !ok {
         std.sys.IoChild.abort(move c)
         s.ready = false
@@ -328,7 +336,7 @@ fn NodeSsh.send(mut s: NodeSsh, msg_type: u8, app_seq: u64, body: [u8]) -> bool 
 // linear child handle accounted for.
 fn NodeSsh.recv(mut s: NodeSsh, timeout_ms: i64) -> SealedRead needs { std.sys.Process, std.sys.Clock } {
     if !s.ready || s.children.is_empty() { return SealedRead { status: .Closed } }
-    let c = try { s.children.pop()? } catch { _ => { s.ready = false; return SealedRead { status: .Closed } } }
+    let c = try { s.children.pop()? } catch { std.NotFound { .. } => { s.ready = false; return SealedRead { status: .Closed } } }
     let deadline = std.sys.Clock.now() + (if timeout_ms < 0 { 0u64 } else { timeout_ms.to_u64() * 1_000_000u64 })
     let timed = timeout_ms >= 0
     let result = SealedRead { status: .Timeout }
@@ -396,7 +404,7 @@ fn NodeSsh.recv(mut s: NodeSsh, timeout_ms: i64) -> SealedRead needs { std.sys.P
             s.inbox.push_bytes(buf.view_of())
         } else {
             // Nothing yet; if the child exited, the channel is closed.
-            let st = try { c.wait_within(0u64)? } catch { _ => .None }
+            let st = try { c.wait_within(0u64)? } catch { std.sys.IoError { .. } => .None }
             if st is .Some {
                 result = SealedRead { status: .Closed }
                 finished = true
@@ -418,9 +426,9 @@ fn NodeSsh.recv(mut s: NodeSsh, timeout_ms: i64) -> SealedRead needs { std.sys.P
 fn NodeSsh.graceful_close(mut s: NodeSsh) needs { std.sys.Process } {
     s.ready = false
     while s.children.len() > 0u64 {
-        let c = try { s.children.pop()? } catch { _ => break }
+        let c = try { s.children.pop()? } catch { std.NotFound { .. } => break }
         c.close_stdin()
-        let _ = try { c.wait_within(1_500_000_000u64)? } catch { _ => .None }
+        let _ = try { c.wait_within(1_500_000_000u64)? } catch { std.sys.IoError { .. } => .None }
         std.sys.IoChild.abort(move c)
     }
 }
@@ -455,11 +463,16 @@ struct SshOpen {
 // Opens an SSH session and sends SessionOpen. `pairing` selects accept-new
 // host-key checking (first contact) and skips pin verification here; normal
 // sessions require the pinned known_hosts entry and a matching host key type.
-fn ssh_open_session(ws_home: str, addr: str, port: u16, user: str, host_pub: str, pairing: bool, token: str, have_sseq: u64, ws_policy: [u8; 4]) -> SshOpen needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+fn ssh_open_session(ws_home: str, addr: str, port: u16, user: str, host_pub: str, pairing: bool, token: str, have_sseq: u64, ws_policy: [u8; 4]) -> SshOpen needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
     let algos = ssh_algos()
-    let .Some((key_path, _pub)) = ws_ssh_ensure_key(ws_home, algos.clone()) else {
+    let .Some((key_path, _pub)) = ws_ssh_ensure_key(ws_home.clone(), algos.clone()) else {
         return SshOpen { detail: "cannot create the workspace SSH key".clone() }
     }
+    ssh_open_session_key(ws_home, addr, port, user, host_pub, pairing, key_path, token, have_sseq, ws_policy)
+}
+
+fn ssh_open_session_key(ws_home: str, addr: str, port: u16, user: str, host_pub: str, pairing: bool, key_path: str, token: str, have_sseq: u64, ws_policy: [u8; 4]) -> SshOpen needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let algos = ssh_algos()
     let host_alg = if pairing { algos.host_key_alg.clone() } else { host_alg_for(host_pub.clone()) }
     let .Some(child) = ssh_spawn(ws_home, addr, port, user, host_alg, key_path, pairing) else {
         return SshOpen { detail: "cannot start ssh".clone() }
@@ -518,6 +531,99 @@ fn NodeSsh.await_req(mut s: NodeSsh, want_req: u64, timeout_ms: i64, mut skipped
     .None
 }
 
+
+// ---------- automatic post-quantum device-key upgrade ----------
+
+struct WsUpgrade {
+    link: NodeLinkEntry = NodeLinkEntry {}
+    changed: bool = false
+    note: str = ""
+}
+
+fn ws_promote_key(ws_home: str, next_path: str) -> bool needs { std.sys.Fs, std.sys.Random } {
+    let .Some(priv_text) = read_opt(next_path.clone()) else { return false }
+    let .Some(pub_text) = read_opt("${next_path}.pub".clone()) else { return false }
+    if !write_private_text(ws_ssh_key(ws_home.clone()), priv_text) { return false }
+    if !write_private_text("${ws_ssh_key(ws_home)}.pub".clone(), pub_text) { return false }
+    remove_quiet(next_path.clone())
+    remove_quiet("${next_path}.pub".clone())
+    true
+}
+
+// Called before opening a session to a linked node. When both sides' OpenSSH
+// offers ssh-mldsa44-ed25519 and this link still signs in with Ed25519:
+//   1. over the trusted Ed25519 session, register a new ML-DSA key as pending;
+//   2. the node operator approves that new key once (`bloody node approve`);
+//      the node removes the old Ed25519 key in the same step;
+//   3. the next call opens with the new key, promotes it to id_bloody and
+//      marks the link post-quantum.
+// Without ML-DSA support on either side nothing changes and the warning stays.
+fn ws_upgrade_step(ws_home: str, link: NodeLinkEntry) -> WsUpgrade needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, NodeCryptoDyn, std.Unsafe } {
+    let unchanged = WsUpgrade { link: link.clone(), changed: false, note: "" }
+    if link.pq_signin { return unchanged }
+    let algos = ssh_algos()
+    if !algos.pq_signatures { return unchanged }
+    let .Some((cur_path, cur_pub)) = ws_ssh_ensure_key(ws_home.clone(), algos.clone()) else { return unchanged }
+    if ssh_pubkey_type(cur_pub) != "ssh-ed25519" { return unchanged }
+    let next_path = ws_ssh_next_key(ws_home.clone())
+    let .Some((_np, new_pub)) = ws_ssh_ensure_key_at(ws_home.clone(), next_path.clone(), "bloody-workspace-pq".clone(), algos.clone()) else { return unchanged }
+    let new_id = ssh_pubkey_id(new_pub.clone()) ?? ""
+    if new_id.is_empty() { return unchanged }
+    let ws_policy = workspace_policy_from_entry(link.clone())
+    if link.pending_pq_pub == new_pub {
+        // Approval may have happened on the node: try the new key directly.
+        let opened = ssh_open_session_key(ws_home.clone(), link.addr.clone(), link.port, link.user.clone(), link.node_host_pub.clone(), false, next_path.clone(), "".clone(), 0u64, ws_policy)
+        let promoted = opened.ok && opened.ready.state == SESSION_READY && opened.ready.node_pq_signatures
+        opened.ssh.close()
+        if promoted && ws_promote_key(ws_home, next_path) {
+            let nl = NodeLinkEntry {
+                name: link.name.clone(), message: link.message.clone(), node_host_pub: link.node_host_pub.clone(), node_id: link.node_id.clone(),
+                addr: link.addr.clone(), port: link.port, user: link.user.clone(), created_ms: link.created_ms,
+                policy: link.policy.clone(), full_access: link.full_access, pq_signin: true, pending_pq_pub: "",
+            }
+            return WsUpgrade { link: nl, changed: true, note: "sign-in upgraded to ML-DSA (ssh-mldsa44-ed25519)" }
+        }
+        return unchanged
+    }
+    // Ask the node over the currently trusted Ed25519 session.
+    let opened = ssh_open_session_key(ws_home.clone(), link.addr.clone(), link.port, link.user.clone(), link.node_host_pub.clone(), false, cur_path, "".clone(), 0u64, ws_policy)
+    if !opened.ok {
+        opened.ssh.close()
+        return unchanged
+    }
+    let rdy = opened.ready
+    if rdy.state != SESSION_READY || !rdy.node_pq_signatures {
+        opened.ssh.close()
+        return unchanged
+    }
+    let ssh = opened.ssh
+    let req = UpgradeRequest { version: NODE_PROTOCOL_VERSION, new_pub: new_pub.clone(), requested_caps: CAP_ALL }
+    if !ssh.send(MSG_UPGRADE_REQUEST, 0u64, encode_upgrade_request(req).view_of()) {
+        ssh.close()
+        return unchanged
+    }
+    let res: Option<UpgradeResult> = .None
+    let deadline = std.sys.Clock.now() + NODE_HANDSHAKE_TIMEOUT_MS * 1_000_000u64
+    while res is .None && std.sys.Clock.now() < deadline {
+        let r = ssh.recv(250i64)
+        if r.status == .Timeout { continue }
+        if r.status != .Record { break }
+        let .Some(m) = r.msg else { break }
+        if m.msg_type == MSG_UPGRADE_RESULT {
+            if decode_upgrade_result(m.body.view_of()) is .Some(u) { res = .Some(u) }
+        }
+    }
+    ssh.close()
+    let .Some(u) = res else { return unchanged }
+    if u.status != UPGRADE_PENDING || u.new_id != new_id { return unchanged }
+    let nl = NodeLinkEntry {
+        name: link.name.clone(), message: link.message.clone(), node_host_pub: link.node_host_pub.clone(), node_id: link.node_id.clone(),
+        addr: link.addr.clone(), port: link.port, user: link.user.clone(), created_ms: link.created_ms,
+        policy: link.policy.clone(), full_access: link.full_access, pq_signin: link.pq_signin, pending_pq_pub: new_pub.clone(),
+    }
+    WsUpgrade { link: nl, changed: true, note: "ML-DSA key registered as pending on the node; approve it once there: bloody node pending" }
+}
+
 struct SshPairOutcome {
     ok: bool = false
     status: u8 = 0u8
@@ -531,7 +637,7 @@ struct SshPairOutcome {
 // PairRequest with this workspace's public key, verify the code-authenticated
 // result, pin the node's host key in our own known_hosts and return the short
 // phrase for the person to compare on both screens.
-fn ssh_pair(ws_home: str, addr: str, port: u16, user: str, code: str, caps: u32) -> SshPairOutcome needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Env, NodeCryptoDyn, std.Unsafe, std.sys.Random, std.sys.Stdio } {
+fn ssh_pair(ws_home: str, addr: str, port: u16, user: str, code: str, caps: u32) -> SshPairOutcome needs { std.sys.Process, std.sys.Fs, std.sys.Clock, NodeCryptoDyn, std.Unsafe, std.sys.Random } {
     let algos = ssh_algos()
     let .Some((key_path, pub_line)) = ws_ssh_ensure_key(ws_home, algos.clone()) else {
         return SshPairOutcome { detail: "cannot create the workspace SSH key".clone() }

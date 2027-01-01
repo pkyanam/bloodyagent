@@ -23,6 +23,9 @@ struct DeviceJson {
     paired_ms: u64 = 0u64
     approved_ms: u64 = 0u64
     revoked_ms: u64 = 0u64
+    // For a post-quantum key upgrade: the approved Ed25519 device this pending
+    // key replaces. Approving the new device removes the old one.
+    upgrade_from: str = ""
 }
 
 @derive(std.Json)
@@ -89,6 +92,8 @@ struct NodeLinkEntry {
     policy: Vec<u32> = []
     full_access: bool = false
     pq_signin: bool = false
+    // ML-DSA device key waiting for the node operator's one-time approval.
+    pending_pq_pub: str = ""
 }
 
 @derive(std.Json)
@@ -144,20 +149,21 @@ fn read_opt(path: str) -> Option<str> needs { std.sys.Fs } {
         let text = std.sys.Fs.read_text(path)?
         .Some(text)
     } catch {
-        _ => .None
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
     }
 }
 
 fn exists_opt(path: str) -> bool needs { std.sys.Fs } {
-    try { std.sys.Fs.exists(path)? } catch { _ => false }
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
 }
 
 fn remove_quiet(path: str) needs { std.sys.Fs } {
-    let _ = try { std.sys.Fs.remove(path)?; true } catch { _ => false }
+    let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
 }
 
 fn ensure_dir(path: str) needs { std.sys.Fs } {
-    let _ = try { std.sys.Fs.make_dir_all(path)?; true } catch { _ => false }
+    let _ = try { std.sys.Fs.make_dir_all(path)?; true } catch { std.sys.IoError { .. } => false }
 }
 
 fn ensure_ready_dir(path: str) -> bool needs { std.sys.Fs } {
@@ -174,20 +180,20 @@ fn write_private(path: str, bytes: [u8]) -> bool needs { std.sys.Fs, std.sys.Ran
     let suffix = if suffix_raw.is_empty() { "fixed" } else { std.enc.hex_str(suffix_raw) }
     let tmp = "${path}.tmp.${suffix}"
     let fd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), std.sys.OpenHow.ReadWriteCreateNew, 384u32)? } catch {
-        _ => return false
+        std.sys.IoError { .. } => return false
     }
     let ok = try {
         std.sys.Fs.write_all(fd, bytes)?
         true
     } catch {
-        _ => false
+        std.sys.IoError { .. } => false
     }
     std.sys.Fs.close_quiet(move fd)
     if !ok {
         remove_quiet(tmp)
         return false
     }
-    let renamed = try { std.sys.Fs.rename(tmp, path)?; true } catch { _ => false }
+    let renamed = try { std.sys.Fs.rename(tmp, path)?; true } catch { std.sys.IoError { .. } => false }
     if !renamed {
         remove_quiet(tmp)
         return false
@@ -252,7 +258,7 @@ fn node_policy_write(home: str, p: NodePolicy) -> bool needs { std.sys.Fs, std.s
 
 fn devices_load(home: str) -> DevicesFile needs { std.sys.Fs } {
     let .Some(text) = read_opt(node_devices_path(home)) else { return DevicesFile {} }
-    let f = try { std.json.decode<DevicesFile>(text)? } catch { _ => return DevicesFile {} }
+    let f = try { std.json.decode<DevicesFile>(text)? } catch { std.json.Bad { .. } => return DevicesFile {} }
     if f.version != 1u32 { return DevicesFile {} }
     f
 }
@@ -322,6 +328,38 @@ fn device_register_pair(home: str, id: str, client_pub: str, phrase: str, name: 
     .Some(d)
 }
 
+// Register a new ML-DSA key for an already approved device (post-quantum
+// upgrade). The new key stays pending until the operator approves it once;
+// approving it removes the old Ed25519 key.
+fn device_register_upgrade(home: str, old_id: str, new_id: str, new_pub: str, name: str, requested_caps: u32, now: u64) -> Option<DeviceJson> needs { std.sys.Fs, std.sys.Random } {
+    if old_id == new_id || old_id.is_empty() || new_id.is_empty() { return .None }
+    let ds = devices_load(home)
+    let old_opt = device_by_id(home.clone(), old_id.clone())
+    let .Some(old) = old_opt else { return .None }
+    if old.status != "approved" { return .None }
+    let found = device_index_of(ds, new_id)
+    if found is .Some(idx) {
+        // A pending upgrade may be requested again (e.g. after a lost reply).
+        if ds.devices[idx].status == "revoked" { return .Some(ds.devices[idx].clone()) }
+        ds.devices[idx].name = name.clone()
+        ds.devices[idx].client_pub = new_pub.clone()
+        ds.devices[idx].upgrade_from = old_id.clone()
+        ds.devices[idx].requested = requested_caps & CAP_ALL
+        let d = ds.devices[idx].clone()
+        if !devices_save(home, ds) { return .None }
+        return .Some(d)
+    }
+    let d = DeviceJson {
+        id: new_id.clone(), client_pub: new_pub.clone(), phrase: "".clone(), name: name.clone(),
+        status: "pending".clone(), granted: 0u32, requested: requested_caps & CAP_ALL,
+        tailnet_node: old.tailnet_node.clone(), tailnet_login: old.tailnet_login.clone(), paired_ms: now,
+        upgrade_from: old_id.clone(),
+    }
+    ds.devices.push(d.clone())
+    if !devices_save(home, ds) { return .None }
+    .Some(d)
+}
+
 // Local operator approval. Approving a pending device moves it to approved;
 // capabilities in `caps` are added to its grant (CAP_ALL grants everything
 // currently offered). Passing caps = 0 keeps the existing grant, which makes
@@ -335,8 +373,27 @@ fn device_approve(home: str, prefix: str, caps: u32, now: u64) -> Option<DeviceJ
     ds.devices[idx].granted = (ds.devices[idx].granted | (caps & CAP_ALL)) & CAP_ALL
     if ds.devices[idx].approved_ms == 0u64 { ds.devices[idx].approved_ms = now }
     let out = ds.devices[idx].clone()
+    // Approving an upgraded ML-DSA key removes the old Ed25519 device in the
+    // same write, so the next authorized_keys sync drops the old key.
+    if !out.upgrade_from.is_empty() {
+        let keep: Vec<DeviceJson> = []
+        for d in ds.devices {
+            if d.id != out.upgrade_from { keep.push(d.clone()) }
+        }
+        ds.devices = keep
+    }
     if !devices_save(home, ds) { return .None }
     .Some(out)
+}
+
+// True while any device that is not revoked still uses an Ed25519 key. The
+// node keeps accepting Ed25519 device and host keys during the upgrade window
+// and drops them once every remaining device is post-quantum.
+fn devices_use_ed25519(home: str) -> bool needs { std.sys.Fs } {
+    for d in devices_load(home).devices {
+        if d.status != "revoked" && ssh_pubkey_type(d.client_pub) == "ssh-ed25519" { return true }
+    }
+    false
 }
 
 fn device_revoke(home: str, prefix: str, now: u64) -> Option<DeviceJson> needs { std.sys.Fs, std.sys.Random } {
@@ -375,7 +432,7 @@ fn pairing_create(home: str, now: u64) -> Option<(str, u64)> needs { std.sys.Fs,
 
 fn pairing_load(home: str) -> Option<PairingFile> needs { std.sys.Fs } {
     let .Some(text) = read_opt(node_pairing_path(home)) else { return .None }
-    let f = try { std.json.decode<PairingFile>(text)? } catch { _ => return .None }
+    let f = try { std.json.decode<PairingFile>(text)? } catch { std.json.Bad { .. } => return .None }
     if f.version != 1u32 { return .None }
     .Some(f)
 }
@@ -447,13 +504,13 @@ fn approval_create(home: str, kind: str, summary: str, device: str, req: u64, no
 fn approval_load(home: str, id: str) -> Option<ApprovalRequestFile> needs { std.sys.Fs } {
     if id.len() != 32u64 || hex_to_bytes(id).is_none() { return .None }
     let .Some(text) = read_opt(pending_path(home, id)) else { return .None }
-    let f = try { std.json.decode<ApprovalRequestFile>(text)? } catch { _ => return .None }
+    let f = try { std.json.decode<ApprovalRequestFile>(text)? } catch { std.json.Bad { .. } => return .None }
     .Some(f)
 }
 
 fn approval_pending_list(home: str) -> Vec<ApprovalRequestFile> needs { std.sys.Fs } {
     let out: Vec<ApprovalRequestFile> = []
-    let entries = try { std.sys.Fs.list(node_pending_dir(home))? } catch { _ => return out }
+    let entries = try { std.sys.Fs.list(node_pending_dir(home))? } catch { std.sys.IoError { .. } => return out }
     for e in entries {
         if !e.name.ends_with(".json") { continue }
         let id = e.name[0..e.name.len() - 5u64].clone()
@@ -465,7 +522,7 @@ fn approval_pending_list(home: str) -> Vec<ApprovalRequestFile> needs { std.sys.
 // -1 no decision yet, 1 approved, 0 denied.
 fn approval_decision(home: str, id: str) -> i32 needs { std.sys.Fs } {
     let .Some(text) = read_opt(decision_path(home, id)) else { return -1i32 }
-    let d = try { std.json.decode<DecisionFile>(text)? } catch { _ => return -1i32 }
+    let d = try { std.json.decode<DecisionFile>(text)? } catch { std.json.Bad { .. } => return -1i32 }
     if d.approve { 1i32 } else { 0i32 }
 }
 
@@ -489,7 +546,7 @@ fn status_save(home: str, st: NodeStatusFile) -> bool needs { std.sys.Fs, std.sy
 
 fn status_load(home: str) -> Option<NodeStatusFile> needs { std.sys.Fs } {
     let .Some(text) = read_opt(node_status_path(home)) else { return .None }
-    let f = try { std.json.decode<NodeStatusFile>(text)? } catch { _ => return .None }
+    let f = try { std.json.decode<NodeStatusFile>(text)? } catch { std.json.Bad { .. } => return .None }
     .Some(f)
 }
 
@@ -511,7 +568,7 @@ fn stop_clear(home: str) needs { std.sys.Fs } {
 
 fn pid_alive(pid: u32) -> bool needs { std.sys.Process } {
     if pid == 0u32 { return false }
-    let ok = try { std.sys.Process.kill(pid.to_u64(), 0i32)?; true } catch { _ => false }
+    let ok = try { std.sys.Process.kill(pid.to_u64(), 0i32)?; true } catch { std.os.Errno { .. } => false }
     ok
 }
 
@@ -519,7 +576,7 @@ fn pid_alive(pid: u32) -> bool needs { std.sys.Process } {
 
 fn node_links_load(workspace_home: str) -> NodeLinksFile needs { std.sys.Fs } {
     let .Some(text) = read_opt("${workspace_home}/node-links.json") else { return NodeLinksFile {} }
-    let f = try { std.json.decode<NodeLinksFile>(text)? } catch { _ => return NodeLinksFile {} }
+    let f = try { std.json.decode<NodeLinksFile>(text)? } catch { std.json.Bad { .. } => return NodeLinksFile {} }
     if f.version != 1u32 { return NodeLinksFile {} }
     f
 }
