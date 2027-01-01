@@ -72,6 +72,16 @@ fn run(mut p:Panel,app:Id) needs { std.sys.Fs, Mac,std.sys.Process,std.sys.Clock
         if now-check > 1_000_000_000 {
             check=now
             if !still_wanted(home) { return }
+            // The listener cannot start before Input Monitoring is allowed, and it
+            // ends at once without it. Allowed since? Then it starts again here.
+            if keys.eof && check_access(dir)!="ListenEvent" {
+                let ended = std.mem.replace(mut watch, spawn(dir,"bagdesktop","watch")?)
+                std.sys.IoChild.abort(move ended)
+                keys = Stream {}
+                ready = false
+                access = check_access(dir)
+                if control && !help { idle(p,control,ready,false,video); hint(p,access) }
+            }
             let next = location()
             if next.center!=dock.center || next.top!=dock.top || next.width!=dock.width {
                 dock=next
