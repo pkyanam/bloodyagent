@@ -206,3 +206,26 @@ test "renders on worker tasks off the main thread" {
         }
     }
 }
+
+test "the painter without CoreGraphics draws what CoreGraphics draws" {
+    provide { mascot_cg.CG } {
+        for seed in [1u64, 7u64, 42u64, 1234u64, 99_999u64] {
+            for dark in [0u64, 1u64] {
+                let scene = mascot.scene(mascot.look_for(seed, ""), mascot.S_IDLE, 0u64, 96.0, dark, mascot.STYLE_A)
+                let a = rasterize(scene, 384u64, 384u64)
+                let b = mascot.paint(scene, 384u64, 384u64)
+                let sum = 0u64
+                let far = 0u64
+                for i in 0u64..b.len() {
+                    let d = if a.pixels[i] > b[i] { a.pixels[i] - b[i] } else { b[i] - a.pixels[i] }
+                    sum += d.to_u64()
+                    if d > 40u8 { far += 1u64 }
+                }
+                let mean = sum.to_f64() / b.len().to_f64()
+                // Edges differ by a shade; nothing may be missing or in another colour.
+                assert mean < 1.0
+                assert far * 200u64 < b.len()
+            }
+        }
+    }
+}

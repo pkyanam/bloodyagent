@@ -7,7 +7,7 @@ say() { echo "::error::$*"; bad=1; }
 arch=$(uname -m); [ "$arch" = aarch64 ] && arch=arm64
 app="$PWD/.build/linux/bloodyagent-linux-$arch"
 base=$(mktemp -d); export HOME="$base/home" BLOODYAGENT_HOME="$base/team" XDG_RUNTIME_DIR="$base/run"
-mkdir -p "$HOME"; mkdir -m 700 -p "$XDG_RUNTIME_DIR"
+mkdir -p "$HOME" "$XDG_RUNTIME_DIR"; chmod 700 "$XDG_RUNTIME_DIR"
 # A model address nobody answers, so no test can reach a real one.
 export BLOODYAGENT_BASE_URL=http://127.0.0.1:9/v1 BLOODYAGENT_API_KEY=x BLOODYAGENT_MODEL=local-test
 Xvfb :77 -screen 0 1280x820x24 > "$out/xvfb.txt" 2>&1 & screen=$!

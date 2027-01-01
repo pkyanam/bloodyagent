@@ -1,0 +1,268 @@
+namespace mascot
+
+// Paints a scene without any graphics library, for systems that have no
+// CoreGraphics. Same input and output as mascot_cg.rasterize: RGBA8 pixels,
+// colours multiplied by alpha, top-left origin. Edges are exact across a row
+// and sampled once down it, so callers paint larger and scale down.
+
+@derive(Copy)
+priv struct Pt { x: f64, y: f64 }
+
+/// Design square to pixels, and back.
+@derive(Copy)
+priv struct View { a: f64, b: f64, c: f64, d: f64, e: f64, f: f64 }
+
+priv fn view_for(p: Pose, w: f64, h: f64) -> View {
+    let t = p.rot * std.f64.PI / 180.0
+    let (co, si) = (std.f64.cos(t), std.f64.sin(t))
+    let (kx, ky) = (w / 1000.0, h / 1000.0)
+    let (a, c) = (co * p.sx, -si * p.sy)
+    let (b, d) = (si * p.sx, co * p.sy)
+    View {
+        a: a * kx, c: c * kx, e: (p.px + p.tx - a * p.px - c * p.py) * kx
+        b: b * ky, d: d * ky, f: (p.py + p.ty - b * p.px - d * p.py) * ky
+    }
+}
+
+priv fn View.out(v: View, p: Pt) -> Pt { Pt { x: v.a * p.x + v.c * p.y + v.e, y: v.b * p.x + v.d * p.y + v.f } }
+
+priv fn View.back(v: View) -> View {
+    let det = v.a * v.d - v.b * v.c
+    let k = if det > -1.0e-12 && det < 1.0e-12 { 0.0 } else { 1.0 / det }
+    View { a: v.d * k, b: -v.b * k, c: -v.c * k, d: v.a * k, e: (v.c * v.f - v.d * v.e) * k, f: (v.b * v.e - v.a * v.f) * k }
+}
+
+/// A line to fill between, going from `a` to `b`.
+@derive(Copy)
+priv struct Edge { a: Pt, b: Pt }
+
+/// The path as lists of points. True: that list was closed.
+priv fn outlines(cmds: [Cmd], scale: f64) -> Vec<(Vec<Pt>, bool)> {
+    let out: Vec<(Vec<Pt>, bool)> = []
+    let now: Vec<Pt> = []
+    let at = Pt { x: 0.0, y: 0.0 }
+    for cmd in cmds {
+        if cmd is .M { x, y } {
+            if now.len() > 1u64 { out.push((std.mem.take(mut now), false)) }
+            now.clear()
+            at = Pt { x, y }
+            now.push(at)
+        } else if cmd is .L { x, y } {
+            at = Pt { x, y }
+            now.push(at)
+        } else if cmd is .C { c1x, c1y, c2x, c2y, x, y } {
+            let rough = far(at, Pt { x: c1x, y: c1y }) + far(Pt { x: c1x, y: c1y }, Pt { x: c2x, y: c2y }) + far(Pt { x: c2x, y: c2y }, Pt { x, y })
+            let n = std.f64.clamp(rough * scale / 5.0, 4.0, 48.0).to_u64()
+            for i in 1u64..n + 1u64 {
+                let t = i.to_f64() / n.to_f64()
+                let u = 1.0 - t
+                let (k0, k1, k2, k3) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t)
+                now.push(Pt { x: k0 * at.x + k1 * c1x + k2 * c2x + k3 * x, y: k0 * at.y + k1 * c1y + k2 * c2y + k3 * y })
+            }
+            at = Pt { x, y }
+        } else {
+            if now.len() > 0u64 { at = now[0u64] }
+            if now.len() > 1u64 { out.push((std.mem.take(mut now), true)) }
+            now.clear()
+            now.push(at)
+        }
+    }
+    if now.len() > 1u64 { out.push((move now, false)) }
+    out
+}
+
+priv fn far(a: Pt, b: Pt) -> f64 { std.f64.sqrt((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y)) }
+
+priv fn ring(points: [Pt], v: View, mut out: Vec<Edge>) {
+    for i in 0u64..points.len { out.push(Edge { a: v.out(points[i]), b: v.out(points[(i + 1u64) % points.len]) }) }
+}
+
+priv fn fill_edges(cmds: [Cmd], v: View, scale: f64) -> Vec<Edge> {
+    let out: Vec<Edge> = []
+    for (points, _) in outlines(cmds, scale) { ring(points.view_of(), v, mut out) }
+    out
+}
+
+/// A stroke as many small shapes that all turn the same way: a bar for every
+/// piece and a dot on every bend. Their union is the stroke with round joins.
+priv fn stroke_edges(cmds: [Cmd], width: f64, round_cap: bool, v: View, scale: f64) -> Vec<Edge> {
+    let out: Vec<Edge> = []
+    let r = width / 2.0
+    for (p, closed) in outlines(cmds, scale) {
+        let n = p.len()
+        let pieces = if closed { n } else { n - 1u64 }
+        for i in 0u64..pieces {
+            let (a, b) = (p[i], p[(i + 1u64) % n])
+            let l = far(a, b)
+            if l > 1.0e-9 {
+                let (nx, ny) = ((b.y - a.y) / l * r, (a.x - b.x) / l * r)
+                ring([Pt { x: a.x + nx, y: a.y + ny }, Pt { x: b.x + nx, y: b.y + ny }, Pt { x: b.x - nx, y: b.y - ny }, Pt { x: a.x - nx, y: a.y - ny }], v, mut out)
+            }
+            if closed || i > 0u64 || round_cap { dot(a, r, v, scale, mut out) }
+        }
+        if !closed && round_cap { dot(p[n - 1u64], r, v, scale, mut out) }
+    }
+    out
+}
+
+/// A filled circle, turning the same way as the bars above.
+priv fn dot(c: Pt, r: f64, v: View, scale: f64, mut out: Vec<Edge>) {
+    let n = std.f64.clamp(r * scale, 8.0, 40.0).to_u64()
+    let points: Vec<Pt> = []
+    for i in 0u64..n {
+        let t = 2.0 * std.f64.PI * i.to_f64() / n.to_f64()
+        points.push(Pt { x: c.x + r * std.f64.cos(t), y: c.y + r * std.f64.sin(t) })
+    }
+    ring(points.view_of(), v, mut out)
+}
+
+/// How much of each pixel a shape covers, for the rows and columns it touches.
+priv struct Cover { x0: u64, y0: u64, w: u64, h: u64, on: Vec<f32> }
+
+priv fn cover(edges: [Edge], w: u64, h: u64) -> Cover {
+    let none = Cover { x0: 0u64, y0: 0u64, w: 0u64, h: 0u64, on: [] }
+    if edges.len == 0u64 { return none }
+    let (l, r, t, b) = (1.0e18f64, -1.0e18f64, 1.0e18f64, -1.0e18f64)
+    for e in edges {
+        l = std.num.min(l, std.num.min(e.a.x, e.b.x))
+        r = std.num.max(r, std.num.max(e.a.x, e.b.x))
+        t = std.num.min(t, std.num.min(e.a.y, e.b.y))
+        b = std.num.max(b, std.num.max(e.a.y, e.b.y))
+    }
+    let x0 = std.f64.clamp(std.f64.floor(l), 0.0, w.to_f64()).to_u64()
+    let x1 = std.f64.clamp(std.f64.ceil(r), 0.0, w.to_f64()).to_u64()
+    let y0 = std.f64.clamp(std.f64.floor(t), 0.0, h.to_f64()).to_u64()
+    let y1 = std.f64.clamp(std.f64.ceil(b), 0.0, h.to_f64()).to_u64()
+    if x1 <= x0 || y1 <= y0 { return none }
+    let c = Cover { x0, y0, w: x1 - x0, h: y1 - y0, on: Vec.filled<f32>((x1 - x0) * (y1 - y0), 0.0f32) }
+    let cross: Vec<(f64, i64)> = []
+    for row in 0u64..c.h {
+        let y = (y0 + row).to_f64() + 0.5
+        cross.clear()
+        for e in edges {
+            let down = e.b.y > e.a.y
+            let (hi, lo) = if down { (e.a, e.b) } else { (e.b, e.a) }
+            if y < hi.y || y >= lo.y { continue }
+            let x = hi.x + (lo.x - hi.x) * (y - hi.y) / (lo.y - hi.y)
+            // Few crossings a row, nearly in order: put each in its place.
+            let at = cross.len()
+            while at > 0u64 && cross[at - 1u64].0 > x { at -= 1u64 }
+            cross.insert(at, (x, if down { 1i64 } else { -1i64 })) ?? continue
+        }
+        let turns = 0i64
+        for i in 0u64..cross.len() {
+            turns += cross[i].1
+            if turns != 0i64 && i + 1u64 < cross.len() { span(mut c, row, cross[i].0 - x0.to_f64(), cross[i + 1u64].0 - x0.to_f64()) }
+        }
+    }
+    c
+}
+
+priv fn span(mut c: Cover, row: u64, from: f64, to: f64) {
+    let a = std.f64.clamp(from, 0.0, c.w.to_f64())
+    let b = std.f64.clamp(to, 0.0, c.w.to_f64())
+    if b <= a { return }
+    let base = row * c.w
+    let (i, j) = (a.to_u64(), b.to_u64())
+    if i == j { c.on[base + i] = std.num.min(c.on[base + i] + (b - a).to_f32(), 1.0f32); return }
+    c.on[base + i] = std.num.min(c.on[base + i] + (i.to_f64() + 1.0 - a).to_f32(), 1.0f32)
+    for k in i + 1u64..j { c.on[base + k] = 1.0f32 }
+    if j < c.w { c.on[base + j] = std.num.min(c.on[base + j] + (b - j.to_f64()).to_f32(), 1.0f32) }
+}
+
+priv fn along(stops: [Stop], t: f64) -> Color {
+    if stops.len == 0u64 { return Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 } }
+    if t <= stops[0].off { return stops[0].col }
+    for i in 1u64..stops.len {
+        let (p, q) = (stops[i - 1u64], stops[i])
+        if t <= q.off {
+            let d = q.off - p.off
+            let k = if d <= 1.0e-9 { 1.0 } else { (t - p.off) / d }
+            return Color { r: p.col.r + (q.col.r - p.col.r) * k, g: p.col.g + (q.col.g - p.col.g) * k, b: p.col.b + (q.col.b - p.col.b) * k, a: p.col.a + (q.col.a - p.col.a) * k }
+        }
+    }
+    stops[stops.len - 1u64].col
+}
+
+priv fn colour_at(paint: Paint, p: Pt) -> Color {
+    match paint {
+        .Flat { col } => col
+        .Linear { x1, y1, x2, y2, stops } => {
+            let (dx, dy) = (x2 - x1, y2 - y1)
+            let l = dx * dx + dy * dy
+            along(stops.view_of(), if l <= 1.0e-12 { 1.0 } else { ((p.x - x1) * dx + (p.y - y1) * dy) / l })
+        }
+        .Radial { cx, cy, rx, ry, stops } => {
+            let (dx, dy) = ((p.x - cx) / rx, (p.y - cy) / ry)
+            along(stops.view_of(), std.f64.sqrt(dx * dx + dy * dy))
+        }
+    }
+}
+
+priv fn lay(mut px: Vec<f32>, w: u64, c: Cover, clips: Vec<Vec<f32>>, paint: Paint, alpha: f64, blend: u64, back: View) {
+    for row in 0u64..c.h {
+        for col in 0u64..c.w {
+            let on = c.on[row * c.w + col]
+            if on <= 0.0f32 { continue }
+            let (x, y) = (c.x0 + col, c.y0 + row)
+            if clips.len() > 0u64 { on *= clips[clips.len() - 1u64][y * w + x] }
+            if on <= 0.0f32 { continue }
+            let s = colour_at(paint, back.out(Pt { x: x.to_f64() + 0.5, y: y.to_f64() + 0.5 }))
+            let a = (s.a * alpha).to_f32() * on
+            let at = (y * w + x) * 4u64
+            let under = px[at + 3u64]
+            let parts: [f32; 3] = [s.r.to_f32(), s.g.to_f32(), s.b.to_f32()]
+            for k in 0u64..3u64 {
+                let d = px[at + k]
+                let mixed = if blend == BLEND_MULTIPLY { parts[k] * d } else if blend == BLEND_SCREEN { d + parts[k] * under - parts[k] * d } else { parts[k] * under }
+                px[at + k] = parts[k] * a * (1.0f32 - under) + d * (1.0f32 - a) + a * mixed
+            }
+            px[at + 3u64] = a + under * (1.0f32 - a)
+        }
+    }
+}
+
+/// `w` by `h` pixels of a scene.
+pub fn paint(scene: Scene, w: u64, h: u64) -> Vec<u8> {
+    let v = view_for(scene.pose, w.to_f64(), h.to_f64())
+    let back = v.back()
+    let scale = w.to_f64() / 1000.0
+    let px = Vec.filled<f32>(w * h * 4u64, 0.0f32)
+    let clips: Vec<Vec<f32>> = []
+    for op in scene.ops {
+        match op {
+            .Fill { path, paint, alpha, blend } => lay(mut px, w, cover(fill_edges(path.view_of(), v, scale).view_of(), w, h), clips, paint, alpha, blend, back)
+            .Stroke { path, width, paint, alpha, blend, round_cap } => lay(mut px, w, cover(stroke_edges(path.view_of(), width, round_cap, v, scale).view_of(), w, h), clips, paint, alpha, blend, back)
+            .PushClip { path } => {
+                let c = cover(fill_edges(path.view_of(), v, scale).view_of(), w, h)
+                let m = Vec.filled<f32>(w * h, 0.0f32)
+                for row in 0u64..c.h { for col in 0u64..c.w {
+                    let i = (c.y0 + row) * w + c.x0 + col
+                    m[i] = c.on[row * c.w + col] * (if clips.len() > 0u64 { clips[clips.len() - 1u64][i] } else { 1.0f32 })
+                } }
+                clips.push(move m)
+            }
+            .PopClip => { let _ = clips.pop() ?? [] }
+        }
+    }
+    let out: Vec<u8> = Vec.with_capacity(px.len())
+    for p in px { out.push((std.num.min(std.num.max(p, 0.0f32), 1.0f32) * 255.0f32 + 0.5f32).to_u8()) }
+    out
+}
+
+priv fn dot_at(p: Vec<u8>, x: u64, y: u64) -> (u8, u8, u8) {
+    let i = (y * 20u64 + x) * 4u64
+    (p[i], p[i + 2u64], p[i + 3u64])
+}
+
+test "a square, a hole in a clip and a stroke land where they should" {
+    let red = flat(c(0xFF0000u32))
+    let b = builder_new()
+    b_clip(mut b, path_rect(0.0, 0.0, 500.0, 1000.0))
+    b_fill(mut b, path_rect(250.0, 250.0, 500.0, 500.0), red)
+    b_pop(mut b)
+    b_stroke(mut b, [Cmd.M { x: 800.0, y: 100.0 }, Cmd.L { x: 800.0, y: 900.0 }], 100.0, flat(c(0x0000FFu32)), 1.0, BLEND_NORMAL, false)
+    let p = paint(Scene { ops: b.ops, pose: pose_id() }, 20u64, 20u64)
+    assert dot_at(p, 7u64, 10u64) == (255u8, 0u8, 255u8) && dot_at(p, 12u64, 10u64) == (0u8, 0u8, 0u8) && dot_at(p, 2u64, 10u64).2 == 0u8
+    assert dot_at(p, 16u64, 10u64) == (0u8, 255u8, 255u8) && dot_at(p, 16u64, 1u64).2 == 0u8 && dot_at(p, 18u64, 10u64).2 == 0u8
+}
