@@ -1,0 +1,262 @@
+namespace panel
+
+// Native AppKit mascot drawing. The pure generator lives in mascot/mascot.blood;
+// this file turns its scene (paths + roles) into CALayer shape layers and adds
+// quiet Core Animation motion when the app is foreground and motion is allowed.
+
+const M_ANIM_EYE: u8 = 1
+const M_ANIM_CORE: u8 = 2
+const M_ANIM_RING: u8 = 3
+const M_ANIM_GEAR: u8 = 4
+const M_ANIM_BUBBLE: u8 = 5
+
+fn m_cg(role: u8, look: mascot.Look, alpha: f64) -> Id needs { Mac } {
+    let c = mascot.rgb_at(role, look)
+    Mac.cg(color(c.r.to_f64() / 255.0, c.g.to_f64() / 255.0, c.b.to_f64() / 255.0, alpha))
+}
+
+fn path_bounds(d: str) -> (f64, f64, f64, f64) {
+    let toks = d.split(" ")
+    let cmd = ""
+    let nums: Vec<f64> = []
+    let minx = 1.0e9
+    let miny = 1.0e9
+    let maxx = -1.0e9
+    let maxy = -1.0e9
+    for t in toks {
+        if t.is_empty() { continue }
+        let b = t.byte(0u64)
+        if b >= 65u8 && b <= 90u8 {
+            cmd = t.clone()
+            nums.clear()
+            continue
+        }
+        nums.push(std.num.parse_f64(t) ?? 0.0)
+        let take = if cmd == "C" { 6u64 } else { 2u64 }
+        if nums.len() == take {
+            let i = 0u64
+            while i < nums.len() {
+                let x = nums[i]
+                let y = nums[i + 1u64]
+                if x < minx { minx = x }
+                if x > maxx { maxx = x }
+                if y < miny { miny = y }
+                if y > maxy { maxy = y }
+                i += 2u64
+            }
+            nums.clear()
+        }
+    }
+    (minx, miny, maxx, maxy)
+}
+
+fn build_mascot_path(d: str, k: f64, x0: f64, y1: f64) -> Id needs { Mac } {
+    let p = Mac.path_new()
+    let toks = d.split(" ")
+    let cmd = ""
+    let nums: Vec<f64> = []
+    for t in toks {
+        if t.is_empty() { continue }
+        let b = t.byte(0u64)
+        if b >= 65u8 && b <= 90u8 {
+            cmd = t.clone()
+            if cmd == "Z" { Mac.path_close(p, Option<std.ffi.Ptr<u8>>.None) }
+            nums.clear()
+            continue
+        }
+        nums.push(std.num.parse_f64(t) ?? 0.0)
+        if cmd == "M" && nums.len() == 2u64 {
+            Mac.path_move(p, Option<std.ffi.Ptr<u8>>.None, (nums[0] - x0) * k, (y1 - nums[1]) * k)
+            nums.clear()
+        } else if cmd == "L" && nums.len() == 2u64 {
+            Mac.path_line(p, Option<std.ffi.Ptr<u8>>.None, (nums[0] - x0) * k, (y1 - nums[1]) * k)
+            nums.clear()
+        } else if cmd == "C" && nums.len() == 6u64 {
+            Mac.path_curve(
+                p, Option<std.ffi.Ptr<u8>>.None,
+                (nums[0] - x0) * k, (y1 - nums[1]) * k,
+                (nums[2] - x0) * k, (y1 - nums[3]) * k,
+                (nums[4] - x0) * k, (y1 - nums[5]) * k
+            )
+            nums.clear()
+        }
+    }
+    p
+}
+
+fn anim_num(v: f64) -> Id needs { Mac } {
+    Mac.number_double(Mac.number_class(), v)
+}
+
+fn anim_basic(key: str, from: f64, to: f64, dur: f64, repeat: f32, back: bool, timing: str, offset: f64) -> Id needs { Mac } {
+    let a = Mac.anim_for(Mac.basic_anim_class(), ns(key))
+    Mac.anim_from(a, anim_num(from))
+    Mac.anim_to(a, anim_num(to))
+    Mac.anim_duration(a, dur)
+    Mac.anim_repeat(a, repeat)
+    Mac.anim_reverses(a, back)
+    Mac.anim_timing(a, Mac.timing_function(Mac.timing_class(), ns(timing)))
+    if offset != 0.0 { Mac.anim_offset(a, offset) }
+    a
+}
+
+fn anim_keyframe(key: str, vals: [f64], times: [f64], dur: f64, repeat: f32, offset: f64) -> Id needs { Mac } {
+    let a = Mac.anim_for(Mac.key_anim_class(), ns(key))
+    let arr = Mac.marray_new(Mac.marray_class())
+    for v in vals { Mac.marray_add(arr, anim_num(v)) }
+    Mac.anim_values(a, arr)
+    let ts = Mac.marray_new(Mac.marray_class())
+    for t in times { Mac.marray_add(ts, anim_num(t)) }
+    Mac.anim_key_times(a, ts)
+    Mac.anim_duration(a, dur)
+    Mac.anim_repeat(a, repeat)
+    Mac.anim_timing(a, Mac.timing_function(Mac.timing_class(), ns("linear")))
+    if offset != 0.0 { Mac.anim_offset(a, offset) }
+    a
+}
+
+fn mascot_animate(layer: Id, tag: u8, state: u64, size: f64, seed: u64) needs { Mac } {
+    let forever: f32 = 100000000.0f32
+    if tag == M_ANIM_EYE && state == mascot.S_IDLE {
+        // A quick blink, only every 6–10 s, per-bot phase from the seed.
+        let spread = (seed ^ (seed >> 7u64)) % 41u64
+        let period = 6.0 + spread.to_f64() / 10.0
+        let phase = (seed % 100u64).to_f64() / 100.0
+        let a = anim_keyframe("transform.scale.y", [1.0, 1.0, 0.08, 1.0, 1.0], [0.0, 0.955, 0.972, 0.986, 1.0], period, forever, -phase * period)
+        Mac.add_anim(layer, a, ns("blink"))
+    } else if tag == M_ANIM_CORE {
+        if state == mascot.S_WORKING {
+            let a = anim_basic("transform.scale", 1.0, 1.16, 0.65, forever, true, "easeInEaseOut", 0.0)
+            Mac.add_anim(layer, a, ns("core"))
+        } else if state == mascot.S_WAITING {
+            let a = anim_basic("transform.scale", 1.0, 1.3, 0.55, forever, true, "easeInEaseOut", 0.0)
+            Mac.add_anim(layer, a, ns("core"))
+        } else if state == mascot.S_DONE {
+            let a = anim_keyframe("transform.scale", [1.0, 1.38, 0.9, 1.12, 1.0], [0.0, 0.2, 0.45, 0.68, 1.0], 0.75, 1.0f32, 0.0)
+            Mac.add_anim(layer, a, ns("core-done"))
+        }
+    } else if tag == M_ANIM_RING && state == mascot.S_WAITING {
+        let s = anim_basic("transform.scale", 1.0, 1.06, 1.0, forever, true, "easeInEaseOut", 0.0)
+        Mac.add_anim(layer, s, ns("ring-scale"))
+        let o = anim_basic("opacity", 1.0, 0.3, 1.0, forever, true, "easeInEaseOut", 0.0)
+        Mac.add_anim(layer, o, ns("ring-glow"))
+    } else if tag == M_ANIM_GEAR && state == mascot.S_WORKING {
+        let a = anim_basic("transform.rotation.z", 0.0, 6.283185307179586, 7.0, forever, false, "linear", 0.0)
+        Mac.add_anim(layer, a, ns("gear"))
+    } else if tag == M_ANIM_BUBBLE && state == mascot.S_ASLEEP {
+        let a = anim_basic("transform.translation.y", 0.0, size * 0.055, 2.2, forever, true, "easeInEaseOut", 0.0)
+        Mac.add_anim(layer, a, ns("bubble-up"))
+        let o = anim_basic("opacity", 0.95, 0.35, 2.2, forever, true, "easeInEaseOut", 0.0)
+        Mac.add_anim(layer, o, ns("bubble-fade"))
+    }
+}
+
+fn mascot_add_parts(parent_layer: Id, size: f64, parts: Vec<mascot.Part>, look: mascot.Look, state: u64, animate: bool, scale: f64, seed: u64) needs { Mac } {
+    let k = size / 1000.0
+    for p in parts {
+        let (minx, miny, maxx, maxy) = path_bounds(p.d)
+        let sw = if p.stroke != mascot.NO_ROLE && p.width > 0 { p.width.to_f64() } else { 0.0 }
+        let pad = sw * 0.5 + 8.0
+        let x0 = minx - pad
+        let y0 = miny - pad
+        let x1 = maxx + pad
+        let y1 = maxy + pad
+        let w = (x1 - x0) * k
+        let h = (y1 - y0) * k
+        let layer = Mac.obj_init(Mac.alloc(Mac.shape_layer_class()))
+        Mac.set_contents_scale(layer, scale)
+        Mac.set_bounds(layer, rect(0.0, 0.0, w, h))
+        Mac.set_anchor(layer, Point { x: 0.5, y: 0.5 })
+        Mac.set_position(layer, Point { x: (x0 + x1) * 0.5 * k, y: size - (y0 + y1) * 0.5 * k })
+        let path = build_mascot_path(p.d, k, x0, y1)
+        Mac.set_path(layer, path)
+        Mac.path_release(path)
+        let a = p.alpha.to_f64() / 100.0
+        if p.fill != mascot.NO_ROLE {
+            Mac.set_fill(layer, m_cg(p.fill, look, a))
+        } else {
+            Mac.set_fill(layer, Mac.cg(color(0.0, 0.0, 0.0, 0.0)))
+        }
+        if p.stroke != mascot.NO_ROLE && p.width > 0 {
+            Mac.set_stroke(layer, m_cg(p.stroke, look, a))
+            Mac.set_line_width(layer, p.width.to_f64() * k)
+            Mac.set_line_cap(layer, ns("round"))
+            Mac.set_line_join(layer, ns("round"))
+        } else {
+            Mac.set_line_width(layer, 0.0)
+        }
+        Mac.sublayer(parent_layer, layer)
+        if animate { mascot_animate(layer, p.anim, state, size, seed) }
+    }
+}
+
+fn mascot_layers(parent_layer: Id, size: f64, look: mascot.Look, state: u64, lod: u64, animate: bool, scale: f64, seed: u64) needs { Mac } {
+    let parts = mascot.scene(look, state, lod)
+    mascot_add_parts(parent_layer, size, parts, look, state, animate, scale, seed)
+}
+
+fn mascot_avatar(parent: Id, r: Rect, look: mascot.Look, state: u64, animate: bool, label: str, seed: u64) -> Id needs { Mac } {
+    let host = view(Mac.view(), r)
+    Mac.wants_layer(host, true)
+    let hl = Mac.layer(host)
+    Mac.background(hl, Mac.cg(color(0.0, 0.0, 0.0, 0.0)))
+    Mac.a11y(host, ns(label))
+    Mac.tip(host, ns(label))
+    Mac.add(parent, host)
+    let size = if r.w < r.h { r.w } else { r.h }
+    let root = Mac.obj_init(Mac.alloc(Mac.layer_class()))
+    Mac.set_bounds(root, rect(0.0, 0.0, size, size))
+    Mac.set_anchor(root, Point { x: 0.5, y: 0.5 })
+    Mac.set_position(root, Point { x: r.w * 0.5, y: r.h * 0.5 })
+    Mac.set_contents_scale(root, 2.0)
+    Mac.tx_begin(Mac.tx_class())
+    Mac.tx_disable(Mac.tx_class(), true)
+    Mac.sublayer(hl, root)
+    let lod = mascot.lod_for((size + 0.5).to_u64())
+    mascot_layers(root, size, look, state, lod, animate, 2.0, seed)
+    Mac.tx_commit(Mac.tx_class())
+    host
+}
+
+// The single avatar entry point used by the sidebar, grid, palette, header and editor.
+fn avatar(parent: Id, r: Rect, agent: Agent, state: str, t: Theme, animate: bool) -> Id needs { Mac } {
+    let look = mascot.look_for(agent.bot, agent.look.clone())
+    let s = mascot.state_index(state) ?? mascot.S_IDLE
+    let label = "Mascot for ${agent.name}: ${mascot.describe(look)}. ${state}."
+    let _ = t
+    mascot_avatar(parent, r, look, s, animate, label, agent.bot)
+}
+
+// Pure-preview avatar for the editor and design sheets.
+fn mascot_preview(parent: Id, r: Rect, look: mascot.Look, state: u64, animate: bool, label: str, seed: u64) -> Id needs { Mac } {
+    mascot_avatar(parent, r, look, state, animate, label, seed)
+}
+
+// Design-study sketch view: same layer renderer, caller-supplied parts.
+fn mascot_custom(parent: Id, r: Rect, parts: Vec<mascot.Part>, look: mascot.Look, label: str, seed: u64) -> Id needs { Mac } {
+    let host = view(Mac.view(), r)
+    Mac.wants_layer(host, true)
+    let hl = Mac.layer(host)
+    Mac.background(hl, Mac.cg(color(0.0, 0.0, 0.0, 0.0)))
+    Mac.a11y(host, ns(label))
+    Mac.add(parent, host)
+    let size = if r.w < r.h { r.w } else { r.h }
+    let root = Mac.obj_init(Mac.alloc(Mac.layer_class()))
+    Mac.set_bounds(root, rect(0.0, 0.0, size, size))
+    Mac.set_anchor(root, Point { x: 0.5, y: 0.5 })
+    Mac.set_position(root, Point { x: r.w * 0.5, y: r.h * 0.5 })
+    Mac.set_contents_scale(root, 2.0)
+    Mac.tx_begin(Mac.tx_class())
+    Mac.tx_disable(Mac.tx_class(), true)
+    Mac.sublayer(hl, root)
+    mascot_add_parts(root, size, parts, look, mascot.S_IDLE, false, 2.0, seed)
+    Mac.tx_commit(Mac.tx_class())
+    host
+}
+
+fn mascot_motion_allowed(app: Id, window: Id) -> bool needs { Mac } {
+    if !Mac.is_visible(window) || Mac.is_minimized(window) { return false }
+    if !Mac.is_active(app) { return false }
+    let ws = Mac.workspace(Mac.workspace_class())
+    !Mac.reduce_motion(ws)
+}

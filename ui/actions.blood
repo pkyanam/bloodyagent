@@ -118,12 +118,16 @@ fn handle_job(done: JobDone, mut ui: UiState, mut chat: Chat, mut jobs: CoreJobs
         if done.ok {
             let name = done.arg.clone()
             close_overlay(mut chat, mut ui)
-            ui.selected = name
+            ui.selected = name.clone()
             ui.rows.clear()
             ui.sheet_name_text = ""
             ui.sheet_role_text = ""
             ui.sheet_desc_text = ""
             ui.focus_key = "composer"
+            if ui.mascot_save_look {
+                ensure_job(mut jobs, dir, agent_look_args(name.clone(), ui.mascot_pending_look.clone()), "look", name.clone())
+                ui.mascot_save_look = false
+            }
             ensure_job(mut jobs, dir, agent_list_args(), "agents", "")
             ensure_job(mut jobs, dir, history_args(ui.selected), "history", ui.selected)
             if ui.advanced {
@@ -147,6 +151,10 @@ fn handle_job(done: JobDone, mut ui: UiState, mut chat: Chat, mut jobs: CoreJobs
             ui.sheet_role_text = ""
             ui.sheet_desc_text = ""
             ui.focus_key = "composer"
+            if ui.mascot_save_look {
+                ensure_job(mut jobs, dir, agent_look_args(new_name.clone(), ui.mascot_pending_look.clone()), "look", new_name.clone())
+                ui.mascot_save_look = false
+            }
             ensure_job(mut jobs, dir, agent_list_args(), "agents", "")
             ensure_job(mut jobs, dir, history_args(ui.selected), "history", ui.selected)
             if ui.advanced {
@@ -160,6 +168,14 @@ fn handle_job(done: JobDone, mut ui: UiState, mut chat: Chat, mut jobs: CoreJobs
             ui.sheet_error = done.error.clone()
             if chat.sheet_error_label is .Some(label) { Mac.value(label, ns(done.error.clone())) }
         }
+    } else if purpose == "look" {
+        if done.ok {
+            ensure_job(mut jobs, dir, agent_list_args(), "agents", "")
+            if ui.advanced { ensure_job(mut jobs, dir, replay_args(), "events", "") }
+        } else {
+            set_notice(mut ui, if done.error.is_empty() { "Couldn’t save the look" } else { done.error.clone() }, true, now)
+        }
+        dirty = true
     } else if purpose == "memory-save" || purpose == "memory-forget" {
         if done.ok {
             ui.mem_error = ""
@@ -270,6 +286,9 @@ fn save_sheet(mut ui: UiState, chat: Chat, mut jobs: CoreJobs, dir: str) needs {
         if role.len() > 4096u64 || desc.len() > 4096u64 { update_sheet_error(chat, mut ui, "Shorten this text to 4 KB."); return }
         if has_job(jobs, "create", name) { return }
         update_sheet_error(chat, mut ui, "")
+        ui.mascot_save_look = ui.mascot_code != ui.mascot_initial
+        ui.mascot_pending_look = ui.mascot_code.clone()
+        ui.mascot_pending_for = name.clone()
         spawn_core(mut jobs, dir, agent_add_args(name.clone(), role, desc), "create", name)
     } else if ui.sheet == "edit" {
         let old = ui.selected.clone()
@@ -281,6 +300,9 @@ fn save_sheet(mut ui: UiState, chat: Chat, mut jobs: CoreJobs, dir: str) needs {
         if has_job(jobs, "edit", name) { return }
         update_sheet_error(chat, mut ui, "")
         ui.edit_old = old.clone()
+        ui.mascot_save_look = ui.mascot_code != ui.mascot_initial
+        ui.mascot_pending_look = ui.mascot_code.clone()
+        ui.mascot_pending_for = name.clone()
         spawn_core(mut jobs, dir, agent_edit_args(old, name.clone(), role, desc), "edit", name)
     }
 }
@@ -288,6 +310,10 @@ fn save_sheet(mut ui: UiState, chat: Chat, mut jobs: CoreJobs, dir: str) needs {
 fn handle_action(mut ui: UiState, mut chat: Chat, mut jobs: CoreJobs, dir: str, action: str, w: f64, h: f64, now: u64) -> bool needs { Mac, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
     let dirty = false
     if action != "focus-next" && action != "focus-prev" && action != "activate-focus" { ui.ring_on = false }
+    if action.starts_with("look-") {
+        let _ = mascot_look_action(mut ui, mut chat, action, w, h)
+        return true
+    }
     if action == "toggle-mode" {
         ui.advanced = !ui.advanced
         let _ = save_prefs(ui.advanced)

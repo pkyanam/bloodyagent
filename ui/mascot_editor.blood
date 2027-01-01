@@ -1,0 +1,114 @@
+namespace panel
+
+// Mascot part of the bot editor: large live preview, five pinning pickers,
+// Shuffle and Reset. Built inside the existing modal sheet and driven by the
+// same overlay button/focus lists as the rest of the dialog.
+
+const PICKER_TOP: f64 = 239.0
+const PICKER_STEP: f64 = 29.0
+const PREVIEW_CARD_W: f64 = 272.0
+const PREVIEW_CARD_H: f64 = 272.0
+
+fn picker_arrow(mut ui: UiState, parent: Id, x: f64, top: f64, icon: str, label: str, action: str, t: Theme) needs { Mac } {
+    let w = 26.0
+    let h = 26.0
+    let y = SHEET_H - top - h
+    let surface = tbox(parent, rect(x, y, w, h), 8.0, t.pill, t.pill_border, 0.8)
+    let _ = tglyph(surface, rect((w - 11.0) * 0.5, (h - 11.0) * 0.5, 11.0, 11.0), icon, label, t.text)
+    let hit = thit_round(parent, rect(x, y, w, h), label, 8.0)
+    ui_overlay_button(mut ui, action.clone(), hit)
+    ui_overlay_focus(mut ui, action, hit, Option.None)
+}
+
+fn picker_value(mut ui: UiState, parent: Id, x: f64, top: f64, text: str, label: str, action: str, pinned: bool, t: Theme) needs { Mac } {
+    let w = 246.0
+    let h = 26.0
+    let y = SHEET_H - top - h
+    let surface = tbox(parent, rect(x, y, w, h), 8.0, t.field, t.field_border, 0.8)
+    let txt = tlabel(surface, rect(8.0, 5.0, w - 16.0, 16.0), text, 11.5, if pinned { 0.26 } else { 0.0 }, if pinned { t.text } else { t.secondary }, 1i64)
+    Mac.a11y(txt, ns(label))
+    let hit = thit_round(parent, rect(x, y, w, h), label, 8.0)
+    ui_overlay_button(mut ui, action.clone(), hit)
+    ui_overlay_focus(mut ui, action, hit, Option.None)
+}
+
+fn mascot_editor_build(mut ui: UiState, card: Id, pstate: str, t: Theme) needs { Mac } {
+    let look = mascot.look_for(ui.mascot_seed, ui.mascot_code.clone())
+    let card_y = SHEET_H - 60.0 - PREVIEW_CARD_H
+    let frame = tbox(card, rect(24.0, card_y, PREVIEW_CARD_W, PREVIEW_CARD_H), 18.0, t.card, t.card_border, 0.9)
+    let state = mascot.state_index(pstate) ?? mascot.S_IDLE
+    let label = "Mascot preview. ${mascot.describe(look)}. State ${pstate}."
+    let _ = mascot_preview(frame, rect(8.0, 8.0, 256.0, 256.0), look, state, ui.motion, label, ui.mascot_seed)
+    // Shuffle / Reset
+    let btn_y = SHEET_H - 338.0 - 32.0
+    let shuffle = tpill(card, rect(24.0, btn_y, 132.0, 32.0), "Shuffle", "", false, t, "Shuffle look")
+    ui_overlay_button(mut ui, "look-shuffle", shuffle)
+    ui_overlay_focus(mut ui, "look-shuffle", shuffle, Option.None)
+    let reset = tpill(card, rect(164.0, btn_y, 132.0, 32.0), "Reset", "", false, t, "Reset look to original")
+    ui_overlay_button(mut ui, "look-reset", reset)
+    ui_overlay_focus(mut ui, "look-reset", reset, Option.None)
+    // Plain-language summary + code
+    let desc = tlabel_wrap(card, rect(24.0, SHEET_H - 378.0 - 30.0, 272.0, 30.0), mascot.describe(look), 10.5, 0.0, t.secondary, 0i64)
+    Mac.tip(desc, ns(mascot.describe(look)))
+    let code_text = if ui.mascot_code.is_empty() { "Code: auto · unpinned parts follow the bot seed" } else { "Code: ${ui.mascot_code}" }
+    let code = tlabel(card, rect(24.0, SHEET_H - 412.0 - 15.0, 272.0, 15.0), code_text, 10.5, 0.0, t.tertiary, 0i64)
+    Mac.a11y(code, ns("Look code ${ui.mascot_code}"))
+    // Picker rows
+    let pins = mascot.parse_code(ui.mascot_code) ?? mascot.auto_pins()
+    for part in 0u64..5u64 {
+        let top = PICKER_TOP + part.to_f64() * PICKER_STEP
+        let y = SHEET_H - top - 26.0
+        let lab = mascot.part_label(part)
+        let _ = tlabel(card, rect(308.0, y + 5.0, 56.0, 16.0), lab, 11.5, 0.26, t.secondary, 0i64)
+        let v = mascot.part_value(look, part)
+        let nm = mascot.part_name(part, v)
+        let pinned = mascot.pin_get(pins, part) >= 0
+        let prev_label = "Previous ${lab}. Currently ${nm}."
+        let next_label = "Next ${lab}. Currently ${nm}."
+        picker_arrow(mut ui, card, 370.0, top, "chevron.left", prev_label, "look-prev:${part}", t)
+        let shown = if pinned { nm.clone() } else { "${nm} · auto" }
+        let value_label = "${lab}: ${nm}, ${if pinned { "pinned" } else { "automatic" }}. Activate to follow the seed again."
+        picker_value(mut ui, card, 400.0, top, shown, value_label, "look-auto:${part}", pinned, t)
+        picker_arrow(mut ui, card, 650.0, top, "chevron.right", next_label, "look-next:${part}", t)
+    }
+}
+
+fn mascot_refresh_sheet(mut chat: Chat, mut ui: UiState, w: f64, h: f64) needs { Mac, std.sys.Clock } {
+    let mode = ui.sheet.clone()
+    if mode.is_empty() { return }
+    let keep_focus = ui.focus_key.clone()
+    ui.sheet_keep = true
+    open_sheet(mut chat, mut ui, mode, w, h)
+    ui.focus_key = keep_focus
+}
+
+fn mascot_look_action(mut ui: UiState, mut chat: Chat, action: str, w: f64, h: f64) -> bool needs { Mac, std.sys.Clock } {
+    if action == "look-shuffle" {
+        let next = ui.mascot_shuffle + 1u64
+        ui.mascot_shuffle = next
+        let l = mascot.base_look(mascot.mix(ui.mascot_seed ^ mascot.mix(next)))
+        ui.mascot_code = mascot.format_code(mascot.pins_of(l))
+        mascot_refresh_sheet(mut chat, mut ui, w, h)
+        return true
+    }
+    if action == "look-reset" {
+        ui.mascot_code = ""
+        mascot_refresh_sheet(mut chat, mut ui, w, h)
+        return true
+    }
+    let colon = action.find(":") ?? return false
+    let kind = action[0..colon].clone()
+    let part = std.num.parse_u64(action[colon + 1u64..]) ?? return false
+    if part >= 5u64 { return false }
+    if kind == "look-auto" {
+        ui.mascot_code = mascot.set_pin(ui.mascot_code.clone(), part, -1)
+    } else if kind == "look-next" || kind == "look-prev" {
+        let look = mascot.look_for(ui.mascot_seed, ui.mascot_code.clone())
+        let cur = mascot.part_value(look, part).to_i64()
+        let count = mascot.part_count(part).to_i64()
+        let next = if kind == "look-next" { (cur + 1i64) % count } else { (cur + count - 1i64) % count }
+        ui.mascot_code = mascot.set_pin(ui.mascot_code.clone(), part, next)
+    }
+    mascot_refresh_sheet(mut chat, mut ui, w, h)
+    true
+}

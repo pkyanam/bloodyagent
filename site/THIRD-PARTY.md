@@ -39,6 +39,10 @@ Bloodshot rendered `notch.mp4` from the MacBook simulation and `teammates.mp4` f
 
 - The fast/slow decision pattern is inspired by **SkyCUA** (arXiv:2612.48821), [arxiv.org/abs/2612.48821](https://arxiv.org/abs/2612.48821). The Blood port of the client and progress checks is credited in [NOTICE](https://github.com/pkyanam/bloodyagent/blob/main/NOTICE). SkyCUA weights and footage are excluded. The direct command layer is deterministic code in this repository; generic vision providers do not reproduce the paper's trained action heads.
 
+## Mascot inspirations
+
+The teammate mascots ("living drops") and their drawing code are original. Their design was informed by reading seven MIT-licensed avatar projects — [dotfaces](https://github.com/briantrp/dotfaces), [Blobmates](https://github.com/dhri-yama/blobmates), [aaavatars](https://github.com/rsmdt/aaavatars), [agent-avatar](https://github.com/awflow/agent-avatar), [agent-face](https://github.com/joyboy-sats/agent-face), [mimo](https://github.com/kevinkenfack/mimo) and [Persona](https://github.com/GeetEditz/Persona). No code, data or artwork was ported. Full notices are in [THIRD-PARTY.md](../THIRD-PARTY.md) at the repository root.
+
 ## Tools
 
 - **Bloodshot 0.1.1** — used for editorial QA, contact sheets and pixel probes on the original loop frames (`bloodshot qa`, `bloodshot sheet`, `bloodshot image probe`). Bloodshot is not a runtime dependency of the site.

@@ -2,18 +2,15 @@ namespace panel
 
 // Sidebar: search and new-bot controls, chosen bot grid, remaining bot rows, mode switch.
 
-fn sidebar_avatar(parent: Id, x: f64, y: f64, size: f64, name: str, index: u64, t: Theme) -> Id needs { Mac } {
-    let bg = avatar_ink(t, name, index)
-    let box = tbox(parent, rect(x, y, size, size), size * 0.30, bg, with_alpha(ink(1.0, 1.0, 1.0, 1.0), 0.16), 0.7)
-    let _ = tlabel(box, rect(0.0, size * 0.16, size, size * 0.60), avatar_letter(name), size * 0.40, 0.32, ink(1.0, 1.0, 1.0, 1.0), 1i64)
-    box
+fn sidebar_avatar(parent: Id, x: f64, y: f64, size: f64, agent: Agent, state: str, t: Theme, animate: bool) -> Id needs { Mac } {
+    avatar(parent, rect(x, y, size, size), agent, state, t, animate)
 }
 
 fn build_bot_row(mut ui: UiState, doc: Id, y: f64, row_w: f64, agent: Agent, selected: bool, t: Theme, now: u64, index: u64) needs { Mac } {
     let bg = if selected { t.selected } else { ink(0.0, 0.0, 0.0, 0.0) }
     let border = if selected { t.divider } else { ink(0.0, 0.0, 0.0, 0.0) }
     let root = tbox(doc, rect(0.0, y, row_w, 56.0), 14.0, bg, border, if selected { 0.8 } else { 0.0 })
-    let _ = sidebar_avatar(root, 8.0, 9.0, 38.0, agent.name, index, t)
+    let _ = sidebar_avatar(root, 6.0, 7.0, 42.0, agent.clone(), mascot_state(ui, agent.clone(), now), t, ui.motion)
     let time_str = short_time(agent.at, now)
     let time_w = if time_str.is_empty() { 0.0 } else { 58.0 }
     let name_w = row_w - 56.0 - 12.0 - time_w
@@ -31,12 +28,14 @@ fn build_bot_row(mut ui: UiState, doc: Id, y: f64, row_w: f64, agent: Agent, sel
     ui_focus(mut ui, key, hit, Option.None)
 }
 
-fn build_grid_tile(mut ui: UiState, parent: Id, r: Rect, agent: Agent, selected: bool, t: Theme, index: u64) needs { Mac } {
+fn build_grid_tile(mut ui: UiState, parent: Id, r: Rect, agent: Agent, selected: bool, t: Theme, now: u64) needs { Mac } {
     let bg = if selected { t.selected } else { ink(0.0, 0.0, 0.0, 0.0) }
     let border = if selected { t.divider } else { ink(0.0, 0.0, 0.0, 0.0) }
     let tile = tbox(parent, r, 16.0, bg, border, if selected { 0.8 } else { 0.0 })
     let icon = if r.w - 20.0 < 48.0 { r.w - 20.0 } else { 48.0 }
-    let _ = sidebar_avatar(tile, (r.w - icon) * 0.5, r.h - 8.0 - icon, icon, agent.name, index, t)
+    let st = mascot_state(ui, agent.clone(), now)
+    let box_y = r.h - 6.0 - icon
+    let _ = sidebar_avatar(tile, (r.w - icon) * 0.5, box_y, icon, agent.clone(), st, t, ui.motion)
     let _ = tlabel(tile, rect(4.0, 6.0, r.w - 8.0, 16.0), agent.name, 11.5, if selected { 0.28 } else { 0.0 }, if selected { t.text } else { t.secondary }, 1i64)
     let hit = thit_round(tile, rect(0.0, 0.0, r.w, r.h), "Open ${agent.name}", 16.0)
     let key = "tile:${agent.name}"
@@ -108,13 +107,17 @@ fn build_sidebar(mut ui: UiState, parent: Id, sw: f64, h: f64, now: u64) needs {
             let y = doc_h - (i + 1u64).to_f64() * row_h + 4.0
             let cell_bg = if selected { t.selected } else { ink(0.0, 0.0, 0.0, 0.0) }
             let cell = tbox(parts.doc, rect(0.0, y, sw - 20.0, 36.0), 11.0, cell_bg, cell_bg, 0.0)
-            let _ = sidebar_avatar(cell, ((sw - 20.0) - 30.0) * 0.5, 3.0, 30.0, agent.name, i, t)
+            let st = mascot_state(ui, agent.clone(), now)
+            let _ = sidebar_avatar(cell, ((sw - 20.0) - 32.0) * 0.5, 2.0, 32.0, agent.clone(), st, t, ui.motion)
             let hit = thit_round(cell, rect(0.0, 0.0, sw - 20.0, 36.0), "Open chat with ${agent.name}", 11.0)
             let key = "agent:${agent.name}"
             ui_add_button(mut ui, key.clone(), hit)
             ui_focus(mut ui, key, hit, Option.None)
-            if ui.busy && ui.busy_agent == agent.name {
+            let row_state = mascot_state(ui, agent.clone(), now)
+            if row_state == "waiting" {
                 let _ = trect(cell, rect(sw - 20.0 - 10.0, 15.0, 6.0, 6.0), 3.0, t.accent)
+            } else if row_state == "working" {
+                let _ = trect(cell, rect(sw - 20.0 - 10.0, 15.0, 6.0, 6.0), 3.0, t.secondary)
             }
             i += 1u64
         }
@@ -148,7 +151,7 @@ fn build_sidebar(mut ui: UiState, parent: Id, sw: f64, h: f64, now: u64) needs {
         while i < 3u64 && i < count {
             let agent = ui.agents[i].clone()
             let tile = rect(10.0 + i.to_f64() * (tile_w + 4.0), grid_top - grid_h, tile_w, grid_h)
-            build_grid_tile(mut ui, root, tile, agent, ui.agents[i].name == ui.selected, t, i)
+            build_grid_tile(mut ui, root, tile, agent, ui.agents[i].name == ui.selected, t, now)
             i += 1u64
         }
         mut_top -= grid_h + 8.0

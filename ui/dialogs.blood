@@ -2,8 +2,8 @@ namespace panel
 
 // Modal bot editor sheet and the search palette, drawn above the page.
 
-const SHEET_W: f64 = 420.0
-const SHEET_H: f64 = 392.0
+const SHEET_W: f64 = 700.0
+const SHEET_H: f64 = 476.0
 const PALETTE_W: f64 = 500.0
 const PALETTE_H: f64 = 420.0
 
@@ -56,19 +56,33 @@ fn palette_frame(w: f64, h: f64) -> Rect {
     rect((w - PALETTE_W) * 0.5, (h - PALETTE_H) * 0.5 + top_bias, PALETTE_W, PALETTE_H)
 }
 
-fn open_sheet(mut chat: Chat, mut ui: UiState, mode: str, w: f64, h: f64) needs { Mac } {
+fn open_sheet(mut chat: Chat, mut ui: UiState, mode: str, w: f64, h: f64) needs { Mac, std.sys.Clock } {
     close_overlay(mut chat, mut ui)
     let t = theme_for(ui.dark)
+    let keep = ui.sheet_keep
+    ui.sheet_keep = false
     ui.sheet = mode.clone()
     ui.sheet_error = ""
-    ui.sheet_name_text = ""
-    ui.sheet_role_text = ""
-    ui.sheet_desc_text = ""
-    if mode == "edit" {
-        if find_agent(ui.agents.view_of(), ui.selected) is .Some(agent) {
-            ui.sheet_name_text = agent.name.clone()
-            ui.sheet_role_text = agent.role.clone()
-            ui.sheet_desc_text = agent.description.clone()
+    if !keep {
+        ui.sheet_name_text = ""
+        ui.sheet_role_text = ""
+        ui.sheet_desc_text = ""
+        ui.mascot_code = ""
+        ui.mascot_initial = ""
+        ui.mascot_seed = 0u64
+        ui.mascot_shuffle = 0u64
+        ui.mascot_pending_look = ""
+        ui.mascot_pending_for = ""
+        ui.mascot_save_look = false
+        if mode == "edit" {
+            if find_agent(ui.agents.view_of(), ui.selected) is .Some(agent) {
+                ui.sheet_name_text = agent.name.clone()
+                ui.sheet_role_text = agent.role.clone()
+                ui.sheet_desc_text = agent.description.clone()
+                ui.mascot_code = agent.look.clone()
+                ui.mascot_initial = agent.look.clone()
+                ui.mascot_seed = agent.bot
+            }
         }
     }
     overlay_begin(chat, ui, w, h, t)
@@ -81,44 +95,51 @@ fn open_sheet(mut chat: Chat, mut ui: UiState, mode: str, w: f64, h: f64) needs 
     chat.sheet_view = Option.Some(card)
     ui_overlay_button_plain(mut ui, "sheet-dismiss", chat.scrim_hit)
     // header
-    let badge = tbox(card, rect(24.0, SHEET_H - 24.0 - 36.0, 36.0, 36.0), 11.0, t.accent_soft, with_alpha(t.accent, 0.35), 0.8)
-    let _ = tglyph(badge, rect(10.0, 10.0, 16.0, 16.0), if mode == "new" { "plus" } else { "pencil" }, "Bot editor", t.accent)
-    let _ = tlabel(card, rect(72.0, SHEET_H - 40.0, SHEET_W - 140.0, 24.0), if mode == "new" { "New bot" } else { "Edit bot" }, 18.0, 0.32, t.text, 0i64)
-    let _ = tlabel(card, rect(72.0, SHEET_H - 57.0, SHEET_W - 140.0, 16.0), if mode == "new" { "Name, role and a short description." } else { "Update this bot’s name, role or description." }, 11.0, 0.0, t.secondary, 0i64)
-    let close = ticon_button(card, rect(SHEET_W - 24.0 - 28.0, SHEET_H - 40.0, 28.0, 28.0), "xmark", "Close editor", t, false)
+    let badge = tbox(card, rect(24.0, SHEET_H - 16.0 - 32.0, 32.0, 32.0), 10.0, t.accent_soft, with_alpha(t.accent, 0.35), 0.8)
+    let _ = tglyph(badge, rect(8.0, 8.0, 16.0, 16.0), if mode == "new" { "plus" } else { "pencil" }, "Bot editor", t.accent)
+    let _ = tlabel(card, rect(66.0, SHEET_H - 32.0, 380.0, 24.0), if mode == "new" { "New bot" } else { "Edit bot" }, 18.0, 0.32, t.text, 0i64)
+    let _ = tlabel(card, rect(66.0, SHEET_H - 50.0, 460.0, 16.0), "Name, role and a look you can pin.", 11.0, 0.0, t.secondary, 0i64)
+    let close = ticon_button(card, rect(SHEET_W - 24.0 - 28.0, SHEET_H - 16.0 - 28.0, 28.0, 28.0), "xmark", "Close editor", t, false)
     ui_overlay_button(mut ui, "sheet-close", close)
     ui_overlay_focus(mut ui, "sheet-close", close, Option.None)
-    // name
-    let _ = tlabel(card, rect(24.0, 306.0, 200.0, 14.0), "NAME", 10.0, 0.30, t.secondary, 0i64)
-    let name_box = tbox(card, rect(24.0, 268.0, SHEET_W - 48.0, 32.0), 10.0, t.field, t.field_border, 0.8)
-    let name_field = tfield(name_box, rect(12.0, 6.5, SHEET_W - 72.0, 16.0), "lowercase, e.g. nova", "Bot name", 13.5, t.text)
+    // right column: profile fields
+    let col_x = 308.0
+    let col_w = SHEET_W - col_x - 24.0
+    let _ = tlabel(card, rect(col_x, SHEET_H - 56.0 - 14.0, 200.0, 14.0), "NAME", 10.0, 0.30, t.secondary, 0i64)
+    let name_y = SHEET_H - 70.0 - 28.0
+    let name_box = tbox(card, rect(col_x, name_y, col_w, 28.0), 9.0, t.field, t.field_border, 0.8)
+    let name_field = tfield(name_box, rect(11.0, 6.0, col_w - 22.0, 16.0), "lowercase, e.g. nova", "Bot name", 13.0, t.text)
     if !ui.sheet_name_text.is_empty() { Mac.value(name_field, ns(ui.sheet_name_text.clone())) }
     ui.sheet_name = Option.Some(name_field)
     ui_overlay_focus(mut ui, "sheet-name", name_box, Option.Some(name_field))
-    let _ = tlabel(card, rect(24.0, 248.0, SHEET_W - 48.0, 14.0), "lowercase a–z, 0–9, _ and - · up to 32", 10.0, 0.0, t.tertiary, 0i64)
-    // role
-    let _ = tlabel(card, rect(24.0, 226.0, 200.0, 14.0), "ROLE", 10.0, 0.30, t.secondary, 0i64)
-    let role_box = tbox(card, rect(24.0, 188.0, SHEET_W - 48.0, 32.0), 10.0, t.field, t.field_border, 0.8)
-    let role_field = tfield(role_box, rect(12.0, 6.5, SHEET_W - 72.0, 16.0), "what should they help with?", "Bot role", 13.5, t.text)
+    let _ = tlabel(card, rect(col_x, SHEET_H - 104.0 - 14.0, 200.0, 14.0), "ROLE", 10.0, 0.30, t.secondary, 0i64)
+    let role_y = SHEET_H - 118.0 - 28.0
+    let role_box = tbox(card, rect(col_x, role_y, col_w, 28.0), 9.0, t.field, t.field_border, 0.8)
+    let role_field = tfield(role_box, rect(11.0, 6.0, col_w - 22.0, 16.0), "what should they help with?", "Bot role", 13.0, t.text)
     if !ui.sheet_role_text.is_empty() { Mac.value(role_field, ns(ui.sheet_role_text.clone())) }
     ui.sheet_role = Option.Some(role_field)
     ui_overlay_focus(mut ui, "sheet-role", role_box, Option.Some(role_field))
-    // description
-    let _ = tlabel(card, rect(24.0, 164.0, 220.0, 14.0), "DESCRIPTION", 10.0, 0.30, t.secondary, 0i64)
-    let desc_box = tbox(card, rect(24.0, 84.0, SHEET_W - 48.0, 72.0), 10.0, t.field, t.field_border, 0.8)
-    let desc_field = tfield_wrap(desc_box, rect(12.0, 8.0, SHEET_W - 72.0, 56.0), "What should this bot do? (optional)", "Bot description", 13.0, t.text)
+    let _ = tlabel(card, rect(col_x, SHEET_H - 152.0 - 14.0, 220.0, 14.0), "DESCRIPTION", 10.0, 0.30, t.secondary, 0i64)
+    let desc_y = SHEET_H - 166.0 - 46.0
+    let desc_box = tbox(card, rect(col_x, desc_y, col_w, 46.0), 9.0, t.field, t.field_border, 0.8)
+    let desc_field = tfield_wrap(desc_box, rect(11.0, 6.0, col_w - 22.0, 34.0), "What should this bot do? (optional)", "Bot description", 12.5, t.text)
     if !ui.sheet_desc_text.is_empty() { Mac.value(desc_field, ns(ui.sheet_desc_text.clone())) }
     ui.sheet_desc = Option.Some(desc_field)
     ui_overlay_focus(mut ui, "sheet-desc", desc_box, Option.Some(desc_field))
+    let _ = tlabel(card, rect(col_x, SHEET_H - 224.0 - 14.0, 300.0, 14.0), "LOOK", 10.0, 0.30, t.secondary, 0i64)
+    let pstate = if mode == "edit" {
+        if find_agent(ui.agents.view_of(), ui.selected) is .Some(a) { mascot_state(ui, a, clock_now()) } else { "idle" }
+    } else { "idle" }
+    mascot_editor_build(mut ui, card, pstate, t)
     // error + buttons
-    let err_label = tlabel(card, rect(24.0, 58.0, SHEET_W - 48.0, 16.0), ui.sheet_error.clone(), 11.0, 0.0, t.danger, 0i64)
+    let err_label = tlabel(card, rect(col_x, SHEET_H - 400.0 - 16.0, col_w, 16.0), ui.sheet_error.clone(), 11.0, 0.0, t.danger, 0i64)
     chat.sheet_error_label = Option.Some(err_label)
-    let save_w = 140.0
-    let cancel_w = 84.0
+    let save_w = 148.0
+    let cancel_w = 88.0
     let save_x = SHEET_W - 24.0 - save_w
     let cancel_x = save_x - 8.0 - cancel_w
-    let cancel = tpill(card, rect(cancel_x, 18.0, cancel_w, 34.0), "Cancel", "", false, t, "Cancel")
-    let save = tpill(card, rect(save_x, 18.0, save_w, 34.0), if mode == "new" { "Create bot" } else { "Save changes" }, "", true, t, if mode == "new" { "Create bot" } else { "Save changes" })
+    let cancel = tpill(card, rect(cancel_x, 8.0, cancel_w, 32.0), "Cancel", "", false, t, "Cancel")
+    let save = tpill(card, rect(save_x, 8.0, save_w, 32.0), if mode == "new" { "Create bot" } else { "Save changes" }, "", true, t, if mode == "new" { "Create bot" } else { "Save changes" })
     ui_overlay_button(mut ui, "sheet-cancel", cancel)
     ui_overlay_button(mut ui, "sheet-save", save)
     ui_overlay_focus(mut ui, "sheet-cancel", cancel, Option.None)
@@ -127,11 +148,11 @@ fn open_sheet(mut chat: Chat, mut ui: UiState, mode: str, w: f64, h: f64) needs 
     ui.focus_key = "sheet-name"
 }
 
-fn palette_row(mut ui: UiState, row_id: str, agent: Agent, index: u64, selected: bool, doc_w: f64, t: Theme) -> ListRow needs { Mac } {
+fn palette_row(mut ui: UiState, row_id: str, agent: Agent, index: u64, selected: bool, doc_w: f64, t: Theme) -> ListRow needs { Mac, std.sys.Clock } {
     let h = 54.0
     let row = view(Mac.view(), rect(0.0, 0.0, doc_w, h))
     if selected { let _ = tbox(row, rect(4.0, 2.0, doc_w - 8.0, h - 4.0), 11.0, t.selected, t.divider, 0.7) }
-    let _ = sidebar_avatar(row, 14.0, 10.0, 34.0, agent.name, index, t)
+    let _ = sidebar_avatar(row, 12.0, 8.0, 38.0, agent.clone(), mascot_state(ui, agent.clone(), clock_now()), t, ui.motion)
     let _ = tlabel(row, rect(58.0, 27.0, doc_w - 76.0, 19.0), agent.name, 13.5, 0.28, t.text, 0i64)
     let sub = if !agent.role.is_empty() { agent.role.clone() } else if !agent.preview.is_empty() { first_line(agent.preview) } else { "Bot" }
     let _ = tlabel(row, rect(58.0, 10.0, doc_w - 76.0, 15.0), sub, 11.5, 0.0, t.secondary, 0i64)
@@ -143,7 +164,7 @@ fn palette_row(mut ui: UiState, row_id: str, agent: Agent, index: u64, selected:
     ListRow { id: row, h }
 }
 
-fn rebuild_palette(mut chat: Chat, mut ui: UiState, t: Theme) needs { Mac } {
+fn rebuild_palette(mut chat: Chat, mut ui: UiState, t: Theme) needs { Mac, std.sys.Clock } {
     if chat.palette_doc is .None { return }
     clear_hover(mut ui)
     clear_focus_ring(mut ui)
@@ -193,7 +214,7 @@ fn rebuild_palette(mut chat: Chat, mut ui: UiState, t: Theme) needs { Mac } {
     ui.mouse_valid = false
 }
 
-fn open_palette(mut chat: Chat, mut ui: UiState, w: f64, h: f64) needs { Mac } {
+fn open_palette(mut chat: Chat, mut ui: UiState, w: f64, h: f64) needs { Mac, std.sys.Clock } {
     close_overlay(mut chat, mut ui)
     let t = theme_for(ui.dark)
     ui.palette_open = true
@@ -230,7 +251,7 @@ fn layout_overlay(chat: Chat, w: f64, h: f64) needs { Mac } {
 
 test "overlay frames stay centred inside the minimum window" {
     let s = sheet_frame(720.0, 480.0)
-    assert s.x == 150.0 && s.y == 44.0 && s.w == 420.0
+    assert s.x == 10.0 && s.y == 2.0 && s.w == 700.0
     let p = palette_frame(720.0, 480.0)
     assert p.x == 110.0 && p.y == 30.0 && p.w == 500.0
 }

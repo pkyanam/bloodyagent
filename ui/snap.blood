@@ -103,6 +103,7 @@ pub fn dev_snapshot(args: Vec<str>) -> u8 needs { Mac, std.sys.Process, std.sys.
     let ui = default_ui(advanced, dark)
     ui.tab = tab
     ui.focus_key = "composer"
+    ui.motion = has_flag(args.clone(), "--motion")
     let chat = create_chat(app, dark)
     let appearance_name = if dark { "NSAppearanceNameDarkAqua" } else { "NSAppearanceNameAqua" }
     Mac.set_appearance(chat.window, Mac.named(Mac.appearance(), ns(appearance_name)))
@@ -209,6 +210,27 @@ fn selftest_steps(mut ui: UiState, mut chat: Chat, mut jobs: CoreJobs, dir: str,
     if !fill_field(ui, 0u64, "wren2") || !fill_field(ui, 1u64, "QA lead") || !fill_field(ui, 2u64, "Keeps checks green") { return 15u8 }
     let _ = act(mut ui, mut chat, mut jobs, dir, "sheet-save", w, h)
     if !has_agent(ui.agents.view_of(), "wren2") || has_agent(ui.agents.view_of(), "wren") || ui.selected != "wren2" { return 16u8 }
+    let _ = act(mut ui, mut chat, mut jobs, dir, "edit-bot", w, h)
+    let _ = act(mut ui, mut chat, mut jobs, dir, "look-next:0", w, h)
+    if ui.mascot_code.len() != 7u64 || ui.focus_key != "look-next:0" { return 29u8 }
+    let _ = act(mut ui, mut chat, mut jobs, dir, "look-shuffle", w, h)
+    let shuffled = ui.mascot_code.clone()
+    if shuffled.len() != 7u64 { return 30u8 }
+    let _ = act(mut ui, mut chat, mut jobs, dir, "look-reset", w, h)
+    if !ui.mascot_code.is_empty() { return 31u8 }
+    let _ = act(mut ui, mut chat, mut jobs, dir, "look-next:1", w, h)
+    if ui.mascot_code.len() != 7u64 { return 32u8 }
+    let want_look = ui.mascot_code.clone()
+    let _ = act(mut ui, mut chat, mut jobs, dir, "sheet-save", w, h)
+    if !ui.sheet.is_empty() { return 33u8 }
+    let saved_agent = find_agent(ui.agents.view_of(), "wren2")
+    if saved_agent is .None { return 34u8 }
+    if saved_agent is .Some(a) { if a.look != want_look { return 35u8 } }
+    let _ = act(mut ui, mut chat, mut jobs, dir, "edit-bot", w, h)
+    let _ = act(mut ui, mut chat, mut jobs, dir, "look-reset", w, h)
+    let _ = act(mut ui, mut chat, mut jobs, dir, "sheet-save", w, h)
+    let cleared_agent = find_agent(ui.agents.view_of(), "wren2")
+    if cleared_agent is .Some(a) { if !a.look.is_empty() { return 36u8 } }
     let _ = act(mut ui, mut chat, mut jobs, dir, "tab:0", w, h)
     if !fill_field(ui, 3u64, "tone") || !fill_field(ui, 4u64, "calm") { return 17u8 }
     let _ = act(mut ui, mut chat, mut jobs, dir, "mem-save", w, h)

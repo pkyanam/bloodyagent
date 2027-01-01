@@ -8,6 +8,22 @@ Renaming closes any pending approval request for the old bot name so it cannot b
 the new name; editing a bot in place keeps only its own request. `agent list` includes the
 description, last message preview and time for the chat window.
 
+Every teammate has a deterministic mascot drawn from its permanent bot id (the id of the event that
+first created it), never from its name, so renaming or editing keeps the same face. `agent look NAME CODE`
+pins any subset of body, colour, eyes, detail and finish with one short code such as `1-492*1`
+(`*` leaves that part to the seed; `auto` resets). The editor shows a 256 pt live preview with part
+pickers, Shuffle and Reset to the original auto look. Within a workspace, new bots avoid repeating
+another bot's body silhouette and never share a complete look. `bloody agent mascot NAME --svg`
+prints the same generator's static SVG for a bot (`--size`, `--state`, `--look` optional). Mascot
+states come only from journal and app state: idle, working, waiting for approval, done, error and
+asleep after 15 minutes without activity. Motion stops when the window is hidden or minimised, when
+the app is in the background, and when Reduce Motion is on.
+
+```sh
+bloody agent look ivy 1-492*1
+bloody agent mascot ivy --svg --size 256 > ivy.svg
+```
+
 Approvals are never triggered by text. Only a direct user command (`bloody approve ID` or `/approve ID`
 typed in the requesting bot's own chat) can approve an open one-time request within its five-minute
 window; the parser checks the request id, kind, expiry and chat owner, and the request is removed on

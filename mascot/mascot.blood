@@ -1,0 +1,1035 @@
+namespace mascot
+
+pub const VERSION: str = "1"
+pub const NB: u64 = 12
+pub const NC: u64 = 10
+pub const NE: u64 = 10
+pub const ND: u64 = 10
+pub const NF: u64 = 4
+
+@derive(Copy, Eq)
+pub struct Look {
+    pub body: u64
+    pub color: u64
+    pub eyes: u64
+    pub detail: u64
+    pub finish: u64
+}
+
+@derive(Copy, Eq)
+pub struct Pins {
+    pub body: i64
+    pub color: i64
+    pub eyes: i64
+    pub detail: i64
+    pub finish: i64
+}
+
+const ALPHA: str = "0123456789abcdefghjkmnpqrstvwxyz"
+const SALT: u64 = 0x51A7E5C0FFEE1234
+
+@overflow(wrap)
+pub fn mix(z0: u64) -> u64 {
+    let z = z0 + 0x9E3779B97F4A7C15
+    let a = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+    let b = (a ^ (a >> 27)) * 0x94D049BB133111EB
+    b ^ (b >> 31)
+}
+
+pub fn auto_pins() -> Pins {
+    Pins { body: -1, color: -1, eyes: -1, detail: -1, finish: -1 }
+}
+
+fn alpha_val(byte: u8) -> i64 {
+    let i = 0u64
+    while i < 32u64 {
+        if ALPHA.byte(i) == byte { return i.to_i64() }
+        i += 1u64
+    }
+    -2
+}
+
+fn slot_count(slot: u64) -> u64 {
+    if slot == 0u64 { return NB }
+    if slot == 1u64 { return NC }
+    if slot == 2u64 { return NE }
+    if slot == 3u64 { return ND }
+    NF
+}
+
+pub fn parse_code(code: str) -> Option<Pins> {
+    if code.is_empty() { return .Some(auto_pins()) }
+    if code.len() != 7u64 { return .None }
+    if code.byte(0u64) != 49u8 || code.byte(1u64) != 45u8 { return .None }
+    let out = auto_pins()
+    let slots: [i64; 0] = []
+    let _ = slots
+    let vals: Vec<i64> = []
+    for i in 0u64..5u64 {
+        let b = code.byte(i + 2u64)
+        if b == 42u8 { vals.push(-1) } else {
+            let v = alpha_val(b)
+            if v < 0 || v.to_u64() >= slot_count(i) { return .None }
+            vals.push(v)
+        }
+    }
+    out.body = vals[0]
+    out.color = vals[1]
+    out.eyes = vals[2]
+    out.detail = vals[3]
+    out.finish = vals[4]
+    .Some(out)
+}
+
+fn alpha_char(v: i64) -> str {
+    std.text.from_scalar(ALPHA.byte(v.to_u64()).to_u32())
+}
+
+fn slot_char(slot: u64, v: i64) -> str {
+    if v < 0 || v.to_u64() >= slot_count(slot) { return "*" }
+    alpha_char(v)
+}
+
+pub fn format_code(p: Pins) -> str {
+    if p.body < 0 && p.color < 0 && p.eyes < 0 && p.detail < 0 && p.finish < 0 { return "" }
+    "1-${slot_char(0u64, p.body)}${slot_char(1u64, p.color)}${slot_char(2u64, p.eyes)}${slot_char(3u64, p.detail)}${slot_char(4u64, p.finish)}"
+}
+
+pub fn pin_get(p: Pins, part: u64) -> i64 {
+    if part == 0u64 { return p.body }
+    if part == 1u64 { return p.color }
+    if part == 2u64 { return p.eyes }
+    if part == 3u64 { return p.detail }
+    p.finish
+}
+
+fn pin_put(p: Pins, part: u64, v: i64) -> Pins {
+    let out = p
+    if part == 0u64 { out.body = v }
+    if part == 1u64 { out.color = v }
+    if part == 2u64 { out.eyes = v }
+    if part == 3u64 { out.detail = v }
+    if part == 4u64 { out.finish = v }
+    out
+}
+
+pub fn set_pin(code: str, part: u64, val: i64) -> str {
+    let p = parse_code(code) ?? auto_pins()
+    let v = if val < 0 { -1 } else { val % slot_count(part).to_i64() }
+    format_code(pin_put(p, part, v))
+}
+
+pub fn base_look(seed: u64) -> Look {
+    let x0 = mix(seed ^ SALT)
+    let body = x0 % NB
+    let x1 = mix(x0 ^ 0xA4093822299F31D0)
+    let color = x1 % NC
+    let x2 = mix(x1 ^ 0x082EFA98EC4E6C89)
+    let eyes = x2 % NE
+    let x3 = mix(x2 ^ 0x452821E638D01377)
+    let detail = x3 % ND
+    let x4 = mix(x3 ^ 0xBE5466CF34E90C6C)
+    let finish = x4 % NF
+    Look { body, color, eyes, detail, finish }
+}
+
+pub fn resolve(seed: u64, pins: Pins) -> Look {
+    let l = base_look(seed)
+    if pins.body >= 0 { l.body = pins.body.to_u64() }
+    if pins.color >= 0 { l.color = pins.color.to_u64() }
+    if pins.eyes >= 0 { l.eyes = pins.eyes.to_u64() }
+    if pins.detail >= 0 { l.detail = pins.detail.to_u64() }
+    if pins.finish >= 0 { l.finish = pins.finish.to_u64() }
+    l
+}
+
+pub fn pins_of(l: Look) -> Pins {
+    Pins { body: l.body.to_i64(), color: l.color.to_i64(), eyes: l.eyes.to_i64(), detail: l.detail.to_i64(), finish: l.finish.to_i64() }
+}
+
+pub fn look_for(seed: u64, code: str) -> Look {
+    resolve(seed, parse_code(code) ?? auto_pins())
+}
+
+pub fn look_eq(a: Look, b: Look) -> bool {
+    a.body == b.body && a.color == b.color && a.eyes == b.eyes && a.detail == b.detail && a.finish == b.finish
+}
+
+fn used_look(used: [Look], l: Look) -> bool {
+    for u in used { if look_eq(u, l) { return true } }
+    false
+}
+
+fn used_body(used: [Look], body: u64) -> bool {
+    for u in used { if u.body == body { return true } }
+    false
+}
+
+pub fn assign(base: Look, used: [Look]) -> (Look, str) {
+    if !used_look(used, base) && !used_body(used, base.body) { return (base, "") }
+    for k in 1u64..NB {
+        let b = (base.body + k) % NB
+        if used_body(used, b) { continue }
+        let cand = Look { body: b, ..base }
+        if used_look(used, cand) { continue }
+        return (cand, set_pin("", 0u64, b.to_i64()))
+    }
+    for k in 0u64..NB * ND {
+        let b = (base.body + k) % NB
+        let d = (base.detail + k / NB) % ND
+        let cand = Look { body: b, detail: d, ..base }
+        if !used_look(used, cand) {
+            let code = set_pin(set_pin("", 0u64, b.to_i64()), 3u64, d.to_i64())
+            return (cand, code)
+        }
+    }
+    (base, "")
+}
+
+pub fn body_name(i: u64) -> str {
+    if i == 0u64 { return "Teardrop" }
+    if i == 1u64 { return "Bulb" }
+    if i == 2u64 { return "Twin" }
+    if i == 3u64 { return "Lancet" }
+    if i == 4u64 { return "Puddle" }
+    if i == 5u64 { return "Cut" }
+    if i == 6u64 { return "Flask" }
+    if i == 7u64 { return "Curl" }
+    if i == 8u64 { return "Crown" }
+    if i == 9u64 { return "Urn" }
+    if i == 10u64 { return "Comet" }
+    "Shield"
+}
+
+pub fn color_name(i: u64) -> str {
+    if i == 0u64 { return "Cobalt" }
+    if i == 1u64 { return "Teal" }
+    if i == 2u64 { return "Plum" }
+    if i == 3u64 { return "Amber" }
+    if i == 4u64 { return "Olive" }
+    if i == 5u64 { return "Cyan" }
+    if i == 6u64 { return "Moss" }
+    if i == 7u64 { return "Indigo" }
+    if i == 8u64 { return "Sand" }
+    "Tangerine"
+}
+
+pub fn eyes_name(i: u64) -> str {
+    if i == 0u64 { return "Beads" }
+    if i == 1u64 { return "Pills" }
+    if i == 2u64 { return "Lenses" }
+    if i == 3u64 { return "Visor" }
+    if i == 4u64 { return "Arcs" }
+    if i == 5u64 { return "Wink" }
+    if i == 6u64 { return "Bolts" }
+    if i == 7u64 { return "Cyclops" }
+    if i == 8u64 { return "Dashes" }
+    "Diamonds"
+}
+
+pub fn detail_name(i: u64) -> str {
+    if i == 0u64 { return "Plain" }
+    if i == 1u64 { return "Antenna" }
+    if i == 2u64 { return "Valve" }
+    if i == 3u64 { return "Halo" }
+    if i == 4u64 { return "Funnel" }
+    if i == 5u64 { return "Fins" }
+    if i == 6u64 { return "Bolts" }
+    if i == 7u64 { return "Handle" }
+    if i == 8u64 { return "Plate" }
+    "Gauge"
+}
+
+pub fn finish_name(i: u64) -> str {
+    if i == 0u64 { return "Steel" }
+    if i == 1u64 { return "Gunmetal" }
+    if i == 2u64 { return "Brass" }
+    "Copper"
+}
+
+pub fn part_count(part: u64) -> u64 {
+    if part == 0u64 { return NB }
+    if part == 1u64 { return NC }
+    if part == 2u64 { return NE }
+    if part == 3u64 { return ND }
+    NF
+}
+
+pub fn part_label(part: u64) -> str {
+    if part == 0u64 { return "Body" }
+    if part == 1u64 { return "Color" }
+    if part == 2u64 { return "Eyes" }
+    if part == 3u64 { return "Detail" }
+    "Finish"
+}
+
+pub fn part_name(part: u64, i: u64) -> str {
+    if part == 0u64 { return body_name(i) }
+    if part == 1u64 { return color_name(i) }
+    if part == 2u64 { return eyes_name(i) }
+    if part == 3u64 { return detail_name(i) }
+    finish_name(i)
+}
+
+pub fn part_value(l: Look, part: u64) -> u64 {
+    if part == 0u64 { return l.body }
+    if part == 1u64 { return l.color }
+    if part == 2u64 { return l.eyes }
+    if part == 3u64 { return l.detail }
+    l.finish
+}
+
+pub fn describe(l: Look) -> str {
+    "${color_name(l.color)} ${body_name(l.body)} · ${eyes_name(l.eyes)} · ${detail_name(l.detail)} · ${finish_name(l.finish)}"
+}
+
+pub const S_IDLE: u64 = 0
+pub const S_WORKING: u64 = 1
+pub const S_WAITING: u64 = 2
+pub const S_DONE: u64 = 3
+pub const S_ERROR: u64 = 4
+pub const S_ASLEEP: u64 = 5
+
+pub fn state_index(name: str) -> Option<u64> {
+    if name == "idle" { return .Some(S_IDLE) }
+    if name == "working" { return .Some(S_WORKING) }
+    if name == "waiting" { return .Some(S_WAITING) }
+    if name == "done" { return .Some(S_DONE) }
+    if name == "error" { return .Some(S_ERROR) }
+    if name == "asleep" { return .Some(S_ASLEEP) }
+    .None
+}
+
+pub fn state_name(s: u64) -> str {
+    if s == S_WORKING { return "working" }
+    if s == S_WAITING { return "waiting" }
+    if s == S_DONE { return "done" }
+    if s == S_ERROR { return "error" }
+    if s == S_ASLEEP { return "asleep" }
+    "idle"
+}
+
+// ----- Palette -----
+
+@derive(Copy)
+pub struct Rgb {
+    pub r: u8
+    pub g: u8
+    pub b: u8
+}
+
+fn rgb(r: u8, g: u8, b: u8) -> Rgb { Rgb { r, g, b } }
+
+pub const ROLE_BODY: u8 = 0
+pub const ROLE_LIGHT: u8 = 1
+pub const ROLE_SHADE: u8 = 2
+pub const ROLE_INK: u8 = 3
+pub const ROLE_PAPER: u8 = 4
+pub const ROLE_METAL: u8 = 5
+pub const ROLE_METAL_DARK: u8 = 6
+pub const ROLE_METAL_EDGE: u8 = 7
+pub const ROLE_RED: u8 = 8
+pub const ROLE_RED_DARK: u8 = 9
+pub const NO_ROLE: u8 = 255
+
+fn body_rgb(i: u64) -> (Rgb, Rgb, Rgb) {
+    if i == 0u64 { return (rgb(64, 104, 216), rgb(126, 156, 240), rgb(41, 70, 158)) }
+    if i == 1u64 { return (rgb(31, 154, 147), rgb(92, 201, 192), rgb(17, 106, 102)) }
+    if i == 2u64 { return (rgb(140, 85, 199), rgb(185, 139, 232), rgb(99, 54, 154)) }
+    if i == 3u64 { return (rgb(226, 154, 45), rgb(246, 198, 103), rgb(178, 114, 26)) }
+    if i == 4u64 { return (rgb(142, 154, 43), rgb(189, 199, 94), rgb(102, 111, 23)) }
+    if i == 5u64 { return (rgb(43, 159, 194), rgb(111, 200, 226), rgb(24, 112, 141)) }
+    if i == 6u64 { return (rgb(59, 155, 95), rgb(111, 207, 143), rgb(35, 112, 63)) }
+    if i == 7u64 { return (rgb(91, 91, 192), rgb(142, 142, 230), rgb(59, 59, 140)) }
+    if i == 8u64 { return (rgb(198, 149, 91), rgb(227, 188, 133), rgb(148, 107, 56)) }
+    (rgb(224, 112, 46), rgb(245, 163, 108), rgb(169, 75, 23))
+}
+
+fn finish_rgb(i: u64) -> (Rgb, Rgb, Rgb, Rgb) {
+    if i == 1u64 { return (rgb(106, 113, 128), rgb(70, 76, 89), rgb(31, 35, 44), rgb(185, 194, 210)) }
+    if i == 2u64 { return (rgb(217, 174, 92), rgb(166, 125, 50), rgb(74, 54, 18), rgb(246, 223, 166)) }
+    if i == 3u64 { return (rgb(200, 122, 85), rgb(148, 82, 58), rgb(71, 36, 26), rgb(240, 176, 145)) }
+    (rgb(215, 220, 229), rgb(167, 175, 190), rgb(58, 64, 80), rgb(247, 249, 252))
+}
+
+pub fn rgb_at(role: u8, look: Look) -> Rgb {
+    if role == ROLE_INK { return rgb(23, 23, 31) }
+    if role == ROLE_PAPER { return rgb(255, 249, 243) }
+    if role == ROLE_RED { return rgb(244, 42, 70) }
+    if role == ROLE_RED_DARK { return rgb(179, 21, 48) }
+    if role == ROLE_BODY {
+        let t = body_rgb(look.color)
+        return t.0
+    }
+    if role == ROLE_LIGHT {
+        let t = body_rgb(look.color)
+        return t.1
+    }
+    if role == ROLE_SHADE {
+        let t = body_rgb(look.color)
+        return t.2
+    }
+    let f = finish_rgb(look.finish)
+    if role == ROLE_METAL { return f.0 }
+    if role == ROLE_METAL_DARK { return f.1 }
+    f.2
+}
+
+fn hex_digit(v: u8) -> str {
+    let n = v & 15u8
+    if n < 10u8 { return "${n}" }
+    std.text.from_scalar((55u8 + n).to_u32())
+}
+
+pub fn hex(rgb: Rgb) -> str {
+    "#${hex_digit(rgb.r >> 4u8)}${hex_digit(rgb.r & 15u8)}${hex_digit(rgb.g >> 4u8)}${hex_digit(rgb.g & 15u8)}${hex_digit(rgb.b >> 4u8)}${hex_digit(rgb.b & 15u8)}"
+}
+
+// ----- Geometry -----
+
+pub struct Part {
+    pub fill: u8
+    pub stroke: u8
+    pub width: i64
+    pub anim: u8
+    pub alpha: u8
+    pub d: str
+}
+
+fn fillp(role: u8, anim: u8, move d: str) -> Part { Part { fill: role, stroke: NO_ROLE, width: 0, anim, alpha: 100, d } }
+fn strokep(role: u8, width: i64, anim: u8, move d: str) -> Part { Part { fill: NO_ROLE, stroke: role, width, anim, alpha: 100, d } }
+fn bothp(fill: u8, stroke: u8, width: i64, anim: u8, move d: str) -> Part { Part { fill, stroke, width, anim, alpha: 100, d } }
+fn dim(move p: Part, a: u8) -> Part { let q = p
+ q.alpha = a
+ q }
+
+pub fn circle_path(cx: i64, cy: i64, r: i64) -> str {
+    let k = r * 552 / 1000
+    "M ${cx + r} ${cy} C ${cx + r} ${cy + k} ${cx + k} ${cy + r} ${cx} ${cy + r} C ${cx - k} ${cy + r} ${cx - r} ${cy + k} ${cx - r} ${cy} C ${cx - r} ${cy - k} ${cx - k} ${cy - r} ${cx} ${cy - r} C ${cx + k} ${cy - r} ${cx + r} ${cy - k} ${cx + r} ${cy} Z"
+}
+
+pub fn ellipse_path(cx: i64, cy: i64, rx: i64, ry: i64) -> str {
+    let kx = rx * 552 / 1000
+    let ky = ry * 552 / 1000
+    "M ${cx + rx} ${cy} C ${cx + rx} ${cy + ky} ${cx + kx} ${cy + ry} ${cx} ${cy + ry} C ${cx - kx} ${cy + ry} ${cx - rx} ${cy + ky} ${cx - rx} ${cy} C ${cx - rx} ${cy - ky} ${cx - kx} ${cy - ry} ${cx} ${cy - ry} C ${cx + kx} ${cy - ry} ${cx + rx} ${cy - ky} ${cx + rx} ${cy} Z"
+}
+
+pub fn rrect_path(x: i64, y: i64, w: i64, h: i64, r0: i64) -> str {
+    let r = if r0 * 2 > w { w / 2 } else { r0 }
+    let r1 = if r * 2 > h { h / 2 } else { r }
+    let k = r1 * 448 / 1000
+    let kx = r * 448 / 1000
+    let x2 = x + w
+    let y2 = y + h
+    "M ${x + r} ${y} L ${x2 - r} ${y} C ${x2 - r + kx} ${y} ${x2} ${y + k - kx} ${x2} ${y + r1} L ${x2} ${y2 - r1} C ${x2} ${y2 - r1 + k} ${x2 - r + kx} ${y2} ${x2 - r} ${y2} L ${x + r} ${y2} C ${x + r - kx} ${y2} ${x} ${y2 - r1 + k} ${x} ${y2 - r1} L ${x} ${y + r1} C ${x} ${y + r1 - k} ${x + r - kx} ${y} ${x + r} ${y} Z"
+}
+
+pub fn hex_path(cx: i64, cy: i64, r: i64) -> str {
+    let h = r * 866 / 1000
+    let half = r / 2
+    "M ${cx - r} ${cy} L ${cx - half} ${cy - h} L ${cx + half} ${cy - h} L ${cx + r} ${cy} L ${cx + half} ${cy + h} L ${cx - half} ${cy + h} Z"
+}
+
+pub fn poly_path(pts: [i64]) -> str {
+    let out = ""
+    let i = 0u64
+    while i + 1u64 < pts.len() {
+        let cmd = if i == 0u64 { "M" } else { "L" }
+        out.push("${cmd} ${pts[i]} ${pts[i + 1u64]} ")
+        i += 2u64
+    }
+    out.push("Z")
+    out
+}
+
+fn line_d(x1: i64, y1: i64, x2: i64, y2: i64) -> str {
+    "M ${x1} ${y1} L ${x2} ${y2}"
+}
+
+pub fn gear_path(cx: i64, cy: i64, ro: i64, ri: i64) -> str {
+    let ox: [i64] = [1000, 707, 0, -707, -1000, -707, 0, 707]
+    let oy: [i64] = [0, 707, 1000, 707, 0, -707, -1000, -707]
+    let ix: [i64] = [924, 383, -383, -924, -924, -383, 383, 924]
+    let iy: [i64] = [383, 924, 924, 383, -383, -924, -924, -383]
+    let out = ""
+    for i in 0u64..8u64 {
+        let px = cx + ox[i] * ro / 1000
+        let py = cy + oy[i] * ro / 1000
+        let qx = cx + ix[i] * ri / 1000
+        let qy = cy + iy[i] * ri / 1000
+        let cmd = if i == 0u64 { "M" } else { "L" }
+        out.push("${cmd} ${px} ${py} L ${qx} ${qy} ")
+    }
+    out.push("Z")
+    out
+}
+
+fn sc(v: i64, k: i64) -> i64 { v * k / 1000 }
+
+fn core_path(cx: i64, cy: i64, k: i64) -> str {
+    let w = sc(56, k)
+    let h = sc(78, k)
+    let t = sc(20, k)
+    let c = sc(32, k)
+    "M ${cx} ${cy - h} C ${cx + t} ${cy - h + c} ${cx + w} ${cy - c / 2} ${cx + w} ${cy + sc(26, k)} C ${cx + w} ${cy + sc(56, k)} ${cx + c} ${cy + sc(74, k)} ${cx} ${cy + sc(74, k)} C ${cx - c} ${cy + sc(74, k)} ${cx - w} ${cy + sc(56, k)} ${cx - w} ${cy + sc(26, k)} C ${cx - w} ${cy - c / 2} ${cx - t} ${cy - h + c} ${cx} ${cy - h} Z"
+}
+
+// ----- Bodies -----
+
+pub struct Face {
+    pub fx: i64
+    pub ey: i64
+    pub gap: i64
+    pub core_x: i64
+    pub core_y: i64
+    pub nx: i64
+    pub ny: i64
+    pub lx: i64
+    pub ly: i64
+    pub rx: i64
+    pub ry: i64
+    pub hx: i64
+    pub hy: i64
+    pub shine: str
+}
+
+pub fn body_path(i: u64) -> str {
+    if i == 0u64 { return "M 500 140 C 545 300 830 430 830 640 C 830 810 690 930 500 930 C 310 930 170 810 170 640 C 170 430 455 300 500 140 Z" }
+    if i == 1u64 { return "M 500 280 C 710 280 850 420 850 610 C 850 800 700 940 500 940 C 300 940 150 800 150 610 C 150 420 290 280 500 280 Z" }
+    if i == 2u64 { return "M 300 160 C 330 320 430 380 500 430 C 560 360 670 320 700 160 C 760 330 880 440 870 640 C 860 820 690 930 500 930 C 310 930 140 820 130 640 C 120 440 240 330 300 160 Z" }
+    if i == 3u64 { return "M 500 110 C 555 290 700 460 700 640 C 700 820 610 950 500 950 C 390 950 300 820 300 640 C 300 460 445 290 500 110 Z" }
+    if i == 4u64 { return "M 500 330 C 640 310 880 430 880 630 C 880 810 710 920 500 920 C 290 920 120 810 120 630 C 120 430 360 310 500 330 Z" }
+    if i == 5u64 { return "M 500 130 L 670 330 L 820 560 L 780 780 L 640 930 L 360 930 L 220 780 L 180 560 L 330 330 Z" }
+    if i == 6u64 { return "M 400 250 L 600 250 L 600 370 C 750 410 850 520 850 660 C 850 820 700 930 500 930 C 300 930 150 820 150 660 C 150 520 250 410 400 370 Z" }
+    if i == 7u64 { return "M 790 130 C 720 260 690 380 680 500 C 740 600 740 760 640 860 C 540 950 330 950 220 850 C 110 750 140 590 260 500 C 360 425 500 380 600 270 C 660 210 710 160 790 130 Z" }
+    if i == 8u64 { return "M 250 330 L 330 140 L 430 290 L 520 120 L 610 290 L 710 150 L 770 350 C 860 450 880 580 860 680 C 820 840 680 930 500 930 C 310 930 150 840 130 680 C 110 560 150 430 250 330 Z" }
+    if i == 9u64 { return "M 320 250 C 430 200 570 200 680 250 C 810 300 880 430 840 560 C 800 670 680 700 660 810 L 660 910 L 340 910 L 340 810 C 320 700 200 670 160 560 C 120 430 190 300 320 250 Z" }
+    if i == 10u64 { return "M 590 140 C 720 240 850 410 860 590 C 870 800 700 930 500 930 C 350 930 230 840 230 720 C 230 630 300 600 360 540 C 420 480 450 340 520 220 C 540 180 560 150 590 140 Z" }
+    "M 250 260 L 750 260 C 810 260 850 300 840 360 C 800 620 680 930 500 930 C 320 930 200 620 160 360 C 150 300 190 260 250 260 Z"
+}
+
+pub fn face_for(i: u64) -> Face {
+    if i == 0u64 { return Face { fx: 500, ey: 640, gap: 115, core_x: 500, core_y: 790, nx: 500, ny: 165, lx: 210, ly: 560, rx: 790, ry: 560, hx: 660, hy: 760, shine: "M 300 580 C 306 470 400 380 470 290" } }
+    if i == 1u64 { return Face { fx: 500, ey: 620, gap: 130, core_x: 500, core_y: 810, nx: 500, ny: 300, lx: 175, ly: 600, rx: 825, ry: 600, hx: 680, hy: 770, shine: "M 300 520 C 310 440 380 380 450 360" } }
+    if i == 2u64 { return Face { fx: 500, ey: 660, gap: 150, core_x: 500, core_y: 815, nx: 300, ny: 185, lx: 170, ly: 610, rx: 830, ry: 610, hx: 700, hy: 780, shine: "M 250 600 C 250 510 300 440 360 390" } }
+    if i == 3u64 { return Face { fx: 500, ey: 650, gap: 92, core_x: 500, core_y: 820, nx: 500, ny: 135, lx: 335, ly: 590, rx: 665, ry: 590, hx: 610, hy: 790, shine: "M 380 580 C 390 480 450 380 490 290" } }
+    if i == 4u64 { return Face { fx: 500, ey: 650, gap: 165, core_x: 500, core_y: 805, nx: 500, ny: 345, lx: 150, ly: 610, rx: 850, ry: 610, hx: 690, hy: 770, shine: "M 250 580 C 290 490 380 450 470 420" } }
+    if i == 5u64 { return Face { fx: 500, ey: 640, gap: 120, core_x: 500, core_y: 800, nx: 500, ny: 150, lx: 215, ly: 580, rx: 785, ry: 580, hx: 660, hy: 770, shine: "M 330 480 L 420 350" } }
+    if i == 6u64 { return Face { fx: 500, ey: 660, gap: 125, core_x: 500, core_y: 810, nx: 500, ny: 230, lx: 215, ly: 600, rx: 785, ry: 600, hx: 670, hy: 780, shine: "M 290 610 C 300 520 360 470 420 440" } }
+    if i == 7u64 { return Face { fx: 450, ey: 690, gap: 116, core_x: 440, core_y: 828, nx: 790, ny: 145, lx: 155, ly: 700, rx: 730, ry: 700, hx: 590, hy: 810, shine: "M 255 705 C 262 615 330 548 408 505" } }
+    if i == 8u64 { return Face { fx: 500, ey: 650, gap: 125, core_x: 500, core_y: 815, nx: 520, ny: 150, lx: 175, ly: 630, rx: 835, ry: 630, hx: 670, hy: 790, shine: "M 300 590 C 300 520 330 470 380 420" } }
+    if i == 9u64 { return Face { fx: 500, ey: 560, gap: 125, core_x: 500, core_y: 760, nx: 500, ny: 230, lx: 185, ly: 540, rx: 815, ry: 540, hx: 660, hy: 690, shine: "M 280 520 C 280 430 340 360 420 320" } }
+    if i == 10u64 { return Face { fx: 540, ey: 640, gap: 110, core_x: 530, core_y: 810, nx: 585, ny: 165, lx: 250, ly: 650, rx: 830, ry: 580, hx: 690, hy: 760, shine: "M 400 640 C 420 560 470 460 510 340" } }
+    Face { fx: 500, ey: 560, gap: 135, core_x: 500, core_y: 790, nx: 500, ny: 240, lx: 185, ly: 400, rx: 815, ry: 400, hx: 650, hy: 720, shine: "M 280 440 C 270 380 290 330 330 310" }
+}
+
+// ----- Face -----
+
+const ANIM_NONE: u8 = 0
+const ANIM_EYE: u8 = 1
+const ANIM_CORE: u8 = 2
+const ANIM_RING: u8 = 3
+const ANIM_GEAR: u8 = 4
+const ANIM_BUBBLE: u8 = 5
+
+fn arc_up(cx: i64, cy: i64, es: i64) -> str {
+    let h = sc(60, es)
+    let up = sc(52, es)
+    let dn = sc(20, es)
+    "M ${cx - h} ${cy + dn} C ${cx - sc(34, es)} ${cy - up} ${cx + sc(34, es)} ${cy - up} ${cx + h} ${cy + dn}"
+}
+
+fn arc_down(cx: i64, cy: i64, es: i64) -> str {
+    let h = sc(58, es)
+    let dn = sc(42, es)
+    let up = sc(10, es)
+    "M ${cx - h} ${cy - up} C ${cx - sc(32, es)} ${cy + dn} ${cx + sc(32, es)} ${cy + dn} ${cx + h} ${cy - up}"
+}
+
+fn add_bead(mut parts: Vec<Part>, cx: i64, cy: i64, es: i64, lod: u64) {
+    let r = sc(58, es)
+    parts.push(fillp(ROLE_INK, ANIM_EYE, circle_path(cx, cy, r)))
+    if lod >= 2u64 {
+        parts.push(fillp(ROLE_PAPER, ANIM_EYE, circle_path(cx - sc(18, es), cy - sc(20, es), sc(17, es))))
+    }
+}
+
+fn add_eye_kind(mut parts: Vec<Part>, kind: u64, cx: i64, cy: i64, es: i64, lod: u64) {
+    if kind == 0u64 {
+        add_bead(mut parts, cx, cy, es, lod)
+    } else if kind == 1u64 {
+        let w = sc(34, es)
+        let hh = sc(82, es)
+        parts.push(fillp(ROLE_INK, ANIM_EYE, rrect_path(cx - w, cy - hh, w * 2, hh * 2, w)))
+        if lod >= 2u64 {
+            parts.push(fillp(ROLE_PAPER, ANIM_EYE, rrect_path(cx - sc(20, es), cy - sc(52, es), sc(16, es), sc(34, es), sc(8, es))))
+        }
+    } else if kind == 2u64 {
+        let r = sc(68, es)
+        parts.push(bothp(ROLE_PAPER, ROLE_INK, sc(30, es), ANIM_EYE, circle_path(cx, cy, r)))
+        parts.push(fillp(ROLE_INK, ANIM_EYE, circle_path(cx, cy + sc(2, es), sc(30, es))))
+        if lod >= 2u64 {
+            parts.push(fillp(ROLE_PAPER, ANIM_EYE, circle_path(cx - sc(11, es), cy - sc(10, es), sc(10, es))))
+        }
+    } else if kind == 4u64 {
+        parts.push(strokep(ROLE_INK, sc(36, es), ANIM_EYE, arc_up(cx, cy, es)))
+    } else if kind == 6u64 {
+        let r = sc(68, es)
+        parts.push(bothp(ROLE_INK, ROLE_INK, sc(0, es), ANIM_EYE, hex_path(cx, cy, r)))
+        if lod >= 1u64 {
+            parts.push(fillp(ROLE_PAPER, ANIM_EYE, circle_path(cx, cy, sc(20, es))))
+        }
+    } else if kind == 8u64 {
+        let w = sc(62, es)
+        let hh = sc(22, es)
+        parts.push(fillp(ROLE_INK, ANIM_EYE, rrect_path(cx - w, cy - hh, w * 2, hh * 2, hh)))
+    } else if kind == 9u64 {
+        let r = sc(72, es)
+        let w = sc(62, es)
+        parts.push(fillp(ROLE_INK, ANIM_EYE, poly_path([cx, cy - r, cx + w, cy, cx, cy + r, cx - w, cy])))
+    } else if kind == 10u64 {
+        let d = sc(52, es)
+        let w = sc(38, es)
+        parts.push(strokep(ROLE_INK, w, ANIM_EYE, line_d(cx - d, cy - d, cx + d, cy + d)))
+        parts.push(strokep(ROLE_INK, w, ANIM_EYE, line_d(cx + d, cy - d, cx - d, cy + d)))
+    } else if kind == 11u64 {
+        parts.push(strokep(ROLE_INK, sc(36, es), ANIM_EYE, arc_down(cx, cy, es)))
+    }
+}
+
+fn add_eyes(mut parts: Vec<Part>, look: Look, face: Face, state: u64, lod: u64) {
+    let es = if lod == 0u64 { 1300 } else if lod == 1u64 { 1120 } else { 1000 }
+    let gs = if lod == 0u64 { 1120 } else if lod == 1u64 { 1060 } else { 1000 }
+    let fx = face.fx
+    let ey = face.ey
+    let gx = sc(face.gap, gs)
+    let x1 = fx - gx
+    let x2 = fx + gx
+    let kind0 = if state == S_DONE { 4u64 } else if state == S_ERROR { 10u64 } else if state == S_ASLEEP { 11u64 } else { look.eyes }
+    if kind0 == 3u64 {
+        let w = gx * 2 + sc(128, es)
+        let hh = sc(56, es)
+        let py = sc(18, es)
+        parts.push(fillp(ROLE_INK, ANIM_EYE, rrect_path(fx - w / 2, ey - hh, w, hh * 2, hh)))
+        let lw = sc(64, es)
+        let lh = sc(34, es)
+        parts.push(fillp(ROLE_PAPER, ANIM_EYE, rrect_path(x1 - lw / 2, ey - lh / 2, lw, lh, lh / 2)))
+        parts.push(fillp(ROLE_PAPER, ANIM_EYE, rrect_path(x2 - lw / 2, ey - lh / 2, lw, lh, lh / 2)))
+        let _ = py
+    } else if kind0 == 7u64 {
+        let exp = if lod == 0u64 { 1180 } else { 1000 }
+        let r = sc(100, exp)
+        let cyc = ey - 24
+        parts.push(bothp(ROLE_PAPER, ROLE_INK, sc(32, exp), ANIM_EYE, circle_path(fx, cyc, r)))
+        parts.push(fillp(ROLE_INK, ANIM_EYE, circle_path(fx, cyc + sc(4, exp), sc(42, exp))))
+        if lod >= 2u64 {
+            parts.push(fillp(ROLE_PAPER, ANIM_EYE, circle_path(fx - sc(14, exp), cyc - sc(12, exp), sc(14, exp))))
+        }
+    } else if kind0 == 5u64 {
+        add_bead(mut parts, x1, ey, es, lod)
+        add_eye_kind(mut parts, 4u64, x2, ey, es, lod)
+    } else if kind0 == 10u64 {
+        add_eye_kind(mut parts, 10u64, x1, ey, es, lod)
+        add_eye_kind(mut parts, 10u64, x2, ey, es, lod)
+    } else if kind0 == 11u64 {
+        add_eye_kind(mut parts, 11u64, x1, ey, es, lod)
+        add_eye_kind(mut parts, 11u64, x2, ey, es, lod)
+    } else {
+        add_eye_kind(mut parts, kind0, x1, ey, es, lod)
+        add_eye_kind(mut parts, kind0, x2, ey, es, lod)
+    }
+}
+
+fn add_core(mut parts: Vec<Part>, look: Look, face: Face, state: u64, lod: u64) {
+    let k = if lod == 0u64 { 1280 } else if lod == 1u64 { 1140 } else { 1000 }
+    let cx = face.core_x
+    let solo = (state == S_IDLE || state == S_WORKING || state == S_WAITING) && look.eyes == 7u64
+    let cy = if solo { face.core_y + 30 } else { face.core_y }
+    let fill = if state == S_ERROR { ROLE_RED_DARK } else { ROLE_RED }
+    let p = bothp(fill, ROLE_RED_DARK, sc(16, k), ANIM_CORE, core_path(cx, cy, k))
+    if state == S_ASLEEP {
+        parts.push(dim(move p, 55u8))
+    } else {
+        parts.push(move p)
+    }
+    if lod >= 2u64 {
+        let hp = fillp(ROLE_PAPER, ANIM_CORE, circle_path(cx - sc(18, k), cy + sc(12, k), sc(13, k)))
+        if state == S_ASLEEP {
+            parts.push(dim(move hp, 55u8))
+        } else {
+            parts.push(move hp)
+        }
+    }
+}
+
+// ----- Hardware -----
+
+fn add_ferrule(mut parts: Vec<Part>, face: Face, lod: u64) {
+    let r = if lod == 0u64 { 86 } else if lod == 1u64 { 78 } else { 72 }
+    let sw = if lod == 0u64 { 36 } else if lod == 1u64 { 28 } else { 24 }
+    let nx = face.nx
+    let ny = face.ny
+    parts.push(bothp(ROLE_METAL_DARK, ROLE_METAL_EDGE, sw, ANIM_NONE, hex_path(nx, ny, r)))
+    if lod == 0u64 {
+        parts.push(fillp(ROLE_METAL_EDGE, ANIM_NONE, circle_path(nx, ny, r * 26 / 100)))
+    } else {
+        parts.push(fillp(ROLE_METAL, ANIM_NONE, hex_path(nx, ny - 5, r * 60 / 100)))
+        parts.push(fillp(ROLE_METAL_EDGE, ANIM_NONE, circle_path(nx, ny, r * 18 / 100)))
+        if lod >= 3u64 {
+            parts.push(fillp(ROLE_METAL_DARK, ANIM_NONE, hex_path(nx, ny + r * 62 / 100, r * 20 / 100)))
+        }
+    }
+}
+
+fn clampv(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+fn add_detail_back(mut parts: Vec<Part>, look: Look, face: Face, lod: u64) {
+    let d = look.detail
+    let nx = face.nx
+    let ny = face.ny
+    if d == 2u64 {
+        let r = if ny < 175 { ny - 22 } else { 150 }
+        let cy = ny + 14
+        let ring = circle_path(nx, cy, r)
+        parts.push(strokep(ROLE_METAL_EDGE, 88, ANIM_NONE, ring.clone()))
+        parts.push(strokep(ROLE_METAL, 44, ANIM_NONE, ring.clone()))
+        let spokes = "${line_d(nx - r, cy, nx + r, cy)} ${line_d(nx, cy - r, nx, cy + r)}"
+        parts.push(strokep(ROLE_METAL_EDGE, 68, ANIM_NONE, spokes.clone()))
+        parts.push(strokep(ROLE_METAL, 28, ANIM_NONE, spokes))
+        parts.push(bothp(ROLE_METAL_DARK, ROLE_METAL_EDGE, 22, ANIM_NONE, circle_path(nx, cy, 42)))
+        if lod >= 2u64 {
+            parts.push(fillp(ROLE_METAL, ANIM_NONE, circle_path(nx, cy, 16)))
+        }
+    } else if d == 3u64 {
+        let cy = if ny >= 230 { ny - 55 } else { ny + 10 }
+        let ring = ellipse_path(nx, cy, 170, 52)
+        parts.push(strokep(ROLE_METAL_EDGE, 74, ANIM_NONE, ring.clone()))
+        parts.push(strokep(ROLE_METAL, 36, ANIM_NONE, ring.clone()))
+        if lod >= 2u64 {
+            let hi = "M ${nx - 80} ${cy - 34} C ${nx - 30} ${cy - 48} ${nx + 30} ${cy - 48} ${nx + 80} ${cy - 34}"
+            parts.push(strokep(ROLE_PAPER, 12, ANIM_NONE, hi))
+        }
+    } else if d == 5u64 {
+        let sw = if lod == 0u64 { 30 } else { 24 }
+        let ox_r = clampv(face.rx + 158, 0, 930)
+        let ox_l = clampv(face.lx - 158, 70, 1000)
+        let rpts: [i64] = [face.rx - 25, face.ry - 98, ox_r, face.ry - 72, ox_r + 2, face.ry + 58, face.rx - 12, face.ry + 84]
+        let lpts: [i64] = [face.lx + 25, face.ly - 98, ox_l, face.ly - 72, ox_l - 2, face.ly + 58, face.lx + 12, face.ly + 84]
+        parts.push(bothp(ROLE_METAL, ROLE_METAL_EDGE, sw, ANIM_NONE, poly_path(lpts)))
+        parts.push(bothp(ROLE_METAL, ROLE_METAL_EDGE, sw, ANIM_NONE, poly_path(rpts)))
+        if lod >= 2u64 {
+            let l2: [i64] = [face.lx - 20, face.ly - 30, ox_l - 34, face.ly - 16, ox_l - 32, face.ly + 14, face.lx - 18, face.ly + 22]
+            let r2: [i64] = [face.rx + 20, face.ry - 30, ox_r + 34, face.ry - 16, ox_r + 32, face.ry + 14, face.rx + 18, face.ry + 22]
+            parts.push(fillp(ROLE_METAL_DARK, ANIM_NONE, poly_path(l2)))
+            parts.push(fillp(ROLE_METAL_DARK, ANIM_NONE, poly_path(r2)))
+        }
+    } else if d == 6u64 {
+        let r = if lod == 0u64 { 96 } else { 86 }
+        let pts: [i64] = [face.lx - 44, face.ly, face.rx + 44, face.ry]
+        for k in 0u64..2u64 {
+            let cx = pts[k * 2u64]
+            let cy = pts[k * 2u64 + 1u64]
+            parts.push(bothp(ROLE_METAL, ROLE_METAL_EDGE, 26, ANIM_NONE, hex_path(cx, cy, r)))
+            if lod >= 1u64 {
+                parts.push(fillp(ROLE_METAL_DARK, ANIM_NONE, circle_path(cx, cy, r * 34 / 100)))
+            }
+        }
+    } else if d == 7u64 {
+        let ox = clampv(face.rx + 235, 0, 922)
+        let dpath = "M ${face.rx - 25} ${face.ry - 10} C ${ox} ${face.ry - 90} ${ox} ${face.ry + 250} ${face.rx - 40} ${face.ry + 300}"
+        parts.push(strokep(ROLE_METAL_EDGE, 118, ANIM_NONE, dpath.clone()))
+        parts.push(strokep(ROLE_METAL, 62, ANIM_NONE, dpath.clone()))
+        if lod >= 2u64 {
+            let hi = "M ${face.rx - 10} ${face.ry + 25} C ${ox - 14} ${face.ry + 15} ${ox - 14} ${face.ry + 160} ${face.rx - 25} ${face.ry + 235}"
+            parts.push(strokep(ROLE_PAPER, 12, ANIM_NONE, hi))
+        }
+    }
+}
+
+fn add_detail_front(mut parts: Vec<Part>, look: Look, face: Face, lod: u64) {
+    let d = look.detail
+    let nx = face.nx
+    let ny = face.ny
+    if d == 1u64 {
+        let top = clampv(ny - 195, 66, 400)
+        let lean = (500 - nx) / 8
+        let tx = nx + lean
+        let rod = line_d(nx, ny - 6, tx, top)
+        let ew = if lod == 0u64 { 64 } else { 52 }
+        let mw = if lod == 0u64 { 32 } else { 24 }
+        parts.push(strokep(ROLE_METAL_EDGE, ew, ANIM_NONE, rod.clone()))
+        parts.push(strokep(ROLE_METAL, mw, ANIM_NONE, rod.clone()))
+        let br = if lod == 0u64 { 76 } else { 62 }
+        parts.push(bothp(ROLE_METAL, ROLE_METAL_EDGE, 24, ANIM_NONE, circle_path(tx, top, br)))
+        if lod >= 2u64 {
+            parts.push(fillp(ROLE_PAPER, ANIM_NONE, circle_path(tx - 18, top - 20, 17)))
+        }
+    } else if d == 4u64 {
+        let h = clampv(ny - 100, 50, 132)
+        let topy = ny - h
+        let cone = "M ${nx - 168} ${topy} L ${nx - 98} ${ny + 42} L ${nx + 98} ${ny + 42} L ${nx + 168} ${topy} Z"
+        parts.push(bothp(ROLE_METAL, ROLE_METAL_EDGE, 24, ANIM_NONE, cone))
+        parts.push(bothp(ROLE_METAL_DARK, ROLE_METAL_EDGE, 24, ANIM_NONE, ellipse_path(nx, topy, 168, 44)))
+        parts.push(fillp(ROLE_INK, ANIM_NONE, ellipse_path(nx, topy, 114, 25)))
+        if lod >= 2u64 {
+            parts.push(strokep(ROLE_PAPER, 12, ANIM_NONE, "M ${nx - 110} ${topy - 18} C ${nx - 60} ${topy - 29} ${nx + 20} ${topy - 31} ${nx + 78} ${topy - 25}"))
+            parts.push(strokep(ROLE_METAL_DARK, 12, ANIM_NONE, "M ${nx - 86} ${ny + 20} L ${nx - 48} ${topy + 44}"))
+        }
+    } else if d == 8u64 {
+        let px = face.fx - 130
+        let py = face.ey + 118
+        if lod >= 1u64 {
+            parts.push(bothp(ROLE_METAL, ROLE_METAL_EDGE, 22, ANIM_NONE, rrect_path(px - 72, py - 42, 144, 84, 24)))
+            let riv = if lod >= 2u64 { 13 } else { 12 }
+            parts.push(fillp(ROLE_METAL_EDGE, ANIM_NONE, circle_path(px - 46, py, riv)))
+            parts.push(fillp(ROLE_METAL_EDGE, ANIM_NONE, circle_path(px + 46, py, riv)))
+            if lod >= 3u64 {
+                parts.push(fillp(ROLE_METAL_DARK, ANIM_NONE, rrect_path(px - 30, py - 8, 60, 16, 8)))
+            }
+        }
+    } else if d == 9u64 {
+        let px = face.fx + 132
+        let py = face.ey + 108
+        let r = if lod == 0u64 { 76 } else { 64 }
+        parts.push(bothp(ROLE_PAPER, ROLE_METAL_EDGE, 28, ANIM_NONE, circle_path(px, py, r)))
+        parts.push(strokep(ROLE_METAL_EDGE, 16, ANIM_NONE, line_d(px, py, px + r * 42 / 100, py - r * 46 / 100)))
+        parts.push(fillp(ROLE_METAL_EDGE, ANIM_NONE, circle_path(px, py, r * 24 / 100)))
+        if lod >= 2u64 {
+            parts.push(strokep(ROLE_METAL_EDGE, 12, ANIM_NONE, line_d(px - r * 50 / 100, py + r * 24 / 100, px - r * 40 / 100, py + r * 12 / 100)))
+        }
+    }
+}
+
+fn add_state_back(mut parts: Vec<Part>, face: Face, state: u64, lod: u64) {
+    if state != S_WORKING { return }
+    let gy = if face.ny + 25 < 190 { 190 } else { face.ny + 25 }
+    let ro = clampv(gy - 45, 100, 175)
+    let ri = ro * 72 / 100
+    let sw = if lod == 0u64 { 26 } else { 20 }
+    parts.push(bothp(ROLE_METAL, ROLE_METAL_EDGE, sw, ANIM_GEAR, gear_path(face.nx, gy, ro, ri)))
+}
+
+fn add_state_front(mut parts: Vec<Part>, look: Look, face: Face, state: u64, lod: u64) {
+    if state == S_WAITING {
+        let w = if lod == 0u64 { 46 } else { 36 }
+        parts.push(strokep(ROLE_RED, w, ANIM_RING, circle_path(500, 505, 440)))
+    } else if state == S_ERROR {
+        let sx = clampv(face.fx + face.gap + 120, 500, 900)
+        let sy = clampv(face.ey - 150, 140, 520)
+        let d = "M ${sx - 12} ${sy + 46} L ${sx + 24} ${sy - 4} L ${sx - 14} ${sy - 28} L ${sx + 20} ${sy - 90}"
+        parts.push(strokep(ROLE_RED, if lod == 0u64 { 44 } else { 36 }, ANIM_NONE, d))
+    } else if state == S_ASLEEP {
+        let bx = face.fx + face.gap + 125
+        let by = face.ey - 140
+        let r1 = if lod == 0u64 { 42 } else { 36 }
+        let b1 = bothp(ROLE_PAPER, ROLE_INK, 26, ANIM_BUBBLE, circle_path(bx, by, r1))
+        parts.push(dim(move b1, 92u8))
+        if lod >= 1u64 {
+            let b2 = bothp(ROLE_PAPER, ROLE_INK, 22, ANIM_BUBBLE, circle_path(bx + 76, by - 78, 24))
+            parts.push(dim(move b2, 78u8))
+        }
+    }
+    let _ = look
+}
+
+pub fn scene(look: Look, state: u64, lod0: u64) -> Vec<Part> {
+    let lod = if lod0 > 3u64 { 3u64 } else { lod0 }
+    let face = face_for(look.body)
+    let parts: Vec<Part> = []
+    add_detail_back(mut parts, look, face, lod)
+    add_state_back(mut parts, face, state, lod)
+    let bw = if lod == 0u64 { 54 } else if lod == 1u64 { 46 } else if lod == 2u64 { 38 } else { 34 }
+    let bd = body_path(look.body)
+    parts.push(bothp(ROLE_BODY, ROLE_INK, bw, ANIM_NONE, bd.clone()))
+    if lod >= 2u64 && look.body == 5u64 {
+        let facet = "M 330 330 L 500 410 L 670 330 M 180 560 L 330 520 M 500 410 L 500 650"
+        parts.push(strokep(ROLE_SHADE, 14, ANIM_NONE, facet))
+    }
+    if lod >= 1u64 {
+        let sw = if lod == 1u64 { 26 } else if lod == 2u64 { 38 } else { 46 }
+        let sp = face.shine.clone()
+        parts.push(strokep(ROLE_LIGHT, sw, ANIM_NONE, sp))
+        if lod >= 3u64 {
+            let hx = face.hx
+            let hy = face.hy
+            let _ = hx
+            let _ = hy
+        }
+    }
+    if lod >= 2u64 {
+        let hx = face.hx
+        let hy = face.hy
+        let dots: [i64] = [0, 0, 46, -60, 8, 36, -116, 20, 27, 10, -54, 30, -42, -46, 21]
+        let n = if lod == 2u64 { 3u64 } else { 5u64 }
+        for i in 0u64..n {
+            let j = i * 3u64
+            parts.push(fillp(ROLE_SHADE, ANIM_NONE, circle_path(hx + dots[j], hy + dots[j + 1u64], dots[j + 2u64])))
+        }
+    }
+    add_eyes(mut parts, look, face, state, lod)
+    add_core(mut parts, look, face, state, lod)
+    add_detail_front(mut parts, look, face, lod)
+    add_ferrule(mut parts, face, lod)
+    add_state_front(mut parts, look, face, state, lod)
+    let _ = bd
+    parts
+}
+
+// FNV-1a 64 over UTF-8 bytes: stable cross-run fingerprint for golden tests.
+@overflow(wrap)
+pub fn digest(text: str) -> u64 {
+    let h = 0xCBF29CE484222325u64
+    for i in 0u64..text.len() {
+        h = (h ^ text.byte(i).to_u64()) * 0x100000001B3u64
+    }
+    h
+}
+
+pub fn lod_for(points: u64) -> u64 {
+    if points <= 24u64 { return 0u64 }
+    if points <= 44u64 { return 1u64 }
+    if points <= 110u64 { return 2u64 }
+    3u64
+}
+
+pub fn svg(look: Look, state: u64, points: u64) -> str {
+    let scene_parts = scene(look, state, lod_for(points))
+    let size = if points == 0u64 { 64u64 } else { points }
+    let out = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"${size}\" height=\"${size}\" viewBox=\"0 0 1000 1000\" role=\"img\" aria-label=\"bloodyagent mascot\">"
+    for p in scene_parts {
+        let attrs = "d=\"${p.d}\""
+        if p.fill != NO_ROLE {
+            out.push("<path ${attrs} fill=\"${hex(rgb_at(p.fill, look))}\"")
+        } else {
+            out.push("<path ${attrs} fill=\"none\"")
+        }
+        if p.stroke != NO_ROLE && p.width > 0 {
+            out.push(" stroke=\"${hex(rgb_at(p.stroke, look))}\" stroke-width=\"${p.width}\" stroke-linecap=\"round\" stroke-linejoin=\"round\"")
+        }
+        if p.alpha < 100u8 {
+            out.push(" opacity=\"${p.alpha / 100}.${p.alpha % 100}\"")
+        }
+        out.push("/>")
+    }
+    out.push("</svg>")
+    out
+}
+
+// ----- Design study sketches (used only by the directions sheet) -----
+
+pub fn direction_name(which: u64) -> str {
+    if which == 1u64 { return "Cast-metal automatons" }
+    if which == 2u64 { return "Film-and-lens creatures" }
+    "Living drops"
+}
+
+pub fn direction_look(which: u64, variant: u64) -> Look {
+    if which == 0u64 {
+        if variant == 0u64 { return Look { body: 0, color: 0, eyes: 0, detail: 1, finish: 0 } }
+        if variant == 1u64 { return Look { body: 6, color: 3, eyes: 2, detail: 9, finish: 2 } }
+        return Look { body: 8, color: 2, eyes: 7, detail: 3, finish: 0 }
+    }
+    if which == 1u64 {
+        if variant == 0u64 { return Look { body: 1, color: 3, eyes: 0, detail: 0, finish: 0 } }
+        if variant == 1u64 { return Look { body: 5, color: 1, eyes: 0, detail: 0, finish: 1 } }
+        return Look { body: 0, color: 2, eyes: 0, detail: 0, finish: 2 }
+    }
+    if variant == 0u64 { return Look { body: 1, color: 5, eyes: 0, detail: 0, finish: 0 } }
+    if variant == 1u64 { return Look { body: 5, color: 2, eyes: 0, detail: 0, finish: 1 } }
+    Look { body: 11, color: 3, eyes: 0, detail: 0, finish: 2 }
+}
+
+fn robot_eye(mut parts: Vec<Part>, style: u64, y: i64) {
+    if style == 0u64 {
+        parts.push(bothp(ROLE_INK, ROLE_INK, 0, ANIM_NONE, rrect_path(300, y - 44, 400, 110, 55)))
+        parts.push(fillp(ROLE_PAPER, ANIM_NONE, circle_path(390, y + 12, 34)))
+        parts.push(fillp(ROLE_PAPER, ANIM_NONE, circle_path(610, y + 12, 34)))
+    } else if style == 1u64 {
+        parts.push(bothp(ROLE_PAPER, ROLE_INK, 34, ANIM_NONE, circle_path(380, y + 10, 72)))
+        parts.push(bothp(ROLE_PAPER, ROLE_INK, 34, ANIM_NONE, circle_path(620, y + 10, 72)))
+        parts.push(fillp(ROLE_INK, ANIM_NONE, circle_path(380, y + 16, 30)))
+        parts.push(fillp(ROLE_INK, ANIM_NONE, circle_path(620, y + 16, 30)))
+    } else {
+        parts.push(bothp(ROLE_PAPER, ROLE_INK, 38, ANIM_NONE, circle_path(500, y + 14, 108)))
+        parts.push(fillp(ROLE_INK, ANIM_NONE, circle_path(500, y + 20, 46)))
+    }
+}
+
+pub fn direction_scene(which: u64, variant: u64, lod: u64) -> Vec<Part> {
+    let parts: Vec<Part> = []
+    if which == 0u64 {
+        // The chosen family.
+        return scene(direction_look(0u64, variant), S_IDLE, lod)
+    }
+    if which == 1u64 {
+        let top: i64 = if variant == 0u64 { 250 } else if variant == 1u64 { 220 } else { 270 }
+        let sx: i64 = if variant == 1u64 { 120 } else { 200 }
+        let w: i64 = 1000 - sx * 2
+        // antenna / cap / twin bolts
+        if variant == 0u64 {
+            parts.push(strokep(ROLE_METAL_EDGE, 52, ANIM_NONE, line_d(500, top + 10, 500, top - 120)))
+            parts.push(bothp(ROLE_METAL, ROLE_METAL_EDGE, 30, ANIM_NONE, circle_path(500, top - 120, 62)))
+        } else if variant == 1u64 {
+            parts.push(bothp(ROLE_METAL_DARK, ROLE_METAL_EDGE, 34, ANIM_NONE, rrect_path(390, top - 70, 220, 110, 40)))
+            parts.push(fillp(ROLE_METAL, ANIM_NONE, rrect_path(420, top - 46, 160, 62, 28)))
+        } else {
+            parts.push(bothp(ROLE_METAL, ROLE_METAL_EDGE, 34, ANIM_NONE, hex_path(380, top - 30, 70)))
+            parts.push(bothp(ROLE_METAL, ROLE_METAL_EDGE, 34, ANIM_NONE, hex_path(620, top - 30, 70)))
+        }
+        // chassis
+        let body = rrect_path(sx, top, w, 610, 140)
+        parts.push(bothp(ROLE_METAL_DARK, ROLE_METAL_EDGE, 48, ANIM_NONE, body))
+        parts.push(bothp(ROLE_METAL, ROLE_METAL_EDGE, 22, ANIM_NONE, rrect_path(sx + 44, top + 44, w - 88, 120, 46)))
+        // side bolts
+        parts.push(bothp(ROLE_METAL, ROLE_METAL_EDGE, 28, ANIM_NONE, hex_path(sx, top + 330, 74)))
+        parts.push(bothp(ROLE_METAL, ROLE_METAL_EDGE, 28, ANIM_NONE, hex_path(1000 - sx, top + 330, 74)))
+        // face plate
+        parts.push(bothp(ROLE_BODY, ROLE_INK, 40, ANIM_NONE, rrect_path(290, top + 110, 420, 250, 86)))
+        robot_eye(mut parts, variant, top + 200)
+        // corner rivets
+        let riv: [i64] = [sx + 90, top + 110, 910 - sx, top + 110, sx + 90, top + 540, 910 - sx, top + 540]
+        for k in 0u64..4u64 {
+            parts.push(fillp(ROLE_METAL_EDGE, ANIM_NONE, circle_path(riv[k * 2u64], riv[k * 2u64 + 1u64], 26)))
+            parts.push(fillp(ROLE_METAL, ANIM_NONE, circle_path(riv[k * 2u64] - 6, riv[k * 2u64 + 1u64] + 8, 10)))
+        }
+        // one red pilot lamp
+        parts.push(bothp(ROLE_RED, ROLE_RED_DARK, 20, ANIM_NONE, circle_path(500, top + 470, 52)))
+        parts.push(fillp(ROLE_PAPER, ANIM_NONE, circle_path(484, top + 454, 14)))
+        return parts
+    }
+    // Film-and-lens creatures.
+    let metal = ROLE_METAL
+    let dark = ROLE_METAL_DARK
+    if variant == 0u64 {
+        parts.push(bothp(metal, ROLE_METAL_EDGE, 40, ANIM_NONE, rrect_path(250, 110, 500, 150, 50)))
+        parts.push(bothp(dark, ROLE_METAL_EDGE, 30, ANIM_NONE, circle_path(500, 560, 350)))
+        parts.push(bothp(metal, ROLE_METAL_EDGE, 30, ANIM_NONE, circle_path(500, 560, 250)))
+        parts.push(bothp(ROLE_SHADE, ROLE_INK, 34, ANIM_NONE, circle_path(500, 560, 170)))
+        parts.push(fillp(ROLE_PAPER, ANIM_NONE, circle_path(430, 480, 44)))
+        parts.push(bothp(ROLE_RED, ROLE_RED_DARK, 20, ANIM_NONE, circle_path(800, 190, 52)))
+    } else if variant == 1u64 {
+        parts.push(bothp(metal, ROLE_METAL_EDGE, 40, ANIM_NONE, rrect_path(640, 150, 240, 160, 50)))
+        parts.push(fillp(ROLE_INK, ANIM_NONE, rrect_path(676, 186, 168, 88, 30)))
+        parts.push(fillp(ROLE_PAPER, ANIM_NONE, circle_path(730, 230, 24)))
+        parts.push(bothp(dark, ROLE_METAL_EDGE, 30, ANIM_NONE, rrect_path(150, 240, 700, 660, 120)))
+        parts.push(bothp(metal, ROLE_METAL_EDGE, 30, ANIM_NONE, rrect_path(240, 330, 520, 480, 80)))
+        parts.push(bothp(ROLE_BODY, ROLE_INK, 34, ANIM_NONE, circle_path(500, 570, 180)))
+        parts.push(fillp(ROLE_LIGHT, ANIM_NONE, circle_path(440, 510, 46)))
+        parts.push(fillp(ROLE_INK, ANIM_NONE, circle_path(540, 630, 66)))
+        parts.push(bothp(ROLE_RED, ROLE_RED_DARK, 20, ANIM_NONE, circle_path(790, 300, 46)))
+    } else {
+        // octagonal cinema camera
+        parts.push(bothp(metal, ROLE_METAL_EDGE, 36, ANIM_NONE, poly_path([430, 110, 570, 110, 610, 190, 390, 190])))
+        parts.push(bothp(dark, ROLE_METAL_EDGE, 32, ANIM_NONE, poly_path([250, 390, 500, 210, 750, 390, 750, 740, 500, 910, 250, 740])))
+        parts.push(bothp(metal, ROLE_METAL_EDGE, 28, ANIM_NONE, poly_path([330, 430, 500, 310, 670, 430, 670, 700, 500, 810, 330, 700])))
+        parts.push(bothp(ROLE_BODY, ROLE_INK, 32, ANIM_NONE, hex_path(500, 560, 190)))
+        parts.push(fillp(ROLE_LIGHT, ANIM_NONE, poly_path([500, 470, 580, 515, 580, 605, 500, 650, 420, 605, 420, 515])))
+        parts.push(fillp(ROLE_INK, ANIM_NONE, hex_path(500, 560, 84)))
+        parts.push(fillp(ROLE_PAPER, ANIM_NONE, circle_path(470, 530, 20)))
+        parts.push(bothp(ROLE_RED, ROLE_RED_DARK, 20, ANIM_NONE, circle_path(742, 380, 48)))
+    }
+    let _ = dark
+    parts
+}

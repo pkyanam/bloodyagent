@@ -1,0 +1,148 @@
+namespace mascot
+
+fn auto_look(seed: u64) -> Look {
+    look_for(seed, "")
+}
+
+test "version 1 look codes parse validate and round-trip" {
+    assert parse_code("") is .Some
+    assert format_code(auto_pins()) == ""
+    let p = parse_code("1-492*1") ?? return
+    assert p.body == 4 && p.color == 9 && p.eyes == 2 && p.detail == -1 && p.finish == 1
+    assert format_code(p) == "1-492*1"
+    for bad in ["1", "2-00000", "1-0000", "1-000000", "1-zzzzz", "1-c0000", "1-0a000", "1-00a00", "1-0000a", "1-00004", "1-0000-", "1 00000", "1-0000i"] {
+        assert parse_code(bad) is .None
+    }
+    // Canonical storage: editing one slot keeps the others.
+    assert set_pin("", 0u64, 11) == "1-b****"
+    assert set_pin("1-b****", 3u64, 6) == "1-b**6*"
+    assert set_pin("1-b**6*", 3u64, -1) == "1-b****"
+    assert set_pin("1-b****", 0u64, -1) == ""
+    assert set_pin("1-492*1", 1u64, 10) == "1-402*1"
+    assert pin_get(parse_code("1-492*1") ?? auto_pins(), 1u64) == 9
+}
+
+test "the same seed always draws the same v1 mascot" {
+    assert auto_look(0u64) == Look { body: 0, color: 3, eyes: 1, detail: 0, finish: 3 }
+    assert auto_look(1u64) == Look { body: 11, color: 7, eyes: 1, detail: 6, finish: 0 }
+    assert auto_look(7u64) == Look { body: 2, color: 5, eyes: 8, detail: 2, finish: 1 }
+    assert auto_look(42u64) == Look { body: 6, color: 7, eyes: 0, detail: 4, finish: 1 }
+    assert auto_look(0xFFFFFFFFFFFFFFFFu64) == Look { body: 10, color: 3, eyes: 7, detail: 4, finish: 3 }
+    // Pinned parts override only themselves.
+    assert look_for(7u64, "1-492*1") == Look { body: 4, color: 9, eyes: 2, detail: 2, finish: 1 }
+    // Golden SVG digests at 20, 64 and 256 pt for every state (v1 lock).
+    let a = look_for(0u64, "")
+    assert digest(svg(a, 0u64, 20u64)) == 8511047179366907485u64
+    assert digest(svg(a, 1u64, 64u64)) == 891031818641491598u64
+    assert digest(svg(a, 2u64, 64u64)) == 13630382284513126908u64
+    assert digest(svg(a, 3u64, 64u64)) == 1078448544977364733u64
+    assert digest(svg(a, 4u64, 64u64)) == 2945202180451795494u64
+    assert digest(svg(a, 5u64, 64u64)) == 8082208648963709589u64
+    assert digest(svg(a, 0u64, 256u64)) == 661139732734321015u64
+    let b = look_for(1u64, "")
+    assert digest(svg(b, 0u64, 20u64)) == 15890411486974479764u64
+    assert digest(svg(b, 0u64, 256u64)) == 15829457771205546505u64
+    let c = look_for(7u64, "")
+    assert digest(svg(c, 0u64, 64u64)) == 13976933535496063899u64
+    assert digest(svg(c, 0u64, 256u64)) == 4745313075478617326u64
+    let d = look_for(42u64, "")
+    assert digest(svg(d, 0u64, 64u64)) == 10606635057429514012u64
+    let e = look_for(9u64, "1-492*1")
+    assert digest(svg(e, 0u64, 64u64)) == 15165731078580364816u64
+    assert digest(svg(e, 0u64, 256u64)) == 12873954228011220053u64
+}
+
+test "the catalogue is broad and seeds 1 to 48 all differ" {
+    assert NB * NC * NE * ND * NF == 48000u64
+    let looks: Vec<Look> = []
+    for seed in 1u64..49u64 {
+        let l = auto_look(seed)
+        for other in looks { assert !look_eq(other, l) }
+        looks.push(l)
+    }
+    assert looks.len() == 48u64
+    // Names exist for every slot and every part count is covered.
+    for part in 0u64..5u64 {
+        for i in 0u64..part_count(part) {
+            assert !part_name(part, i).is_empty()
+        }
+    }
+    assert state_index("waiting") == .Some(S_WAITING)
+    assert state_index("nope") is .None
+    assert state_name(S_ASLEEP) == "asleep"
+}
+
+test "workspace assignment keeps the first twelve bodies unique and looks unique" {
+    let used: Vec<Look> = []
+    let bodies: Vec<u64> = []
+    for seed in 1u64..13u64 {
+        let base = auto_look(seed)
+        let (l, code) = assign(base, used.view_of())
+        assert (parse_code(code) ?? auto_pins()).body >= 0 || look_eq(l, base)
+        assert look_for(seed, code) == l
+        for b in bodies { assert b != l.body }
+        for u in used { assert !look_eq(u, l) }
+        bodies.push(l.body)
+        used.push(l)
+    }
+    // Later bots reuse bodies but never a full look; assignment is order-independent
+    // over the same used set and works from an empty workspace without pins.
+    let (first, first_code) = assign(auto_look(13u64), used.view_of())
+    let copy: Vec<Look> = []
+    for i in 0u64..used.len() {
+        let j = used.len() - 1u64 - i
+        copy.push(used[j])
+    }
+    let (again, again_code) = assign(auto_look(13u64), copy.view_of())
+    assert look_eq(first, again) && first_code == again_code
+    for u in used { assert !look_eq(u, first) }
+    assert look_for(13u64, first_code) == first
+    let empty: Vec<Look> = []
+    let (plain, plain_code) = assign(auto_look(13u64), empty.view_of())
+    assert look_eq(plain, auto_look(13u64)) && plain_code == ""
+    // A forced duplicate base (same look as used[0]) is probed to a free body.
+    let (moved, moved_code) = assign(used[0], used.view_of())
+    assert !look_eq(moved, used[0])
+    assert look_for(1u64, moved_code) == moved
+}
+
+test "scenes simplify at small sizes and stay static pure SVG" {
+    let l = look_for(7u64, "")
+    let tiny = scene(l, S_IDLE, 0u64)
+    let small = scene(l, S_IDLE, 1u64)
+    let medium = scene(l, S_IDLE, 2u64)
+    let large = scene(l, S_IDLE, 3u64)
+    assert tiny.len() < small.len() && small.len() < medium.len() && medium.len() <= large.len()
+    let s = svg(l, S_IDLE, 64u64)
+    assert s.starts_with("<svg ") && s.ends_with("</svg>")
+    assert !s.contains("<script") && !s.contains("<text") && !s.contains("href")
+    assert s.contains("fill=\"#") && s.contains("stroke-linecap=\"round\"")
+    // All states produce visible geometry and differ from each other.
+    let states: Vec<u64> = []
+    for st in 0u64..6u64 {
+        let parts = scene(l, st, 2u64)
+        assert parts.len() > 4u64
+        let dg = digest(svg(l, st, 64u64))
+        for prev in states { assert prev != dg }
+        states.push(dg)
+    }
+    // Every body, eye, detail and finish combination renders without panicking
+    // and every path stays inside the design canvas margins.
+    for body in 0u64..NB {
+        for detail in 0u64..ND {
+            let probe = Look { body, color: (body + detail) % NC, eyes: (body + detail) % NE, detail, finish: (body + detail) % NF }
+            let parts = scene(probe, S_IDLE, 3u64)
+            assert parts.len() >= 5u64
+            for p in parts {
+                assert p.d.len() > 10u64 && p.d.starts_with("M ")
+                assert p.fill != NO_ROLE || p.stroke != NO_ROLE
+            }
+        }
+    }
+    // Palette roles resolve to stable colours and output hex.
+    let rgbv = rgb_at(ROLE_RED, l)
+    assert rgbv.r == 244u8 && rgbv.g == 42u8 && rgbv.b == 70u8
+    assert hex(rgbv) == "#F42A46"
+    let inkv = rgb_at(ROLE_INK, l)
+    assert hex(inkv) == "#17171F"
+}
