@@ -10,7 +10,7 @@ printf '| Package | Check | Lint | Tests | First problem |\n| --- | --- | --- | 
 for p in "$@"; do
   [ -f "$root/$p/package.blood" ] || continue
   name="${p//\//-}"; [ "$p" = . ] && name=core
-  cd "$root/$p"; check=ok; lint=ok; tests=-; why=
+  cd "$root/$p" || exit 1; check=ok; lint=ok; tests=-; why=
   [ "$p" = tests/fake_monid ] && blood build -o fake-monid > "$logs/$name-build.txt" 2>&1
   for step in check lint test; do
     log="$logs/$name-$step.txt"
