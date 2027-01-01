@@ -1244,3 +1244,25 @@ test "MCP serve exposes only read-and-ask tools and validates protocol" {
         assert denied.contains("unknown tool") && denied.contains("isError")
     }
 }
+
+test "MCP stdio: a server that answers the first question late is still understood" {
+    provide { std.sys.Host, std.os.Libc, NetworkNative, McpSecrets.Memory, SystemCrypto.Live, SystemCryptoOs, std.Unsafe, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("mcp-late")?
+        defer tmp.close()?
+        let root = "${tmp.path()}/mcp"
+        // Speaks only after our first wait is over, then notices, then works.
+        let script = """
+            read a; sleep 1.4
+            echo '{"jsonrpc":"2.0","method":"notifications/message","params":{"level":"info","data":"ready"}}'
+            echo '{"jsonrpc":"2.0","id":1,"result":{"resultType":"complete","supportedVersions":["2026-07-28"],"capabilities":{"tools":{}},"serverInfo":{"name":"late","version":"1"}}}'
+            read b; echo '{"jsonrpc":"2.0","id":11,"error":{"code":-32601,"message":"no initialize here"}}'
+            read c; echo '{"jsonrpc":"2.0","id":100,"result":{"resultType":"complete","tools":[{"name":"echo","description":"Late","inputSchema":{"type":"object"}}]}}'
+            """
+        let cfg = McpServer { id: "late", name: "Late", transport: "stdio", command: ["/bin/sh", "-c", script], cwd: tmp.path().clone(), timeout_ms: 1_000u64 }
+        let fp = mcp_command_fingerprint(cfg, root)?
+        mcp_upsert_server(root, cfg)?
+        mcp_approve_command(root, "late", mcp_command_approval_text(cfg), fp)?
+        let list = mcp_list_tools(mcp_reload_server(root, "late")?, root, McpRequestContext {})?
+        assert list.tools.len() == 1u64 && list.tools[0].description == "Late"
+    }
+}

@@ -40,20 +40,32 @@ fn core_client_fd_raw(fd: std.os.Fd) -> i32 {
     std.os.BorrowedFd.raw_fd(std.os.Fd.borrow(fd))
 }
 
+// One write to a core connection. Never a plain write: on Linux that ends the
+// whole process with SIGPIPE when the other side has already gone.
+fn core_sock_send(raw: i32, bytes: [u8]) -> u64 needs { std.os.Libc } fails { std.os.Errno } {
+    let fd = std.os.from_raw(raw)
+    let sent = try { std.os.send(fd, bytes)? }
+    let _ = std.os.into_raw(move fd)
+    match sent {
+        .Ok(n) => n
+        .Err(e) => fail e
+    }
+}
+
 fn core_client_write_raw(raw: i32, text: str) -> bool needs { std.os.Libc } {
     let bytes = std.bytes.of_str(text.clone())
     let n: u64 = 0u64
     while n < bytes.len() {
-        let w = try { std.os.Libc.write(raw, bytes.view_of()[n..])? } catch {
+        let w = try { core_sock_send(raw, bytes.view_of()[n..])? } catch {
             std.os.Errno { code } => {
                 if code == std.os.EINTR { continue }
                 return false
             }
         }
-        if w <= 0i64 {
+        if w == 0u64 {
             return false
         }
-        n += w.to_u64()
+        n += w
     }
     true
 }

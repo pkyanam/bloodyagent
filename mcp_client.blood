@@ -1394,6 +1394,18 @@ struct McpLineReader {
     buf: std.bytes.Bytes = std.bytes.Bytes.new(),
 }
 
+// The next answer to one of our own requests. Anything else a server says
+// while it starts (log notices, answers we no longer wait for) is skipped.
+fn mcp_stdio_reply(mut r: McpLineReader, mut child: std.sys.IoChild, deadline_ns: u64, a: u64, b: u64) -> Option<str> needs { std.sys.Clock } fails { McpFailure } {
+    loop {
+        let line = mcp_reader_next(mut r, mut child, deadline_ns)? ?? return .None
+        let doc = try { std.json.Doc.parse(line)? } catch { std.json.Bad { .. } => fail mcp_failure("stdio server wrote invalid JSON") }
+        let id = doc.root().get("id") ?? continue
+        let n = id.as_u64() ?? continue
+        if doc.root().get("method") is .None && (n == a || n == b) { return .Some(line) }
+    }
+}
+
 fn mcp_reader_next(mut r: McpLineReader, mut child: std.sys.IoChild, deadline_ns: u64) -> Option<str> needs { std.sys.Clock } fails { McpFailure } {
     let chunk = std.bytes.Bytes.new()
     while true {
@@ -1552,34 +1564,24 @@ fn mcp_stdio_exchange_inner(
         mcp_stdio_write_line(mut child, req)?
         let probe_timeout = if timeout_ms < 10_000u64 { timeout_ms } else { 10_000u64 }
         let deadline = std.sys.Clock.now() + probe_timeout * 1_000_000u64
-        let got = try { mcp_reader_next(mut reader, mut child, deadline)? } catch {
+        let got = try { mcp_stdio_reply(mut reader, mut child, deadline, next_id, next_id)? } catch {
             McpFailure { .. } => .None
         }
         if got is .Some(line) {
-            let doc = try { std.json.Doc.parse(line) ? } catch { std.json.Bad { .. } => return mcp_failure_outcome("stdio server wrote invalid JSON")? }
-            let node = doc.root()
-            if node.get("id") is .Some(id) {
-                if id.as_u64() is .Some(n) && n == next_id {
-                    let rpc = mcp_rpc_from_response_text(line, next_id)?
-                    if rpc.ok {
-                        version = MCP_VERSION_2026.clone()
-                        era = .Modern
-                        info = mcp_server_info_from_result(rpc.result_json, version)
-                        negotiated = true
-                        mcp_remember_protocol(root, server.id, version, "modern", info.capabilities_json.clone())?
-                    } else if rpc.error_code == -32022 {
-                        let supported = mcp_supported_versions_from_error(rpc.error_data_json)
-                        let pick = mcp_choose_supported_version(supported)
-                        if pick.is_empty() { fail mcp_failure("server supports no mutually supported protocol version") }
-                        if !mcp_modern(pick) {
-                            // proceed to legacy initialize with this version
-                        } else {
-                            fail mcp_failure("server rejected ${MCP_VERSION_2026}")
-                        }
-                    }
-                    // Other errors fall back to legacy initialize.
-                }
+            let rpc = mcp_rpc_from_response_text(line, next_id)?
+            if rpc.ok {
+                version = MCP_VERSION_2026.clone()
+                era = .Modern
+                info = mcp_server_info_from_result(rpc.result_json, version)
+                negotiated = true
+                mcp_remember_protocol(root, server.id, version, "modern", info.capabilities_json.clone())?
+            } else if rpc.error_code == -32022 {
+                let supported = mcp_supported_versions_from_error(rpc.error_data_json)
+                let pick = mcp_choose_supported_version(supported)
+                if pick.is_empty() { fail mcp_failure("server supports no mutually supported protocol version") }
+                if mcp_modern(pick) { fail mcp_failure("server rejected ${MCP_VERSION_2026}") }
             }
+            // Other errors fall back to legacy initialize.
         }
     }
     if !negotiated {
@@ -1597,18 +1599,32 @@ fn mcp_stdio_exchange_inner(
         let init = mcp_jsonrpc_request(next_id + 10u64, "initialize", pb.to_str() ?? "{}")
         mcp_stdio_write_line(mut child, init)?
         let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000u64
-        let line = try { mcp_reader_next(mut reader, mut child, deadline)? } catch { McpFailure { message } => fail mcp_failure(message) } ?? fail mcp_failure("stdio server closed before initialize")
+        // A server that was slow to start (a first download, a busy machine)
+        // may answer the question above only now. That answer still counts.
+        let late = if try_modern { next_id } else { next_id + 10u64 }
+        let line = mcp_stdio_reply(mut reader, mut child, deadline, late, next_id + 10u64)? ?? fail mcp_failure("stdio server closed before initialize")
         let rpc = mcp_rpc_from_response_text(line, next_id + 10u64)?
-        if !rpc.ok { fail mcp_failure("initialize failed: ${rpc.error_message}") }
-        let negotiated_version = mcp_negotiated_version_from_result(rpc.result_json, try_version)
-        if !(mcp_known_version(negotiated_version) && !mcp_modern(negotiated_version)) {
-            fail mcp_failure("server negotiated unsupported protocol version ${negotiated_version}")
+        if rpc.id == next_id && !rpc.ok {
+            line = mcp_stdio_reply(mut reader, mut child, deadline, next_id + 10u64, next_id + 10u64)? ?? fail mcp_failure("stdio server closed before initialize")
+            rpc = mcp_rpc_from_response_text(line, next_id + 10u64)?
         }
-        version = negotiated_version.clone()
-        era = .Legacy
-        info = mcp_server_info_from_result(rpc.result_json, version)
-        mcp_remember_protocol(root, server.id, version, "legacy", info.capabilities_json.clone())?
-        mcp_stdio_write_line(mut child, mcp_jsonrpc_notification("notifications/initialized", "{}"))?
+        if !rpc.ok { fail mcp_failure("initialize failed: ${rpc.error_message}") }
+        if rpc.id == next_id {
+            version = MCP_VERSION_2026.clone()
+            era = .Modern
+            info = mcp_server_info_from_result(rpc.result_json, version)
+            mcp_remember_protocol(root, server.id, version, "modern", info.capabilities_json.clone())?
+        } else {
+            let negotiated_version = mcp_negotiated_version_from_result(rpc.result_json, try_version)
+            if !(mcp_known_version(negotiated_version) && !mcp_modern(negotiated_version)) {
+                fail mcp_failure("server negotiated unsupported protocol version ${negotiated_version}")
+            }
+            version = negotiated_version.clone()
+            era = .Legacy
+            info = mcp_server_info_from_result(rpc.result_json, version)
+            mcp_remember_protocol(root, server.id, version, "legacy", info.capabilities_json.clone())?
+            mcp_stdio_write_line(mut child, mcp_jsonrpc_notification("notifications/initialized", "{}"))?
+        }
     }
     let input_responses = ""
     let request_state = ""
