@@ -1,0 +1,310 @@
+namespace mascot_cg
+
+fn arg_of(args: Vec<str>, flag: str, fallback: str) -> str {
+    let i = 0u64
+    while i + 1u64 < args.len() {
+        if args[i] == flag { return args[i + 1u64].clone() }
+        i += 1u64
+    }
+    fallback.clone()
+}
+
+fn flag_on(args: Vec<str>, flag: str) -> bool {
+    for a in args { if a == flag { return true } }
+    false
+}
+
+fn look_of_args(args: Vec<str>) -> Option<mascot.Look> {
+    let raw = arg_of(args, "--look", "")
+    if !raw.is_empty() {
+        let ps = raw.split(",")
+        if ps.len() == 5u64 {
+            let b = std.num.parse_u64(ps[0]) ?? return .None
+            let c = std.num.parse_u64(ps[1]) ?? return .None
+            let e = std.num.parse_u64(ps[2]) ?? return .None
+            let d = std.num.parse_u64(ps[3]) ?? return .None
+            let f = std.num.parse_u64(ps[4]) ?? return .None
+            return .Some(mascot.Look { body: b, color: c, eyes: e, detail: d, finish: f })
+        }
+        return .None
+    }
+    let seed = std.num.parse_u64(arg_of(args, "--seed", "0")) ?? 0u64
+    let code = arg_of(args, "--code", "")
+    .Some(mascot.look_for(seed, code))
+}
+
+fn showcase_looks() -> Vec<(str, mascot.Look)> {
+    let v: Vec<(str, mascot.Look)> = [
+        ("Atlas", mascot.Look { body: 0, color: 0, eyes: 0, detail: 0, finish: 0 }),
+        ("Ivy", mascot.Look { body: 1, color: 5, eyes: 5, detail: 1, finish: 1 }),
+        ("Wren", mascot.Look { body: 6, color: 3, eyes: 4, detail: 2, finish: 2 }),
+        ("Nova", mascot.Look { body: 2, color: 1, eyes: 1, detail: 3, finish: 3 }),
+        ("Kite", mascot.Look { body: 4, color: 8, eyes: 2, detail: 5, finish: 2 }),
+        ("Muse", mascot.Look { body: 5, color: 4, eyes: 3, detail: 6, finish: 0 }),
+        ("Pip", mascot.Look { body: 3, color: 6, eyes: 1, detail: 4, finish: 1 }),
+        ("June", mascot.Look { body: 7, color: 7, eyes: 5, detail: 7, finish: 0 }),
+    ]
+    v
+}
+
+fn save_png(dir: str, name: str, bmp: Bitmap) needs { mascot_cg.CG, std.sys.Fs } fails { std.sys.IoError } {
+    write_png("${dir}/${name}", bmp)?
+}
+
+fn theme_of(name: str) -> u64 {
+    if name == "dark" { 1u64 } else { 0u64 }
+}
+
+fn assets(out: str) -> u8 needs { mascot_cg.CG, std.sys.Fs, std.sys.Stdio } {
+    let res = try {
+        if !(std.sys.Fs.exists(out) ?? false) { std.sys.Fs.make_dir_all(out)? }
+        // 48 seeds at 64 pt, 2x
+        let seed_manifest = ""
+        for seed in 1u64..49u64 {
+            let lk = mascot.look_for(seed, "")
+            seed_manifest.push("${seed} ${lk.body} ${lk.color} ${lk.eyes} ${lk.detail} ${lk.finish}\n")
+            let bmp = render_look(lk, mascot.S_IDLE, 64.0, 2.0, 0u64, 0u64, mascot.STYLE_A)
+            save_png(out, "seed-${seed}.png", bmp)?
+        }
+        std.sys.Fs.write_atomic("${out}/seeds.txt", std.bytes.of_str(seed_manifest).view_of())?
+        let show = showcase_looks()
+        let manifest = ""
+        let i = 0u64
+        for item in show {
+            manifest.push("${item.0} ${item.1.body} ${item.1.color} ${item.1.eyes} ${item.1.detail} ${item.1.finish}\n")
+            let sizes: [f64] = [20.0, 32.0, 40.0, 64.0, 128.0, 256.0]
+            for sz in sizes {
+                let szi = sz.to_i64()
+                let l = render_look(item.1, mascot.S_IDLE, sz, 1.0, 0u64, 0u64, mascot.STYLE_A)
+                save_png(out, "show-${i}-${szi}-1x-light.png", l)?
+                let ld = render_look(item.1, mascot.S_IDLE, sz, 1.0, 1u64, 0u64, mascot.STYLE_A)
+                save_png(out, "show-${i}-${szi}-1x-dark.png", ld)?
+                let l2 = render_look(item.1, mascot.S_IDLE, sz, 2.0, 0u64, 0u64, mascot.STYLE_A)
+                save_png(out, "show-${i}-${szi}-2x-light.png", l2)?
+                let d2 = render_look(item.1, mascot.S_IDLE, sz, 2.0, 1u64, 0u64, mascot.STYLE_A)
+                save_png(out, "show-${i}-${szi}-2x-dark.png", d2)?
+            }
+            // styles at 128 pt for the style sheet
+            for st in 0u64..3u64 {
+                let b1 = render_look(item.1, mascot.S_IDLE, 128.0, 2.0, 0u64, 0u64, st)
+                save_png(out, "show-${i}-style-${st}-light.png", b1)?
+                let b2 = render_look(item.1, mascot.S_IDLE, 128.0, 2.0, 1u64, 0u64, st)
+                save_png(out, "show-${i}-style-${st}-dark.png", b2)?
+            }
+            i += 1u64
+        }
+        std.sys.Fs.write_atomic("${out}/showcase.txt", std.bytes.of_str(manifest).view_of())?
+        // states for the first four showcase bots, 64 pt 2x, light and dark
+        for bi in 0u64..4u64 {
+            let item = show[bi]
+            for st in 0u64..6u64 {
+                let ph = state_show_phase(st)
+                let b1 = render_look(item.1, st, 64.0, 2.0, 0u64, ph, mascot.STYLE_A)
+                save_png(out, "state-${bi}-${st}-light.png", b1)?
+                let b2 = render_look(item.1, st, 64.0, 2.0, 1u64, ph, mascot.STYLE_A)
+                save_png(out, "state-${bi}-${st}-dark.png", b2)?
+            }
+        }
+        // phase strips for working, waiting, done, error, asleep and idle blink on Wren (index 2)
+        let wren = show[2].1
+        for st in 0u64..6u64 {
+            let n = mascot.phase_count(st)
+            let ph = 0u64
+            while ph < n {
+                let b1 = render_look(wren, st, 64.0, 2.0, 0u64, ph, mascot.STYLE_A)
+                save_png(out, "phase-${st}-${ph}-light.png", b1)?
+                let b2 = render_look(wren, st, 64.0, 2.0, 1u64, ph, mascot.STYLE_A)
+                save_png(out, "phase-${st}-${ph}-dark.png", b2)?
+                ph += 1u64
+            }
+        }
+        // waiting state at 128 for detail/ring check: first four bots light/dark
+        for bi in 0u64..4u64 {
+            let item = show[bi]
+            let b1 = render_look(item.1, mascot.S_WAITING, 128.0, 2.0, 0u64, 2u64, mascot.STYLE_A)
+            save_png(out, "waiting-${bi}-light.png", b1)?
+        }
+        // part picker thumbnails: 64 pt 2x light + dark, style A, cached
+        let thumb_cache = Cache.new(8u64 * 1024u64 * 1024u64)
+        for part in 0u64..5u64 {
+            for idx in 0u64..mascot.part_count(part) {
+                let bmp = cache_thumbnail(mut thumb_cache, part, idx, 64.0, 2.0, 0u64, mascot.STYLE_A)
+                save_png(out, "thumb-${part}-${idx}.png", bmp)?
+                let bd = cache_thumbnail(mut thumb_cache, part, idx, 64.0, 2.0, 1u64, mascot.STYLE_A)
+                save_png(out, "thumb-${part}-${idx}-dark.png", bd)?
+            }
+        }
+        // palette chips (8, 10 liquid colours) for the palette sheet at 96 pt 2x light/dark
+        for ci in 0u64..10u64 {
+            let lk = mascot.Look { body: 0, color: ci, eyes: 0, detail: 0, finish: 0 }
+            save_png(out, "palette-${ci}-light.png", render_look(lk, mascot.S_IDLE, 96.0, 2.0, 0u64, 0u64, mascot.STYLE_A))?
+            save_png(out, "palette-${ci}-dark.png", render_look(lk, mascot.S_IDLE, 96.0, 2.0, 1u64, 0u64, mascot.STYLE_A))?
+        }
+        // atlas 1024 transparent
+        let atlas = mascot.Look { body: 0, color: 0, eyes: 0, detail: 0, finish: 0 }
+        save_png(out, "atlas-1024.png", render_look(atlas, mascot.S_IDLE, 1024.0, 1.0, 0u64, 0u64, mascot.STYLE_A))?
+        std.sys.Stdio.write_out("assets ${out}\n")?
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("assets failed: ${path}")
+            return 1u8
+        }
+    }
+    let _ = res
+    0u8
+}
+
+fn state_show_phase(st: u64) -> u64 {
+    if st == mascot.S_IDLE { return 0u64 }
+    if st == mascot.S_WORKING { return 2u64 }
+    if st == mascot.S_WAITING { return 2u64 }
+    if st == mascot.S_DONE { return 5u64 }
+    if st == mascot.S_ERROR { return 3u64 }
+    2u64
+}
+
+fn bench() -> u8 needs { mascot_cg.CG, std.sys.Stdio } fails { std.sys.IoError } {
+    let looks = showcase_looks()
+    let reps = 24u64
+    std.sys.Stdio.write_out("mascot_cg benchmark (native CoreGraphics bitmap, offscreen)\n")?
+    // warmup
+    let _ = render_look(looks[0].1, mascot.S_IDLE, 64.0, 2.0, 0u64, 0u64, mascot.STYLE_A)
+    let sizes: [f64] = [20.0, 32.0, 64.0, 128.0, 256.0]
+    let scales: [f64] = [1.0, 2.0]
+    for sz in sizes {
+        for sc in scales {
+            let px = (sz * sc + 0.5).to_u64()
+            let t0 = std.perf.now_ns()
+            let i = 0u64
+            while i < reps {
+                let item = looks[i % 8u64]
+                let _ = render_look(item.1, mascot.S_IDLE, sz, sc, 0u64, 0u64, mascot.STYLE_A)
+                i += 1u64
+            }
+            let dt = std.perf.now_ns() - t0
+            let avg_us = (dt / reps) / 1000u64
+            let kb = (px * px * 4u64 * 10u64) / 10240u64
+            let mem = (px * px * 4u64)
+            std.sys.Stdio.write_out("size ${sz.to_i64()}pt@${sc.to_i64()}x: px ${px}x${px} · ${avg_us} us/render avg (${reps} renders, 8 looks) · ${mem} B raw bitmap (${mem / 1024u64} KiB)\n")?
+            let _ = kb
+        }
+    }
+    // scene build (pure display list) vs raster
+    let t0 = std.perf.now_ns()
+    let i1 = 0u64
+    while i1 < 100u64 {
+        let _ = mascot.scene(looks[2].1, mascot.S_WAITING, 2u64, 256.0, 0u64, mascot.STYLE_A)
+        i1 += 1u64
+    }
+    let d_scene = (std.perf.now_ns() - t0) / 100u64 / 1000u64
+    std.sys.Stdio.write_out("display list build, 256pt waiting: ${d_scene} us avg (ops only; no drawing)\n")?
+    // all six states at 64pt@2x
+    for st in 0u64..6u64 {
+        let t1 = std.perf.now_ns()
+        let i2 = 0u64
+        while i2 < reps {
+            let _ = render_look(looks[2].1, st, 64.0, 2.0, 0u64, state_show_phase(st), mascot.STYLE_A)
+            i2 += 1u64
+        }
+        let d = (std.perf.now_ns() - t1) / reps / 1000u64
+        std.sys.Stdio.write_out("state ${mascot.state_name(st)} 64pt@2x: ${d} us/render avg\n")?
+    }
+    // styles at 128pt@2x
+    for style in 0u64..3u64 {
+        let t2 = std.perf.now_ns()
+        let i3 = 0u64
+        while i3 < reps {
+            let _ = render_look(looks[2].1, mascot.S_IDLE, 128.0, 2.0, 0u64, 0u64, style)
+            i3 += 1u64
+        }
+        let d = (std.perf.now_ns() - t2) / reps / 1000u64
+        std.sys.Stdio.write_out("style ${mascot.style_name(style)} 128pt@2x: ${d} us/render avg\n")?
+    }
+    // PNG encode 256@2x
+    let bmp = render_look(looks[0].1, mascot.S_IDLE, 256.0, 2.0, 0u64, 0u64, mascot.STYLE_A)
+    let t3 = std.perf.now_ns()
+    let p1 = 0u64
+    let last_len = 0u64
+    while p1 < reps {
+        let png = encode_png(bitmap_clone(bmp))
+        last_len = png.len()
+        p1 += 1u64
+    }
+    let d_png = (std.perf.now_ns() - t3) / reps / 1000u64
+    std.sys.Stdio.write_out("PNG encode 512x512 RGBA: ${d_png} us avg · atlas 256@2x PNG ${last_len} B\n")?
+    // cache + thumbnails
+    let cache = Cache.new(16u64 * 1024u64 * 1024u64)
+    let s0 = std.perf.now_ns()
+    for seed in 1u64..49u64 {
+        let _ = Cache.ensure(mut cache, mascot.base_look(seed), mascot.S_IDLE, 64.0, 2.0, 0u64, 0u64, mascot.STYLE_A)
+    }
+    let d_fill = (std.perf.now_ns() - s0) / 48u64 / 1000u64
+    let h0 = std.perf.now_ns()
+    let h = 0u64
+    while h < 1000u64 {
+        let seed = 1u64 + (h % 48u64)
+        let _ = Cache.render(mut cache, mascot.base_look(seed), mascot.S_IDLE, 64.0, 2.0, 0u64, 0u64, mascot.STYLE_A)
+        h += 1u64
+    }
+    let d_hit = (std.perf.now_ns() - h0) / 1000u64 / 1000u64
+    std.sys.Stdio.write_out("cache: 48 seeds 64pt@2x first fill ${d_fill} us each · cached render (incl. bitmap copy) ${d_hit} us avg · ${Cache.len(cache)} entries / ${Cache.bytes(cache)} B · hits ${Cache.hits(cache)} misses ${Cache.misses(cache)} evictions ${Cache.evictions(cache)}\n")?
+    Cache.clear(mut cache)
+    std.sys.Stdio.write_out("cache cleared: ${Cache.len(cache)} entries / ${Cache.bytes(cache)} B\n")?
+    let th = thumbnail(0u64, 0u64, 48.0, 2.0, 0u64, mascot.STYLE_A)
+    std.sys.Stdio.write_out("thumbnail 48pt@2x: ${th.width}x${th.height}, ${th.pixels.len()} B\n")?
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { mascot_cg.CG, std.sys.Host } {
+        let args = std.os.args()
+        let mode = args.get_cloned(0u64).unwrap_or("help")
+        if mode == "assets" {
+            return assets(arg_of(args, "--out", ".build/ui/assets"))
+        }
+        if mode == "atlas" {
+            let out = arg_of(args, "--out", ".build/ui/mascots/atlas-1024.png")
+            let atlas = mascot.Look { body: 0, color: 0, eyes: 0, detail: 0, finish: 0 }
+            let bmp = render_look(atlas, mascot.S_IDLE, 1024.0, 1.0, 0u64, 0u64, mascot.STYLE_A)
+            try {
+                write_png(out, bmp)?
+                std.sys.Stdio.write_out("atlas ${out}\n")?
+            } catch {
+                std.sys.IoError { path, .. } => {
+                    std.sys.Stdio.eprintln("atlas failed: ${path}")
+                    return 1u8
+                }
+            }
+            return 0u8
+        }
+        if mode == "bench" { return bench() ?? 1u8 }
+        if mode == "render" {
+            let out = arg_of(args, "--out", "")
+            if out.is_empty() { std.sys.Stdio.eprintln("render needs --out FILE"); return 2u8 }
+            let look = look_of_args(args) ?? {
+                std.sys.Stdio.eprintln("use --seed N [--code CODE] or --look b,c,e,d,f")
+                return 2u8
+            }
+            let state = mascot.state_index(arg_of(args, "--state", "idle")) ?? mascot.S_IDLE
+            let phase = std.num.parse_u64(arg_of(args, "--phase", "0")) ?? 0u64
+            let size = std.num.parse_f64(arg_of(args, "--size", "256")) ?? 256.0
+            let scale = std.num.parse_f64(arg_of(args, "--scale", "2")) ?? 2.0
+            let appearance = theme_of(arg_of(args, "--theme", "light"))
+            let style = mascot.style_index(arg_of(args, "--style", "a")) ?? mascot.STYLE_A
+            let phase_use = phase % mascot.phase_count(state)
+            let bmp = render_look(look, state, size, scale, appearance, phase_use, style)
+            try {
+                write_png(out, bmp)?
+                std.sys.Stdio.write_out("wrote ${out}\n")?
+            } catch {
+                std.sys.IoError { path, .. } => {
+                    std.sys.Stdio.eprintln("render failed: ${path}")
+                    return 1u8
+                }
+            }
+            return 0u8
+        }
+        try { std.sys.Stdio.write_out("mascot_cg commands: assets --out DIR | atlas --out FILE | render --out FILE ... | bench\n")? } catch { std.sys.IoError { .. } => { return 1u8 } }
+        0u8
+    }
+}

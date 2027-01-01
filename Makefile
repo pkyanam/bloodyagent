@@ -41,11 +41,11 @@ sign:
 	codesign --verify --deep --strict $(APP)
 
 check:
-	for part in . voice desktop ui benchmarks secureform tests/fake_monid; do (cd "$$part" && blood check && blood lint) || exit 1; done
+	for part in . voice desktop ui benchmarks secureform mascot mascot_cg tests/fake_monid; do (cd "$$part" && blood check && blood lint) || exit 1; done
 
 test:
 	(cd tests/fake_monid && blood build -o fake-monid)
-	for part in . voice desktop ui benchmarks secureform tests/fake_monid; do (cd "$$part" && blood test) || exit 1; done
+	for part in . voice desktop ui benchmarks secureform mascot mascot_cg tests/fake_monid; do (cd "$$part" && blood test) || exit 1; done
 	bash tests/monid-race.sh
 
 bench:
