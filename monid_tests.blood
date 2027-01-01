@@ -262,8 +262,30 @@ fn mt_run(base: str, token: str, home: str, ep: str, input: str, bot: str, appro
     monid_run(base.clone(), token.clone(), home.clone(), "fake".clone(), ep.clone(), MonidRunOptions { bot: bot.clone(), input_json: input.clone(), approve, approve_cap_micros: cap, origin: origin.clone() })
 }
 
+test "monid: the key lives in MCP's secret store, never in a file of our own" {
+    provide { std.sys.Host, McpSecrets.Memory, SystemCrypto.Live, SystemCryptoOs, std.Unsafe } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodyagent-monid-key")?
+        defer comp_test_cleanup(move tmp)
+        let home = st_home(tmp.path())
+        // Nothing stored yet.
+        assert monid_key_get(home.clone()).is_none()
+        // Bad keys are refused and not stored.
+        assert !monid_key_put(home.clone(), "short".clone())
+        assert monid_key_get(home.clone()).is_none()
+        // A good key goes through mcp_secret_set("monid", "api_key").
+        assert monid_key_put(home.clone(), "test-key-monid-123".clone())
+        assert monid_key_get(home.clone()) == .Some("test-key-monid-123".clone())
+        assert mcp_secret_get("monid".clone(), "api_key".clone())? == .Some("test-key-monid-123".clone())
+        // No monid.key file is written anywhere in the workspace home.
+        assert !(std.sys.Fs.exists("${home}/monid.key".clone()) ?? true)
+        assert monid_key_erase(home.clone())
+        assert monid_key_get(home.clone()).is_none()
+        assert mcp_secret_get("monid".clone(), "api_key".clone())? == .None
+    }
+}
+
 test "monid: fake server covers 402, 408, 502, lost response, price change, huge result and hostile text" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, McpSecrets.Memory } {
         let tmp = std.r#test.TempDir.with_prefix("bloodyagent-monid-a")?
         defer comp_test_cleanup(move tmp)
         let home = st_home(tmp.path())
@@ -277,9 +299,7 @@ test "monid: fake server covers 402, 408, 502, lost response, price change, huge
         assert who.email == "fake@example.test" && who.workspace_name == "Fake Workspace"
         let bal = monid_balance(base.clone(), token.clone())?
         assert bal.balance_micros == 12_340_000u64 && bal.held_micros == 10_000u64
-        // The key never appears in the ledger or stored settings.
-        assert monid_key_put(home.clone(), token.clone())
-        assert monid_key_get(home.clone()) == .Some(token.clone())
+        // (The credential bridge into MCP's secret store has its own test below.)
 
         // 1. A normal run: inspect price shown, run once, bounded result, cost recorded.
         let echo = mt_run(base.clone(), token.clone(), home.clone(), "/echo".clone(), "{\"query\":\"hello\"}".clone(), "atlas".clone(), false, 0u64, "person".clone())

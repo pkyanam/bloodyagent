@@ -21,8 +21,9 @@ for _ in $(seq 1 80); do
 done
 if [[ "$READY" != "1" ]]; then echo "FAIL: fake Monid server did not start on port $PORT" >&2; exit 1; fi
 export BLOODYAGENT_HOME="$TMP/home" BLOODYAGENT_MONID_API_BASE="http://127.0.0.1:$PORT"
+# A test key through the env override, so no keychain entry is written by this test.
+export MONID_API_KEY="test-key-monid-123"
 mkdir -p "$TMP/home" && chmod 700 "$TMP/home"
-echo "test-key-monid-123" | "$TMP/bloody" monid connect --key-stdin >/dev/null
 "$TMP/bloody" monid limits --call 0.05 --day 0.015 --bot-default 1.00 >/dev/null
 # Both runs start at the same instant. Each costs $0.01; the shared day limit is $0.015.
 "$TMP/bloody" monid run fake /slow --bot atlas --input '{"race":1}' --json > "$TMP/a.json" 2>&1 &

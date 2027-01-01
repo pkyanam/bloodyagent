@@ -30,6 +30,8 @@ Only skills **enabled for that bot** and whose current content still matches the
 
 `skills_add` also refuses archives (`.zip`, `.tar.gz`, …): they are never unpacked. A `.git` folder inside a folder skill is refused.
 
+**MCP Skills extension:** `skills_sync_mcp(home, server, root, ctx)` (in `skills_mcp.blood`) uses MCP's `mcp_skills_list` / `mcp_read_skill_file` (each file verified against the manifest digest by MCP), strips the skill folder prefix, rejects files outside the folder and feeds SKILL.md + resources into `skills_mcp_offer`. Same strict scan, same pending → approved → snapshot flow.
+
 ## Enabling, review and change
 
 Per-bot enabling lives in the one tool registry (`tools.json`): each skill is a source `skill:<name>` with one tool `<name>` at level **ask**. `bloody skill enable NAME BOT…` grants it to named bots only (nothing is on for every bot by accident). `disable` sets the grant to `off`.

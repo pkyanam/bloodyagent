@@ -593,3 +593,21 @@ fn run_server() needs { std.sys.Stdio, std.sys.Env, std.os.Libc, std.sys.Net, st
 pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Clock } fails { std.os.Errno, std.sys.IoError } {
     provide { std.os.Libc, std.sys.Net.Live } { run_server()? }
 }
+
+test "fake server helpers: requests, queries and run JSON" {
+    let raw = "POST /v1/run?output=slice&outputMaxBytes=65536 HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer test-key-monid-123\r\nIdempotency-Key: ba_1\r\nContent-Length: 2\r\n\r\n{}"
+    let req = parse_req(raw.clone())
+    assert req.method == "POST" && req.path == "/v1/run"
+    assert req.query == "output=slice&outputMaxBytes=65536"
+    assert req.auth == "Bearer test-key-monid-123" && req.idem == "ba_1" && req.body == "{}"
+    assert query_value("tag=ba_abc&limit=5".clone(), "tag".clone()) == "ba_abc"
+    assert query_value("a=1&b=2".clone(), "c".clone()).is_empty()
+    let r = FakeRun { id: "run_x".clone(), provider: "fake".clone(), endpoint: "/huge".clone(), tag: "ba_t".clone(), status: "COMPLETED".clone(), cost_micros: 10_000u64, output_text: "0123456789".clone(), total_bytes: 10u64 }
+    let sliced = run_json(r.clone(), true, 4u64, 3u64)
+    assert sliced.contains("\"truncated\":true") && sliced.contains("\"offset\":4") && sliced.contains("\"nextOutputOffset\":7")
+    let full = run_json(r.clone(), true, 7u64, 3u64)
+    assert full.contains("\"truncated\":false") && full.contains("\"text\":\"789\"")
+    let price = inspect_json("fake".clone(), "/people".clone())
+    assert price.contains("phone call") && price.contains("PER_CALL")
+    assert input_text("{\"input\":{\"body\":{\"q\":1}}}".clone()) == "{\"body\":{\"q\":1}}"
+}
