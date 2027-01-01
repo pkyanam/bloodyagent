@@ -120,7 +120,7 @@ fn mcp_tools_call(
     origin: str,
     request: ToolCallRequest,
     ctx_in: McpRequestContext,
-) -> ToolResult needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, McpSecrets, SystemCrypto } fails { std.sys.IoError } {
+) -> ToolResult needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, McpSecrets, SystemCrypto } {
     let started = std.sys.Clock.now()
     let file = try { tools_load(home)? } catch { CompFailure { .. } => return mcp_tools_result("error", "could not load tools.json") }
     let source_id = if request.tool.contains("/") {
@@ -176,7 +176,6 @@ fn mcp_tools_call(
         // ask/rules without a saved match: request a person, polling with bounds.
         let req_id = tools_append_request(home, bot.clone(), "", def.clone(), action_hash.clone(), request.args_json.clone(), "MCP tool ${request.tool}")
         let deadline = request.deadline_ns
-        let cancelled = false
         let waited = false
         while !waited {
             if tools_expired(deadline, std.sys.Clock.now()) {
@@ -247,7 +246,14 @@ fn mcp_tools_call(
         out.message = if result.is_error { "tool returned an execution error" } else { "".clone() }
         if result.text.is_empty() && !result.structured_json.is_empty() { out.text = result.structured_json.clone(); out.bytes = out.text.len() }
     }
-    let bounded = tools_bound_result(out.clone(), TOOL_MAX_RESULT_BYTES)
+    let max_bytes = if effective.limits.output_none {
+        TOOL_MAX_RESULT_BYTES
+    } else if effective.limits.output_bytes > 0u64 && effective.limits.output_bytes < TOOL_MAX_RESULT_BYTES {
+        effective.limits.output_bytes
+    } else {
+        TOOL_MAX_RESULT_BYTES
+    }
+    let bounded = tools_bound_result(out.clone(), max_bytes)
     let final = bounded.0.clone()
     let _ = tools_journal_access(home, bot, 0, source_id, request.tool, final.status.clone(), final.text.clone(), "", "MCP ${def.name}", elapsed, action_hash, 0, "", full_access)
     final
