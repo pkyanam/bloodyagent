@@ -49,7 +49,7 @@ computers/<id>/spend.json           cached cost-today per sandbox (documented us
   "policy": "full", "dailyDollars": "1.00",
   "computers": [
     {"id": "boat", "kind": "boat", "name": "Shared Boat", "createdAt": 1767225600},
-    {"id": "node-mac", "kind": "node", "name": "Preetham's MacBook Air", "createdAt": 1767225700}
+    {"id": "node-mac", "kind": "node", "name": "Ada's MacBook Air", "createdAt": 1767225700}
   ],
   "assign": {"ivy": "node-mac"},
   "grants": {"ivy/boat": "watch"},

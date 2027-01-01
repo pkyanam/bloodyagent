@@ -237,18 +237,18 @@ test "tailnet and public address classification" {
     assert !is_tailnet_ipv4("100.63.255.255")
     assert !is_tailnet_ipv4("100.128.0.1")
     assert !is_tailnet_ipv4("192.168.1.4")
-    assert is_tailnet_ipv6("fd7a:115c:a1e0::9a35:902b")
+    assert is_tailnet_ipv6("fd7a:115c:a1e0::a:b")
     assert !is_tailnet_ipv6("fd00::1")
-    assert is_tailnet_ip("100.81.144.42")
+    assert is_tailnet_ip("100.64.10.20")
     assert !is_tailnet_ip("8.8.8.8")
-    let self_ips = ["100.81.144.42".clone(), "fd7a:115c:a1e0::9a35:902b".clone()].to_vec()
+    let self_ips = ["100.64.10.20".clone(), "fd7a:115c:a1e0::a:b".clone()].to_vec()
     assert bind_allowed("127.0.0.1", "loopback", self_ips.clone())
     assert !bind_allowed("127.0.0.1", "tailnet", self_ips.clone())
-    assert bind_allowed("100.81.144.42", "tailnet", self_ips.clone())
-    assert !bind_allowed("100.81.144.43", "tailnet", self_ips.clone())
-    assert !bind_allowed("100.81.144.42", "loopback", self_ips.clone())
+    assert bind_allowed("100.64.10.20", "tailnet", self_ips.clone())
+    assert !bind_allowed("100.64.10.21", "tailnet", self_ips.clone())
+    assert !bind_allowed("100.64.10.20", "loopback", self_ips.clone())
     // Wildcard, LAN and public addresses are always refused.
-    for bad in ["0.0.0.0", "::", "*", "", "192.168.1.5", "8.8.8.8", "100.81.144.42"] {
+    for bad in ["0.0.0.0", "::", "*", "", "192.168.1.5", "8.8.8.8", "100.64.10.20"] {
         assert !bind_allowed(bad, "loopback", self_ips.clone())
     }
     assert !bind_allowed("0.0.0.0", "tailnet", self_ips.clone())
@@ -257,21 +257,21 @@ test "tailnet and public address classification" {
 }
 
 test "tailscale status and whois parsing enforce tailnet identity" {
-    let status = r#"{"BackendState":"Running","TailscaleIPs":["100.81.144.42"],
-        "Self":{"UserID":7381420083345859,"DNSName":"preethams-macbook-air-1.tailb513fb.ts.net.","HostName":"Preethams-MacBook-Air","TailscaleIPs":["100.81.144.42","fd7a:115c:a1e0::9a35:902b"]},
-        "MagicDNSSuffix":"tailb513fb.ts.net"}"#
+    let status = r#"{"BackendState":"Running","TailscaleIPs":["100.64.10.20"],
+        "Self":{"UserID":1234567890123456,"DNSName":"adas-air.tail0a1b2c.ts.net.","HostName":"Adas-Air","TailscaleIPs":["100.64.10.20","fd7a:115c:a1e0::a:b"]},
+        "MagicDNSSuffix":"tail0a1b2c.ts.net"}"#
     let me = parse_tailscale_status(status).unwrap_or(TailscaleSelf {})
     assert me.backend == "Running"
-    assert me.user_id == 7381420083345859u64
-    assert me.dns_name == "preethams-macbook-air-1.tailb513fb.ts.net"
-    assert me.tailnet == "tailb513fb.ts.net"
+    assert me.user_id == 1234567890123456u64
+    assert me.dns_name == "adas-air.tail0a1b2c.ts.net"
+    assert me.tailnet == "tail0a1b2c.ts.net"
     assert me.ips.len() == 2u64
     assert parse_tailscale_status(r#"{"BackendState":"Stopped"}"#).is_none()
     assert parse_tailscale_status("not json").is_none()
 
-    let whois = r#"{"Node":{"StableID":"nLq937GskB11CNTRL","Name":"preethams-macbook-air-1.tailb513fb.ts.net."},"User":{"ID":7381420083345859,"LoginName":"pkyanam.github"}}"#
+    let whois = r#"{"Node":{"StableID":"nExampleNodeCNTRL","Name":"adas-air.tail0a1b2c.ts.net."},"User":{"ID":1234567890123456,"LoginName":"ada@github"}}"#
     let peer = parse_whois(whois).unwrap_or(PeerIdentity {})
-    assert peer.stable_id == "nLq937GskB11CNTRL" && peer.login == "pkyanam.github"
+    assert peer.stable_id == "nExampleNodeCNTRL" && peer.login == "ada@github"
     assert identity_is_owner(peer, me)
     let stranger = r#"{"Node":{"StableID":"nOtherNode"},"User":{"ID":42,"LoginName":"mallory@example.com"}}"#
     let other = parse_whois(stranger).unwrap_or(PeerIdentity {})

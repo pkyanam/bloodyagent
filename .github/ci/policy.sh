@@ -21,6 +21,8 @@ if git grep -nP '\b(label|title): "[^"$]{29,}"|\b(button|link|fact|sheet)\(("[^"
 if git grep -nP '[\x{1F000}-\x{1FAFF}\x{2600}-\x{26FF}]' -- "${app[@]}" | grep -v '🩸'; then say "A picture character. Use a sign from design/kit"; fi
 small=$(sed -n 's/^pub const SMALL: f32 = \([0-9.]*\).*/\1/p' design/tone/tone.blood)
 awk -v s="${small:-0}" 'BEGIN { exit !(s >= 13) }' || say "The smallest text is under 13 points"
+# Test data is invented, never copied from someone's own machine.
+if git grep -nIP 'tail(?!0a1b2c)[0-9a-f]{6}\.ts\.net|@(gmail|icloud|outlook|hotmail)\.com' -- . ':!.github/ci/policy.sh'; then say "A real network name or address"; fi
 # The same version everywhere.
 v=$(sed -n 's/^ *version: "\(.*\)"/\1/p' package.blood | head -1)
 grep -q "<string>$v</string>" Info.plist || say "Info.plist is not at $v"
