@@ -15,7 +15,7 @@ sudo apt-get install -y -qq --no-install-recommends \
   libwayland-dev libxkbcommon-dev libxcb1-dev libfreetype-dev libharfbuzz-dev libfontconfig-dev pkg-config \
   mesa-vulkan-drivers libvulkan1 vulkan-tools mesa-utils \
   sway weston xwayland grim wl-clipboard wtype xclip xdotool wmctrl scrot imagemagick x11-utils x11-xserver-utils \
-  dbus-x11 gnome-keyring libnotify-bin jq curl ca-certificates git make \
+  dbus-x11 gnome-keyring libnotify-bin xdg-utils zenity jq curl ca-certificates git make \
   fonts-dejavu-core fonts-liberation fonts-noto-core >/tmp/apt-install.log 2>&1
 sudo ln -sf /usr/bin/clang-20 /usr/local/bin/clang-20
 echo "[provision] apt done"
