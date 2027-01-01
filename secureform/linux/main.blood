@@ -27,6 +27,7 @@ const MAX_FIELDS: u64 = 8u64
 
 enum SfMsg {
     Field(u64)
+    NextField(bool)
     Typed(str)
     Backspace
     Submit
@@ -199,7 +200,7 @@ fn handle_input(ev: ui.InputEvent) -> ui.Reply<SfMsg> {
                 .Enter => .Send(.Submit),
                 .Escape => .Send(.Cancel),
                 .Space => .Send(.Typed(" ".clone())),
-                .Tab => .Pass,
+                .Tab => .Send(.NextField(mods.shift)),
                 _ => .Take,
             }
         }
@@ -213,6 +214,15 @@ fn sf_on(mut s: SfState, move msg: SfMsg, move cmds: ui.Cmds<SfMsg>) -> ui.Cmds<
     match move msg {
         .Field(i) => {
             if i < s.fields.len() { s.focus = i }
+        }
+        .NextField(back) => {
+            let n = s.fields.len()
+            if n > 1u64 {
+                let cur = if s.focus < n { s.focus } else { 0u64 }
+                s.focus = if back { if cur == 0u64 { n - 1u64 } else { cur - 1u64 } } else { (cur + 1u64) % n }
+                // Move real keyboard focus so typed characters reach the new field.
+                cmds.focus(field_id(s.focus))
+            }
         }
         .Typed(text) => {
             if s.focus < s.fields.len() {
