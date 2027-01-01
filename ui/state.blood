@@ -1,0 +1,194 @@
+namespace panel
+
+struct BtnRef {
+    key: str
+    id: Id
+    hover: bool
+}
+
+struct FocusEntry {
+    key: str
+    target: Id
+    field: Option<Id>
+}
+
+struct UiState {
+    agents: Vec<Agent> = Vec.new<Agent>()
+    selected: str = "atlas"
+    rows: Vec<Row> = Vec.new<Row>()
+    pending: Vec<PendingItem> = Vec.new<PendingItem>()
+    notes_private: Vec<Note> = Vec.new<Note>()
+    notes_shared: Vec<Note> = Vec.new<Note>()
+    routines: Vec<Routine> = Vec.new<Routine>()
+    events: Vec<EventItem> = Vec.new<EventItem>()
+    provider: str = ""
+    provider_loaded: bool = false
+    advanced: bool = false
+    dark: bool = false
+    busy: bool = false
+    busy_agent: str = ""
+    pending_text: str = ""
+    notice: str = ""
+    notice_error: bool = false
+    notice_until: u64 = 0
+    sheet: str = ""
+    sheet_error: str = ""
+    edit_old: str = ""
+    palette_open: bool = false
+    palette_query: str = ""
+    palette_index: u64 = 0
+    tab: u64 = 0
+    mem_scope: str = "private"
+    mem_edit_key: str = ""
+    mem_error: str = ""
+    routine_mode: str = "every"
+    routine_error: str = ""
+    decision_error: str = ""
+    handoff_error: str = ""
+    inspector_notice: str = ""
+    input: Option<Id> = .None
+    input_text: str = ""
+    sheet_name_text: str = ""
+    sheet_role_text: str = ""
+    sheet_desc_text: str = ""
+    mem_key_text: str = ""
+    mem_value_text: str = ""
+    routine_id_text: str = ""
+    routine_value_text: str = ""
+    routine_prompt_text: str = ""
+    handoff_to_text: str = ""
+    handoff_msg_text: str = ""
+    sheet_name: Option<Id> = .None
+    sheet_role: Option<Id> = .None
+    sheet_desc: Option<Id> = .None
+    mem_key: Option<Id> = .None
+    mem_value: Option<Id> = .None
+    routine_id: Option<Id> = .None
+    routine_value: Option<Id> = .None
+    routine_prompt: Option<Id> = .None
+    handoff_to: Option<Id> = .None
+    handoff_msg: Option<Id> = .None
+    buttons: Vec<BtnRef> = Vec.new<BtnRef>()
+    focus: Vec<FocusEntry> = Vec.new<FocusEntry>()
+    overlay_buttons: Vec<BtnRef> = Vec.new<BtnRef>()
+    overlay_focus: Vec<FocusEntry> = Vec.new<FocusEntry>()
+    focus_key: str = ""
+    ring_on: bool = false
+    ring_target: Option<Id> = .None
+    ring_field: bool = false
+    hover_id: Option<Id> = .None
+    mouse_x: f64 = 0.0
+    mouse_y: f64 = 0.0
+    mouse_valid: bool = false
+    hover_down: bool = false
+    scroll_restore: f64 = 0.0
+    at_bottom: bool = true
+    drag: bool = false
+}
+
+struct Chat {
+    window: Id
+    root: Id
+    page_holder: Id
+    page: Option<Id> = .None
+    ring: Id
+    scrim: Id
+    scrim_hit: Id
+    sheet_view: Option<Id> = .None
+    sheet_error_label: Option<Id> = .None
+    palette_view: Option<Id> = .None
+    palette_scroll: Option<Id> = .None
+    palette_doc: Option<Id> = .None
+    palette_field: Option<Id> = .None
+    palette_rows: Vec<Id> = Vec.new<Id>()
+    msg_scroll: Option<Id> = .None
+    app: Option<Id> = .None
+    tick: u64 = 0u64
+    command_new: Option<Id> = .None
+    command_search: Option<Id> = .None
+    command_advanced: Option<Id> = .None
+    command_refresh: Option<Id> = .None
+    command_edit: Option<Id> = .None
+    menu_advanced: Option<Id> = .None
+}
+
+fn default_ui(advanced: bool, dark: bool) -> UiState {
+    let agents: Vec<Agent> = [
+        Agent { name: "atlas", role: "Personal assistant", description: "", preview: "", at: 0u64 }
+    ]
+    UiState { agents, selected: "atlas", advanced, dark }
+}
+
+fn ui_add_button(mut ui: UiState, key: str, id: Id) {
+    ui.buttons.push(BtnRef { key: key.clone(), id, hover: true })
+}
+
+fn ui_focus(mut ui: UiState, key: str, target: Id, field: Option<Id>) {
+    ui.focus.push(FocusEntry { key: key.clone(), target, field })
+}
+
+fn ui_overlay_button(mut ui: UiState, key: str, id: Id) {
+    ui.overlay_buttons.push(BtnRef { key: key.clone(), id, hover: true })
+}
+
+fn ui_overlay_button_plain(mut ui: UiState, key: str, id: Id) {
+    ui.overlay_buttons.push(BtnRef { key: key.clone(), id, hover: false })
+}
+
+fn ui_overlay_focus(mut ui: UiState, key: str, target: Id, field: Option<Id>) {
+    ui.overlay_focus.push(FocusEntry { key: key.clone(), target, field })
+}
+
+fn overlay_active(ui: UiState) -> bool {
+    !ui.sheet.is_empty() || ui.palette_open
+}
+
+fn active_focus_count(ui: UiState) -> u64 {
+    if overlay_active(ui) { return ui.overlay_focus.len() }
+    ui.focus.len()
+}
+
+fn active_focus_at(ui: UiState, i: u64) -> Option<FocusEntry> {
+    if overlay_active(ui) {
+        let entry = ui.overlay_focus.get_cloned(i) ?? return .None
+        return .Some(entry)
+    }
+    let entry = ui.focus.get_cloned(i) ?? return .None
+    .Some(entry)
+}
+
+fn clear_overlay_lists(mut ui: UiState) {
+    ui.overlay_buttons.clear()
+    ui.overlay_focus.clear()
+}
+
+fn find_focus_index(ui: UiState, key: str) -> Option<u64> {
+    let n = active_focus_count(ui)
+    let i = 0u64
+    while i < n {
+        if active_focus_at(ui, i) is .Some(entry) && entry.key == key {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+test "default ui starts simple and selects atlas" {
+    let ui = default_ui(false, false)
+    assert !ui.advanced && ui.selected == "atlas" && ui.agents.len() == 1u64
+    assert ui.agents[0].name == "atlas"
+    assert !overlay_active(ui)
+    assert active_focus_count(ui) == 0u64
+}
+
+test "focus lookup follows the active layer" {
+    let ui = default_ui(false, false)
+    ui.focus.push(FocusEntry { key: "composer", target: Id { raw: 1u64 }, field: Option.None })
+    ui.focus.push(FocusEntry { key: "send", target: Id { raw: 2u64 }, field: Option.None })
+    assert find_focus_index(ui, "send") == Option.Some(1u64)
+    ui.palette_open = true
+    ui.overlay_focus.push(FocusEntry { key: "palette-search", target: Id { raw: 3u64 }, field: Option.None })
+    assert find_focus_index(ui, "palette-search") == Option.Some(0u64)
+    assert find_focus_index(ui, "send") is .None
+}

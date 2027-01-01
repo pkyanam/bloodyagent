@@ -1,0 +1,327 @@
+namespace panel
+
+// Shared native AppKit building blocks for the teammate window.
+
+@derive(Copy)
+struct Measured {
+    id: Id
+    w: f64
+    h: f64
+}
+
+@derive(Copy)
+struct ScrollParts {
+    scroll: Id
+    doc: Id
+}
+
+@derive(Copy)
+struct FieldBox {
+    wrap: Id
+    field: Id
+}
+
+fn tstyle(v: Id, radius: f64, bg: Ink, border: Ink, width: f64) needs { Mac } {
+    Mac.wants_layer(v, true)
+    let layer = Mac.layer(v)
+    Mac.radius(layer, radius)
+    Mac.masks(layer, true)
+    Mac.background(layer, Mac.cg(ink_id(bg)))
+    Mac.border_width(layer, width)
+    Mac.border_color(layer, Mac.cg(ink_id(border)))
+}
+
+fn tbox(parent: Id, r: Rect, radius: f64, bg: Ink, border: Ink, width: f64) -> Id needs { Mac } {
+    let v = view(Mac.view(), r)
+    tstyle(v, radius, bg, border, width)
+    Mac.add(parent, v)
+    v
+}
+
+fn trect(parent: Id, r: Rect, radius: f64, bg: Ink) -> Id needs { Mac } {
+    let v = view(Mac.view(), r)
+    Mac.wants_layer(v, true)
+    let layer = Mac.layer(v)
+    Mac.radius(layer, radius)
+    Mac.masks(layer, true)
+    Mac.background(layer, Mac.cg(ink_id(bg)))
+    Mac.add(parent, v)
+    v
+}
+
+fn tdivider(parent: Id, r: Rect, tone: Ink) -> Id needs { Mac } {
+    trect(parent, r, 0.0, tone)
+}
+
+fn tglyph(parent: Id, r: Rect, name: str, desc: str, tone: Ink) -> Id needs { Mac } {
+    let v = view(Mac.picture(), r)
+    Mac.set_icon(v, symbol(name, desc))
+    Mac.icon_color(v, ink_id(tone))
+    Mac.scaling(v, 3)
+    Mac.add(parent, v)
+    v
+}
+
+fn ttext_view() -> Id needs { Mac } {
+    let v = Mac.init(Mac.alloc(Mac.text()), rect(0.0, 0.0, 10.0, 10.0))
+    Mac.bezeled(v, false)
+    Mac.bordered(v, false)
+    Mac.draws(v, false)
+    Mac.editable(v, false)
+    Mac.selectable(v, false)
+    Mac.focus_ring(v, 0u64)
+    v
+}
+
+fn tlabel(parent: Id, r: Rect, text: str, size: f64, weight: f64, tone: Ink, align: i64) -> Id needs { Mac } {
+    let v = ttext_view()
+    Mac.frame(v, r)
+    Mac.set_font(v, Mac.font(Mac.fonts(), size, weight))
+    Mac.value(v, ns(text))
+    Mac.ink(v, ink_id(tone))
+    Mac.align(v, align)
+    Mac.wrap(v, 4i64)
+    Mac.lines(v, 1i64)
+    Mac.add(parent, v)
+    v
+}
+
+fn tlabel_wrap(parent: Id, r: Rect, text: str, size: f64, weight: f64, tone: Ink, align: i64) -> Id needs { Mac } {
+    let v = ttext_view()
+    Mac.frame(v, r)
+    Mac.set_font(v, Mac.font(Mac.fonts(), size, weight))
+    Mac.value(v, ns(text))
+    Mac.ink(v, ink_id(tone))
+    Mac.align(v, align)
+    Mac.wrap(v, 0i64)
+    Mac.lines(v, 0i64)
+    Mac.add(parent, v)
+    v
+}
+
+fn tlabel_select(parent: Id, r: Rect, text: str, size: f64, weight: f64, tone: Ink, align: i64) -> Id needs { Mac } {
+    let v = ttext_view()
+    Mac.frame(v, r)
+    Mac.set_font(v, Mac.font(Mac.fonts(), size, weight))
+    Mac.value(v, ns(text))
+    Mac.ink(v, ink_id(tone))
+    Mac.align(v, align)
+    Mac.wrap(v, 0i64)
+    Mac.lines(v, 0i64)
+    Mac.selectable(v, true)
+    Mac.add(parent, v)
+    v
+}
+
+fn tfield(parent: Id, r: Rect, hint: str, label: str, size: f64, tone: Ink) -> Id needs { Mac } {
+    let v = Mac.init(Mac.alloc(Mac.text()), r)
+    Mac.bezeled(v, false)
+    Mac.bordered(v, false)
+    Mac.draws(v, false)
+    Mac.editable(v, true)
+    Mac.selectable(v, true)
+    Mac.focus_ring(v, 0u64)
+    Mac.placeholder(v, ns(hint))
+    Mac.set_font(v, Mac.font(Mac.fonts(), size, 0.0))
+    Mac.ink(v, ink_id(tone))
+    Mac.align(v, 0i64)
+    Mac.a11y(v, ns(label))
+    Mac.tip(v, ns(label))
+    Mac.add(parent, v)
+    v
+}
+
+fn tfield_wrap(parent: Id, r: Rect, hint: str, label: str, size: f64, tone: Ink) -> Id needs { Mac } {
+    let v = tfield(parent, r, hint, label, size, tone)
+    Mac.cell_wraps(Mac.cell(v), true)
+    Mac.cell_scrollable(Mac.cell(v), false)
+    Mac.wrap(v, 0i64)
+    Mac.lines(v, 0i64)
+    v
+}
+
+fn tfield_box(parent: Id, r: Rect, radius: f64, t: Theme, hint: str, label: str, size: f64) -> FieldBox needs { Mac } {
+    let wrap = tbox(parent, r, radius, t.field, t.field_border, 0.8)
+    let fh = if size >= 14.0 { 17.0 } else if size >= 13.0 { 16.0 } else { 15.0 }
+    let field = tfield(wrap, rect(12.0, (r.h - fh) * 0.5 - 1.5, r.w - 24.0, fh), hint, label, size, t.text)
+    FieldBox { wrap, field }
+}
+
+fn thit_round(parent: Id, r: Rect, label: str, radius: f64) -> Id needs { Mac } {
+    let v = view(Mac.button(), r)
+    Mac.button_type(v, 1u64)
+    Mac.bezel(v, 2i64)
+    Mac.bordered(v, false)
+    Mac.enable(v, true)
+    Mac.title(v, ns(""))
+    Mac.tip(v, ns(label))
+    Mac.a11y(v, ns(label))
+    if radius > 0.0 {
+        Mac.wants_layer(v, true)
+        let layer = Mac.layer(v)
+        Mac.radius(layer, radius)
+        Mac.masks(layer, true)
+        Mac.background(layer, Mac.cg(ink_id(ink(0.0, 0.0, 0.0, 0.0))))
+    }
+    Mac.add(parent, v)
+    v
+}
+
+fn thit(parent: Id, r: Rect, label: str) -> Id needs { Mac } {
+    thit_round(parent, r, label, 10.0)
+}
+
+fn column_width(main_w: f64) -> f64 {
+    let pad = if main_w < 520.0 { 16.0 } else { 24.0 }
+    let w = main_w - pad * 2.0
+    if w > 700.0 { 700.0 } else if w < 180.0 { 180.0 } else { w }
+}
+
+fn tpill(parent: Id, r: Rect, title: str, icon: str, primary: bool, t: Theme, label: str) -> Id needs { Mac } {
+    let bg = if primary { t.accent } else { t.pill }
+    let fg = if primary { t.accent_text } else { t.text }
+    let border = if primary { t.accent } else { t.pill_border }
+    let surface = tbox(parent, r, r.h * 0.5, bg, border, 0.8)
+    if icon.is_empty() {
+        let v = tlabel(surface, rect(10.0, (r.h - 18.0) * 0.5, r.w - 20.0, 18.0), title, 12.5, 0.0, fg, 1i64)
+        Mac.lines(v, 1i64)
+    } else if title.is_empty() {
+        let _ = tglyph(surface, rect((r.w - 14.0) * 0.5, (r.h - 14.0) * 0.5, 14.0, 14.0), icon, label, fg)
+    } else {
+        let sz = 13.0
+        let _ = tglyph(surface, rect(12.0, (r.h - sz) * 0.5, sz, sz), icon, label, fg)
+        let _ = tlabel(surface, rect(30.0, (r.h - 18.0) * 0.5, r.w - 38.0, 18.0), title, 12.5, 0.0, fg, 0i64)
+    }
+    thit_round(parent, r, label, r.h * 0.5)
+}
+
+fn ticon_button(parent: Id, r: Rect, icon: str, label: str, t: Theme, primary: bool) -> Id needs { Mac } {
+    let bg = if primary { t.accent } else { t.pill }
+    let fg = if primary { t.accent_text } else { t.text }
+    let border = if primary { t.accent } else { t.pill_border }
+    let surface = tbox(parent, r, r.h * 0.5, bg, border, 0.8)
+    let size = if r.w < 32.0 { 15.0 } else if r.w < 44.0 { 16.0 } else { 18.0 }
+    let _ = tglyph(surface, rect((r.w - size) * 0.5, (r.h - size) * 0.5, size, size), icon, label, fg)
+    thit_round(parent, r, label, r.h * 0.5)
+}
+
+fn tsegment(mut ui: UiState, parent: Id, r: Rect, labels: [str], active: u64, t: Theme, prefix: str) needs { Mac } {
+    let _ = trect(parent, r, 10.0, t.pill)
+    let n = labels.len()
+    if n == 0u64 { return }
+    let w = (r.w - 4.0) / n.to_f64()
+    for i in 0u64..n {
+        let x = 2.0 + i.to_f64() * w
+        if i == active {
+            let _ = tbox(parent, rect(r.x + x, r.y + 2.0, w, r.h - 4.0), 8.0, t.bg, t.pill_border, 0.7)
+        }
+        let tone = if i == active { t.text } else { t.secondary }
+        let _ = tlabel(parent, rect(r.x + x, r.y + (r.h - 17.0) * 0.5, w, 17.0), labels[i], 11.5, 0.0, tone, 1i64)
+        let hit = thit_round(parent, rect(r.x + x, r.y, w, r.h), labels[i], 8.0)
+        let key = "${prefix}:${i}"
+        ui_add_button(mut ui, key.clone(), hit)
+        ui_focus(mut ui, key, hit, Option.None)
+    }
+}
+
+fn tscroll(parent: Id, r: Rect) -> ScrollParts needs { Mac } {
+    let scroll = view(Mac.scroll_view(), r)
+    Mac.draws(scroll, false)
+    Mac.vertical(scroll, true)
+    Mac.auto_hide(scroll, true)
+    Mac.add(parent, scroll)
+    let doc = view(Mac.view(), rect(0.0, 0.0, r.w, r.h))
+    Mac.wants_layer(doc, true)
+    Mac.document(scroll, doc)
+    ScrollParts { scroll, doc }
+}
+
+fn clear_children(children: [Id]) needs { Mac } {
+    for child in children { Mac.remove(child) }
+}
+
+fn styled_measure(text: str, size: f64, weight: f64, tone: Ink, max_w: f64, mono: bool) -> Measured needs { Mac } {
+    measure_label(text, size, weight, tone, max_w, mono, false)
+}
+
+fn select_measure(text: str, size: f64, weight: f64, tone: Ink, max_w: f64, mono: bool) -> Measured needs { Mac } {
+    measure_label(text, size, weight, tone, max_w, mono, true)
+}
+
+fn measure_label(text: str, size: f64, weight: f64, tone: Ink, max_w: f64, mono: bool, selectable: bool) -> Measured needs { Mac } {
+    let v = ttext_view()
+    if mono {
+        Mac.set_font(v, Mac.mono_font(Mac.fonts(), size, weight))
+    } else {
+        Mac.set_font(v, Mac.font(Mac.fonts(), size, weight))
+    }
+    Mac.value(v, ns(text))
+    Mac.ink(v, ink_id(tone))
+    Mac.align(v, 0i64)
+    Mac.wrap(v, 0i64)
+    Mac.lines(v, 0i64)
+    if selectable { Mac.selectable(v, true) }
+    Mac.frame(v, rect(0.0, 0.0, max_w, 10000.0))
+    let one = Mac.measure(Mac.cell(v), rect(0.0, 0.0, 4000.0, 16000.0))
+    let natural = one.x + 2.0
+    let width = if natural > max_w { max_w } else if natural < 8.0 { 8.0 } else { natural }
+    let sized = Mac.measure(Mac.cell(v), rect(0.0, 0.0, width, 16000.0))
+    let height = if sized.y < size + 4.0 { size + 4.0 } else { sized.y + 2.0 }
+    Mac.frame(v, rect(0.0, 0.0, width, height))
+    Measured { id: v, w: width, h: height }
+}
+
+fn put_measured(parent: Id, m: Measured, x: f64, y: f64) needs { Mac } {
+    Mac.frame(m.id, rect(x, y, m.w, m.h))
+    Mac.add(parent, m.id)
+}
+
+fn place_top(parent: Id, id: Id, x: f64, top: f64, w: f64, h: f64, doc_h: f64) needs { Mac } {
+    Mac.frame(id, rect(x, doc_h - top - h, w, h))
+    Mac.add(parent, id)
+}
+
+fn add_top(parent: Id, id: Id, x: f64, top: f64, h: f64, doc_h: f64) needs { Mac } {
+    let r = Mac.bounds(id)
+    Mac.frame(id, rect(x, doc_h - top - h, r.w, h))
+    Mac.add(parent, id)
+}
+
+fn field_text(id: Id) -> str needs { Mac } {
+    Mac.utf8(Mac.string_value(id)).to_str() ?? ""
+}
+
+fn field_text_opt(id: Option<Id>) -> str needs { Mac } {
+    if id is .Some(v) { return field_text(v) }
+    ""
+}
+
+fn focus_set(id: Id, focused: bool) needs { Mac } {
+    Mac.set_state(id, if focused { 1i64 } else { 0i64 })
+}
+
+fn time_text(at: u64, style: str) -> str needs { Mac } {
+    if at == 0u64 { return "" }
+    let cls = Mac.class_named(c"NSDateFormatter") ?? return ""
+    let formatter = Mac.obj_init(Mac.alloc(cls))
+    Mac.date_format(formatter, ns(style))
+    let date = Mac.date_since_1970(Mac.date(), at.to_f64())
+    let out = Mac.utf8(Mac.date_string(formatter, date)).to_str() ?? ""
+    out
+}
+
+fn short_time(at: u64, now: u64) -> str needs { Mac } {
+    if at == 0u64 { return "" }
+    if now > at && now - at > 18u64 * 3600u64 {
+        return time_text(at, "MMM d")
+    }
+    time_text(at, "h:mm a")
+}
+
+fn long_time(at: u64) -> str needs { Mac } {
+    time_text(at, "EEEE h:mm a")
+}
+
+fn clock_now() -> u64 needs { std.sys.Clock } {
+    (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u64()
+}

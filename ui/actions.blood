@@ -1,0 +1,556 @@
+namespace panel
+
+// Core job follow-ups and user-initiated actions.
+
+fn spawn_refresh(mut jobs: CoreJobs, dir: str, ui: UiState, inspector: bool, provider: bool) needs { std.sys.Process, std.sys.Clock } {
+    ensure_job(mut jobs, dir, agent_list_args(), "agents", "")
+    ensure_job(mut jobs, dir, pending_args(), "pending", "")
+    ensure_job(mut jobs, dir, history_args(ui.selected), "history", ui.selected)
+    if inspector {
+        ensure_job(mut jobs, dir, memory_list_args(ui.selected), "memory-private", ui.selected)
+        ensure_job(mut jobs, dir, memory_list_args("shared"), "memory-shared", "shared")
+        ensure_job(mut jobs, dir, routine_list_args(), "routines", "")
+        ensure_job(mut jobs, dir, replay_args(), "events", "")
+    }
+    if provider {
+        ensure_job(mut jobs, dir, provider_args(), "provider", "")
+    }
+}
+
+fn ensure_job(mut jobs: CoreJobs, dir: str, args: Vec<str>, purpose: str, arg: str) needs { std.sys.Process, std.sys.Clock } {
+    if !has_job(jobs, purpose, arg) {
+        spawn_core(mut jobs, dir, args, purpose, arg)
+    }
+}
+
+fn inspector_tab_jobs(mut jobs: CoreJobs, dir: str, ui: UiState) needs { std.sys.Process, std.sys.Clock } {
+    if !ui.advanced { return }
+    ensure_job(mut jobs, dir, replay_args(), "events", "")
+    if ui.tab == 0u64 {
+        ensure_job(mut jobs, dir, memory_list_args(ui.selected), "memory-private", ui.selected)
+        ensure_job(mut jobs, dir, memory_list_args("shared"), "memory-shared", "shared")
+    } else if ui.tab == 1u64 {
+        ensure_job(mut jobs, dir, routine_list_args(), "routines", "")
+    } else if ui.tab == 2u64 {
+        ensure_job(mut jobs, dir, pending_args(), "pending", "")
+    } else if ui.tab == 5u64 {
+        if !ui.provider_loaded {
+            ensure_job(mut jobs, dir, provider_args(), "provider", "")
+        }
+    }
+}
+
+fn ordered_rows(move rows: Vec<Row>) -> Vec<Row> {
+    rows.sort_by_key { row => row.id }
+    rows
+}
+
+fn max_row_id(rows: [Row]) -> u64 {
+    let top = 0u64
+    for row in rows {
+        if row.id > top { top = row.id }
+    }
+    top
+}
+
+fn set_notice(mut ui: UiState, text: str, error: bool, now: u64) {
+    ui.notice = text.clone()
+    ui.notice_error = error
+    ui.notice_until = now + 5_000_000_000u64
+}
+
+fn handle_job(done: JobDone, mut ui: UiState, mut chat: Chat, mut jobs: CoreJobs, dir: str, w: f64, h: f64, now: u64) -> bool needs { Mac, std.sys.Process, std.sys.Clock } {
+    let dirty = false
+    let purpose = done.purpose.clone()
+    if purpose == "agents" {
+        let agents = ensure_default_agent(parse_agents(done.stdout))
+        ui.agents = agents
+        if !has_agent(ui.agents.view_of(), ui.selected) { ui.selected = "atlas" }
+        dirty = true
+    } else if purpose == "history" {
+        if done.arg == ui.selected {
+            let rows = if done.ok { ordered_rows(parse_rows(done.stdout)) } else {
+                let err_rows = parse_rows(done.stdout)
+                if first_error(err_rows.view_of()) is .Some(m) { err_rows } else {
+                    let msg = if !done.error.is_empty() { done.error.clone() } else { "Couldn’t load this conversation" }
+                    let rs: Vec<Row> = [Row { kind: "error", agent: ui.selected.clone(), text: msg, id: 0u64, at: 0u64 }]
+                    rs
+                }
+            }
+            ui.rows = rows
+            dirty = true
+        }
+    } else if purpose == "pending" {
+        ui.pending = parse_pending(done.stdout)
+        dirty = true
+    } else if purpose == "memory-private" {
+        if done.arg == ui.selected {
+            ui.notes_private = parse_notes(done.stdout, "private")
+            if ui.advanced && ui.tab == 0u64 { dirty = true }
+        }
+    } else if purpose == "memory-shared" {
+        ui.notes_shared = parse_notes(done.stdout, "shared")
+        if ui.advanced && ui.tab == 0u64 { dirty = true }
+    } else if purpose == "routines" {
+        ui.routines = parse_routines(done.stdout)
+        if ui.advanced && ui.tab == 1u64 { dirty = true }
+    } else if purpose == "events" {
+        ui.events = parse_events(done.stdout)
+        if ui.advanced && (ui.tab == 3u64 || ui.tab == 4u64) { dirty = true }
+    } else if purpose == "provider" {
+        ui.provider_loaded = true
+        ui.provider = if done.ok { parse_provider(done.stdout) } else { "" }
+        if ui.advanced && ui.tab == 5u64 { dirty = true }
+    } else if purpose == "send" {
+        if ui.busy && ui.busy_agent == done.arg {
+            ui.busy = false
+            ui.busy_agent = ""
+            ui.pending_text = ""
+            if !done.ok {
+                set_notice(mut ui, if done.error.is_empty() { "Couldn’t get a reply" } else { done.error.clone() }, true, now)
+            }
+            ensure_job(mut jobs, dir, agent_list_args(), "agents", "")
+            ensure_job(mut jobs, dir, history_args(ui.selected), "history", ui.selected)
+            ensure_job(mut jobs, dir, pending_args(), "pending", "")
+            dirty = true
+        }
+    } else if purpose == "create" {
+        if done.ok {
+            let name = done.arg.clone()
+            close_overlay(mut chat, mut ui)
+            ui.selected = name
+            ui.rows.clear()
+            ui.sheet_name_text = ""
+            ui.sheet_role_text = ""
+            ui.sheet_desc_text = ""
+            ui.focus_key = "composer"
+            ensure_job(mut jobs, dir, agent_list_args(), "agents", "")
+            ensure_job(mut jobs, dir, history_args(ui.selected), "history", ui.selected)
+            if ui.advanced {
+                ensure_job(mut jobs, dir, memory_list_args(ui.selected), "memory-private", ui.selected)
+                ensure_job(mut jobs, dir, routine_list_args(), "routines", "")
+                ensure_job(mut jobs, dir, replay_args(), "events", "")
+            }
+            dirty = true
+        } else {
+            ui.sheet_error = done.error.clone()
+            if chat.sheet_error_label is .Some(label) { Mac.value(label, ns(done.error.clone())) }
+        }
+    } else if purpose == "edit" {
+        if done.ok {
+            let new_name = done.arg.clone()
+            let old = ui.edit_old.clone()
+            close_overlay(mut chat, mut ui)
+            if ui.selected == old { ui.selected = new_name.clone() }
+            if ui.selected == new_name { ui.rows.clear() }
+            ui.sheet_name_text = ""
+            ui.sheet_role_text = ""
+            ui.sheet_desc_text = ""
+            ui.focus_key = "composer"
+            ensure_job(mut jobs, dir, agent_list_args(), "agents", "")
+            ensure_job(mut jobs, dir, history_args(ui.selected), "history", ui.selected)
+            if ui.advanced {
+                ensure_job(mut jobs, dir, memory_list_args(ui.selected), "memory-private", ui.selected)
+                ensure_job(mut jobs, dir, memory_list_args("shared"), "memory-shared", "shared")
+                ensure_job(mut jobs, dir, routine_list_args(), "routines", "")
+                ensure_job(mut jobs, dir, replay_args(), "events", "")
+            }
+            dirty = true
+        } else {
+            ui.sheet_error = done.error.clone()
+            if chat.sheet_error_label is .Some(label) { Mac.value(label, ns(done.error.clone())) }
+        }
+    } else if purpose == "memory-save" || purpose == "memory-forget" {
+        if done.ok {
+            ui.mem_error = ""
+            ui.mem_edit_key = ""
+            ui.mem_key_text = ""
+            ui.mem_value_text = ""
+            if purpose == "memory-save" || purpose == "memory-forget" {
+                ensure_job(mut jobs, dir, history_args(ui.selected), "history", ui.selected)
+                ensure_job(mut jobs, dir, agent_list_args(), "agents", "")
+            }
+            if ui.advanced {
+                ensure_job(mut jobs, dir, memory_list_args(ui.selected), "memory-private", ui.selected)
+                ensure_job(mut jobs, dir, memory_list_args("shared"), "memory-shared", "shared")
+                ensure_job(mut jobs, dir, replay_args(), "events", "")
+            }
+            dirty = true
+        } else {
+            ui.mem_error = done.error.clone()
+            dirty = true
+        }
+    } else if purpose == "routine-add" || purpose == "routine-remove" {
+        if done.ok {
+            ui.routine_error = ""
+            if purpose == "routine-add" {
+                ui.routine_id_text = ""
+                ui.routine_value_text = ""
+                ui.routine_prompt_text = ""
+            }
+            ensure_job(mut jobs, dir, routine_list_args(), "routines", "")
+            ensure_job(mut jobs, dir, history_args(ui.selected), "history", ui.selected)
+            if ui.advanced { ensure_job(mut jobs, dir, replay_args(), "events", "") }
+            dirty = true
+        } else {
+            ui.routine_error = done.error.clone()
+            dirty = true
+        }
+    } else if purpose == "decision" {
+        if done.ok {
+            ui.decision_error = ""
+            ensure_job(mut jobs, dir, pending_args(), "pending", "")
+            ensure_job(mut jobs, dir, history_args(ui.selected), "history", ui.selected)
+            ensure_job(mut jobs, dir, agent_list_args(), "agents", "")
+            if ui.advanced { ensure_job(mut jobs, dir, replay_args(), "events", "") }
+            dirty = true
+        } else {
+            ui.decision_error = done.error.clone()
+            set_notice(mut ui, done.error.clone(), true, now)
+            dirty = true
+        }
+    } else if purpose == "handoff" {
+        if done.ok {
+            ui.handoff_error = ""
+            ui.handoff_to_text = ""
+            ui.handoff_msg_text = ""
+            ensure_job(mut jobs, dir, replay_args(), "events", "")
+            ensure_job(mut jobs, dir, history_args(ui.selected), "history", ui.selected)
+            ensure_job(mut jobs, dir, agent_list_args(), "agents", "")
+            dirty = true
+        } else {
+            ui.handoff_error = done.error.clone()
+            dirty = true
+        }
+    }
+    dirty
+}
+
+fn choose_agent(mut ui: UiState, mut chat: Chat, mut jobs: CoreJobs, dir: str, name: str) needs { Mac, std.sys.Process, std.sys.Clock } {
+    if name != ui.selected {
+        ui.selected = name.clone()
+        ui.rows.clear()
+        ui.notes_private.clear()
+        ui.routines.clear()
+        ui.mem_edit_key = ""
+        ui.mem_key_text = ""
+        ui.mem_value_text = ""
+        ui.mem_error = ""
+        ui.routine_error = ""
+        ui.handoff_error = ""
+        ui.decision_error = ""
+        ui.scroll_restore = 0.0
+        ui.at_bottom = true
+        ensure_job(mut jobs, dir, history_args(ui.selected), "history", ui.selected)
+        if ui.advanced {
+            ensure_job(mut jobs, dir, memory_list_args(ui.selected), "memory-private", ui.selected)
+            ensure_job(mut jobs, dir, routine_list_args(), "routines", "")
+            ensure_job(mut jobs, dir, replay_args(), "events", "")
+        }
+        let _ = chat
+    }
+}
+
+fn update_sheet_error(chat: Chat, mut ui: UiState, message: str) needs { Mac } {
+    ui.sheet_error = message.clone()
+    if chat.sheet_error_label is .Some(label) {
+        Mac.value(label, ns(message))
+    }
+}
+
+fn save_sheet(mut ui: UiState, chat: Chat, mut jobs: CoreJobs, dir: str) needs { Mac, std.sys.Process, std.sys.Clock } {
+    let name = field_text_opt(ui.sheet_name).trim().clone()
+    let role = field_text_opt(ui.sheet_role).trim().clone()
+    let desc = field_text_opt(ui.sheet_desc).trim().clone()
+    if ui.sheet == "new" {
+        if name.is_empty() { update_sheet_error(chat, mut ui, "Give your bot a name."); return }
+        if name.len() > 32u64 { update_sheet_error(chat, mut ui, "Names can be at most 32 characters."); return }
+        if !valid_agent_name(name) { update_sheet_error(chat, mut ui, "Use lowercase a–z, 0–9, _ or -, starting with a letter."); return }
+        if role.is_empty() { update_sheet_error(chat, mut ui, "Add a role so the team knows what they do."); return }
+        if role.len() > 4096u64 || desc.len() > 4096u64 { update_sheet_error(chat, mut ui, "Shorten this text to 4 KB."); return }
+        if has_job(jobs, "create", name) { return }
+        update_sheet_error(chat, mut ui, "")
+        spawn_core(mut jobs, dir, agent_add_args(name.clone(), role, desc), "create", name)
+    } else if ui.sheet == "edit" {
+        let old = ui.selected.clone()
+        if name.is_empty() { update_sheet_error(chat, mut ui, "Give your bot a name."); return }
+        if name.len() > 32u64 { update_sheet_error(chat, mut ui, "Names can be at most 32 characters."); return }
+        if !valid_agent_name(name) { update_sheet_error(chat, mut ui, "Use lowercase a–z, 0–9, _ or -, starting with a letter."); return }
+        if role.is_empty() { update_sheet_error(chat, mut ui, "Add a role so the team knows what they do."); return }
+        if role.len() > 4096u64 || desc.len() > 4096u64 { update_sheet_error(chat, mut ui, "Shorten this text to 4 KB."); return }
+        if has_job(jobs, "edit", name) { return }
+        update_sheet_error(chat, mut ui, "")
+        ui.edit_old = old.clone()
+        spawn_core(mut jobs, dir, agent_edit_args(old, name.clone(), role, desc), "edit", name)
+    }
+}
+
+fn handle_action(mut ui: UiState, mut chat: Chat, mut jobs: CoreJobs, dir: str, action: str, w: f64, h: f64, now: u64) -> bool needs { Mac, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let dirty = false
+    if action != "focus-next" && action != "focus-prev" && action != "activate-focus" { ui.ring_on = false }
+    if action == "toggle-mode" {
+        ui.advanced = !ui.advanced
+        let _ = save_prefs(ui.advanced)
+        if chat.menu_advanced is .Some(item) { Mac.set_state(item, if ui.advanced { 1i64 } else { 0i64 }) }
+        if ui.advanced {
+            ensure_job(mut jobs, dir, memory_list_args(ui.selected), "memory-private", ui.selected)
+            ensure_job(mut jobs, dir, memory_list_args("shared"), "memory-shared", "shared")
+            ensure_job(mut jobs, dir, routine_list_args(), "routines", "")
+            ensure_job(mut jobs, dir, replay_args(), "events", "")
+            ensure_job(mut jobs, dir, pending_args(), "pending", "")
+            if ui.tab == 5u64 && !ui.provider_loaded { ensure_job(mut jobs, dir, provider_args(), "provider", "") }
+        }
+        dirty = true
+    } else if action == "new-bot" {
+        open_sheet(mut chat, mut ui, "new", w, h)
+        apply_focus(mut ui, chat)
+    } else if action == "edit-bot" {
+        open_sheet(mut chat, mut ui, "edit", w, h)
+        apply_focus(mut ui, chat)
+    } else if action == "search-open" {
+        open_palette(mut chat, mut ui, w, h)
+        apply_focus(mut ui, chat)
+    } else if action == "refresh" {
+        spawn_refresh(mut jobs, dir, ui, ui.advanced, ui.advanced && ui.tab == 5u64)
+        if ui.advanced && ui.tab == 5u64 && !has_job(jobs, "provider", "") {
+            spawn_core(mut jobs, dir, provider_args(), "provider", "")
+        }
+    } else if action == "sheet-cancel" || action == "sheet-close" || action == "sheet-dismiss" {
+        close_overlay(mut chat, mut ui)
+        ui.focus_key = "composer"
+        apply_focus(mut ui, chat)
+    } else if action == "sheet-save" {
+        save_sheet(mut ui, chat, mut jobs, dir)
+    } else if action == "palette-dismiss" {
+        close_overlay(mut chat, mut ui)
+        ui.focus_key = "composer"
+        apply_focus(mut ui, chat)
+    } else if action == "palette-enter" {
+        let matches = filter_agents(ui.agents.view_of(), ui.palette_query.clone())
+        if !matches.is_empty() {
+            let idx = if ui.palette_index >= matches.len() { matches.len() - 1u64 } else { ui.palette_index }
+            let name = matches[idx].name.clone()
+            close_overlay(mut chat, mut ui)
+            ui.focus_key = "composer"
+            choose_agent(mut ui, mut chat, mut jobs, dir, name)
+            dirty = true
+        }
+    } else if action == "palette-up" || action == "palette-down" {
+        let matches = filter_agents(ui.agents.view_of(), ui.palette_query.clone())
+        let n = matches.len()
+        if n > 0u64 {
+            if action == "palette-up" {
+                ui.palette_index = if ui.palette_index == 0u64 { n - 1u64 } else { ui.palette_index - 1u64 }
+            } else {
+                ui.palette_index = if ui.palette_index + 1u64 >= n { 0u64 } else { ui.palette_index + 1u64 }
+            }
+            rebuild_palette(mut chat, mut ui, theme_for(ui.dark))
+        }
+    } else if action == "send" {
+        if ui.busy {
+            set_notice(mut ui, "Still waiting on ${ui.busy_agent}…", false, now)
+            dirty = true
+        } else {
+            let message = field_text_opt(ui.input).trim().clone()
+            if message.is_empty() {
+                set_notice(mut ui, "", false, now)
+            } else {
+                let target = ui.selected.clone()
+                match spawn_chat(mut jobs, dir, target.clone(), message.clone()) {
+                    .Ok(_) => {
+                        ui.busy = true
+                        ui.busy_agent = target
+                        ui.pending_text = message
+                        ui.notice = ""
+                        ui.focus_key = "composer"
+                        dirty = true
+                    }
+                    .Err(err) => {
+                        set_notice(mut ui, err, true, now)
+                        dirty = true
+                    }
+                }
+            }
+        }
+    } else if action == "escape" {
+        if ui.palette_open || !ui.sheet.is_empty() {
+            close_overlay(mut chat, mut ui)
+            ui.focus_key = "composer"
+            apply_focus(mut ui, chat)
+        } else if ui.focus_key != "composer" {
+            ui.focus_key = "composer"
+            apply_focus(mut ui, chat)
+        }
+    } else if action == "focus-next" || action == "focus-prev" {
+        ui.ring_on = true
+        let n = active_focus_count(ui)
+        if n > 0u64 {
+            let idx = find_focus_index(ui, ui.focus_key.clone()) ?? (if action == "focus-prev" { n } else { n - 1u64 })
+            let next = if action == "focus-next" {
+                if idx + 1u64 >= n { 0u64 } else { idx + 1u64 }
+            } else {
+                if idx == 0u64 { n - 1u64 } else { idx - 1u64 }
+            }
+            if active_focus_at(ui, next) is .Some(entry) {
+                ui.focus_key = entry.key.clone()
+                apply_focus(mut ui, chat)
+            }
+        }
+    } else if action == "activate-focus" {
+        let n = active_focus_count(ui)
+        let i = 0u64
+        while i < n {
+            if active_focus_at(ui, i) is .Some(entry) && entry.key == ui.focus_key {
+                if entry.field is .Some(field) {
+                    let _ = Mac.first_responder(chat.window, Option.Some(field))
+                    apply_focus(mut ui, chat)
+                } else {
+                    Mac.set_state(entry.target, 1i64)
+                }
+            }
+            i += 1u64
+        }
+    } else if action == "focus-composer" {
+        ui.focus_key = "composer"
+        apply_focus(mut ui, chat)
+    } else if action.starts_with("agent:") {
+        let name = action[6..].clone()
+        choose_agent(mut ui, mut chat, mut jobs, dir, name)
+        dirty = true
+    } else if action.starts_with("tile:") {
+        let name = action[5..].clone()
+        choose_agent(mut ui, mut chat, mut jobs, dir, name)
+        dirty = true
+    } else if action.starts_with("palette-pick:") {
+        let name = action[13..].clone()
+        close_overlay(mut chat, mut ui)
+        ui.focus_key = "composer"
+        choose_agent(mut ui, mut chat, mut jobs, dir, name)
+        dirty = true
+    } else if action.starts_with("agent-index:") {
+        let idx = std.num.parse_u64(action[12..]) ?? 999u64
+        if idx < ui.agents.len() {
+            let name = ui.agents[idx].name.clone()
+            choose_agent(mut ui, mut chat, mut jobs, dir, name)
+            dirty = true
+        }
+    } else if action == "prev-bot" || action == "next-bot" {
+        let n = ui.agents.len()
+        if n > 1u64 {
+            let cur = selected_agent_index(ui)
+            let next = if action == "prev-bot" { if cur == 0u64 { n - 1u64 } else { cur - 1u64 } } else { if cur + 1u64 >= n { 0u64 } else { cur + 1u64 } }
+            let name = ui.agents[next].name.clone()
+            choose_agent(mut ui, mut chat, mut jobs, dir, name)
+            dirty = true
+        }
+    } else if action.starts_with("approve:") || action.starts_with("deny:") {
+        let approve = action.starts_with("approve:")
+        let id_text = if approve { action[8..] } else { action[5..] }
+        let id = std.num.parse_u64(id_text) ?? 0u64
+        let idarg = "${id}"
+        if !has_job(jobs, "decision", idarg) {
+            ui.decision_error = ""
+            spawn_core(mut jobs, dir, if approve { approve_args(id) } else { deny_args(id) }, "decision", idarg)
+            dirty = true
+        }
+    } else if action.starts_with("tab:") {
+        let tab = std.num.parse_u64(action[4..]) ?? 0u64
+        if tab <= 5u64 {
+            ui.tab = tab
+            inspector_tab_jobs(mut jobs, dir, ui)
+            dirty = true
+        }
+    } else if action == "mem-scope:0" || action == "mem-scope:1" {
+        ui.mem_scope = if action == "mem-scope:1" { "shared" } else { "private" }
+        if !ui.mem_edit_key.is_empty() {
+            ui.mem_edit_key = ""
+            ui.mem_key_text = ""
+            ui.mem_value_text = ""
+        }
+        ui.mem_error = ""
+        dirty = true
+    } else if action.starts_with("mem-edit:") {
+        let rest = action[9..].clone()
+        let split = rest.find(":") ?? rest.len()
+        let scope = rest[0..split].clone()
+        let key = rest[split+1..].clone()
+        let notes = if scope == "shared" { ui.notes_shared.clone() } else { ui.notes_private.clone() }
+        let i = 0u64
+        while i < notes.len() {
+            if notes[i].key == key {
+                ui.mem_scope = if scope == "shared" { "shared" } else { "private" }
+                ui.mem_edit_key = key.clone()
+                ui.mem_key_text = key.clone()
+                ui.mem_value_text = notes[i].value.clone()
+                ui.mem_error = ""
+                ui.focus_key = "mem-value"
+                dirty = true
+            }
+            i += 1u64
+        }
+    } else if action.starts_with("mem-forget:") {
+        let rest = action[11..].clone()
+        let split = rest.find(":") ?? rest.len()
+        let scope = rest[0..split].clone()
+        let key = rest[split+1..].clone()
+        if !has_job(jobs, "memory-forget", scope) {
+            ui.mem_error = ""
+            spawn_core(mut jobs, dir, memory_forget_args(scope, key), "memory-forget", scope)
+            dirty = true
+        }
+    } else if action == "mem-save" {
+        let scope = ui.mem_scope.clone()
+        let key = if !ui.mem_edit_key.is_empty() { ui.mem_edit_key.clone() } else { field_text_opt(ui.mem_key).trim().clone() }
+        let value = field_text_opt(ui.mem_value).trim().clone()
+        if key.is_empty() { ui.mem_error = "Add a key, like tone or project."; dirty = true }
+        else if value.is_empty() { ui.mem_error = "Add a value to remember."; dirty = true }
+        else if !has_job(jobs, "memory-save", scope) {
+            ui.mem_error = ""
+            spawn_core(mut jobs, dir, memory_set_args(scope.clone(), key.clone(), value), "memory-save", scope)
+            dirty = true
+        }
+    } else if action == "mem-cancel" {
+        ui.mem_edit_key = ""
+        ui.mem_key_text = ""
+        ui.mem_value_text = ""
+        ui.mem_error = ""
+        dirty = true
+    } else if action == "routine-mode:0" || action == "routine-mode:1" {
+        ui.routine_mode = if action == "routine-mode:1" { "on" } else { "every" }
+        ui.routine_error = ""
+        dirty = true
+    } else if action == "routine-add" {
+        let id = field_text_opt(ui.routine_id).trim().clone()
+        let value = field_text_opt(ui.routine_value).trim().clone()
+        let prompt = field_text_opt(ui.routine_prompt).trim().clone()
+        if id.is_empty() { ui.routine_error = "Add a routine name, like weekly."; dirty = true }
+        else if !valid_agent_name(id) { ui.routine_error = "Use lowercase a–z, 0–9, _ or -, starting with a letter."; dirty = true }
+        else if value.is_empty() { ui.routine_error = if ui.routine_mode == "on" { "Add an event name." } else { "Add seconds, minimum 60." }; dirty = true }
+        else if prompt.is_empty() { ui.routine_error = "Add what the bot should do."; dirty = true }
+        else if !has_job(jobs, "routine-add", id) {
+            ui.routine_error = ""
+            let args = if ui.routine_mode == "on" { routine_on_args(id.clone(), ui.selected.clone(), value, prompt) } else { routine_every_args(id.clone(), ui.selected.clone(), value, prompt) }
+            spawn_core(mut jobs, dir, args, "routine-add", id)
+            dirty = true
+        }
+    } else if action.starts_with("routine-remove:") {
+        let id = action[15..].clone()
+        if !has_job(jobs, "routine-remove", id) {
+            ui.routine_error = ""
+            spawn_core(mut jobs, dir, routine_remove_args(id.clone()), "routine-remove", id)
+            dirty = true
+        }
+    } else if action == "handoff-send" {
+        let to = field_text_opt(ui.handoff_to).trim().clone()
+        let msg = field_text_opt(ui.handoff_msg).trim().clone()
+        if to.is_empty() { ui.handoff_error = "Add the bot to hand work to."; dirty = true }
+        else if msg.is_empty() { ui.handoff_error = "Add a message to hand off."; dirty = true }
+        else if !has_job(jobs, "handoff", to) {
+            ui.handoff_error = ""
+            spawn_core(mut jobs, dir, handoff_args(ui.selected.clone(), to.clone(), msg), "handoff", to)
+            dirty = true
+        }
+    }
+    dirty
+}
+

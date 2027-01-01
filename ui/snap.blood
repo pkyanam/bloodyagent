@@ -1,0 +1,258 @@
+namespace panel
+
+// Developer-only offscreen snapshots of our own AppKit views (BLOODYAGENT_DEV=1).
+
+fn arg_value(args: Vec<str>, flag: str) -> str {
+    let i = 0u64
+    while i + 1u64 < args.len() {
+        if args[i] == flag { return args[i+1u64].clone() }
+        i += 1u64
+    }
+    ""
+}
+
+fn has_flag(args: Vec<str>, flag: str) -> bool {
+    for a in args {
+        if a == flag { return true }
+    }
+    false
+}
+
+fn parse_size(text: str) -> (f64, f64) {
+    let x = text.find("x") ?? text.find("X") ?? return (1060.0, 720.0)
+    let w = std.num.parse_f64(text[0..x]) ?? 1060.0
+    let h = std.num.parse_f64(text[x+1..]) ?? 720.0
+    (w, h)
+}
+
+fn load_sync(dir: str, mut ui: UiState, now: u64) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    let ra = run_core(dir, agent_list_args())
+    if ra.ok {
+        ui.agents = ensure_default_agent(parse_agents(ra.stdout))
+    }
+    if !has_agent(ui.agents.view_of(), ui.selected) { ui.selected = "atlas" }
+    let rh = run_core(dir, history_args(ui.selected))
+    if rh.ok { ui.rows = ordered_rows(parse_rows(rh.stdout)) }
+    let rp = run_core(dir, pending_args())
+    if rp.ok { ui.pending = parse_pending(rp.stdout) }
+    if ui.advanced {
+        let rm = run_core(dir, memory_list_args(ui.selected))
+        if rm.ok { ui.notes_private = parse_notes(rm.stdout, "private") }
+        let rs = run_core(dir, memory_list_args("shared"))
+        if rs.ok { ui.notes_shared = parse_notes(rs.stdout, "shared") }
+        let rr = run_core(dir, routine_list_args())
+        if rr.ok { ui.routines = parse_routines(rr.stdout) }
+        let re = run_core(dir, replay_args())
+        if re.ok { ui.events = parse_events(re.stdout) }
+        if ui.tab == 5u64 {
+            let rv = run_core(dir, provider_args())
+            ui.provider_loaded = true
+            if rv.ok { ui.provider = parse_provider(rv.stdout) }
+        }
+    }
+    let _ = now
+}
+
+fn write_png(root: Id, w: f64, h: f64, path: str) -> bool needs { Mac } {
+    let area = rect(0.0, 0.0, w, h)
+    let rep_cls = Mac.class_named(c"NSBitmapImageRep") ?? return false
+    let rep = Mac.bitmap_init(
+        Mac.alloc(rep_cls),
+        Option<std.ffi.Ptr<u8>>.None,
+        (w * 2.0).to_i64(),
+        (h * 2.0).to_i64(),
+        8i64, 4i64, true, false, ns("NSDeviceRGBColorSpace"), 0i64, 0i64
+    )
+    Mac.rep_size(rep, Size { w: w, h: h })
+    Mac.cache_into(root, area, rep)
+    let dict_cls = Mac.class_named(c"NSDictionary") ?? return false
+    let props = Mac.dictionary(dict_cls)
+    let data = Mac.png_data(rep, 4u64, props)
+    Mac.write_data(data, ns(path), true)
+}
+
+pub fn dev_snapshot(args: Vec<str>) -> u8 needs { Mac, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if std.sys.Env.var("BLOODYAGENT_HOME") is .None { return 2u8 }
+    let out = arg_value(args.clone(), "--dev-shot")
+    if out.is_empty() { return 2u8 }
+    let size_text = arg_value(args.clone(), "--size")
+    let dims: (f64, f64) = if size_text.is_empty() { parse_size("1060x720") } else { parse_size(size_text) }
+    let w = dims.0
+    let h = dims.1
+    let mode = arg_value(args.clone(), "--mode")
+    let advanced = mode == "advanced"
+    let theme = arg_value(args.clone(), "--theme")
+    let dark = theme == "dark"
+    let tab_text = arg_value(args.clone(), "--tab")
+    let tab = if tab_text.is_empty() { 0u64 } else { std.num.parse_u64(tab_text) ?? 0u64 }
+    let editor = arg_value(args.clone(), "--editor")
+    let palette = has_flag(args.clone(), "--palette")
+    let busy = has_flag(args.clone(), "--busy")
+    let focus_key = arg_value(args.clone(), "--focus-key")
+    let hover_key = arg_value(args.clone(), "--hover-key")
+    let pressed_state = has_flag(args.clone(), "--pressed")
+    let select = arg_value(args.clone(), "--select")
+    let filename = arg_value(args.clone(), "--name")
+    let name = if filename.is_empty() { "shot.png" } else { filename }
+    let app = Mac.shared(Mac.app_class())
+    let _ = Mac.policy(app, 0i64)
+    Mac.finish(app)
+    let exe = std.sys.Process.self_path() ?? ""
+    let dir = if exe.is_empty() { "." } else { std.path.parent(exe) ?? "." }
+    let now = clock_now()
+    let ui = default_ui(advanced, dark)
+    ui.tab = tab
+    ui.focus_key = "composer"
+    let chat = create_chat(app, dark)
+    let appearance_name = if dark { "NSAppearanceNameDarkAqua" } else { "NSAppearanceNameAqua" }
+    Mac.set_appearance(chat.window, Mac.named(Mac.appearance(), ns(appearance_name)))
+    Mac.frame(chat.root, rect(0.0, 0.0, w, h))
+    Mac.frame(chat.page_holder, rect(0.0, 0.0, w, h))
+    Mac.resize(chat.window, rect(0.0, 0.0, w, h), false)
+    load_sync(dir, mut ui, now)
+    if !select.is_empty() && has_agent(ui.agents.view_of(), select) {
+        ui.selected = select
+        load_sync(dir, mut ui, now)
+    }
+    if busy {
+        ui.busy = true
+        ui.busy_agent = ui.selected.clone()
+        ui.pending_text = "Can you look at the launch plan and list the next steps?"
+    }
+    rebuild_page(mut ui, mut chat, w, h, now)
+    if editor == "new" || editor == "edit" {
+        open_sheet(mut chat, mut ui, editor, w, h)
+    } else if palette {
+        open_palette(mut chat, mut ui, w, h)
+    }
+    if !focus_key.is_empty() {
+        ui.ring_on = true
+        ui.focus_key = focus_key
+        apply_focus(mut ui, chat)
+    }
+    if !hover_key.is_empty() {
+        let n = if overlay_active(ui) { ui.overlay_buttons.len() } else { ui.buttons.len() }
+        let i = 0u64
+        while i < n {
+            let b = if overlay_active(ui) { ui.overlay_buttons[i].clone() } else { ui.buttons[i].clone() }
+            if b.key == hover_key {
+                let tint = if pressed_state { if ui.dark { ink(1.0, 1.0, 1.0, 0.13) } else { ink(0.0, 0.0, 0.0, 0.10) } }
+                    else if ui.dark { ink(1.0, 1.0, 1.0, 0.075) } else { ink(0.0, 0.0, 0.0, 0.055) }
+                set_hover_tint(b.id, tint)
+            }
+            i += 1u64
+        }
+    }
+    Mac.layout_subtree(chat.root)
+    Mac.display_if_needed(chat.root)
+    Mac.display(chat.root)
+    let path = "${out}/${name}"
+    if !(std.sys.Fs.exists(out) ?? false) {
+        try { std.sys.Fs.make_dir_all(out)? } catch { std.sys.IoError { .. } => return 2u8 }
+    }
+    let ok = write_png(chat.root, w, h, path)
+    if ok { 0u8 } else { 1u8 }
+}
+
+fn is_dev_snapshot(args: Vec<str>) -> bool {
+    has_flag(args.clone(), "--dev-shot") || has_flag(args.clone(), "--dev-selftest")
+}
+
+fn settle(mut ui: UiState, mut chat: Chat, mut jobs: CoreJobs, dir: str, w: f64, h: f64) needs { Mac, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let rounds = 0u64
+    while rounds < 300u64 {
+        let done = poll_jobs(mut jobs)
+        let dirty = false
+        for item in done {
+            if handle_job(item, mut ui, mut chat, mut jobs, dir, w, h, clock_now()) { dirty = true }
+        }
+        if dirty { rebuild_page(mut ui, mut chat, w, h, clock_now()) }
+        if jobs.active.is_empty() && jobs.failed.is_empty() { return }
+        rounds += 1u64
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+fn act(mut ui: UiState, mut chat: Chat, mut jobs: CoreJobs, dir: str, action: str, w: f64, h: f64) -> bool needs { Mac, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    capture_drafts(mut ui, chat)
+    let dirty = handle_action(mut ui, mut chat, mut jobs, dir, action, w, h, clock_now())
+    if dirty { rebuild_page(mut ui, mut chat, w, h, clock_now()) }
+    settle(mut ui, mut chat, mut jobs, dir, w, h)
+    true
+}
+
+fn fill_field(ui: UiState, which: u64, text: str) -> bool needs { Mac } {
+    let field = if which == 0u64 { ui.sheet_name } else if which == 1u64 { ui.sheet_role } else if which == 2u64 { ui.sheet_desc } else if which == 3u64 { ui.mem_key } else if which == 4u64 { ui.mem_value } else if which == 5u64 { ui.routine_id } else if which == 6u64 { ui.routine_value } else if which == 7u64 { ui.routine_prompt } else if which == 8u64 { ui.handoff_to } else { ui.handoff_msg }
+    if field is .Some(f) {
+        Mac.value(f, ns(text))
+        return true
+    }
+    false
+}
+
+fn selftest_steps(mut ui: UiState, mut chat: Chat, mut jobs: CoreJobs, dir: str, w: f64, h: f64) -> u8 needs { Mac, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    rebuild_page(mut ui, mut chat, w, h, clock_now())
+    spawn_refresh(mut jobs, dir, ui, false, false)
+    settle(mut ui, mut chat, mut jobs, dir, w, h)
+    if ui.agents.len() < 2u64 || ui.rows.is_empty() { return 11u8 }
+    if ui.input is .Some(f) { Mac.value(f, ns("keep this draft")) }
+    let _ = act(mut ui, mut chat, mut jobs, dir, "toggle-mode", w, h)
+    if !ui.advanced || !load_prefs() { return 12u8 }
+    if field_text_opt(ui.input) != "keep this draft" || ui.input_text != "keep this draft" { return 28u8 }
+    spawn_refresh(mut jobs, dir, ui, true, false)
+    settle(mut ui, mut chat, mut jobs, dir, w, h)
+    let _ = act(mut ui, mut chat, mut jobs, dir, "new-bot", w, h)
+    if !fill_field(ui, 0u64, "wren") || !fill_field(ui, 1u64, "Test helper") || !fill_field(ui, 2u64, "Runs checks") { return 13u8 }
+    let _ = act(mut ui, mut chat, mut jobs, dir, "sheet-save", w, h)
+    if !ui.sheet.is_empty() || !has_agent(ui.agents.view_of(), "wren") || ui.selected != "wren" { return 14u8 }
+    let _ = act(mut ui, mut chat, mut jobs, dir, "edit-bot", w, h)
+    if !fill_field(ui, 0u64, "wren2") || !fill_field(ui, 1u64, "QA lead") || !fill_field(ui, 2u64, "Keeps checks green") { return 15u8 }
+    let _ = act(mut ui, mut chat, mut jobs, dir, "sheet-save", w, h)
+    if !has_agent(ui.agents.view_of(), "wren2") || has_agent(ui.agents.view_of(), "wren") || ui.selected != "wren2" { return 16u8 }
+    let _ = act(mut ui, mut chat, mut jobs, dir, "tab:0", w, h)
+    if !fill_field(ui, 3u64, "tone") || !fill_field(ui, 4u64, "calm") { return 17u8 }
+    let _ = act(mut ui, mut chat, mut jobs, dir, "mem-save", w, h)
+    if ui.notes_private.len() != 1u64 || ui.notes_private[0].value != "calm" { return 18u8 }
+    let _ = act(mut ui, mut chat, mut jobs, dir, "mem-edit:private:tone", w, h)
+    if ui.mem_edit_key != "tone" || !fill_field(ui, 4u64, "very calm") { return 19u8 }
+    let _ = act(mut ui, mut chat, mut jobs, dir, "mem-save", w, h)
+    if ui.notes_private.len() != 1u64 || ui.notes_private[0].value != "very calm" { return 20u8 }
+    let _ = act(mut ui, mut chat, mut jobs, dir, "mem-forget:private:tone", w, h)
+    if !ui.notes_private.is_empty() { return 21u8 }
+    let _ = act(mut ui, mut chat, mut jobs, dir, "tab:1", w, h)
+    if !fill_field(ui, 5u64, "daily") || !fill_field(ui, 6u64, "86400") || !fill_field(ui, 7u64, "Say hi") { return 22u8 }
+    let _ = act(mut ui, mut chat, mut jobs, dir, "routine-add", w, h)
+    if routines_for(ui.routines.view_of(), "wren2").len() != 1u64 { return 23u8 }
+    let _ = act(mut ui, mut chat, mut jobs, dir, "routine-remove:daily", w, h)
+    if routines_for(ui.routines.view_of(), "wren2").len() != 0u64 { return 24u8 }
+    let _ = act(mut ui, mut chat, mut jobs, dir, "tab:4", w, h)
+    if !fill_field(ui, 8u64, "atlas") || !fill_field(ui, 9u64, "Check the launch notes") { return 25u8 }
+    let _ = act(mut ui, mut chat, mut jobs, dir, "handoff-send", w, h)
+    if ui.handoff_error != "" || handoffs_for(ui.events.view_of(), "wren2").is_empty() { return 26u8 }
+    let _ = act(mut ui, mut chat, mut jobs, dir, "tab:2", w, h)
+    let pending_ids: Vec<u64> = []
+    for item in ui.pending { pending_ids.push(item.id) }
+    for id in pending_ids {
+        let key = "approve:${id}"
+        let _ = act(mut ui, mut chat, mut jobs, dir, key, w, h)
+        if is_pending_id(ui, id) { return 27u8 }
+    }
+    0u8
+}
+
+fn dev_selftest(args: Vec<str>) -> u8 needs { Mac, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let _ = args
+    if std.sys.Env.var("BLOODYAGENT_HOME") is .None { return 2u8 }
+    let app = Mac.shared(Mac.app_class())
+    let _ = Mac.policy(app, 0i64)
+    Mac.finish(app)
+    let exe = std.sys.Process.self_path() ?? ""
+    let dir = if exe.is_empty() { "." } else { std.path.parent(exe) ?? "." }
+    let ui = default_ui(false, false)
+    ui.focus_key = "composer"
+    let chat = create_chat(app, false)
+    let jobs = CoreJobs {}
+    let code = selftest_steps(mut ui, mut chat, mut jobs, dir, 1060.0, 720.0)
+    close_jobs(move jobs)
+    code
+}

@@ -1,0 +1,327 @@
+namespace panel
+
+// Conversation transcript: quiet bubbles, inline approval/result cards and one working row.
+
+struct Placed {
+    root: Id
+    x: f64
+    top: f64
+    w: f64
+    h: f64
+}
+
+struct PartMeasure {
+    code: bool
+    lang: str
+    m: Measured
+}
+
+fn keep_row(row: Row, advanced: bool) -> bool {
+    // Technical bookkeeping stays in the Activity tab in both modes.
+    let _ = advanced
+    let k = row.kind.clone()
+    if k == "memory" || k == "forget" || k == "routine" || k == "remove" || k == "agent" || k == "select" || k == "unlink" {
+        return false
+    }
+    true
+}
+
+fn request_goal(text: str) -> str {
+    let nl = text.find("\n") ?? text.len()
+    text[0..nl].trim().clone()
+}
+
+fn is_pending_id(ui: UiState, id: u64) -> bool {
+    for item in ui.pending {
+        if item.id == id { return true }
+    }
+    false
+}
+
+fn plain_bubble(text: str, user: bool, max_bubble: f64, t: Theme) -> Measured needs { Mac } {
+    let max_text = if max_bubble - 28.0 > 120.0 { max_bubble - 28.0 } else { 120.0 }
+    let tone = if user { t.user_text } else { t.assistant_text }
+    let body = select_measure(text, 15.0, 0.0, tone, max_text, false)
+    let w = body.w + 28.0
+    let h = body.h + 22.0
+    let root = view(Mac.view(), rect(0.0, 0.0, w, h))
+    tstyle(root, 18.0, if user { t.user } else { t.assistant }, if user { t.user } else { t.assistant }, 0.0)
+    put_measured(root, body, 14.0, 11.0)
+    Measured { id: root, w, h }
+}
+
+fn rich_bubble(text: str, meta: str, meta_tone: Ink, max_bubble: f64, t: Theme) -> Measured needs { Mac } {
+    let parts = split_fences(text)
+    if parts.is_empty() {
+        let parts2: Vec<TextPart> = [TextPart { code: false, lang: "", text: "…" }]
+        return rich_bubble_parts(parts2, meta, meta_tone, max_bubble, t)
+    }
+    rich_bubble_parts(parts, meta, meta_tone, max_bubble, t)
+}
+
+fn rich_bubble_parts(parts: Vec<TextPart>, meta: str, meta_tone: Ink, max_bubble: f64, t: Theme) -> Measured needs { Mac } {
+    let text_max = if max_bubble - 28.0 > 100.0 { max_bubble - 28.0 } else { 100.0 }
+    let code_max = if max_bubble - 48.0 > 100.0 { max_bubble - 48.0 } else { 100.0 }
+    let measured: Vec<PartMeasure> = []
+    let content_w: f64 = 0.0
+    let content_h: f64 = 0.0
+    let first = true
+    for part in parts {
+        let m = if part.code {
+            select_measure(part.text, 12.5, 0.0, t.text, code_max, true)
+        } else {
+            select_measure(part.text, 15.0, 0.0, t.assistant_text, text_max, false)
+        }
+        if !first { content_h += 8.0 }
+        first = false
+        let item_w = if part.code { m.w + 20.0 } else { m.w }
+        let item_h = if part.code {
+            m.h + 20.0 + (if part.lang.is_empty() { 0.0 } else { 13.0 })
+        } else { m.h }
+        if item_w > content_w { content_w = item_w }
+        content_h += item_h
+        measured.push(PartMeasure { code: part.code, lang: part.lang.clone(), m })
+    }
+    let meta_m = if meta.is_empty() {
+        Measured { id: view(Mac.view(), rect(0.0, 0.0, 1.0, 1.0)), w: 0.0, h: 0.0 }
+    } else {
+        styled_measure(meta, 10.5, 0.28, meta_tone, text_max, false)
+    }
+    let has_meta = !meta.is_empty()
+    let inner_w = if has_meta && meta_m.w > content_w { meta_m.w } else { content_w }
+    let w = if inner_w + 8.0 > 24.0 { inner_w + 28.0 } else { 32.0 }
+    let h = 11.0 + content_h + (if has_meta { 4.0 + meta_m.h } else { 0.0 }) + 11.0
+    let root = view(Mac.view(), rect(0.0, 0.0, w, h))
+    tstyle(root, 18.0, t.assistant, t.assistant, 0.0)
+    // parts run top to bottom; meta (if any) sits above them
+    let from_top: f64 = 0.0
+    let i = 0u64
+    while i < measured.len() {
+        let item = measured[i]
+        let item_w = if item.code { item.m.w + 20.0 } else { item.m.w }
+        let item_h = if item.code {
+            item.m.h + 20.0 + (if item.lang.is_empty() { 0.0 } else { 13.0 })
+        } else { item.m.h }
+        let y = 11.0 + content_h - from_top - item_h
+        if item.code {
+            let code_box = tbox(root, rect(14.0, y, item_w, item_h), 10.0, t.code_bg, t.divider, 0.6)
+            if !item.lang.is_empty() {
+                let _ = tlabel(code_box, rect(10.0, item_h - 17.0, item_w - 20.0, 12.0), item.lang, 9.5, 0.24, t.tertiary, 0i64)
+            }
+            put_measured(code_box, item.m, 10.0, 10.0)
+        } else {
+            put_measured(root, item.m, 14.0, y)
+        }
+        from_top += item_h + 8.0
+        i += 1u64
+    }
+    if has_meta {
+        put_measured(root, meta_m, 14.0, 11.0 + content_h + 4.0)
+    }
+    let _ = w
+    Measured { id: root, w, h }
+}
+
+fn line_item(kind: str, text: str, col_w: f64, t: Theme) -> Measured needs { Mac } {
+    let icon = if kind == "handoff" { "arrow.left.arrow.right" }
+        else if kind == "memory" || kind == "forget" { "brain" }
+        else if kind == "routine" || kind == "remove" { "clock" }
+        else if kind == "agent" { "person" }
+        else if kind == "select" || kind == "unlink" { "mic" }
+        else { "circle.fill" }
+    let h = 24.0
+    let root = view(Mac.view(), rect(0.0, 0.0, col_w, h))
+    let tone = if kind == "error" { t.danger } else { t.tertiary }
+    let _ = tglyph(root, rect(2.0, 6.0, 12.0, 12.0), icon, kind, if kind == "error" { t.danger } else { t.secondary })
+    let label = tlabel(root, rect(22.0, 3.0, col_w - 24.0, 18.0), text, 12.0, 0.0, t.secondary, 0i64)
+    let _ = label
+    let _ = tone
+    Measured { id: root, w: col_w, h }
+}
+
+fn error_card(text: str, col_w: f64, t: Theme) -> Measured needs { Mac } {
+    let w = if col_w < 540.0 { col_w } else { 540.0 }
+    let body = styled_measure(text, 13.0, 0.0, t.text, w - 50.0, false)
+    let title_y = 12.0 + body.h + 6.0
+    let h = title_y + 16.0 + 12.0
+    let root = view(Mac.view(), rect(0.0, 0.0, w, h))
+    tstyle(root, 14.0, t.danger_soft, with_alpha(t.danger, 0.35), 0.8)
+    let _ = tglyph(root, rect(14.0, title_y + 1.0, 15.0, 15.0), "exclamationmark.triangle.fill", "Error", t.danger)
+    let _ = tlabel(root, rect(36.0, title_y, w - 50.0, 16.0), "Couldn’t finish", 12.0, 0.28, t.danger, 0i64)
+    put_measured(root, body, 36.0, 12.0)
+    Measured { id: root, w, h }
+}
+
+fn decision_card(title: str, text: str, good: bool, col_w: f64, t: Theme) -> Measured needs { Mac } {
+    let w = if col_w < 540.0 { col_w } else { 540.0 }
+    let body = styled_measure(text, 13.0, 0.0, t.text, w - 50.0, false)
+    let title_y = 12.0 + body.h + 6.0
+    let h = title_y + 16.0 + 12.0
+    let root = view(Mac.view(), rect(0.0, 0.0, w, h))
+    let tone = if good { t.success } else { t.secondary }
+    let _ = tbox(root, rect(0.0, 0.0, w, h), 14.0, t.card, t.card_border, 0.8)
+    let icon = if good { "checkmark.circle.fill" } else { "xmark.circle" }
+    let _ = tglyph(root, rect(14.0, title_y + 1.0, 15.0, 15.0), icon, title, tone)
+    let _ = tlabel(root, rect(36.0, title_y, w - 50.0, 16.0), title, 12.0, 0.28, tone, 0i64)
+    put_measured(root, body, 36.0, 12.0)
+    Measured { id: root, w, h }
+}
+
+fn approval_card(row: Row, col_w: f64, t: Theme, mut ui: UiState) -> Measured needs { Mac } {
+    let w = if col_w < 520.0 { col_w } else { 520.0 }
+    let goal = request_goal(row.text)
+    let body = styled_measure(goal, 13.8, 0.0, t.text, w - 28.0, false)
+    let pending = is_pending_id(ui, row.id)
+    let footer_h = if pending { 36.0 } else { 18.0 }
+    let h = 14.0 + 18.0 + 8.0 + body.h + 12.0 + footer_h + 14.0
+    let root = view(Mac.view(), rect(0.0, 0.0, w, h))
+    tstyle(root, 16.0, t.card, t.card_border, 0.8)
+    let header_y = h - 14.0 - 18.0
+    let _ = tglyph(root, rect(14.0, header_y + 1.0, 16.0, 16.0), "checkmark.shield.fill", "Approval", t.accent)
+    let _ = tlabel(root, rect(38.0, header_y, w - 130.0, 18.0), "Approval needed", 13.0, 0.28, t.text, 0i64)
+    let _ = tlabel(root, rect(w - 100.0, header_y + 1.0, 86.0, 16.0), if pending { "5 min" } else { "Closed" }, 11.0, 0.0, t.tertiary, 2i64)
+    put_measured(root, body, 14.0, 14.0 + footer_h + 12.0)
+    if pending {
+        let deny_hit = tpill(root, rect(w - 14.0 - 70.0, 14.0, 70.0, 30.0), "Deny", "", false, t, "Deny request")
+        let approve_hit = tpill(root, rect(w - 14.0 - 70.0 - 8.0 - 84.0, 14.0, 84.0, 30.0), "Approve", "", true, t, "Approve request")
+        let akey = "approve:${row.id}"
+        let dkey = "deny:${row.id}"
+        ui_add_button(mut ui, akey.clone(), approve_hit)
+        ui_add_button(mut ui, dkey.clone(), deny_hit)
+        ui_focus(mut ui, akey, approve_hit, Option.None)
+        ui_focus(mut ui, dkey, deny_hit, Option.None)
+    } else {
+        let _ = tlabel(root, rect(14.0, 14.0, w - 28.0, 16.0), "Answered or expired", 11.0, 0.0, t.tertiary, 0i64)
+    }
+    Measured { id: root, w, h }
+}
+
+fn empty_state(parent: Id, area: Rect, selected: str, role: str, description: str, col_w: f64, t: Theme, doc_h: f64, index: u64) needs { Mac } {
+    let mid = doc_h * 0.5
+    let tone = avatar_ink(t, selected, index)
+    let avatar = tbox(parent, rect((area.w - 64.0) * 0.5, mid + 20.0, 64.0, 64.0), 20.0, tone, tone, 0.0)
+    let _ = tlabel(avatar, rect(0.0, 18.0, 64.0, 28.0), avatar_letter(selected), 24.0, 0.34, ink(1.0, 1.0, 1.0, 1.0), 1i64)
+    let _ = tlabel(parent, rect((area.w - col_w) * 0.5, mid - 28.0, col_w, 28.0), "Message ${selected}", 20.0, 0.32, t.text, 1i64)
+    let line = if !description.is_empty() { description.clone() } else if !role.is_empty() { "${role} · Ask a question or hand off work." } else { "Ask a question or hand off work." }
+    let sub_max = if col_w < 420.0 { col_w - 24.0 } else { 420.0 }
+    let sub = styled_measure(line, 13.0, 0.0, t.secondary, sub_max, false)
+    let sub_x = (area.w - sub.w) * 0.5
+    put_measured(parent, sub, sub_x, mid - 52.0 - sub.h + 16.0)
+}
+
+fn build_row(row: Row, max_bubble: f64, col_w: f64, t: Theme, mut ui: UiState) -> Measured needs { Mac } {
+    if row.kind == "user" { return plain_bubble(row.text, true, max_bubble, t) }
+    if row.kind == "reply" { return rich_bubble(row.text, "", t.secondary, max_bubble, t) }
+    if row.kind == "result" { return rich_bubble(row.text, "Result", t.success, max_bubble, t) }
+    if row.kind == "queued" { return rich_bubble(row.text, "Queued", t.secondary, max_bubble, t) }
+    if row.kind == "activity" { return rich_bubble(row.text, "", t.secondary, max_bubble, t) }
+    if row.kind == "request" { return approval_card(row, col_w, t, mut ui) }
+    if row.kind == "error" { return error_card(row.text, col_w, t) }
+    if row.kind == "approve" { return decision_card("Approved", row.text, true, col_w, t) }
+    if row.kind == "deny" { return decision_card("Denied", row.text, false, col_w, t) }
+    if row.kind == "handoff" { return line_item("handoff", row.text, col_w, t) }
+    line_item(row.kind.clone(), row.text, col_w, t)
+}
+
+fn build_messages(parent: Id, area: Rect, t: Theme, now: u64, mut ui: UiState) -> ScrollParts needs { Mac } {
+    let parts = tscroll(parent, area)
+    let pad = if area.w < 520.0 { 16.0 } else { 24.0 }
+    let col_w = column_width(area.w)
+    let col_x = (area.w - col_w) * 0.5
+    let wide = col_w - 40.0
+    let share_cap = if wide > 560.0 { 560.0 } else if wide < 220.0 { if col_w > 220.0 { 220.0 } else { col_w } } else { wide }
+    let max_bubble = if share_cap > col_w { col_w } else { share_cap }
+    let visible: Vec<Row> = []
+    let vi = 0u64
+    while vi < ui.rows.len() {
+        if keep_row(ui.rows[vi], ui.advanced) { visible.push(ui.rows[vi].clone()) }
+        vi += 1u64
+    }
+    let placed: Vec<Placed> = []
+    let cursor: f64 = pad
+    let first = true
+    // one quiet date/time line above the transcript
+    let first_at = 0u64
+    let scan = 0u64
+    while scan < visible.len() && first_at == 0u64 {
+        let candidate = visible[scan]
+        if candidate.at > 0u64 { first_at = candidate.at }
+        scan += 1u64
+    }
+    if first_at > 0u64 && !visible.is_empty() {
+        let stamp = long_time(first_at)
+        let m = styled_measure(stamp, 11.5, 0.0, t.secondary, col_w, false)
+        let root = view(Mac.view(), rect(0.0, 0.0, col_w, 20.0))
+        let _ = tlabel(root, rect(0.0, 1.0, col_w, 18.0), stamp, 11.5, 0.0, t.secondary, 1i64)
+        let _ = m
+        placed.push(Placed { root, x: 0.0, top: pad, w: col_w, h: 20.0 })
+        cursor = pad + 20.0 + 12.0
+        first = false
+    }
+    let count = visible.len()
+    let ri = 0u64
+    while ri < count {
+        let row = visible[ri].clone()
+        ri += 1u64
+        let user = row.kind == "user"
+        let m = build_row(row.clone(), max_bubble, col_w, t, mut ui)
+        let gap: f64 = if row.kind == "handoff" || row.kind == "memory" || row.kind == "forget" || row.kind == "routine" || row.kind == "remove" || row.kind == "agent" || row.kind == "select" || row.kind == "unlink" { 4.0 } else { 12.0 }
+        if !first { cursor += gap }
+        first = false
+        let x = if user { col_w - m.w } else { 0.0 }
+        placed.push(Placed { root: m.id, x, top: cursor, w: m.w, h: m.h })
+        cursor += m.h
+    }
+    // pending message + quiet working row
+    if ui.busy && ui.selected == ui.busy_agent {
+        if !ui.pending_text.is_empty() {
+            let m = plain_bubble(ui.pending_text, true, max_bubble, t)
+            if !first { cursor += 12.0 }
+            first = false
+            placed.push(Placed { root: m.id, x: col_w - m.w, top: cursor, w: m.w, h: m.h })
+            cursor += m.h
+        }
+        if !first { cursor += 10.0 }
+        first = false
+        let row_h = 24.0
+        let root = view(Mac.view(), rect(0.0, 0.0, col_w, row_h))
+        let spinner = Mac.init(Mac.alloc(Mac.progress_class()), rect(0.0, 4.0, 16.0, 16.0))
+        Mac.progress_style(spinner, 1u64)
+        Mac.size(spinner, 1i64)
+        Mac.displayed_when_stopped(spinner, false)
+        Mac.add(root, spinner)
+        Mac.spin_start(spinner, Option.None)
+        let _ = tlabel(root, rect(24.0, 3.0, col_w - 26.0, 18.0), "${ui.selected} is working…", 12.5, 0.0, t.secondary, 0i64)
+        placed.push(Placed { root, x: 0.0, top: cursor, w: col_w, h: row_h })
+        cursor += row_h
+    }
+    let is_empty = visible.is_empty() && !(ui.busy && ui.selected == ui.busy_agent)
+    let doc_h = if is_empty { area.h } else if cursor + 16.0 > area.h { cursor + 16.0 } else { area.h }
+    if is_empty {
+        let agent = find_agent(ui.agents.view_of(), ui.selected)
+        let role = if agent is .Some(a) { a.role.clone() } else { "" }
+        let desc = if agent is .Some(a) { a.description.clone() } else { "" }
+        empty_state(parts.doc, area, ui.selected.clone(), role, desc, col_w, t, doc_h, selected_agent_index(ui))
+    } else {
+        for item in placed {
+            let y = doc_h - item.top - item.h
+            Mac.frame(item.root, rect(col_x + item.x, y, item.w, item.h))
+            Mac.add(parts.doc, item.root)
+        }
+    }
+    Mac.frame(parts.doc, rect(0.0, 0.0, area.w, doc_h))
+    let max_y = if doc_h > area.h { doc_h - area.h } else { 0.0 }
+    let wanted = if ui.at_bottom { 0.0 } else if ui.scroll_restore > max_y { max_y } else if ui.scroll_restore < 0.0 { 0.0 } else { ui.scroll_restore }
+    Mac.scroll_to(parts.doc, Point { x: 0.0, y: wanted })
+    let _ = now
+    parts
+}
+
+test "transcripts hide technical bookkeeping rows" {
+    let quiet = Row { kind: "memory", agent: "atlas", text: "Saved atlas/tone", id: 1u64, at: 0u64 }
+    let reply = Row { kind: "reply", agent: "atlas", text: "Hello", id: 2u64, at: 0u64 }
+    let request = Row { kind: "request", agent: "atlas", text: "Open notes", id: 3u64, at: 0u64 }
+    assert !keep_row(quiet, false) && !keep_row(quiet, true)
+    assert keep_row(reply, false) && keep_row(request, false)
+    assert request_goal("Open notes\n/approve 3  ·  /deny 3") == "Open notes"
+}
