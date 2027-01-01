@@ -104,22 +104,22 @@ provide.
 | Loopback redirect on random port with state | design | yes-test | 127.0.0.1 random port; browser open CLI |
 | `iss` response validation on success and error; RFC 9207 exact compare; reject absent when advertised | MUST | yes-test | |
 | Token request includes `resource` and `code_verifier`; Basic/Post/private_key_jwt/none client auth | MUST | yes-test | |
-| Refresh tokens: rotate, store securely, keep old if server omits new, confidential storage | MUST/SHOULD | yes-test | rotation test; lock test |
-| Lock so two bots never refresh at once; after lock reuse already refreshed token | design | yes-test | cross-process file lock + double-check |
+| Refresh tokens: rotate, store securely, keep old if server omits new, confidential storage | MUST/SHOULD | yes-test | rotation test; lock path used by refresh |
+| Lock so two bots never refresh at once; after lock reuse already refreshed token | design | yes-test | cross-process file lock + stale-`failed_access` double-check tested sequentially; no concurrent-process race test |
 | Token endpoint errors sanitized, no token/verifier in messages | MUST | yes-test | |
-| 401 refresh + one retry; invalid/expired tokens -> 401 -> sign-in | MUST | yes-test | |
-| 403 `insufficient_scope`: step-up union of prior + challenge scopes; retry limited; settings-only sign-in | SHOULD | partial | union persisted and tokens cleared; person signs in again; no automatic browser prompt from a bot tool call |
+| 401 refresh + one retry; invalid/expired tokens -> 401 -> sign-in | MUST | yes-test | 401 during negotiate now refreshes and retries; normal exchange retries once |
+| 403 `insufficient_scope`: step-up union of prior + challenge scopes; retry limited; settings-only sign-in | SHOULD | yes-test (partial) | union persisted and tokens cleared; person signs in again; no automatic browser prompt from a bot tool call |
 | Access token only `Authorization: Bearer`, never query; only to intended resource/origin | MUST | yes-test | resource + issuer binding; cross-origin redirect drops auth headers |
 | Wrong issuer metadata rejected | MUST | yes-test | |
 | Token audience/resource mismatch refused | MUST | yes-test | stolen-audience test |
-| Client credentials extension (secret and signed JWT assertion, resource, issuer-bound) | MUST (extension) | yes-test | EdDSA on Linux, ES256 on macOS; algorithm chosen/recorded |
-| Client credentials: ML-DSA preferred when server lists it | policy | partial | selection framework prefers ML-DSA-87/65 and records chosen alg; current OS crypto exposes ES256 (macOS Security) / EdDSA (Linux libcrypto), so ML-DSA is a gap until TRANSPORT's crypto file provides it |
+| Client credentials extension (secret and signed JWT assertion, resource, issuer-bound) | MUST (extension) | yes-test | basic, post and private_key_jwt tested; EdDSA on Linux, ES256 on macOS; algorithm recorded in token metadata |
+| Client credentials: ML-DSA preferred when server lists it | policy | partial | `mcp_pick_assertion_alg` prefers ML-DSA-87/65 when the system can sign it and records the chosen alg; current OS crypto exposes ES256 (macOS Security) / EdDSA (Linux libcrypto), so ML-DSA is a gap until the shared crypto boundary provides it |
 | Enterprise-managed authorization (IdP SSO -> ID-JAG -> MAS token exchange) | MUST (extension) | partial | exchange and ID-JAG flow implemented; interactive IdP browser flow implemented; no live IdP tested |
-| Device code (RFC 8628): request, poll, slow_down, pending, expiry | design | yes-test | CLI loop; tests poll once |
+| Device code (RFC 8628): request, poll, slow_down, pending, expiry | design | yes-test | request, pending poll, ready poll, saved tokens, expired-code error tested; CLI loop |
 | API key, bearer, basic, custom headers, stdio env secrets | design | yes-test | values in secret store never config/argv/logs |
 | Secrets in macOS Keychain through Security.framework; owner-only file Linux | MUST/design | yes-test | `system_crypto.blood`; tests use file/memory layers |
 | Credentials never printed; `iss`, tokens bound; no token passthrough | MUST | yes-test | no outbound token reuse; metadata never uses MCP token |
-| Private/loopback metadata and endpoint SSRF protection, re-check after redirects and DNS | design/MUST | yes-test | URL validation + DNS resolution checked before each hop, curl pinned with `--resolve`, redirects manual max 5 |
+| Private/loopback metadata and endpoint SSRF protection, re-check after redirects and DNS | design/MUST | yes-test | exact-address policy: `--allow-private` permits only the added server's canonical host + port; every hop re-validates (IPv4, IPv6, IPv4-mapped, decimal/octal/hex, names resolving private), curl pinned with `--resolve`, manual redirects max 5; tests cover server address, redirects, metadata document and token endpoint |
 | Dynamic registration retry with adjusted application_type on OIDC rejection | MAY | gap | failure surfaces error |
 | Discovery caching / client metadata caching | MAY | gap | re-fetched per login/exchange |
 
@@ -128,7 +128,7 @@ provide.
 | Feature | Requirement | Status | Note |
 | --- | --- | --- | --- |
 | Tools list/call, pagination, deterministic order | MUST/SHOULD | yes-test | loops pages; cursor empty string not treated as end; page cap 100 |
-| Tool schemas: inputSchema required valid object; outputSchema optional; structuredContent any JSON; text fallback | MUST/SHOULD | yes-test | schema bounds; structuredContent returned |
+| Tool schemas: inputSchema required valid object; outputSchema optional; structuredContent any JSON; text fallback | MUST/SHOULD | yes-test | schema bounds; structuredContent returned; full JSON Schema dialect validation remains a gap |
 | Unknown tool / malformed input errors | MUST | yes-test | JSON-RPC tool error surfaced |
 | Tool annotations untrusted; `isError` execution errors returned | MUST/SHOULD | yes-test | annotations stored as raw data only |
 | `nextCursor` absent ends; empty string valid; opaque | MUST | yes-test | |
@@ -137,11 +137,11 @@ provide.
 | Resource not found: accept -32602 and legacy -32002 | MUST/SHOULD | yes-test | error passed through; helper accepts both |
 | Prompts list/get, pagination, message content types | MUST | yes-test | text extracted; other content raw |
 | Completion/complete refs prompt/resource, context arguments, max 100 values | MUST/SHOULD | yes-test | values capped 100 |
-| Logging: per-request `io.modelcontextprotocol/logLevel`; messages only on request stream with level; no level -> no messages | MUST | partial | level sent and log values collected; no setLevel UI; legacy `logging/setLevel` not sent (gap) |
+| Logging: per-request `io.modelcontextprotocol/logLevel`; messages only on request stream with level; no level -> no messages | MUST | partial | level sent and log notifications collected; no setLevel UI; legacy `logging/setLevel` not sent (gap) |
 | Tools/resources/prompts `listChanged` notifications | SHOULD | partial | collected from request streams; subscriptions/listen implementer can observe; stdio persistent subscriptions no |
-| 2026 `subscriptions/listen`: filter, ack first with subscriptionId, notification filter subset enforced, demultiplex, graceful close | MUST/MUST NOT | yes-test | HTTP collects up to N events then closes stream (cancel); no long-lived background loop API |
+| 2026 `subscriptions/listen`: filter, ack first with subscriptionId, notification filter subset enforced, demultiplex, graceful close | MUST/MUST NOT | yes-test | filter is sent under `notifications`; ack subset and each notification checked against the acknowledged filter (negative tests); HTTP collects up to N events then closes stream; no long-lived background loop API |
 | 2026 resource subscriptions via listen `resourceSubscriptions` | MUST | yes-test | |
-| Legacy `resources/subscribe`/`unsubscribe` | SHOULD | yes | calls available; notifications require legacy GET stream (gap) |
+| Legacy `resources/subscribe`/`unsubscribe` | SHOULD | yes | calls available; notifications require legacy GET stream (gap); no integration test |
 | Pagination cursor opaque, empty string valid, invalid cursor error surfaced | MUST/SHOULD | yes-test | |
 | 2026 no ping/logging/setLevel/roots/list_changed/old subscribe | MUST | yes | not sent on modern path; stdio client legacy ping response not needed |
 | 2026 schema accepts outputSchema any JSON Schema, structuredContent any JSON | MUST | yes-test | |
@@ -155,12 +155,12 @@ provide.
 | Form mode schema subset validation (flat strings/numbers/bools/enums/multi-select, defaults) | MUST/SHOULD | yes-test | validates flat shape/basic types/defaults; does not validate minLength/format/enum membership fully (gap) |
 | Form response `accept`/`decline`/`cancel` with content | MUST | partial | `accept` with answers/defaults; `decline`/`cancel` available only by caller-supplied answers/needs person (no UI) |
 | URL mode: no pre-fetch, show full URL and consent, no auto-open | MUST/SHOULD | yes-test | returns needs-person with URL; accept only with explicit `url_consent` |
-| Elicitation form must not be used for secrets | MUST (server) | n/a | server requirement; client does not log content |
-| Sampling off until allowed per server with limit; respect maxTokens | design/MUST | partial | off by default; limit enforced and reports limit stop; maxTokens stored/checked present but not enforced on provider output; model call via configured provider or explicit test override |
+| Elicitation form must not be used for secrets | MUST (server) | n/a | server requirement; client does not log content; Full access auto-answers only non-sensitive enum/number/boolean defaults and otherwise returns `needs_person` |
+| Sampling off until allowed per server with limit; respect maxTokens | design/MUST | partial | off by default; limit enforced and reports limit stop; maxTokens presence checked but not enforced on provider output; prompts asking for secrets/personal details return `needs_person`; model call via configured provider or explicit test override |
 | Sampling messages/content/tools/toolChoice/modelPreferences/stopSequences/metadata | compatibility | partial | prompt text extracted; images/tool blocks not sent to provider; no tool loop |
 | Roots off by default; opt-in roots with file:// validation | design/MUST | yes-test | |
 | Roots list response in MRTR and legacy roots/list | MUST/SHOULD | yes-test | |
-| Legacy server requests over stdio: ping, roots/list, elicitation/create, sampling/createMessage | compatibility | yes-test | handled inline; needs-person aborts safely |
+| Legacy server requests over stdio: ping, roots/list, elicitation/create, sampling/createMessage | compatibility | yes (tested handshake only) | handled inline; needs-person aborts safely; stdio integration test covers modern + legacy initialize, tools/call, minimal env and approval |
 | Legacy server requests over HTTP SSE | compatibility | gap | rejected; cannot answer inline on the current reader |
 | Sampling/roots/elicitation returned to bot as needs-person without blocking when not auto-answerable | design | yes-test | outcome flags `needs_person`/`limit_reached`; no blocking UI |
 
@@ -168,9 +168,9 @@ provide.
 
 | Extension | Requirements | Status | Note |
 | --- | --- | --- | --- |
-| Tasks `io.modelcontextprotocol/tasks` | declare, handle CreateTaskResult, tasks/get polling, input_required -> tasks/update, completed result / failed error / cancelled, cancel, pollIntervalMs, durable taskId | MUST/SHOULD | yes-test | no `notifications/tasks` push via listen filter (gap); task IDs not persisted across client restarts (gap); poll waits capped 5 s, 200 polls |
-| Skills `io.modelcontextprotocol/skills` | capabilities check, skills/list, skills/get, manifest 512 files/16 MiB, SHA-256 + size check, frontmatter check, no prefetch, origin+fingerprint, dynamic | MUST/SHOULD/MAY | yes-test | matching frontmatter checks name/description; arbitrary nested YAML fields not field-by-field compared (gap); `directoryRead` not implemented |
-| Events `io.modelcontextprotocol/events` | events/list, events/poll, cursor resume + truncated, dedupe eventId, webhook/push | MUST/SHOULD | partial | list + poll + cursor persistence + truncation + dedupe; push stream and webhook gaps |
+| Tasks `io.modelcontextprotocol/tasks` | declare, handle CreateTaskResult, tasks/get polling, input_required -> tasks/update, completed result / failed error / cancelled, cancel, pollIntervalMs, durable taskId | MUST/SHOULD | yes-test | tested input_required auto-update vs needs-person, failed task, cancel, unknown task, extension gating; no `notifications/tasks` push (gap); task IDs not persisted across restarts (gap); poll waits capped 5 s, 200 polls |
+| Skills `io.modelcontextprotocol/skills` | capabilities check, skills/list, skills/get, manifest 512 files/16 MiB, SHA-256 + size check, frontmatter check, no prefetch, origin+fingerprint, dynamic | MUST/SHOULD/MAY | yes-test | extension enablement + server-advertised extension check; matching frontmatter checks name/description; arbitrary nested YAML fields not compared (gap); `directoryRead` not implemented |
+| Events `io.modelcontextprotocol/events` | events/list, events/poll, cursor resume + truncated, dedupe eventId, webhook/push | MUST/SHOULD | partial | list + poll + cursor persistence + truncation + dedupe tested with extension gating; push stream and webhook gaps |
 | OAuth Client Credentials extension | capability, secret and signed assertion, refresh/new token, issuer binding | MUST | yes-test | see auth table; ML-DSA gap |
 | Enterprise-Managed Authorization extension | capability, IdP SSO ID token, ID-JAG token exchange, JWT bearer grant, record | MUST | partial | exchange tested; interactive live flow only read/implemented |
 | MCP Apps `io.modelcontextprotocol/ui` | declare only if supported | MUST | gap/not-supported | **not declared**; content is returned as raw data only; no UI from this package |
@@ -198,8 +198,10 @@ provide.
   metadata/registration requests carry no MCP token; cross-origin redirects drop all auth/custom headers; tokens never in
   URLs, argv, logs or config files.
 - Private/loopback protection on every metadata/HTTP hop: host validation, DNS resolution of all addresses, private IPv4/IPv6
-  ranges refused unless the server was explicitly added with `allowPrivate`, curl pinned with `--resolve`, no proxy (`--noproxy *`),
-  manual redirects max 5 with re-validation.
+  ranges (loopback, RFC1918, link-local/cloud metadata, CGNAT, ULA/link-local/site-local/multicast/IPv4-mapped/special IPv6,
+  decimal/octal/hex URL forms normalised by WHATWG parsing) refused unless the server was explicitly added with `--allow-private`
+  for that exact canonical host and port; curl pinned with `--resolve`, no proxy (`--noproxy *`), manual redirects max 5 with
+  re-validation on every hop (redirects to a different private host/port are refused before connecting).
 - Size/time limits: 4 MiB HTTP response, 4 MiB stdio line, 32 KiB schema? (256 KiB schema bytes, 32 depth, 4096 nodes, 64 refs,
   256 composition keywords), 1 MiB collected text, timeouts max 120 s.
 - stdio on macOS requires exact-command approval (command + args + cwd + env names/values) before spawning; children get a minimal
@@ -210,10 +212,14 @@ provide.
 
 All OS cryptography is in `system_crypto.blood` (shared with SECRETS/NODE): macOS uses Security.framework (SecRandomCopyBytes,
 SecKeyCreateRandomKey/SecKeyCreateSignature P-256 ECDSA, Keychain) and CommonCrypto `CC_SHA256`; Linux uses OpenSSL libcrypto
-(`SHA256`, `RAND_bytes`, Ed25519 via EVP). No `std.crypto` or hand-written primitive is used. SHA-256 is used for PKCE and
-fingerprints; private_key_jwt selects from algorithms the server lists using `mcp_pick_assertion_alg` (preference ML-DSA-87,
-ML-DSA-65, ES256, EdDSA, …) and records `clientAssertionAlg` in token metadata and server settings. Current OS libraries expose
-ES256 on macOS and EdDSA on Linux; ML-DSA selection is ready for the shared system crypto file when it offers it.
+(`SHA256`, `RAND_bytes`, Ed25519 via EVP). No `std.crypto` or hand-written primitive is used. Key material is tagged (`ES256:` /
+`EdDSA:`) and algorithms are selected in one boundary; `private_key_jwt` selects from algorithms the server lists using
+`mcp_pick_assertion_alg` (preference ML-DSA-87, ML-DSA-65, ES256, EdDSA, …), fails rather than silently falling back when the
+stored key algorithm is not accepted, and records `clientAssertionAlg` in token metadata/server settings. Hash usage: SHA-256
+for PKCE (required by OAuth), tool fingerprints and cache keys; `system_crypto.blood` is the single OS wrapper. Current OS
+libraries expose ES256 on macOS and EdDSA on Linux; ML-DSA/ML-KEM and SHA-384/512 are gaps against the binding cryptography
+policy pending the shared crypto/network file (TRANSPORT branch was not available on the remote when checked). TLS is system
+curl per the policy's "today" row (no `std.crypto`, no custom TLS).
 
 ## Interfaces
 
@@ -248,9 +254,10 @@ All in `mcp_client.blood`, `mcp_auth.blood`, `mcp_ext.blood` (namespace `bloodya
   `ask`, read_only from annotation only as display hint.
 - `mcp_tools_call(home, root, bot, origin, ToolCallRequest, ctx) -> ToolResult` calls `tools_check`, then
   `access_effective(...)`, skips prompts when effective level is Full or decision is allow, otherwise uses
-  `tools_append_request`/`tools_poll_decision`/`tools_approval_binding_ok`, bounds output with `tools_bound_result`, and
-  journals via `tools_journal_access` with `fullAccess`. Status values include `ok`, `error`, `denied`, `needs_person`,
-  `limit`, `timeout`, `cancelled`, `void`.
+  `tools_append_request`/`tools_poll_decision`/`tools_approval_binding_ok`, bounds output with `tools_bound_result`
+  (using the effective output limit), and journals via `tools_journal_access` with `fullAccess`. Status values include
+  `ok`, `error`, `denied`, `needs_person`, `limit`, `timeout`, `cancelled`, `void`. The CLI reaches this adapter with
+  `bloody mcp call ID TOOL --bot BOT ...` after the server is enabled for that bot (`mcp enable ID --bot BOT`).
 - `mcp_tool_specs` equivalent: use `tools_visible_for`/registry ToolDefs; `mcp_tools_source` returns a `ToolSource`.
 
 ### CLI (all accept `--json`)
@@ -258,7 +265,9 @@ All in `mcp_client.blood`, `mcp_auth.blood`, `mcp_ext.blood` (namespace `bloodya
 `bloody mcp add ID URL|--stdio CMD... [options]`, `list`, `show ID`, `login ID [--scopes S] [--client-secret-stdin]
 [--api-key-stdin] [--password-stdin] [--private-key-file PATH] [--generate-key] [--check?]`, `logout ID`, `test ID`,
 `tools ID [--approve]`, `call ID TOOL [--args JSON|--args-stdin] [--answers JSON|--answers-stdin] [--full-access]
-[--url-consent] [--sampling-limit N]`, `resources ID [--read URI|--templates]`, `prompts ID [--get NAME --args JSON]`,
+[--url-consent] [--sampling-limit N] [--bot BOT]`, `resources ID [--read URI|--templates]`, `prompts ID [--get NAME --args JSON]`,
+`complete ID --ref JSON --arg NAME --value VALUE [--args JSON]`, `task ID TASK_ID [--cancel|--update JSON]`, `skills ID [--skill URI [--file URI]]`,
+`events ID [--poll NAME --args JSON --cursor C --max-age MS --saved]`, `listen ID --filter JSON [--events N] [--timeout-ms N]`,
 `enable ID --bot BOT`, `disable ID --bot BOT`, `import PATH` (reads only when asked, shows everything including imported
 env/header values, enables and approves nothing), `remove ID`, `keygen ID [--alg ALG]`, `serve`.
 
@@ -271,23 +280,31 @@ env/header values, enables and approves nothing), `remove ID`, `keygen ID [--alg
 
 ## Known gaps (summary)
 
-- Full JSON Schema 2020-12/dialect validation beyond syntax and resource bounds.
-- Legacy HTTP server-initiated requests / resumption / legacy GET stream subscription delivery; old SSE initialized notification.
+- Full JSON Schema 2020-12/dialect validation beyond syntax and resource bounds; icons rendering/fetching.
+- Legacy HTTP server-initiated requests / resumption / legacy GET stream subscription delivery; old SSE `initialized` notification;
+  legacy Streamable HTTP `DELETE` session shutdown and `Last-Event-ID` resumption.
 - Long-lived background `subscriptions/listen`/push streams; stdio subscription stream; notification-driven cache invalidation is manual.
-- 2025-11-25 experimental tasks methods (core 2026 Tasks extension is implemented).
+- 2025-11-25 experimental tasks methods (core 2026 Tasks extension is implemented); Tasks push notifications; durable task IDs across restarts.
 - Elicitation decline/cancel UI, full elicitation schema constraints, sampling maxTokens enforcement and multimodal/tool sampling.
 - MCP Apps is not supported or declared. Server Cards are not implemented.
-- Evolution extensions push/webhook delivery and Skills directoryRead; Skills nested frontmatter fields comparison.
+- Evolution extensions push/webhook delivery and Skills `directoryRead`; Skills nested frontmatter fields comparison.
 - Step-up re-authorization is settings-only (sign in again); no automatic browser prompt from a bot call.
-- Enterprise interactive SSO and device-code flows are implemented but only exchange/device poll logic is unit-tested here.
-- ML-DSA private_key_jwt selection is ready but current OS libraries provide ES256 (macOS) / EdDSA (Linux); TRANSPORT's shared
-  system crypto file is intended to add ML-DSA when available. RS256/ES384 are not supported by the current OS crypto boundary.
-- Legacy Streamable HTTP `DELETE` session shutdown and `Last-Event-ID` resumption.
-- Icons rendering/fetching.
-- Cross-version legacy tests and many hostile-server cases are listed in the test file; only what passes `blood test` is claimed.
+- Enterprise interactive SSO and device-code login loops are implemented; tests cover exchange, device request/pending/ready/expiry,
+  and token requests, not a live browser login.
+- ML-DSA private_key_jwt selection is ready but current OS libraries provide ES256 (macOS) / EdDSA (Linux); the shared crypto
+  boundary does not yet expose ML-DSA or P-384/RS256/ES384. SHA-256 is used for PKCE (standard), tool fingerprints and cache keys;
+  the binding cryptography policy prefers SHA-384/512 outside standards (crypto-boundary gap).
+- Resource subscribe/unsubscribe and URL-mode elicitation lack integration tests; stdio legacy server-request handling is not
+  integration-tested (handshake + tools/call are).
+- Capability/extension helper checks are now connected: extension APIs require the configured extension and, once known, the
+  server-advertised extension; CLI `show` reports parsed capabilities. Secret helpers are private and used by the test layers.
+- Concurrent refresh locking across two live processes is not stress-tested; sequential double-check and locking are.
 
 ## Tests
 
-`mcp_fake_server_test.blood` (in this package) is a Blood fake MCP/OAuth/idP server used by `mcp_tests.blood`; it speaks
-2026-07-28, 2025-11-25, 2025-06-18, 2025-03-26 and 2024-11-05 HTTP+SSE and contains misbehaving modes. Run `blood test -k "MCP "`
-and `blood test -k "MCP fake"`; see the report for exact counts.
+`mcp_fake_test.blood` (in this package) is a Blood fake MCP/OAuth/idP server used by `mcp_tests.blood`; it speaks
+2026-07-28, 2025-11-25, 2025-06-18, 2025-03-26 and 2024-11-05 HTTP+SSE, supports OAuth/DCR/CIMD/device/enterprise endpoints,
+redirect/SSRF/task/subscription failure modes, and is driven by `tests/mcp_stdio_fake.blood.txt` for stdio (copied to a temp
+`.blood` script at test time). Run `blood test -k "MCP"` (33 tests at this commit; root suite 180 passed). The SSRF suite covers server
+addresses, redirects, metadata documents and token endpoints for IPv4, IPv6, IPv4-mapped IPv6, decimal/octal/hex forms, and
+names that resolve to loopback/link-local/private targets, plus the exact-address allow rule.
