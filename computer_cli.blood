@@ -276,8 +276,8 @@ fn comp_cmd_list(g: CompGlobals) needs { std.sys.Process, std.sys.Stdio, std.sys
         let state = if status.state == "stopped" { "archived" } else if status.state == "starting" { "provisioning" } else { status.state.clone() }
         b.push_str("{\"id\":${std.json.encode(entry.id)},\"kind\":${std.json.encode(entry.kind)},\"name\":${std.json.encode(entry.name)},\"shared\":${comp_bool_text(entry.id == ctx.reg.shared)},\"state\":${std.json.encode(state.clone())},\"detail\":${std.json.encode(boat_sanitize_inline(status.detail, 200))},\"sandboxId\":${comp_opt_str_json(status.sandbox_id)},\"type\":${comp_opt_str_json(status.type_name)},\"assigned\":[")
         let first_bot = true
-        for bot in bots.clone() {
-            if comp_bot_computer_id(ctx.reg.clone(), bot.clone()) == entry.id {
+        for bot in bots {
+            if comp_bot_computer_id(ctx.reg, bot.clone()) == entry.id {
                 if !first_bot {
                     b.push_byte(44)
                 }
@@ -939,7 +939,7 @@ fn comp_wait_deletion_step(c: CompClient, id: str, initial: CompDeletion, wait_m
             fail comp_fail("delete operation ${op.id} is still ${op.status}", 0, "deleting")
         }
         comp_sleep_ms(poll_ms)
-        op = comp_get_deletion(c.clone(), op.id.clone())?
+        op = comp_get_deletion(c, op.id.clone())?
     }
     let _ = id
     op
@@ -1096,7 +1096,7 @@ fn comp_cmd_cancel(g: CompGlobals, args: Vec<str>) needs { std.sys.Process, std.
     let now_ns = std.sys.Clock.now()
     let now = comp_unix_now()
     for id in ids.clone() {
-        let dir = comp_computer_dir(ctx.home.clone(), id.clone())
+        let dir = comp_computer_dir(ctx.home, id.clone())
         comp_save_cancel(dir, CompCancel { agent: agent.clone(), ns: now_ns, at: now })?
     }
     let text = if agent == "*" {
@@ -1122,7 +1122,7 @@ fn comp_cmd_stop_everything(g: CompGlobals, args: Vec<str>) needs { std.sys.Proc
     let ids: Vec<str> = []
     for entry in ctx.reg.computers {
         ids.push(entry.id.clone())
-        let dir = comp_computer_dir(ctx.home.clone(), entry.id.clone())
+        let dir = comp_computer_dir(ctx.home, entry.id.clone())
         comp_save_cancel(dir, CompCancel { agent: "*", ns: now_ns, at: now })?
     }
     comp_lease_stop_all(ctx.home.clone(), ctx.reg.clone(), comp_now_ms())?
@@ -1255,13 +1255,13 @@ fn comp_cmd_permission(g: CompGlobals, args: Vec<str>) needs { std.sys.Process, 
         for bot in bots {
             for entry in ctx.reg.computers {
                 let kind = entry.kind.clone()
-                let explicit = ctx.reg.grants.lookup(comp_grant_key(bot.clone(), entry.id.clone()))
+                let explicit = ctx.reg.grants.lookup(comp_grant_key(bot, entry.id.clone()))
                 let grant_kind = comp_perm_from_name(explicit ?? perm_name(comp_default_grant(kind.clone())))
                 let provider = comp_provider_policy(kind.clone())
-                let workspace = comp_perm_from_name(ctx.reg.policy.clone())
+                let workspace = comp_perm_from_name(ctx.reg.policy)
                 let effective = perm_strictest(perm_strictest(workspace, grant_kind), provider)
-                let tools_file = tools_load(ctx.home.clone()) ?? tools_default()
-                let source_level = tools_grant_level(tools_file, bot.clone(), "computer")
+                let tools_file = tools_load(ctx.home) ?? tools_default()
+                let source_level = tools_grant_level(tools_file, bot, "computer")
                 let effective_all = perm_strictest(effective, source_level)
                 if !first {
                     j.push_byte(44)
@@ -2370,7 +2370,7 @@ fn comp_live_run(env: CompAuthEnv, dir: str, g: CompGlobals, snapshots: bool) ->
                     let mut_tries: u64 = 0u64
                     while mut_final.status == "saving" && mut_tries < 30u64 {
                         comp_sleep_ms(2000u64)
-                        let again = try { comp_get_saved(c.clone(), snap_name.clone())? }
+                        let again = try { comp_get_saved(c, snap_name)? }
                         match again {
                             .Ok(s2) => mut_final = s2
                             .Err(e) => { comp_live_note(mut checks, "snapshot", false, e.message); break }
@@ -2396,7 +2396,7 @@ fn comp_live_run(env: CompAuthEnv, dir: str, g: CompGlobals, snapshots: bool) ->
             let mut_polls: u64 = 0u64
             while mut_final_op.status != "completed" && mut_polls < 60u64 {
                 comp_sleep_ms(1000u64)
-                let again = try { comp_get_deletion(c.clone(), mut_final_op.id.clone())? }
+                let again = try { comp_get_deletion(c, mut_final_op.id.clone())? }
                 match again {
                     .Ok(op2) => mut_final_op = op2
                     .Err(_) => break

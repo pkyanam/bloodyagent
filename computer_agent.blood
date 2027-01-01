@@ -746,7 +746,7 @@ pub fn computer_agent_turn(home: str, turn: Turn) -> str needs { std.sys.Env, st
     let last_text = ""
 
     loop {
-        let cancel_now = comp_turn_cancel_reason(home.clone(), comp_dir.clone(), agent.clone(), start_ns)
+        let cancel_now = comp_turn_cancel_reason(home, comp_dir, agent, start_ns)
         if !cancel_now.is_empty() {
             stopped_reason = cancel_now.clone()
             break
@@ -759,7 +759,7 @@ pub fn computer_agent_turn(home: str, turn: Turn) -> str needs { std.sys.Env, st
             limit_reason = "output limit (${budget} bytes)".clone()
             break
         }
-        let reply = bagvision.agent_complete(cfg.clone(), system.clone(), msgs.clone(), tools.clone())?
+        let reply = bagvision.agent_complete(cfg, system, msgs.clone(), tools)?
         if !reply.text.trim().is_empty() {
             last_text = reply.text.clone()
         }
@@ -779,7 +779,7 @@ pub fn computer_agent_turn(home: str, turn: Turn) -> str needs { std.sys.Env, st
                 msgs.push(bagvision.AgentMsg { role: "tool", text: "Not executed: ${batch_limit}".clone(), call_id: call.id.clone(), name: call.name.clone() })
                 continue
             }
-            let cancel_check = comp_turn_cancel_reason(home.clone(), comp_dir.clone(), agent.clone(), start_ns)
+            let cancel_check = comp_turn_cancel_reason(home, comp_dir, agent, start_ns)
             if !cancel_check.is_empty() {
                 cancelled_in_batch = cancel_check.clone()
                 msgs.push(bagvision.AgentMsg { role: "tool", text: "Not executed: ${cancelled_in_batch}".clone(), call_id: call.id.clone(), name: call.name.clone() })
@@ -805,11 +805,11 @@ pub fn computer_agent_turn(home: str, turn: Turn) -> str needs { std.sys.Env, st
             }
             steps += 1u64
             let call_started = std.sys.Clock.now()
-            let mut_req = comp_parse_tool_call(agent.clone(), call.clone())
+            let mut_req = comp_parse_tool_call(agent, call.clone())
             let tool_name = call.name.clone()
             if !mut_req.error.is_empty() {
                 let text = "Invalid tool call: ${mut_req.error}".clone()
-                comp_note_simple(home.clone(), agent.clone(), turn.parent, comp_id.clone(), boat_sanitize_inline(tool_name.clone(), 40), "error", text.clone(), "")
+                comp_note_simple(home, agent, turn.parent, comp_id, boat_sanitize_inline(tool_name.clone(), 40), "error", text.clone(), "")
                 let fit = comp_fit_text(text.clone(), budget)
                 budget -= fit.1
                 msgs.push(bagvision.AgentMsg { role: "tool", text: fit.0, call_id: call.id.clone(), name: tool_name })
@@ -820,31 +820,31 @@ pub fn computer_agent_turn(home: str, turn: Turn) -> str needs { std.sys.Env, st
             let mut_skip_reason = ""
             let mut_skip_status = ""
             if comp_tool_is_screen_input(mut_req.name) {
-                let lease_before = comp_lease_peek(home.clone(), comp_id.clone())
-                let before_dispatch = comp_step_or_io(try { comp_lease_dispatch(home.clone(), comp_id.clone(), LeaseEvent.Tick, comp_now_ms())? })?
+                let lease_before = comp_lease_peek(home, comp_id)
+                let before_dispatch = comp_step_or_io(try { comp_lease_dispatch(home, comp_id, LeaseEvent.Tick, comp_now_ms())? })?
                 let lstate = before_dispatch.state
                 if lstate.person {
                     mut_skip_reason = "A person has control of the screen right now. You are paused on the screen: wait until they hand it back, and keep any terminal or file work separate. Do not try to take control."
                     mut_skip_status = "paused"
-                } else if lease_is_paused(lstate, agent.clone()) {
+                } else if lease_is_paused(lstate, agent) {
                     mut_skip_reason = "A person paused you on the screen. Only the person can hand it back; wait for that."
                     mut_skip_status = "paused"
                 } else if lstate.holder != agent {
-                    let req_ev = comp_step_or_io(try { comp_lease_dispatch(home.clone(), comp_id.clone(), LeaseEvent.Request { bot: agent.clone(), reason: "screen ${mut_req.name}".clone() }, comp_now_ms())? })?
+                    let req_ev = comp_step_or_io(try { comp_lease_dispatch(home, comp_id, LeaseEvent.Request { bot: agent.clone(), reason: "screen ${mut_req.name}".clone() }, comp_now_ms())? })?
                     if req_ev.state.person {
                         mut_skip_reason = "A person has control of the screen right now. Wait until they hand it back."
                         mut_skip_status = "paused"
                     } else if req_ev.state.holder == agent {
                         // Granted: continue below; needs_screenshot is handled after permission.
                     } else {
-                        let pos = lease_queue_index(req_ev.state, agent.clone()) ?? 0u64
+                        let pos = lease_queue_index(req_ev.state, agent) ?? 0u64
                         mut_skip_reason = "The screen is in use by ${req_ev.state.holder}. You are queued at position ${pos + 1u64} of ${req_ev.state.queue.len()}. Keep doing terminal or file work, or try the screen again shortly.".clone()
                         mut_skip_status = "queued"
                     }
                 }
                 let _ = lease_before
                 if mut_skip_reason.is_empty() {
-                    let lnow = comp_lease_peek(home.clone(), comp_id.clone())
+                    let lnow = comp_lease_peek(home, comp_id)
                     mut_req.fence = lnow.fence
                 }
             }
@@ -859,7 +859,7 @@ pub fn computer_agent_turn(home: str, turn: Turn) -> str needs { std.sys.Env, st
                 mut_req.hash = tools_action_hash(mut_def, mut_req.canonical.clone(), extra_binding)
             }
             if !mut_skip_reason.is_empty() {
-                comp_note_tool(home.clone(), agent.clone(), turn.parent, comp_id.clone(), mut_req.name.clone(), mut_req.human.clone(), mut_skip_status.clone(), "${mut_req.name}: ${mut_skip_status}".clone(), "", (std.sys.Clock.now() - call_started) / 1_000_000u64, mut_req.hash.clone(), mut_req.fence, false)
+                comp_note_tool(home, agent, turn.parent, comp_id, mut_req.name.clone(), mut_req.human.clone(), mut_skip_status.clone(), "${mut_req.name}: ${mut_skip_status}".clone(), "", (std.sys.Clock.now() - call_started) / 1_000_000u64, mut_req.hash.clone(), mut_req.fence, false)
                 let fit = comp_fit_text(mut_skip_reason.clone(), budget)
                 budget -= fit.1
                 msgs.push(bagvision.AgentMsg { role: "tool", text: fit.0, call_id: call.id.clone(), name: tool_name })
@@ -868,8 +868,8 @@ pub fn computer_agent_turn(home: str, turn: Turn) -> str needs { std.sys.Env, st
 
             // One permission check: the computer permission model and the tool
             // registry check are both applied; the stricter answer wins.
-            let comp_decision = perm_evaluate(ctx.clone(), agent.clone(), comp_id.clone(), mut_req.name.clone(), mut_req.command.clone())
-            let reg_decision = try { tools_check(tools_file.clone(), agent.clone(), "computer/${mut_req.name}", mut_req.command.clone(), direct, ceiling)? }
+            let comp_decision = perm_evaluate(ctx, agent, comp_id, mut_req.name.clone(), mut_req.command.clone())
+            let reg_decision = try { tools_check(tools_file, agent, "computer/${mut_req.name}", mut_req.command.clone(), direct, ceiling)? }
             let normal_decision = match reg_decision {
                 .Ok(rd) => tools_combine_decisions(comp_decision, rd)
                 .Err(e) => perm_decision("deny", e.message),
@@ -877,22 +877,22 @@ pub fn computer_agent_turn(home: str, turn: Turn) -> str needs { std.sys.Env, st
             // The one function every source calls: Full access promotes any
             // granted source to Full for this bot and origin; Off stays Off.
             // Read access.json fresh so turning it off applies before this action.
-            let access_now = match (try { access_load(home.clone())? }) {
+            let access_now = match (try { access_load(home)? }) {
                 .Ok(a) => a
                 .Err(_) => access_default(),
             }
-            let fresh_reg_res = try { comp_registry_load(home.clone())? }
+            let fresh_reg_res = try { comp_registry_load(home)? }
             let reg_now = match fresh_reg_res {
                 .Ok(r) => r
-                .Err(_) => reg.clone(),
+                .Err(_) => reg,
             }
             let tool_def_for_level = match tools_find_in(tools_default(), "computer/${mut_req.name}") {
                 .Some(d) => d
                 .None => return "Unknown computer tool.",
             }
-            let reg_ceiling = perm_strictest(perm_strictest(comp_perm_from_name(tools_file.policy.clone()), comp_perm_from_name(tool_def_for_level.level.clone())), tools_grant_level(tools_file.clone(), agent.clone(), "computer"))
+            let reg_ceiling = perm_strictest(perm_strictest(comp_perm_from_name(tools_file.policy), comp_perm_from_name(tool_def_for_level.level.clone())), tools_grant_level(tools_file, agent, "computer"))
             let normal_level = perm_strictest(ceiling, reg_ceiling)
-            let access_level = access_effective(access_now.clone(), reg_now, agent.clone(), origin.clone(), normal_level, comp_provider_allows_full(entry.kind.clone()), comp_unix_now(), access_current_run_id(home.clone()))
+            let access_level = access_effective(access_now.clone(), reg_now, agent, origin, normal_level, comp_provider_allows_full(entry.kind), comp_unix_now(), access_current_run_id(home))
             let decision = normal_decision
             let mut_call_full = false
             if access_level.full && access_level.level == .Full {
@@ -903,7 +903,7 @@ pub fn computer_agent_turn(home: str, turn: Turn) -> str needs { std.sys.Env, st
             let mut_ask_result = ""
             if decision.kind == "deny" {
                 let text = "Denied: ${decision.reason}".clone()
-                comp_note_tool(home.clone(), agent.clone(), turn.parent, comp_id.clone(), mut_req.name.clone(), mut_req.human.clone(), "denied", "${mut_req.name} denied: ${decision.reason}".clone(), mut_req.canonical.clone(), (std.sys.Clock.now() - call_started) / 1_000_000u64, mut_req.hash.clone(), mut_req.fence, false)
+                comp_note_tool(home, agent, turn.parent, comp_id, mut_req.name.clone(), mut_req.human.clone(), "denied", "${mut_req.name} denied: ${decision.reason}".clone(), mut_req.canonical.clone(), (std.sys.Clock.now() - call_started) / 1_000_000u64, mut_req.hash.clone(), mut_req.fence, false)
                 let fit = comp_fit_text(text, budget)
                 budget -= fit.1
                 msgs.push(bagvision.AgentMsg { role: "tool", text: fit.0, call_id: call.id.clone(), name: tool_name })
@@ -916,14 +916,14 @@ pub fn computer_agent_turn(home: str, turn: Turn) -> str needs { std.sys.Env, st
                     .Some(d) => d
                     .None => return "Unknown computer tool.",
                 }
-                req_id = tools_append_request(home.clone(), agent.clone(), comp_id.clone(), mut_def.clone(), mut_req.hash.clone(), mut_req.canonical.clone(), "computer \"${comp_id}\" · ${mut_req.human}")
+                req_id = tools_append_request(home, agent, comp_id, mut_def.clone(), mut_req.hash.clone(), mut_req.canonical.clone(), "computer \"${comp_id}\" · ${mut_req.human}")
                 if req_id == 0u64 {
                     mut_ask_result = "error"
                 } else {
-                    comp_note_simple(home.clone(), agent.clone(), turn.parent, comp_id.clone(), mut_req.name.clone(), "ask", "${mut_req.name} waits for approval (request ${req_id})".clone(), mut_req.canonical.clone())
+                    comp_note_simple(home, agent, turn.parent, comp_id, mut_req.name.clone(), "ask", "${mut_req.name} waits for approval (request ${req_id})".clone(), mut_req.canonical.clone())
                     let wait_start = std.sys.Clock.now()
                     loop {
-                        let verdict = tools_poll_decision(home.clone(), req_id)
+                        let verdict = tools_poll_decision(home, req_id)
                         if verdict == "approved" {
                             mut_ask_result = "approved"
                             break
@@ -932,7 +932,7 @@ pub fn computer_agent_turn(home: str, turn: Turn) -> str needs { std.sys.Env, st
                             mut_ask_result = verdict.clone()
                             break
                         }
-                        let cancel_wait = comp_turn_cancel_reason(home.clone(), comp_dir.clone(), agent.clone(), start_ns)
+                        let cancel_wait = comp_turn_cancel_reason(home, comp_dir, agent, start_ns)
                         if !cancel_wait.is_empty() {
                             cancelled_in_batch = cancel_wait.clone()
                             mut_ask_result = "cancelled"
@@ -953,20 +953,20 @@ pub fn computer_agent_turn(home: str, turn: Turn) -> str needs { std.sys.Env, st
             if mut_ask_result == "approved" {
                 // Re-evaluate: a policy change, a changed tool fingerprint or a
                 // changed action while waiting voids the approval.
-                let fresh_loaded = try { comp_registry_load(home.clone())? }
+                let fresh_loaded = try { comp_registry_load(home)? }
                 let fresh_reg = match fresh_loaded {
                     .Ok(r) => r
-                    .Err(_) => reg.clone(),
+                    .Err(_) => reg,
                 }
-                let fresh_ctx = comp_perm_context(fresh_reg.clone(), agent.clone(), comp_id.clone(), direct)
+                let fresh_ctx = comp_perm_context(fresh_reg.clone(), agent, comp_id, direct)
                 let fresh_ceiling = perm_strictest(perm_strictest(fresh_ctx.workspace, fresh_ctx.grant), fresh_ctx.provider)
-                let fresh_tools_res = try { tools_load(home.clone())? }
+                let fresh_tools_res = try { tools_load(home)? }
                 let fresh_tools = match fresh_tools_res {
                     .Ok(f) => f
                     .Err(_) => tools_default(),
                 }
-                let fresh_comp = perm_evaluate(fresh_ctx.clone(), agent.clone(), comp_id.clone(), mut_req.name.clone(), mut_req.command.clone())
-                let fresh_reg_dec = try { tools_check(fresh_tools.clone(), agent.clone(), "computer/${mut_req.name}", mut_req.command.clone(), direct, fresh_ceiling)? }
+                let fresh_comp = perm_evaluate(fresh_ctx.clone(), agent, comp_id, mut_req.name.clone(), mut_req.command.clone())
+                let fresh_reg_dec = try { tools_check(fresh_tools.clone(), agent, "computer/${mut_req.name}", mut_req.command.clone(), direct, fresh_ceiling)? }
                 let fresh_decision = match fresh_reg_dec {
                     .Ok(rd) => tools_combine_decisions(fresh_comp, rd)
                     .Err(e) => perm_decision("deny", e.message),
@@ -975,18 +975,18 @@ pub fn computer_agent_turn(home: str, turn: Turn) -> str needs { std.sys.Env, st
                     .Some(d) => d
                     .None => return "Unknown computer tool.",
                 }
-                let reg_ceil2 = perm_strictest(perm_strictest(comp_perm_from_name(fresh_tools.policy.clone()), comp_perm_from_name(mut_def_now.level.clone())), tools_grant_level(fresh_tools.clone(), agent.clone(), "computer"))
-                let fresh_access = match (try { access_load(home.clone())? }) {
+                let reg_ceil2 = perm_strictest(perm_strictest(comp_perm_from_name(fresh_tools.policy.clone()), comp_perm_from_name(mut_def_now.level.clone())), tools_grant_level(fresh_tools.clone(), agent, "computer"))
+                let fresh_access = match (try { access_load(home)? }) {
                     .Ok(a) => a
                     .Err(_) => access_default(),
                 }
-                let fresh_level = access_effective(fresh_access, fresh_reg.clone(), agent.clone(), origin.clone(), perm_strictest(fresh_ceiling, reg_ceil2), comp_provider_allows_full(entry.kind.clone()), comp_unix_now(), access_current_run_id(home.clone()))
+                let fresh_level = access_effective(fresh_access, fresh_reg.clone(), agent, origin, perm_strictest(fresh_ceiling, reg_ceil2), comp_provider_allows_full(entry.kind), comp_unix_now(), access_current_run_id(home))
                 if fresh_level.full && fresh_level.level == .Full && fresh_decision.kind != "deny" {
                     fresh_decision = perm_decision("allow", fresh_level.reason.clone())
                 }
                 let mut_def_ok = false
                 if tools_find_in(tools_default(), "computer/${mut_req.name}") is .Some(cur_def) {
-                    mut_def_ok = tools_approval_binding_ok(home.clone(), req_id, cur_def, mut_req.hash.clone())
+                    mut_def_ok = tools_approval_binding_ok(home, req_id, cur_def, mut_req.hash.clone())
                 }
                 if fresh_decision.kind != "allow" || !mut_def_ok {
                     mut_ask_result = "void"
@@ -1007,7 +1007,7 @@ pub fn computer_agent_turn(home: str, turn: Turn) -> str needs { std.sys.Env, st
                     "Could not request approval. Nothing ran."
                 }
                 let st = if mut_ask_result == "expired" { "timeout" } else if mut_ask_result == "cancelled" { "cancelled" } else { "denied" }
-                comp_note_tool(home.clone(), agent.clone(), turn.parent, comp_id.clone(), mut_req.name.clone(), mut_req.human.clone(), st, "${mut_req.name} not executed: ${mut_ask_result}".clone(), mut_req.canonical.clone(), (std.sys.Clock.now() - call_started) / 1_000_000u64, mut_req.hash.clone(), mut_req.fence, false)
+                comp_note_tool(home, agent, turn.parent, comp_id, mut_req.name.clone(), mut_req.human.clone(), st, "${mut_req.name} not executed: ${mut_ask_result}".clone(), mut_req.canonical.clone(), (std.sys.Clock.now() - call_started) / 1_000_000u64, mut_req.hash.clone(), mut_req.fence, false)
                 let fit = comp_fit_text(text.clone(), budget)
                 budget -= fit.1
                 msgs.push(bagvision.AgentMsg { role: "tool", text: fit.0, call_id: call.id.clone(), name: tool_name })
@@ -1018,23 +1018,23 @@ pub fn computer_agent_turn(home: str, turn: Turn) -> str needs { std.sys.Env, st
             let started_exec = std.sys.Clock.now()
             let mut_result = CompCallResult { text: "", status: "error" }
             if mut_req.name == "run_command" {
-                mut_result = comp_tool_run_command(ref.clone(), home.clone(), agent.clone(), mut_req.clone(), mut_deadline_ns, start_ns)
+                mut_result = comp_tool_run_command(ref, home, agent, mut_req.clone(), mut_deadline_ns, start_ns)
             } else if mut_req.name == "read_file" {
-                mut_result = comp_tool_read_file(ref.clone(), mut_req.clone())
+                mut_result = comp_tool_read_file(ref, mut_req.clone())
             } else if mut_req.name == "write_file" {
-                mut_result = comp_tool_write_file(ref.clone(), agent.clone(), mut_req.clone())
+                mut_result = comp_tool_write_file(ref, agent, mut_req.clone())
             } else if mut_req.name == "list_files" {
-                mut_result = comp_tool_list_files(ref.clone(), mut_req.clone())
+                mut_result = comp_tool_list_files(ref, mut_req.clone())
             } else if mut_req.name == "screenshot" {
                 // Person control check: screenshots while a person has control
                 // are refused before the provider is called and never kept.
-                let lstate = comp_lease_peek(home.clone(), comp_id.clone())
+                let lstate = comp_lease_peek(home, comp_id)
                 if lstate.person {
                     mut_result = CompCallResult { text: "A person has control of the screen right now, so screenshots are paused. Do not try again until they hand it back.", status: "paused" }
                 } else if screenshots >= COMP_SCREENSHOT_MAX_PER_TURN {
                     mut_result = CompCallResult { text: "Screenshot limit reached for this turn (4).", status: "limit" }
                 } else {
-                    let shot_res = try { comp_provider_screenshot(ref.clone(), agent.clone())? }
+                    let shot_res = try { comp_provider_screenshot(ref, agent)? }
                     match shot_res {
                         .Ok(shot) => {
                             if shot.png_base64.len() > COMP_SCREENSHOT_MAX_B64 {
@@ -1042,9 +1042,9 @@ pub fn computer_agent_turn(home: str, turn: Turn) -> str needs { std.sys.Env, st
                             } else {
                                 screenshots += 1u64
                                 // If this bot holds the lease, a fresh screenshot clears needs_screenshot.
-                                let cur_lease = comp_lease_peek(home.clone(), comp_id.clone())
+                                let cur_lease = comp_lease_peek(home, comp_id)
                                 if cur_lease.holder == agent && !cur_lease.person {
-                                    let shot_ev = try { comp_lease_dispatch(home.clone(), comp_id.clone(), LeaseEvent.Screenshot { bot: agent.clone(), fence: cur_lease.fence }, comp_now_ms())? }
+                                    let shot_ev = try { comp_lease_dispatch(home, comp_id, LeaseEvent.Screenshot { bot: agent.clone(), fence: cur_lease.fence }, comp_now_ms())? }
                                     match shot_ev {
                                         .Ok(_) => {}
                                         .Err(_) => {}
@@ -1062,9 +1062,9 @@ pub fn computer_agent_turn(home: str, turn: Turn) -> str needs { std.sys.Env, st
                 // Re-validate the fenced input right before it is sent. This
                 // renews the lease and rejects stale numbers, a person takeover
                 // or a missing fresh screenshot after hand-back.
-                let cur_lease = comp_lease_peek(home.clone(), comp_id.clone())
+                let cur_lease = comp_lease_peek(home, comp_id)
                 let input_fence = if cur_lease.holder == agent && cur_lease.fence == mut_req.fence { mut_req.fence } else if mut_req.fence == cur_lease.fence && cur_lease.holder == agent { mut_req.fence } else { 0u64 }
-                let accepted = comp_step_or_io(try { comp_lease_dispatch(home.clone(), comp_id.clone(), LeaseEvent.Input { bot: agent.clone(), fence: input_fence }, comp_now_ms())? })?
+                let accepted = comp_step_or_io(try { comp_lease_dispatch(home, comp_id, LeaseEvent.Input { bot: agent.clone(), fence: input_fence }, comp_now_ms())? })?
                 if !accepted.accepted {
                     let why = if accepted.code == "needs_screenshot" {
                         "The screen was handed back to you, and you must take a fresh screenshot before sending input. Call screenshot first."
@@ -1075,7 +1075,7 @@ pub fn computer_agent_turn(home: str, turn: Turn) -> str needs { std.sys.Env, st
                     }
                     mut_result = CompCallResult { text: why, status: "stale" }
                 } else {
-                    let in_res = try { comp_provider_input(ref.clone(), comp_screen_action_for(mut_req.clone()))? }
+                    let in_res = try { comp_provider_input(ref, comp_screen_action_for(mut_req.clone()))? }
                     match in_res {
                         .Ok(r) => {
                             if r.ok {
@@ -1099,12 +1099,12 @@ pub fn computer_agent_turn(home: str, turn: Turn) -> str needs { std.sys.Env, st
                 "${mut_req.name} ${mut_result.status} · ${elapsed_ms} ms".clone()
             }
             let desc = if mut_result.image_b64.is_empty() { mut_req.canonical.clone() } else { "{\"tool\":\"screenshot\",\"imageBytes\":${mut_result.image_b64.len()}}".clone() }
-            comp_note_tool(home.clone(), agent.clone(), turn.parent, comp_id.clone(), mut_req.name.clone(), mut_req.human.clone(), mut_result.status.clone(), summary, desc, elapsed_ms, mut_req.hash.clone(), mut_req.fence, mut_call_full)
+            comp_note_tool(home, agent, turn.parent, comp_id, mut_req.name.clone(), mut_req.human.clone(), mut_result.status.clone(), summary, desc, elapsed_ms, mut_req.hash.clone(), mut_req.fence, mut_call_full)
             // A command stopped by Cancel or Stop everything ends the turn here:
             // the per-command cancel marker is already cleared, so the top-of-loop
             // check alone would otherwise call the model again.
             if mut_result.status == "cancelled" {
-                let why = comp_turn_cancel_reason(home.clone(), comp_dir.clone(), agent.clone(), start_ns)
+                let why = comp_turn_cancel_reason(home, comp_dir, agent, start_ns)
                 cancelled_in_batch = if why.is_empty() { "cancelled" } else { why }
             }
             if !cancelled_in_batch.is_empty() {

@@ -383,8 +383,8 @@ fn tools_source_dec(node: std.json.DocNode) -> ToolSource fails { CompFailure } 
                 let schema = comp_doc_str(item, "inputSchema") ?? "{\"type\":\"object\",\"properties\":{}}"
                 let level = comp_doc_str(item, "level") ?? "ask"
                 let ro = comp_doc_bool(item, "readOnly", false)
-                let t_ver = comp_doc_str(item, "version") ?? version.clone()
-                let d = tools_make_def(id.clone(), kind.clone(), name, t_title, desc, schema, level, ro, t_ver)?
+                let t_ver = comp_doc_str(item, "version") ?? version
+                let d = tools_make_def(id, kind, name, t_title, desc, schema, level, ro, t_ver)?
                 // A stored fingerprint that differs from the recomputed one is
                 // a tampered or drifted entry; refuse so a person re-registers.
                 let stored = comp_doc_str(item, "fingerprint") ?? ""
@@ -654,7 +654,7 @@ fn tools_check(file: ToolsFile, bot: str, tool_id: str, command: str, direct: bo
 
 fn tools_rule_allows(file: ToolsFile, bot: str, tool_id: str, command: str, direct: bool) -> bool {
     for rule in file.rules {
-        if tools_rule_matches(rule, bot.clone(), tool_id.clone(), command.clone(), direct) {
+        if tools_rule_matches(rule, bot, tool_id, command, direct) {
             return true
         }
     }
@@ -682,7 +682,7 @@ priv fn tools_visible_for(file: ToolsFile, bot: str, computer_ceiling: Perm) -> 
     let out: Vec<ToolDef> = []
     let mut_comp = tools_computer_source()
     for t in mut_comp.tools {
-        let ceiling = perm_strictest(perm_strictest(comp_perm_from_name(file.policy.clone()), comp_perm_from_name(t.level.clone())), tools_grant_level(file.clone(), bot.clone(), t.source.clone()))
+        let ceiling = perm_strictest(perm_strictest(comp_perm_from_name(file.policy), comp_perm_from_name(t.level.clone())), tools_grant_level(file, bot, t.source.clone()))
         let effective = perm_strictest(ceiling, computer_ceiling)
         if effective != .Off && effective != .Watch {
             out.push(t.clone())
@@ -693,7 +693,7 @@ priv fn tools_visible_for(file: ToolsFile, bot: str, computer_ceiling: Perm) -> 
             continue
         }
         for t in s.tools {
-            let ceiling = perm_strictest(perm_strictest(comp_perm_from_name(file.policy.clone()), comp_perm_from_name(t.level.clone())), tools_grant_level(file.clone(), bot.clone(), t.source.clone()))
+            let ceiling = perm_strictest(perm_strictest(comp_perm_from_name(file.policy), comp_perm_from_name(t.level.clone())), tools_grant_level(file, bot, t.source.clone()))
             if ceiling != .Off {
                 out.push(t.clone())
             }
@@ -713,7 +713,7 @@ priv fn tools_find(file: ToolsFile, bot: str, query: str, computer_ceiling: Perm
     let all: Vec<ToolDef> = if view.needs_discovery {
         let mut_out: Vec<ToolDef> = []
         for t in tools_computer_source().tools {
-            if tools_tool_usable(file.clone(), bot.clone(), t.clone(), computer_ceiling) {
+            if tools_tool_usable(file, bot, t.clone(), computer_ceiling) {
                 mut_out.push(t.clone())
             }
         }
@@ -722,7 +722,7 @@ priv fn tools_find(file: ToolsFile, bot: str, query: str, computer_ceiling: Perm
                 continue
             }
             for t in s.tools {
-                if tools_grant_level(file.clone(), bot.clone(), t.source.clone()) != .Off {
+                if tools_grant_level(file, bot, t.source.clone()) != .Off {
                     mut_out.push(t.clone())
                 }
             }
@@ -738,7 +738,7 @@ priv fn tools_find(file: ToolsFile, bot: str, query: str, computer_ceiling: Perm
             break
         }
         let hay = std.text.ascii_lower_str("${t.id} ${t.title} ${t.description}")
-        if needle.is_empty() || hay.contains(needle.clone()) {
+        if needle.is_empty() || hay.contains(needle) {
             out.push(t.clone())
         }
     }
