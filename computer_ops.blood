@@ -157,14 +157,10 @@ fn comp_empty_status(process_id: u64) -> CompProcessStatus {
 // Returns an outcome instead of failing so the caller can report it.
 fn comp_run_detached(c: CompClient, dir: str, sandbox_id: str, command: str, opts: CompRunOptions) -> CompRunOutcome needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
     comp_ensure_dir(dir) ?? ()
-    let locked = try { comp_lock_acquire(dir, opts.agent.clone(), opts.tool.clone())? } catch {
-        CompFailure { message, .. } => return CompRunOutcome { reason: "busy", message }
-    }
-    defer std.sys.Fs.Lock.release(move locked)
-    defer comp_clear_holder(dir)
-
+    // Terminal work is not leased: commands run in parallel across bots and
+    // turns. Only cancellation (per computer or Stop everything) stops them.
     let start = std.sys.Clock.now()
-    if comp_cancel_matches(dir, opts.agent, opts.cancel_from_ns) {
+    if comp_cancel_matches(dir, opts.agent, opts.cancel_from_ns) || comp_stop_active_near(dir, opts.cancel_from_ns) {
         return CompRunOutcome { reason: "cancelled", message: "cancelled before the command started", duration_ms: 0u64 }
     }
     let started = try { comp_command_detach(c, sandbox_id, command, opts.cwd)? } catch {
@@ -264,7 +260,7 @@ fn comp_run_detached(c: CompClient, dir: str, sandbox_id: str, command: str, opt
             }
         }
         let now = std.sys.Clock.now()
-        if comp_cancel_matches(dir, opts.agent, opts.cancel_from_ns) {
+        if comp_cancel_matches(dir, opts.agent, opts.cancel_from_ns) || comp_stop_active_near(dir, opts.cancel_from_ns) {
             try { let _ = comp_command_kill(c, sandbox_id, process_id)? } catch { CompFailure { .. } => {} }
             comp_clear_cancel_for(dir, opts.agent)
             return CompRunOutcome {

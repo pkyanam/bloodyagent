@@ -1,394 +1,270 @@
-# Shared computer (Boat sandboxes)
+# Shared computers: core model, providers, leases, permissions and CLI
 
-Each bloodyagent workspace can own one shared, persistent cloud computer: a
-[Boat](https://docs.boat.dev) sandbox that every teammate can use for files,
-terminal commands, processes and (through user-opened links) the desktop and
-browser. It survives turns, restarts and routine runs because it lives on Boat,
-not in the bloodyagent process.
-
-The implementation is `computer.blood` (client, config, CLI, bot tool loop) and
-`vision/src/agent_tools.blood` (tool-calling model requests). It talks to the
-documented Boat HTTP API v1 at `https://boat.dev/api/v1` with `/usr/bin/curl`
-and a credential-free argv, reusing the sign-in state described in
-[boat.md](boat.md): `BOAT_API_KEY`, or `bloody boat login --key-stdin` /
-`--email`. It never reads the official `boat` CLI's stored token.
+Status: core implementation for the design in
+[docs/design/computers.md](design/computers.md). Two other components build on
+these types: `bloody node` (node provider, pairing, Tailscale) and the viewer
+(live screen in the app). The core owns the computer model, the screen lease
+engine, permissions, the Boat provider, the teammate tool loop and the CLI.
 
 Sources checked on 2026-12-31: `docs.boat.dev` (`llms.txt`, `api/v1.md`), the
-OpenAPI document `https://docs.boat.dev/openapi/boat-v1.yaml`, the per-endpoint
-reference pages, and `boat --help` for every command used below. No endpoint or
-field in this file is guessed.
+OpenAPI file `https://docs.boat.dev/openapi/boat-v1.yaml`, the endpoint
+reference pages, `boat --help` and subcommand help, and the Cua Driver docs
+(`trycua/cua`, referenced by Boat's Computer use page). No endpoint or field
+below is guessed.
 
-## What stays with the user
+## Objects
 
-Agent tool calls can only be `run_command`, `read_file`, `write_file` and
-`list_files` on an **already running** computer. These are direct user
-commands, never shown to a model as tools:
-
-| Action | Command | Why |
+| Object | Where it lives | What it is |
 | --- | --- | --- |
-| Create a computer | `bloody computer setup --confirm` | Starts billing. Without `--confirm` it only prints the documented price. |
-| Resume / resize | `bloody computer start`, `bloody computer resize SIZE --confirm` | Starts billing on a new machine (resize = stop, then resume with a new type). |
-| Fork / restore | `bloody computer fork --confirm`, `bloody computer restore NAME --confirm` | Creates another billable sandbox. |
-| Delete | `bloody computer delete --confirm` | Destroys the computer and its data. |
-| Saved snapshot | `bloody computer snapshot save NAME` | Saved snapshots beyond the included count cost $0.0448/day. |
-| Public port or link | `bloody computer port open PORT`, `bloody computer link desktop\|browser\|terminal` | Exposes the computer, or returns a secret-bearing URL. |
-| Secrets | `bloody computer config set env.NAME --stdin` | Explicitly gives a sandbox a secret of its own. |
-| Network policy | `bloody computer network set ...` | Changes who can reach the computer. |
+| Computer | `<team home>/computers.json` entry + `<team home>/computers/<id>/` | A machine bots can use. `kind`: `boat` (cloud sandbox), `node` (a machine running `bloody node`), `mac` (this Mac, existing supervised Control). |
+| Shared default | `registry.shared` | Exactly one computer is the workspace computer. Bots assigned `"shared"` use it. |
+| Own computer | any other registry entry | Extra computers for one bot, up to `cap` (default 3). To move the shared marker: `bloody computer setup ID --shared` or `bloody computer assign`. |
+| Assignment | `registry.assign[bot]` | `"shared"` (default when unset) or a computer id. `comp_bot_computer_id(reg, bot)` resolves it. |
+| Grant | `registry.grants["<bot>/<computer>"]` | The bot's permission level on that computer (`off`, `watch`, `ask`, `rules`, `full`). Default: `full` on Boat, `ask` on node and mac. |
+| Workspace policy | `registry.policy` | Ceiling for every bot (`off`, `watch`, `ask`, `rules`, `full`; default `full`). |
+| Rule | `registry.rules[]` | Exact simple command rule: `{bot, computer, program, args[], directOnly}`. |
+| Screen lease | `<team home>/computers/<id>/lease.json` | Right to drive the screen for a while. One per computer. |
+| Approval | journal request event + decision | Binds one exact action (`computer`, `tool`, `action_hash`). |
+| Journal event | `<team home>/events.jsonl` | `kind: "computer"` for tool calls, `kind: "lease"` for lease changes, `kind: "request"` / `approve` / `deny` for approvals. |
 
-Sandbox output, files, web pages and anything a program inside the computer
-writes are **untrusted data**. They are returned to the model as tool results
-(truncated, plain text) and summarised in the journal as single-line inert
-text. They are never parsed as bloodyagent commands, never change config, never
-approve anything and never reach the command parser. The tool loop only ever
-calls the four fixed Boat endpoints for commands and files on the configured
-sandbox id; the model cannot choose a sandbox, host, URL, org or credential.
-
-Credentials stay out of the computer: the default config has `noEnv: true`
-(no account environment, secrets or credential files), the Boat token, model
-key and local files are never sent, and env values are masked in `config get`
-and in the app JSON. Inbound defaults to `boat-only`, so code inside cannot
-make a port public; only `bloody computer port open` (a user command) can.
-
-## Configuration
-
-`<team home>/computer/config.json` (mode 0600, created by `setup` or
-`config set`). `<team home>` is `BLOODYAGENT_HOME` or the platform default
-from [teammates.md](teammates.md). Unknown keys and invalid values are refused.
-
-Safe defaults: Boat's `default` (standard) size, auto-stop after 3600 s, no
-account secrets (`noEnv: true`), outbound `open`, inbound `boat-only`,
-snapshots and monitoring on.
-
-| Config key | Default | Boat field | Values / limits |
-| --- | --- | --- | --- |
-| `type` | `"default"` | `type` | `small`, `default` (standard: 4 vCPU, 8 GB RAM, 51 GB disk), `large`, `xlarge` |
-| `ttlSeconds` | `3600` | `ttlSeconds` | 1–2592000, or `null` to disable auto-stop (shown as `off` in `config set`) |
-| `snapshots` | `true` | `snapshots` | false = cannot resume, fork or snapshot |
-| `monitoring` | `true` | `monitoring` | false = Boat keeps no command history, processes or metrics |
-| `noEnv` | `true` | `noEnv` | false lets Boat attach the account's own environment and secrets |
-| `keepFiles` | `false` | `keepFiles` | only with `noEnv: true` and `from` |
-| `environment` | `""` | `environment` | named Boat environment; empty omits the field |
-| `name` | `""` | `name` | ≤ 120 characters; empty lets Boat name it |
-| `labels` | `{}` | `labels` | ≤ 20; key `[A-Za-z0-9][A-Za-z0-9._/-]{0,62}`, value ≤ 256 bytes. `bloodyagent-workspace` is reserved for the workspace label |
-| `env` | `{}` | `env` | ≤ 100 vars, names `[A-Za-z_][A-Za-z0-9_]{0,127}`, reserved Boat names refused, ≤ 64 KB. Values are secret: `config set env.NAME --stdin` only |
-| `network.mode` | `"open"` | `network.mode` | `open`, `deny`, `allow`, `environment` |
-| `network.allow` | `[]` | `network.allow` | 1–100 entries when `mode` is `allow`; must be empty otherwise |
-| `network.inbound` | `"boat-only"` | `network.inbound` | `boat-only` or `open` |
-| `network.inboundAllow` | `[]` | `network.inboundAllow` | ≤ 50 addresses/CIDRs; only with `inbound: "boat-only"` |
-| `network.httpsAllow` | `[]` | `network.httpsAllow` | ≤ 50 addresses/CIDRs for managed HTTPS URLs |
-| `setupScript` | `""` | `setupScript` | ≤ 64 KB, runs as the sandbox user after first start |
-| `files` | `[]` | `files` | `{path, content, encoding: "utf8"\|"base64"}`, ≤ 256 KB total |
-| `hostedPorts` | `[]` | `hostedPorts` | `{port, public?, localhost?, title?}`; opens public URLs at setup, so this is user-only config |
-| `org` | `""` | `org` | organization id or name billed for the sandbox |
-| `from` | `""` | `from` | saved snapshot name or `bsh_...` share code |
-| `requireDiskRetention` | `false` | `requireDiskRetention` | refuse create/stop when the disk would not be kept |
-| `failFast` | `false` | `failFast` | create only if a machine is ready now |
-| `visibility` | `""` | `visibility` | `private` or `shared` (organization sandboxes only) |
-| `ci` | `false` | `ci` | CI sandbox: requires `snapshots: false` and `ttlSeconds` 1–21600 |
-
-Documented creation inputs that are **not** configurable here: `count` (always
-one shared computer; refused if set) and the legacy `teamId` alias (use `org`).
-`image`, `region` and `storage` are not Boat sandbox fields: every sandbox runs
-Boat's Ubuntu image, there is no region selector, and disk size is fixed by
-`type` (51 GB for small/default, 111 GB for large, 251 GB for xlarge) and
-cannot be resized separately. `PATCH /sandboxes/{id}` fields `name`, `labels`
-and `ttlSeconds` are applied live when changed with `config set`; `subdomain`
-and `extendOnly` are not exposed.
-
-## API coverage
-
-`✓` supported by `bloody computer`, `~` partial or internal, `—` not
-supported (use the official `boat` CLI or dashboard). Read-only `bloody boat`
-commands from [boat.md](boat.md) are unchanged.
-
-### Sandboxes
-
-| Operation (OpenAPI) | Endpoint | Status | Where |
-| --- | --- | --- | --- |
-| List sandboxes | `GET /sandboxes` | ~ | `setup` adopts an existing sandbox with the workspace label before creating; paginates `pageInfo.nextCursor` |
-| Create sandbox | `POST /sandboxes` | ✓ | `setup --confirm`, `restore NAME --confirm`; `Idempotency-Key` persisted before the call |
-| Get sandbox | `GET /sandboxes/{sandboxId}` | ✓ | `status`, every command, tool-loop availability check |
-| Update sandbox | `PATCH /sandboxes/{sandboxId}` | ~ | `config set name\|labels\|ttlSeconds` applies live; no `subdomain`/`extendOnly` |
-| Stop and archive | `POST /sandboxes/{sandboxId}/stop` | ✓ | `stop`, `resize` (passes `requireDiskRetention`, `force`, `exact` when configured) |
-| Get a stop | `GET /sandboxes/{sandboxId}/stops/{stopId}` | — | `stop --wait` polls `GET /sandboxes/{id}` until `archived` |
-| Resume sandbox | `POST /sandboxes/{sandboxId}/resume` | ✓ | `start`, `resize` (with `type`, `ttlSeconds`, `freshMachine` optional) |
-| Fork sandbox | `POST /sandboxes/{sandboxId}/fork` | ✓ | `fork --confirm` (new id; workspace keeps its computer); `Idempotency-Key` used |
-| Recover sandbox | `POST /sandboxes/{sandboxId}/recover` | — | gap |
-| Share / unshare | `POST .../share`, `POST .../unshare` | — | gap (`visibility` at create only) |
-| Sandbox usage | `GET /sandboxes/{sandboxId}/usage` | — | gap |
-| Sandbox activity | `GET /sandboxes/activity` | — | gap |
-| Sandbox costs | `GET /sandboxes/costs` | — | gap |
-| Wake periods | `GET /sandboxes/{sandboxId}/periods` | — | gap |
-| Sandbox metrics | `GET /sandboxes/{sandboxId}/metrics` | — | gap |
-| Usage by label | `GET /usage?groupBy=label:<key>` | — | gap |
-| Delete sandbox | `DELETE /sandboxes/{sandboxId}` | ✓ | `delete --confirm` with `X-Ascii-Confirm-Delete`; polls the deletion operation and confirms `GET` is 404 |
-
-### Commands and processes
-
-| Operation (OpenAPI) | Endpoint | Status | Where |
-| --- | --- | --- | --- |
-| Run a command | `POST /sandboxes/{sandboxId}/commands` | ✓ | `exec`, `exec --stream`, `stream`; tool loop uses `detached: true` + polling; `cwd`, `timeoutSeconds`, `env`, `stdin`, `user` supported by the client |
-| Command status | `GET /sandboxes/{sandboxId}/commands/{processId}` | ✓ | `exec --status PID`, `attach --status`, tool loop polling with byte offsets |
-| Attach to detached command | `GET /sandboxes/{sandboxId}/commands/{processId}/stream` | ✓ | `attach PID` (NDJSON frames) |
-| Stop detached command | `DELETE /sandboxes/{sandboxId}/commands/{processId}` | ✓ | `kill PID`; tool loop timeout and `bloody computer cancel` |
-| Command history | `GET /sandboxes/{sandboxId}/command-history` | ✓ | `logs [--all] [--mode] [--limit]`; follows `nextCursor` |
-| Get command | `GET /sandboxes/{sandboxId}/command-history/{commandId}` | ~ | `logs --command ID` reads logs directly; no metadata-only view |
-| Read command logs | `GET /sandboxes/{sandboxId}/command-history/{commandId}/logs` | ✓ | `logs --command ID [--stderr]` (paged by `nextOffset`) |
-| List processes | `GET /sandboxes/{sandboxId}/processes` | ✓ | `ps` / `logs --processes` |
-
-### Files and access
-
-| Operation (OpenAPI) | Endpoint | Status | Where |
-| --- | --- | --- | --- |
-| Read a file | `GET /sandboxes/{sandboxId}/files` | ✓ | `files get`; tool `read_file` (UTF-8, ≤ 5 MiB server limit) |
-| Write a file | `PUT /sandboxes/{sandboxId}/files` | ✓ | `files put`; tool `write_file` |
-| Delete a file | `DELETE /sandboxes/{sandboxId}/files` | ✓ | `files rm [--recursive]` |
-| List a directory | `GET /sandboxes/{sandboxId}/files/list` | ✓ | `files ls`; tool `list_files` |
-| File info | `GET /sandboxes/{sandboxId}/files/info` | ✓ | `files info` |
-| Search by name | `GET /sandboxes/{sandboxId}/files/search` | ✓ | `files search` |
-| Find text | `GET /sandboxes/{sandboxId}/files/find` | ✓ | `files find` |
-| Create folder | `POST /sandboxes/{sandboxId}/files/folder` | ✓ | `files mkdir` |
-| Move / rename | `POST /sandboxes/{sandboxId}/files/move` | ✓ | `files mv` |
-| Set permissions | `POST /sandboxes/{sandboxId}/files/permissions` | ✓ | `files chmod` |
-| Replace text | `POST /sandboxes/{sandboxId}/files/replace` | ✓ | `files replace` |
-| Upload URL | `POST /sandboxes/{sandboxId}/files/upload-url` | ✓ | `files url upload PATH` |
-| Download URL | `POST /sandboxes/{sandboxId}/files/download-url` | ✓ | `files url download PATH` |
-| Download artifact | `GET /sandboxes/{sandboxId}/artifacts` | — | gap (files above 5 MiB: use `files url download`) |
-| Expose a port | `POST /sandboxes/{sandboxId}/host` | ✓ | `port open PORT [--public] [--localhost] [--title]` (user only) |
-| List hosted ports | `GET /sandboxes/{sandboxId}/ports` | ✓ | `ports` |
-| Stop hosting a port | `DELETE /sandboxes/{sandboxId}/ports/{port}` | ✓ | `port close PORT` |
-| Desktop URL | `POST /sandboxes/{sandboxId}/desktop` | ✓ | `link desktop` (`?vnc=1`, polls while `provisioning`) |
-| Browser URL | `POST /sandboxes/{sandboxId}/browser` | ✓ | `link browser` |
-| Terminal (shell in browser) | `POST /sandboxes/{sandboxId}/terminal` | ✓ | `link terminal` (returns session, WebSocket URL and one-time ticket; no interactive TUI) |
-| Get network policy | `GET /sandboxes/{sandboxId}/network` | ✓ | `network get` |
-| Set network policy | `PUT /sandboxes/{sandboxId}/network` | ✓ | `network set --mode ... --inbound ...` |
-| Add SSH key | `POST /sandboxes/{sandboxId}/sshkey` | — | gap |
-
-### Snapshots, saved snapshots and deletion
-
-| Operation (OpenAPI) | Endpoint | Status | Where |
-| --- | --- | --- | --- |
-| List sandbox snapshots | `GET /sandboxes/{sandboxId}/snapshots` | — | gap (automatic snapshot history) |
-| Get latest snapshot | `GET /sandboxes/{sandboxId}/snapshots/latest` | — | gap |
-| List / get / tree / compare / pull snapshots | `/snapshots...` | — | gap (use `boat snapshot pull`) |
-| Delete snapshot / all sandbox snapshots | `DELETE /snapshots/{id}`, `DELETE /sandboxes/{id}/snapshots` | — | gap |
-| List saved snapshots | `GET /saved-snapshots` | ✓ | `snapshot list` |
-| Save a saved snapshot | `POST /saved-snapshots` | ✓ | `snapshot save NAME [--exact] [--no-wait]` |
-| Get a saved snapshot | `GET /saved-snapshots/{name}` | ✓ | `snapshot show NAME`, save polling, `restore` |
-| Delete a saved snapshot | `DELETE /saved-snapshots/{name}` | ✓ | `snapshot rm NAME` |
-| Share codes | `/saved-snapshots/{name}/shares...` | — | gap |
-| Deprecated named snapshots | `/named-snapshots...` | — | deprecated aliases; not used |
-| Deletion operation | `GET /deletion-operations/{operationId}` | ✓ | `delete` polling |
-
-### Other Boat groups
-
-| Group | Status | Notes |
-| --- | --- | --- |
-| Account: `GET /me`, `GET /limits` | ~ | Sign-in and `price` / `setup` best-effort limits read; no account, org, API key, webhook, telemetry, spend, retention or key commands |
-| AI credentials (`/credential-profiles`, `/ai-proxy`, `/ai-usage`, `/ai-access`, sign-in) | — | only read-only `bloody boat proxy` |
-| Environments and repositories (`/environments`, `/repos`, `/secrets`) | — | config accepts an environment name at create/resume/fork only |
-| Integrated agents (`/prompt`, `/events`, `/conversations`, `/steer`, `/interrupt`) | — | bots use bloodyagent's own model loop, not Boat's harnesses |
-
-## Commands
-
-All commands accept `--json` (one JSON object on standard output, errors as
-`{"ok":false,"command":...,"error":{"message":...}}` and exit code 1),
-`--api-url URL` and `--org ORG`.
+Storage (all private, mode 0600, under the workspace home from
+[teammates.md](teammates.md)):
 
 ```text
-bloody computer status
-bloody computer price [small|default|large|xlarge]
-bloody computer setup [--confirm]
-bloody computer start [--fresh]
-bloody computer stop [--force] [--exact] [--wait]
-bloody computer exec [--cwd DIR] [--timeout SECS] COMMAND...
-bloody computer exec --stream [--cwd DIR] [--timeout SECS] COMMAND...
-bloody computer stream [--cwd DIR] [--timeout SECS] COMMAND...
-bloody computer attach [--stdout-offset N] [--stderr-offset N] PID
-bloody computer exec --status PID
-bloody computer kill PID
-bloody computer cancel [AGENT]
-bloody computer files ls [PATH]
-bloody computer files get PATH [LOCAL] [--base64]
-bloody computer files put LOCAL|- REMOTE
-bloody computer files rm PATH [--recursive]
-bloody computer files mkdir PATH [--mode 755]
-bloody computer files mv SRC DST [--overwrite]
-bloody computer files info PATH
-bloody computer files chmod PATH MODE
-bloody computer files replace PATTERN NEW PATH...
-bloody computer files search PATH PATTERN
-bloody computer files find PATH PATTERN [--regex]
-bloody computer files url upload|download PATH [--ttl SECS]
-bloody computer ports
-bloody computer port open PORT [--public] [--localhost] [--title TITLE]
-bloody computer port close PORT
-bloody computer link desktop|vnc|browser|terminal
-bloody computer snapshot save NAME [--exact] [--no-wait]
-bloody computer snapshot list
-bloody computer snapshot show NAME
-bloody computer snapshot rm NAME
-bloody computer fork [--name NAME] [--type TYPE] [--confirm]
-bloody computer restore NAME [--type TYPE] [--confirm]
-bloody computer resize TYPE --confirm
-bloody computer config get [KEY]
-bloody computer config set KEY VALUE [--stdin]
-bloody computer network get
-bloody computer network set [--mode open|deny|allow|environment] [--allow ENTRY]... [--inbound boat-only|open] [--https-allow ENTRY]...
-bloody computer logs [--limit N] [--all] [--mode MODE]
-bloody computer logs --command COMMAND_ID [--stderr]
-bloody computer ps
-bloody computer delete --confirm
-bloody computer help
+computers.json                      registry (computers, shared, cap, assignments, grants, rules, policy, dailyDollars)
+computers/stop.json                 Stop everything marker {ns, at, epoch}
+computers/<id>/config.json          Boat creation/config (CompConfig, see below)
+computers/<id>/state.json           Boat sandbox id, workspace, last observed state
+computers/<id>/pending-create.json  Idempotency-Key + exact create body saved before POST /sandboxes
+computers/<id>/cancel.json          per-computer cancel marker {agent, ns, at}
+computers/<id>/lease.json           LeaseState
+computers/<id>/spend.json           cached cost-today per sandbox (documented usage endpoint)
 ```
 
-`exec` joins its arguments with spaces and runs them with the sandbox shell.
-`--timeout` is 1–600 seconds for a waiting command (default 30). `stream`
-sends `stream: true` and prints stdout/stderr as NDJSON frames arrive.
-`attach` follows a detached command's stream. `start` uses the config's
-`ttlSeconds` and `freshMachine` when `--fresh` is passed. `stop` waits for
-`archived` with `--wait`.
-
-### Pricing shown before setup
-
-From `docs.boat.dev` (checked 2026-12-31): `small` $0.018/h (2 vCPU, 4 GB, 51
-GB), `default` $0.036/h (4 vCPU, 8 GB, 51 GB), `large` $0.072/h (8 vCPU, 16 GB,
-111 GB), `xlarge` $0.20/h (16 vCPU, 32 GB, 251 GB). Billing is per second while
-the sandbox runs. Auto-stop defaults to 1 h. Saved snapshots: 10 included per
-$20 of plan per seat (at least 10), each extra $0.0448/day. `setup`,
-`resize`, `fork` and `restore` print the hourly price and the worst-case cost
-for one auto-stop period before doing anything, and do nothing without
-`--confirm`. `price --json` also includes a best-effort `GET /limits` summary
-(`nextStartDollars`, `canStart`) when signed in.
-
-## Shared computer for bots
-
-When a sandbox id is recorded and `GET /sandboxes/{id}` reports `ready`,
-`idle` or `running`, teammate turns (chat, handoff, routine, daemon) get a
-bounded tool loop instead of a plain text completion:
-
-| Tool | Arguments | Result |
-| --- | --- | --- |
-| `run_command` | `command`, optional `cwd` (relative) | exit code, stdout, stderr, duration. Runs detached and polls, so it can be cancelled or killed. |
-| `read_file` | `path` | UTF-8 file text from the sandbox (paths under `/home/user` or `/tmp`, Boat enforced). |
-| `write_file` | `path`, `content` | writes text (≤ 64 KiB) in the sandbox; returns bytes written. |
-| `list_files` | optional `path` | names, types and sizes (≤ 100 entries). |
-
-Limits per turn (constants in `computer.blood`): **8 tool steps**, **120 s
-wall clock**, **12 KiB per tool result**, **48 KiB total tool results**,
-**30 s default command timeout (60 s maximum)**, 64 KiB maximum `write_file`,
-and a **64 KiB capture cap per command stream**. When the step or time budget
-runs out the loop stops calling tools, makes one final model call without
-tools asking for a summary, and records a `limit` event. When the output budget
-runs out, remaining calls return a budget-exhausted error to the model.
-
-Cancellation: `bloody computer cancel [AGENT]` writes a marker in
-`<team home>/computer/cancel.json`; the loop checks it before every model call,
-before and while polling a command, and stops the remote process with
-`DELETE /commands/{processId}`. A cancel only applies to turns that started
-before it was written. Ctrl-C on `bloody daemon` stops the local loop; the
-remote process is left to its command timeout.
-
-Locking: every command and file operation in the tool loop and `exec`,
-`stream`, `attach` takes an exclusive OS file lock on
-`<team home>/computer/exec.lock` (`lock_path_within`, 150 s). Bots therefore
-interleave at tool-call boundaries, one writer at a time; a busy lock returns
-"computer busy" to the model. `status --json` reports the holder from
-`holder.json` (informational).
-
-Stopped computer: if the sandbox is not running (auto-stopped, stopped, error
-or vanished), the turn falls back to a plain text completion with no tools.
-Starting it is a user action (`bloody computer start`).
-
-Journal: every tool call appends an event with `kind: "computer"`, `agent`,
-`parent` (job id), `key`/`tool` (tool name), `command` (sanitized, ≤ 500
-bytes), `status` (`ok`, `error`, `timeout`, `cancelled`, `limit`), `text`
-(one-line result summary), `description` (exit code and byte counts) and
-`elapsed_ms`. `bloody replay` prints these records; replaying never runs a
-command. Raw command output is not stored in the journal.
-
-## JSON for the app's Computer panel
-
-`bloody computer status --json` is the panel payload (always exit 0 unless the
-arguments are invalid):
+### Registry JSON
 
 ```json
 {
-  "ok": true,
-  "command": "status",
-  "configured": true,
-  "signedIn": true,
-  "credentialSource": "session",
-  "apiUrl": "https://boat.dev/api/v1",
-  "org": null,
-  "state": "running",
-  "sandbox": {
-    "id": "bx_23456789", "name": "bloodyagent", "state": "ready",
-    "type": "default", "ip": "203.0.113.10", "sshEndpoint": null,
-    "archiveAfter": "2026-12-31T22:00:00Z", "createdAt": "2026-12-31T21:00:00Z",
-    "stoppedAt": null, "error": null, "health": "ok", "healthReason": null,
-    "desktopAvailable": true, "snapshotAvailable": true
-  },
-  "config": { "type": "default", "ttlSeconds": 3600, "noEnv": true,
-              "network": { "mode": "open", "inbound": "boat-only" },
-              "env": { "MY_KEY": "***" } },
-  "price": { "type": "default", "label": "standard", "vcpu": 4, "memoryGB": 8,
-             "diskGB": 51, "dollarsPerHour": 0.036, "display": "$0.036/h",
-             "ttlSeconds": 3600, "estimatedMaxDollars": 0.036,
-             "source": "docs.boat.dev" },
-  "lock": { "held": false, "agent": null, "tool": null, "since": null },
-  "cancel": { "pending": false, "agent": null, "at": null },
-  "botTools": true,
-  "message": "Shared computer is running."
+  "version": 1, "cap": 3, "shared": "boat",
+  "policy": "full", "dailyDollars": "1.00",
+  "computers": [
+    {"id": "boat", "kind": "boat", "name": "Shared Boat", "createdAt": 1767225600},
+    {"id": "node-mac", "kind": "node", "name": "Preetham's MacBook Air", "createdAt": 1767225700}
+  ],
+  "assign": {"ivy": "node-mac"},
+  "grants": {"ivy/boat": "watch"},
+  "rules": [{"bot": "ivy", "computer": "boat", "program": "pytest", "args": ["-q", "tests"], "directOnly": true}]
 }
 ```
 
-`state` is one of `unconfigured`, `signedOut`, `authFailed`, `offline`,
-`vanished`, `archived` (stopped), `provisioning`, `running` (`ready`, `idle`,
-`running`), `error`. `sandbox` is `null` unless a live `GET` succeeded.
-`botTools` is true only in `running`. `config.env` values are always `"***"`;
-`config.files[].content` is `"***"` with `contentBytes`. Other commands return
-`{"ok": true, "command": "<name>", ...}` with the same `sandbox` object,
-`config` view and `price` where relevant.
+Computer ids are `[a-z0-9][a-z0-9_-]{0,31}` and cannot be `shared`. Unknown
+registry keys, unknown kinds, duplicate ids and dangling `shared` are refused.
 
-## Tests and live check
+## Provider interface
 
-`blood test` runs unit tests plus integration tests against a loopback fake
-Boat server (`tests/fake_servers.py`, started on an ephemeral port by the
-test): success, 401 auth failure, 429 with `Retry-After` retry, timeouts, a
-lost create response (one sandbox created), pagination, stopped and vanished
-machines, huge output, cancellation, injection text in output, and the tool
-loop with a fake model server. `tests/fake_servers.py` is test-only Python and
-is not part of the CLI build.
+`computers.blood` defines the provider-neutral values (`ProviderCaps`,
+`ProviderStatus`, `ScreenShot`, `ViewerSession`, `ScreenAction`,
+`ScreenResult`, `CostSample`). `computer_provider.blood` dispatches on
+`computer.kind`; Boat is implemented, node and mac branches are marked and
+return `provider_unavailable` until NODE / VIEWER fill them in:
 
-The live end-to-end test is a single command once `bloody boat login` has its
-own Boat credential in this environment:
+```blood
+struct ProviderRef { home: str, computer: ComputerEntry, api_url: str, org: str }
 
-```sh
-bloody computer live-test --confirm
+fn comp_provider_caps(kind: str) -> ProviderCaps                         // commands, files, screen, viewer, cost
+fn comp_provider_status(ref: ProviderRef) -> ProviderStatus             // state: running/stopped/starting/stopping/error/vanished/not_setup/signedOut/authFailed/offline/unavailable
+fn comp_provider_require_running(ref: ProviderRef) -> ProviderStatus
+fn comp_provider_exec(ref, agent, command, cwd, timeout_ms, capture_bytes, deadline_ns, cancel_from_ns) -> CompRunOutcome
+fn comp_provider_read_file(ref, path, encoding) -> CompFileRead
+fn comp_provider_write_file(ref, path, content, encoding) -> CompFileWrite   // atomic: temp sibling + rename
+fn comp_provider_list_files(ref, path) -> CompFileList
+fn comp_provider_mkdir(ref, path) -> str
+fn comp_provider_viewer(ref, kind) -> ViewerSession                      // kind "desktop" (vnc=1) or "browser"; secret URL
+fn comp_provider_screenshot(ref, agent) -> ScreenShot                   // PNG base64, memory only
+fn comp_provider_input(ref, action: ScreenAction) -> ScreenResult        // click, type_text, press_key, scroll
+fn comp_provider_cost_today(ref, day_start_epoch) -> CostSample          // documented usage endpoint
 ```
 
-It creates one `small` sandbox (`ttlSeconds: 600`), checks `status`, `exec`,
-`files put/ls/get`, `logs`, `stop`/`start`, `snapshot save/list/show/rm`,
-`port open/close`, `link desktop`, and `delete --confirm`, confirms `GET`
-returns 404, and prints the price data it saw. It never runs in `blood test`.
+The node provider (NODE) implements these branches for paired nodes; the
+existing supervised Mac Control (VIEWER/desktop) can implement the mac branch.
+`comp_provider_policy(kind)` returns the provider's own ceiling (node local
+policy / OS permission), defaulting to `ask` for node and mac and `full` for
+Boat.
 
-## Known gaps and risks
+## Leases (`computer_lease.blood`, pure; persistence in `computer_lease_store.blood`)
 
-- Sandbox operations marked `—` above (recover, share/unshare, usage/costs/
-  metrics, automatic snapshot history and pull, snapshot shares, SSH keys,
-  environments, AI credentials, integrated agents) are not in this client.
-- No interactive shell over WebSocket: `link terminal` returns the documented
-  browser-terminal session; `exec` and `attach` cover command streaming.
-- `read_file`/`write_file`/`files get`/`put` are limited by Boat's JSON file
-  API (5 MiB read; 256 KB create-time files). Larger transfers use
-  `files url` or the official CLI.
-- Auto-stop is Boat's TTL from start (pushed only by Boat's own agent prompts).
-  A bot turn after auto-stop finds a stopped computer until the user runs
-  `bloody computer start`.
-- A lost `POST /commands` response is never retried (the command may have
-  run); check `logs` or `ps` first. Create and fork are safe to retry through
-  the persisted `Idempotency-Key`.
-- The official CLI is the only live-tested tool until the owner signs in
-  bloodyagent's own client; `docs/boat.md` transport assumptions apply
-  (`/usr/bin/curl`, no custom CA).
+Only the screen is leased. Terminal and file work run in parallel across bots
+(each bot gets `/home/user/agents/<bot>`; file writes are atomic). Lease state:
+
+```json
+{"fence": 4, "holder": "ivy", "reason": "screen click", "startedMs": 0, "expiresMs": 300000,
+ "lastActiveMs": 0, "renewedMs": 0, "person": false, "personSinceMs": 0,
+ "paused": ["atlas"], "needsScreenshot": false, "queue": [{"bot": "scout", "reason": "...", "sinceMs": 0}]}
+```
+
+Events applied by `lease_apply(state, event, now_ms) -> LeaseStep`: `Request`,
+`Renew`, `Input`, `Screenshot`, `Release`, `Tick`, `PersonTake`,
+`PersonHandBack`, `StopEverything`. A step returns the new state, whether it
+was accepted, a code and journal-ready notes.
+
+Rules implemented and tested:
+
+- **One holder.** `holder == ""` or a bot name; `person == true` implies no bot
+  holder. A person and a bot can never hold at once.
+- **Fencing.** Every grant and every person takeover increments `fence`; an
+  input is accepted only with `fence == state.fence`, `holder == bot`,
+  `person == false`, before `expiresMs` and with `needsScreenshot == false`.
+  Any lower number is rejected (`stale_fence` / `not_holder`); a person
+  takeover or Stop everything also bumps the number so in-flight inputs die.
+- **Length.** 5 minutes (`LEASE_MS`), renewed by `Renew` or accepted `Input`
+  (and `Screenshot`) while the bot acts.
+- **Waiting.** `Request` queues FIFO (`LEASE_QUEUE_MAX` 16). With someone
+  waiting: at most 30 minutes per hold (`LEASE_MAX_HOLD_WAITING_MS`, enforced
+  at once when a waiter appears after 30 minutes), and released after 60 s
+  with no holder action (`LEASE_IDLE_WAITING_MS`). The next waiter is granted
+  with the next fencing number.
+- **A person always wins.** `PersonTake` sets `person`, revokes the holder,
+  bumps `fence`, pauses the revoked bot and keeps the queue. Time passing
+  changes nothing while the person holds control; the paused bot cannot
+  request, receive the screen, or send input.
+- **Hand back.** `PersonHandBack { bot }` clears `person`, un-pauses the bot
+  (all paused bots when `bot` is empty), grants the handed-back bot a fresh
+  lease (`fence + 1`, `needsScreenshot = true`; other waiters keep their
+  order behind it). The first accepted `Screenshot` from that bot with the new
+  fence clears `needsScreenshot`; `Input` before that is rejected
+  (`needs_screenshot`).
+- **Crash / restart.** Leases live in `lease.json`. A crashed bot stops
+  renewing, so its lease expires in at most 5 minutes and the queue moves on.
+- **Stop everything.** `StopEverything` revokes the holder, clears queue,
+  pauses, person control and needs-screenshot, and bumps `fence`.
+- **Journal.** `comp_lease_dispatch(home, computer_id, event, now_ms)` applies
+  the event under `lease.lock`, saves `lease.json`, then appends `kind:
+  "lease"` events (`agent`, `computer`, `tool: "lease"`, `status` = granted /
+  queued / renewed / released / expired / idle_released / max_hold / revoked /
+  taken / handed_back / screenshot / input / rejected / stopped, `fence`,
+  `text`). `bloody replay` therefore explains who was driving.
+
+Tests in `computer_lease.blood` cover FIFO, stale numbers, expiry, renewal,
+the 30-minute cap, idle release, person takeover, hand-back with fresh
+screenshot, queue priority, Stop everything, and two property-style random
+tests: 40 seeds x 120 random events assert invariants after every step (one
+holder, valid queue, monotonic fence, stale numbers rejected, person wins);
+a 9000-step fairness run asserts every bot gets turns, wait is bounded by two
+30-minute caps and holds are within 2x of each other.
+
+## Permissions (`computer_perms.blood`, pure)
+
+Levels: `off` < `watch` < `ask` < `rules` < `full`.
+`perm_evaluate(PermContext, bot, computer, tool, command) -> PermDecision`
+returns `allow`, `ask` or `deny`:
+
+- `ceiling = strictest(workspace policy, bot's grant for that computer, provider policy)`.
+- `off`: deny everything. `watch`: allow `screenshot`, `read_file`,
+  `list_files`; deny every mutating tool. `full`: allow every tool.
+- `ask`: ask for every tool call. `rules`: allow `run_command` only when one
+  saved rule matches the exact simple command; everything else asks.
+- Rules: `{bot (or "*"), computer, program, args[], directOnly}`. The command
+  must tokenize as one simple command (tokens of `[A-Za-z0-9._/:@=+,%-]`
+  separated by single spaces; no quotes, `$`, backticks, `;`, `|`, `&`, `>`,
+  `<`, globs or newlines) and equal `[program] + args`. Shells, interpreters,
+  browsers, wrappers (`sh`, `bash`, `zsh`, `python*`, `node`, `ruby`, `perl`,
+  `awk`, `sed`, `xargs`, `sudo`, `env`, `timeout`, `docker`, `ssh`, `make`,
+  `cua-driver`, Chrome/Chromium/Firefox, ...) can never be a rule.
+- `directOnly` rules do not apply to work that is not a direct user chat
+  request (routines, handoffs, queued/external jobs). Indirect work never has
+  more rights than the bot.
+- Approvals (`ask`): bound to one exact action via
+  `comp_action_hash(computer, tool, subject, extra)` = FNV-1a 64 hex over
+  computer + tool + command/path + folder + content hash/coordinates + lease
+  fence. The journal request stores `computer`, `tool`, `action_hash`,
+  `description` (canonical action) and `text`; the approve/deny decision
+  copies those fields (see `Book.change` in `teammates.blood`). The loop
+  re-evaluates permission and requires the decision to match all three: any
+  change voids it. Requests are the existing `bloody approve ID` /
+  `bloody deny ID` / `/approve ID` / `/deny ID` flow (5-minute window).
+- Always a person, never a tool: create, resize, delete, spend, open a port,
+  join a network, add a secret, change any policy, pair a device. The model
+  only sees the nine tools `run_command`, `read_file`, `write_file`,
+  `list_files`, `screenshot`, `click`, `type_text`, `press_key`, `scroll`.
+
+## Boat provider and configuration
+
+Boat creation defaults to **none of the account's secrets and no ability to
+act on the Boat account**: the exact documented field is `noEnv: true`
+(`CreateSandboxRequest.noEnv`; equivalent to `boat new --no-env`), with
+`keepFiles: false`. Safe config defaults: `type: "default"` (standard: 4 vCPU,
+8 GB RAM, 51 GB disk, $0.036/h), `ttlSeconds: 3600` (auto-stop), `snapshots:
+true`, `monitoring: true`, network outbound `open` (shown plainly: Boat limits
+need a higher plan) and inbound `boat-only` (code inside cannot open a public
+port). Every documented `CreateSandboxRequest` field is in `CompConfig`
+(`computer_config.blood`): `type`, `ttlSeconds`, `labels`, `env`,
+`environment`, `noEnv`, `keepFiles`, `ci`, `snapshots`, `monitoring`,
+`network` (`mode`, `allow`, `inbound`, `inboundAllow`, `httpsAllow`),
+`setupScript`, `name`, `visibility`, `hostedPorts`, `files`, `org`, `from`,
+`requireDiskRetention`, `failFast`. Not configurable: `count` (one sandbox
+per computer) and legacy `teamId`. Boat has no `image`, `region` or
+independent `storage` field: every sandbox uses Boat's Ubuntu image, there is
+no region selector, and disk size is fixed by `type` (51 / 51 / 111 / 251 GB).
+
+### Cost and daily spend limit
+
+Documented data only: `GET /limits` (`overagePrices.vmHourDollars`, start
+limits, `nextStartDollars`), `GET /sandboxes/{id}/usage?since=<today 00:00 UTC>`
+(`dollars`, `seconds`, `running`; up to six decimals), and the documented list
+prices (small $0.018/h, default $0.036/h, large $0.072/h, xlarge $0.20/h;
+saved snapshots 10 included per $20 of plan per seat, $0.0448/day each extra).
+Cost today is the sum over the workspace's Boat sandboxes of usage `dollars`
+since today 00:00 UTC, cached in `computers/<id>/spend.json`. Money is integer
+micro-dollars; no floating point. `dailyDollars` (default `1.00`, `off`
+disables) is a hard local limit: setup/start/fork/restore/resize refuse when
+`spentToday + worst-case run cost > limit`; the tool loop stops work and
+stops the sandbox when the limit is reached, and says so.
+
+### Screen access (Boat)
+
+- **Viewer session.** `POST /sandboxes/{id}/desktop?vnc=1` and `POST
+  /sandboxes/{id}/browser` return a secret-bearing URL (WebRTC stream; one
+  shared 1920x1080 virtual display). `comp_provider_viewer` creates it on
+  demand. URLs live in memory only, are redacted everywhere, never in the
+  journal, and never in `--json` unless the app passes `--secret-pipe PATH`
+  (documented as a private pipe) to `bloody computer view`.
+- **Screenshot.** Boat preinstalls Cua Driver: `/opt/ascii/cua-driver/cua-driver`
+  is an MCP stdio server that talks to the `cua-driver` daemon on
+  `/run/ascii-cua/driver.sock`. We call
+  `cua-driver call get_desktop_state '{"screenshot_format":"png","max_image_dimension":1280,"session":"bloody"}' --raw --compact --socket /run/ascii-cua/driver.sock`
+  inside the sandbox through `POST /commands`; the PNG arrives as base64
+  image content on stdout. No file is written in the sandbox, on the Mac, or
+  in the journal; a screenshot taken while a person has control is refused
+  before this call and never reaches a model.
+- **Input.** `cua-driver call click|type_text|press_key|scroll` with desktop
+  scope (`{"scope":"desktop", ...}`) inside the sandbox. Every input first
+  passes the lease engine with the bot's fencing number; only an accepted
+  `Input` reaches the provider.
+- **Second virtual display.** Not documented for Boat: one desktop stream per
+  sandbox (1920x1080), `POST /desktop` and `/browser` return that single
+  stream. Cua Driver's `agent_display` (extra virtual display) is listed for
+  macOS only; its Linux tools do not create displays. Open question stays
+  open: one screen per Boat machine; use one computer (or fork) per parallel
+  GUI task.
+
+## CLI (all commands accept `--json`)
+
+CLI commands are added in `computer_cli.blood` / `computer_access_cli.blood`;
+see the bottom of this file for the exact list as implemented. User-only
+commands (never tools): `setup`, `start`, `fork`, `restore`, `resize`,
+`delete`, `snapshot`, `port open`, `view`, `assign`, `permission`, `rule`,
+`limits`, `stop-everything`.
+
+## Verification
+
+`blood test` covers the pure lease and permission engines, registry/money,
+and integration against a loopback fake Boat server and fake model server in
+`tests/fake_servers.py` (started by the test process on ephemeral ports):
+success, 401, 429 with `Retry-After`, timeouts, a lost create response (one
+sandbox created), pagination, stopped/vanished machines, huge output, cancel,
+injection text in output, approval binding, per-bot folders, atomic writes,
+and the tool loop with screenshots.
+
+Live check (after `bloody boat login` signs in this client) is one documented
+command that creates one small sandbox, exercises the operations including
+one desktop viewer session, and deletes it.

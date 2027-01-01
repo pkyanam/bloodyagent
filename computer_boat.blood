@@ -131,7 +131,7 @@ fn comp_wrap_boat_failure(e: BoatFailure) -> CompFailure {
     CompFailure { message: e.message.clone(), status: 0, code: "" }
 }
 
-fn comp_auth_env(api_url_flag: str, org_flag: str) -> CompAuthEnv needs { std.sys.Env, std.sys.Fs } fails { CompFailure, std.sys.IoError } {
+fn comp_auth_env(api_url_flag: str, org_flag: str) -> CompAuthEnv needs { std.sys.Env, std.sys.Fs } fails { CompFailure } {
     let globals = BoatGlobals { api_url: api_url_flag.clone(), org: org_flag.clone(), json: false }
     let api_base = try { boat_resolve_api_base(globals)? } catch {
         BoatFailure { .. } => fail comp_fail("Boat API URL is invalid; check --api-url or BOAT_API_URL", 0, "invalid_api_url")
@@ -930,4 +930,31 @@ fn comp_action_json(action: CompAction) -> str {
     }
     b.push_byte(125)
     b.to_str() ?? ""
+}
+
+struct CompUsage {
+    dollars_micros: u64,
+    seconds: u64,
+    running: bool,
+    dollars_text: str,
+}
+
+// Documented usage endpoint narrowed to a window starting at `since_epoch`.
+fn comp_sandbox_usage(c: CompClient, id: str, since_epoch: u64) -> CompUsage needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { CompFailure } {
+    let resp = comp_api(c, CompCall {
+        path: "/sandboxes/${id}/usage?since=${since_epoch}",
+        what: "Boat sandbox usage",
+        idempotent: true,
+        attempts: 3u64,
+        max_wait_s: 6u64,
+    })?
+    let doc = comp_ok_doc("Boat sandbox usage", resp)?
+    let root = doc.root()
+    let raw = comp_number_text_or(root, "dollars", "0")
+    CompUsage {
+        dollars_micros: comp_parse_micros(raw) ?? 0u64,
+        seconds: comp_doc_u64_or(root, "seconds", 0u64),
+        running: comp_doc_bool(root, "running", false),
+        dollars_text: raw,
+    }
 }
