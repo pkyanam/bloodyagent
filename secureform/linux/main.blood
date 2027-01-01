@@ -1,0 +1,392 @@
+namespace secureform_linux
+
+// secureform for Linux — the secure entry panel for bloodyagent secrets as its
+// own pkg/ui window (X11 and Wayland), the counterpart of the macOS AppKit
+// secureform. It talks to the secret broker (`bloody secret form`) over the
+// owner-only Unix socket and never sees a value except the ones a person types.
+//
+// Safety properties on Linux:
+//  * Values live only in this helper's memory (SecretValue buffers) and are
+//    drawn as one dot per character; the text itself is never put in a label,
+//    an accessibility node, a log line, the clipboard or an undo history.
+//    There is no paste, undo, select-all or copy path: Cmd/Ctrl/Alt combos are
+//    dropped in sf_handle_input and no toolkit field or editor is used.
+//  * Values and their buffers are overwritten with zeros on submit, cancel and
+//    exit (see SecretValue.wipe).
+//  * pkg/ui on Linux has no screen reader bridge (UI_LINUX_A11Y_ENABLED = 0),
+//    so nothing about the fields reaches an accessibility tree.
+//  * On X11 the window says plainly that other programs can watch the keyboard;
+//    there is no secure event input on X11 (XRecord/XInput can observe keys).
+//    Wayland clients cannot read each other's keyboard input.
+//  * What the panel shows as the bot's words is flattened to inert single-line
+//    text (flat_text).
+
+const WIN_W: f32 = 580.0
+const WIN_H: f32 = 620.0
+const MAX_FIELDS: u64 = 8u64
+
+enum SfMsg {
+    Field(u64)
+    Typed(str)
+    Backspace
+    Submit
+    Cancel
+    ToggleKeep
+    Noop
+}
+
+struct SfState {
+    home: str = "",
+    once: bool = false,
+    x11: bool = false,
+    dark: bool = true,
+    active: bool = false,
+    ever_active: bool = false,
+    req: Req,
+    fields: Vec<SecretValue> = [],
+    focus: u64 = 0u64,
+    keep: bool = false,
+    error: str = "",
+    want_submit: bool = false,
+    want_cancel: bool = false,
+}
+
+// ---- Arguments and environment ---------------------------------------------
+
+fn arg_value(args: Vec<str>, flag: str) -> str {
+    let i: u64 = 0u64
+    while i + 1u64 < args.len() {
+        if args[i] == flag { return args[i + 1u64].clone() }
+        i += 1u64
+    }
+    ""
+}
+
+fn has_flag(args: Vec<str>, flag: str) -> bool {
+    for a in args {
+        if a == flag { return true }
+    }
+    false
+}
+
+fn home_from_args(args: Vec<str>) -> str needs { std.sys.Env } {
+    let explicit = arg_value(args.clone(), "--home")
+    if !explicit.is_empty() { return explicit }
+    let i: u64 = 0u64
+    while i < args.len() {
+        if args[i].starts_with("--home=") { return args[i][7u64..].clone() }
+        i += 1u64
+    }
+    match std.sys.Env.var_non_empty("BLOODYAGENT_HOME") {
+        .Some(v) => return v.clone(),
+        .None => {}
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    std.path.join(home.clone(), ".bloodyagent")
+}
+
+// True when pkg/ui will pick the X11 backend (no Wayland display offered).
+fn session_is_x11() -> bool needs { std.sys.Env } {
+    let wl = std.sys.Env.var("WAYLAND_DISPLAY").unwrap_or("")
+    let x = std.sys.Env.var("DISPLAY").unwrap_or("")
+    wl.is_empty() && !x.is_empty()
+}
+
+fn wants_light() -> bool needs { std.sys.Env } {
+    std.sys.Env.var("BLOODYAGENT_THEME").unwrap_or("") == "light"
+}
+
+// ---- Field state helpers ----------------------------------------------------
+
+fn field_id(i: u64) -> ui.Id {
+    ui.key("root").child("fields").child("f_${i}")
+}
+
+fn wipe_fields(mut s: SfState) {
+    for i in 0u64..s.fields.len() {
+        s.fields.items[i].wipe()
+    }
+    s.fields = []
+    s.focus = 0u64
+}
+
+fn deactivate(mut s: SfState, mut sh: ui.Window, mut w: ui.Scene<SfMsg>) {
+    wipe_fields(mut s)
+    s.req = Req {}
+    s.keep = false
+    s.error = ""
+    s.active = false
+    sh.set_visible(false)
+    w.invalidate()
+}
+
+fn activate(mut s: SfState, move req: Req, mut sh: ui.Window, mut w: ui.Scene<SfMsg>) {
+    wipe_fields(mut s)
+    s.req = move req
+    let n = if s.req.fields.len() > MAX_FIELDS { MAX_FIELDS } else { s.req.fields.len() }
+    for _i in 0u64..n {
+        s.fields.push(SecretValue {})
+    }
+    s.keep = false
+    s.error = ""
+    s.focus = 0u64
+    s.active = s.req.fields.len() > 0u64
+    s.ever_active = true
+    if s.active {
+        let _ = sh.set_title("bloodyagent · secure form")
+        sh.set_visible(true)
+    }
+    w.invalidate()
+}
+
+fn do_submit(mut s: SfState, mut sh: ui.Window, mut w: ui.Scene<SfMsg>) {
+    if !s.active { return }
+    // Every field must be filled; point at the first empty one.
+    for i in 0u64..s.fields.len() {
+        if s.fields.items[i].chars == 0u64 {
+            s.focus = i
+            s.error = "Fill in every field before saving."
+            w.invalidate()
+            return
+        }
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"op\":\"submit\",\"id\":${std.json.encode(s.req.id)}")
+    b.push_str(",\"values\":{")
+    for i in 0u64..s.fields.len() {
+        if i > 0u64 { b.push_byte(44u8) }
+        b.push_str(std.json.encode(s.req.fields[i].name))
+        b.push_byte(58u8)
+        b.push_str(std.json.encode(s.fields.items[i].as_str()))
+    }
+    b.push_str("}}")
+    let payload = b.to_str() ?? ""
+    let reply = broker_call(s.home.clone(), payload.clone())
+    let _ = payload
+    match reply {
+        .Some(r) => {
+            if r.contains("\"ok\":true") {
+                if s.keep {
+                    let _ = broker_call(s.home.clone(), "{\"op\":\"keep\",\"id\":${std.json.encode(s.req.id)}}")
+                }
+                deactivate(mut s, mut sh, mut w)
+            } else {
+                s.error = extract_error(r)
+                w.invalidate()
+            }
+        }
+        .None => {
+            s.error = "Lost contact with bloodyagent. Nothing was saved."
+            w.invalidate()
+        }
+    }
+}
+
+// ---- Input (no toolkit text field, no paste, no undo history) ---------------
+
+fn handle_input(ev: ui.InputEvent) -> ui.Reply<SfMsg> {
+    let mods = ev.mods
+    match ev.kind {
+        .Text { text } => {
+            if mods.cmd || mods.ctrl || mods.opt { return .Take }
+            if text.is_empty() { return .Take }
+            .Send(.Typed(text.clone()))
+        }
+        .Key { key, .. } => {
+            if mods.cmd || mods.ctrl || mods.opt { return .Take }
+            match key {
+                .Backspace => .Send(.Backspace),
+                .Enter => .Send(.Submit),
+                .Escape => .Send(.Cancel),
+                .Space => .Send(.Typed(" ".clone())),
+                .Tab => .Pass,
+                _ => .Take,
+            }
+        }
+        .Up { .. } => .Pass,
+        .Down { .. } => .Pass,
+        _ => .Pass,
+    }
+}
+
+fn sf_on(mut s: SfState, move msg: SfMsg, move cmds: ui.Cmds<SfMsg>) -> ui.Cmds<SfMsg> {
+    match move msg {
+        .Field(i) => {
+            if i < s.fields.len() { s.focus = i }
+        }
+        .Typed(text) => {
+            if s.focus < s.fields.len() {
+                s.fields.items[s.focus].append(text)
+                s.error = ""
+            }
+        }
+        .Backspace => {
+            if s.focus < s.fields.len() {
+                s.fields.items[s.focus].backspace()
+                s.error = ""
+            }
+        }
+        .Submit => { s.want_submit = true }
+        .Cancel => { s.want_cancel = true }
+        .ToggleKeep => { s.keep = !s.keep }
+        .Noop => ()
+    }
+    move cmds
+}
+
+// ---- Drawing ----------------------------------------------------------------
+
+fn button(mut v: ui.View<SfMsg>, key: str, label: str, bg: ui.Color, fg: ui.Color, w: f32, move msg: SfMsg) {
+    let st = v.style(ui.Style {
+        bg: .Some(bg)
+        hover_bg: .Some(ui.Color.over_srgb(bg, fg, 0.14))
+        pressed_bg: .Some(ui.Color.over_srgb(bg, fg, 0.24))
+        radius: 8.0
+    })
+    let fgst = v.style(ui.Style { color: .Some(fg), font: ui.Font { size_pt: 14.0 } })
+    v.row(key, ui.Box { w: .Fixed { pt: w }, h: .Hug, align: .Center, justify: .Center, pad: ui.Insets.xy(12.0, 9.0), style: st }) { mut v =>
+        v.text("${key}_label", label, fgst)
+    }
+    v.on_click(move msg)
+}
+
+fn sf_draw(s: SfState, mut v: ui.View<SfMsg>) {
+    let t = if s.dark { ui.Theme.dark() } else { ui.Theme.light() }
+    let root_st = v.style(ui.Style { bg: .Some(t.bg), font: ui.Font { size_pt: 14.0 } })
+    let title_st = v.style(ui.Style { color: .Some(t.text), font: ui.Font { size_pt: 20.0 } })
+    let body_st = v.style(ui.Style { color: .Some(t.text), font: ui.Font { size_pt: 14.0 } })
+    let label_st = v.style(ui.Style { color: .Some(t.text), font: ui.Font { size_pt: 13.0 } })
+    let muted_st = v.style(ui.Style { color: .Some(t.muted), font: ui.Font { size_pt: 13.0 } })
+    let subtle_st = v.style(ui.Style { color: .Some(t.subtle), font: ui.Font { size_pt: 13.0 } })
+    let warn_st = v.style(ui.Style { color: .Some(t.accent), font: ui.Font { size_pt: 13.0 } })
+    let value_st = v.style(ui.Style { color: .Some(t.text), font: ui.Font { size_pt: 15.0 } })
+    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 10.0, pad: ui.Insets.all(24.0), style: root_st }) { mut v =>
+        if !s.active {
+            v.text("idle", "Waiting for a secret request…", muted_st)
+        } else {
+            v.text("heading", "Secure request", title_st)
+            let who = if s.req.bot.is_empty() { "Requested by an agent" } else { "Requested by ${s.req.bot}" }
+            v.text("who", who, body_st)
+            if !s.req.label.is_empty() { v.text("what", "“${s.req.label}”", body_st) }
+            if !s.req.reason.is_empty() { v.text("why", s.req.reason.clone(), muted_st) }
+            if s.x11 {
+                v.text("x11_warning", "On X11, other programs can watch the keyboard. Use a Wayland session for a private form.", warn_st)
+            }
+            v.col("fields", ui.Box { w: .Fill, gap: 10.0 }) { mut v =>
+                for i in 0u64..s.fields.len() {
+                    let f = s.req.fields[i]
+                    let focused = s.focus == i
+                    let box_st = v.style(ui.Style {
+                        bg: .Some(t.surface)
+                        border: .Some(if focused { t.accent } else { t.border })
+                        border_w: if focused { 2.0 } else { 1.0 }
+                        radius: 10.0
+                    })
+                    v.col("f_${i}", ui.Box { w: .Fill, h: .Hug, gap: 4.0, pad: ui.Insets.xy(12.0, 10.0), style: box_st }) { mut v =>
+                        let label = if f.label.is_empty() { f.name.clone() } else { "${f.label} · ${f.name}" }
+                        v.text("lbl_${i}", label, label_st)
+                        let dots = s.fields[i].mask()
+                        if dots.is_empty() {
+                            v.text("val_${i}", "Type here", subtle_st)
+                        } else {
+                            v.text("val_${i}", dots, value_st)
+                        }
+                        if !f.where_text.is_empty() {
+                            let shared_note = if f.shared { " · shared computer: other bots on it can read this value" } else { "" }
+                            v.text("where_${i}", "Goes to: ${f.where_text}${shared_note}", muted_st)
+                        }
+                    }
+                    v.on_click(.Field(i))
+                    v.on_input { move ev => handle_input(ev) }
+                }
+            }
+            if !s.error.is_empty() { v.text("error", s.error.clone(), warn_st) }
+            v.row("buttons", ui.Box { w: .Fill, gap: 8.0, justify: .End, align: .Center }) { mut v =>
+                button(mut v, "cancel", "Cancel", t.surface, t.text, 104.0, .Cancel)
+                let keep_label = if s.keep { "Keep ✓" } else { "Keep" }
+                button(mut v, "keep", keep_label, t.surface, t.text, 104.0, .ToggleKeep)
+                button(mut v, "save", "Save", t.accent, ui.Color.from_rgb(0xFFFFFFu32, 1.0), 112.0, .Submit)
+            }
+            let foot = "The value goes only to the broker over the private socket. This form keeps no history and does not use the clipboard. ${s.req.gone_by}"
+            v.text("foot", foot, muted_st)
+        }
+    }
+}
+
+// ---- Window loop ------------------------------------------------------------
+
+fn run() -> u8 needs { std.sys.Host, ui.WindowHost, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Clock, std.sys.Stdio } {
+    let args = std.os.args()
+    let home = home_from_args(args.clone())
+    let once = has_flag(args.clone(), "--once")
+    let x11 = session_is_x11()
+    let dark = !wants_light()
+    let theme = if dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
+    let mode = ui.SurfaceMode.Standard { unified_toolbar: false, min_w_pt: 420.0, min_h_pt: 320.0 }
+    let sh = ui.Window.open(WIN_W, WIN_H, "bloodyagent · secure form", theme, mode)
+    if !sh.is_open() {
+        std.sys.Stdio.eprintln("secureform: could not open a window (use: bloody secret fill <id>)")
+        return 2u8
+    }
+    sh.set_visible(false)
+    let w = ui.Scene.open<SfMsg>(1024u64, WIN_W, WIN_H)
+    let text = ui.OutlineText {}
+    let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(16u64, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+    let state = SfState { home: home.clone(), once, x11, dark }
+    let last_poll: u64 = 0u64
+    let first = true
+    let exit_now = false
+    while sh.is_open() && !exit_now {
+        let now = std.perf.now_ns()
+        if first || now - last_poll >= 40_000_000u64 {
+            first = false
+            last_poll = now
+            match broker_call(home.clone(), "{\"op\":\"next\"}") {
+                .Some(r) => {
+                    let req = req_from_reply(r)
+                    if req.id.is_empty() {
+                        if state.active { deactivate(mut state, mut sh, mut w) }
+                    } else if !state.active || state.req.id != req.id {
+                        activate(mut state, move req, mut sh, mut w)
+                        if state.active {
+                            let fid = field_id(0u64)
+                            w.input_with(mut state, .Focus { id: fid }, sf_draw, sf_on)
+                        }
+                    }
+                }
+                .None => {
+                    if once && !state.active { exit_now = true }
+                }
+            }
+        }
+        if state.want_cancel {
+            state.want_cancel = false
+            if state.active {
+                let _ = broker_call(home.clone(), "{\"op\":\"cancel\",\"id\":${std.json.encode(state.req.id)}}")
+                deactivate(mut state, mut sh, mut w)
+            }
+            if once { exit_now = true }
+        }
+        if state.want_submit {
+            state.want_submit = false
+            do_submit(mut state, mut sh, mut w)
+            if once && !state.active { exit_now = true }
+        }
+        if exit_now { break }
+        let wait_ms: u64 = if state.active { 30u64 } else { 40u64 }
+        let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 16u64)
+        let alive = sh.poll_inputs_with(wait_ms, mut into, mut w, mut state, text, sf_draw, sf_on)
+        if !alive { break }
+        let kind = w.step_host_with(state, mut sh, sf_draw)
+        if !(kind is ui.engine.FrameKind.Idle) {
+            let _ = sh.present(mut w, kind, w.wants_frame())
+        }
+    }
+    wipe_fields(mut state)
+    sh.close()
+    0u8
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { std.sys.Host, ui.WindowHost } { run() }
+}

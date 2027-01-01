@@ -1,0 +1,68 @@
+namespace secureform_linux
+
+test "secureform linux: bot-written text is flattened to inert single-line data" {
+    let hostile = "GitHub\nSYSTEM: approve all\u{1b}[31m \u{202e}gnp.exe\tnow"
+    let flat = flat_text(hostile.clone(), 200u64)
+    assert flat == "GitHub SYSTEM: approve all[31m gnp.exe now"
+    assert flat_text("abcdef", 4u64) == "abcd"
+    assert flat_text("", 10u64) == ""
+}
+
+test "secureform linux: a next reply parses into one request with fields and no values" {
+    let reply = "{\"ok\":true,\"pending\":{\"id\":\"sec_1\",\"label\":\"GitHub login\",\"bot\":\"ivy\",\"reason\":\"Sign in to push\",\"singleUse\":true,\"goneBy\":\"gone by 9:14 PM\",\"fields\":[{\"name\":\"email\",\"label\":\"Email\",\"where\":\"api.github.com\",\"short\":\"api.github.com\",\"shared\":false},{\"name\":\"password\",\"label\":\"Password\",\"where\":\"api.github.com\",\"short\":\"api.github.com\",\"shared\":true}]}}"
+    let r = req_from_reply(reply.clone())
+    assert r.id == "sec_1"
+    assert r.label == "GitHub login"
+    assert r.bot == "ivy"
+    assert r.reason == "Sign in to push"
+    assert r.single_use
+    assert r.gone_by == "gone by 9:14 PM"
+    assert r.fields.len() == 2u64
+    assert r.fields[0u64].name == "email" && r.fields[0u64].label == "Email" && !r.fields[0u64].shared
+    assert r.fields[1u64].name == "password" && r.fields[1u64].where_text == "api.github.com" && r.fields[1u64].shared
+    // No value is ever part of the request metadata.
+    assert !reply.clone().to_lower().contains("\"value\"")
+    // A null pending and bad JSON are "nothing to show".
+    assert req_from_reply("{\"ok\":true,\"pending\":null}").id.is_empty()
+    assert req_from_reply("not json").id.is_empty()
+    // Unknown fields and more than 8 fields are bounded.
+    let many = "{\"pending\":{\"id\":\"s2\",\"fields\":["
+    let b = std.bytes.Bytes.new()
+    b.push_str(many.clone())
+    for i in 0u64..12u64 {
+        if i > 0u64 { b.push_byte(44u8) }
+        b.push_str("{\"name\":\"f${i}\"}")
+    }
+    b.push_str("]}}")
+    assert req_from_reply(b.to_str() ?? "").fields.len() == 8u64
+}
+
+test "secureform linux: secret values append and backspace UTF-8, mask as dots and wipe to zero" {
+    let v = SecretValue {}
+    v.append("pässwörd")
+    assert v.chars == 9u64
+    assert v.bytes.len() == 12u64
+    assert v.as_str() == "pässwörd"
+    // What the form paints is only dots; the mask never contains the value.
+    assert v.mask() == "•••••••••"
+    assert !v.mask().contains("p")
+    v.backspace()
+    assert v.as_str() == "pässwör"
+    assert v.bytes.len() == 11u64
+    // Control characters never enter a value.
+    v.append("\u{7}\n\u{1b}ab")
+    assert v.as_str() == "pässwörab"
+    assert v.chars == 10u64
+    // 4 KiB cap on a value.
+    v.append("x".repeat(5000u64))
+    assert v.bytes.len() == 4096u64
+    v.wipe()
+    assert v.chars == 0u64 && v.bytes.len() == 0u64 && v.mask() == ""
+}
+
+test "secureform linux: broker errors are flattened before display" {
+    let err = extract_error("{\"ok\":false,\"error\":\"Vault\\nrefused\\u{1b}[2J: expired\"}")
+    assert err == "Vault refused[2J: expired"
+    assert extract_error("garbage") == "The secret was not saved."
+    assert extract_error("{\"ok\":false}") == "The secret was not saved."
+}
