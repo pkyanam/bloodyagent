@@ -868,6 +868,13 @@ test "node e2e: exec streams, cancels, survives a slow reader and resumes after 
         let t1 = node_bytes_text(r1.output.view_of())
         assert t1.contains("out") && t1.contains("err")
 
+        // A command that prints and exits while the node is between two looks
+        // keeps its output. Different delays land on different moments.
+        for i in 0u64..60u64 {
+            let quick = e2e_exec(fd, mut c, env.clone(), rand16() ?? [0u8; 16], ["/bin/sh".clone(), "-c".clone(), "sleep 0.0${i % 10u64}; printf last-${i}".clone()], "".clone(), 0u32, 0u32, 0u8, 6000u64)
+            assert quick.done && node_bytes_text(quick.output.view_of()) == "last-${i}"
+        }
+
         let rbad = e2e_exec(fd, mut c, env.clone(), rand16() ?? [0u8; 16], ["/nonexistent/binary".clone()], "".clone(), 0u32, 0u32, 0u8, 4000u64)
         assert rbad.error_code == NODE_E_IO
 

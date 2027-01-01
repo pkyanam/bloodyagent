@@ -523,6 +523,7 @@ fn pump_run(fd: std.os.Fd, mut ch: Channel, mut rt: NodeRuntime, idx: u64, ri: u
             }
         }
         // Check for exit before deciding whether more buffered pipe data exists.
+        let exit_was_known = exit_now is .Some
         if exit_now is .None {
             exit_now = try { c.wait_within(0u64)? } catch { std.sys.IoError { .. } => .None }
         }
@@ -530,6 +531,9 @@ fn pump_run(fd: std.os.Fd, mut ch: Channel, mut rt: NodeRuntime, idx: u64, ri: u
             if exit_now is .None && (eof || rt.sessions[idx].runs[ri].kill_sent) {
                 exit_now = try { c.wait_within(50_000_000u64)? } catch { std.sys.IoError { .. } => .None }
             }
+            // It may have printed between that empty read and its exit, so an
+            // exit seen only now needs one more look before the pipe is closed.
+            if !eof && exit_now is .Some && !exit_was_known { continue }
             reading = false
         } else if exit_now is .Some {
             // Child exited: drain whatever is still buffered in the pipe.
