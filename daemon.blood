@@ -2,7 +2,8 @@ namespace bloodyagent
 
 // allowed_tool_ids is the per-turn tool narrowing hook: empty means no narrowing;
 // otherwise only tools whose registry id (source/name) is listed may be offered or run.
-struct Turn { parent:u64, agent:str, prompt:str, direct:bool = true, origin:str = "outside", allowed_tool_ids:Vec<str> = [] }
+// allowed_tools keeps the skill's own text so command rules are checked at call time.
+struct Turn { parent:u64, agent:str, prompt:str, direct:bool = true, origin:str = "outside", allowed_tool_ids:Vec<str> = [], skill:str = "", allowed_tools:str = "" }
 
 fn emit_row(r:Row) needs {std.sys.Stdio} fails {std.sys.IoError} {
     std.sys.Stdio.write_out("${std.json.encode(r)}\n")?
@@ -69,18 +70,21 @@ fn Book.read_command(b:Book,a:Vec<str>) -> bool needs {std.sys.Stdio} fails {std
 }
 
 fn Book.turn(b:Book,job:Entry,home:str) -> Turn needs {std.sys.Fs,std.Unsafe,SystemCryptoOs} {
+    let is_skill=job.kind=="skill"
     let prompt=b.context(job.agent,job.id)
-    if job.parent==0 && !job.key.is_empty() { prompt.push("Handed off by @${job.key}\n") }
+    if is_skill { prompt.push("Slash skill requested: /${job.key}\n") }
+    else if job.parent==0 && !job.key.is_empty() { prompt.push("Handed off by @${job.key}\n") }
     prompt.push("Current user request: ${std.json.encode(job.text)}")
     // Model input: no known secret value (or common encoding) may be in it.
     prompt=secrets_redact(home.clone(),secrets_prod_vault(home.clone()),prompt)
-    // Only a direct user chat turn is "person". Routines (parent rule),
-    // handoffs from another bot (queued with a key) and posted/external work
-    // (queued without a key or anything else) are tracked separately; outside
-    // work stays at the normal permission level even under full access.
-    let direct=job.kind=="user" && job.parent==0 && job.key.is_empty()
+    // Only a direct user chat turn (or a slash skill typed in chat) is "person".
+    // Routines (parent rule), handoffs from another bot (queued with a key) and
+    // posted/external work are tracked separately; outside work stays at the
+    // normal permission level even under full access.
+    let direct=if is_skill { job.parent==0 } else { job.kind=="user" && job.parent==0 && job.key.is_empty() }
     let origin=if direct {"person"} else if job.parent>0 {"routine"} else if job.kind=="queued" && !job.key.is_empty() {"handoff"} else {"outside"}
-    Turn {agent:job.agent.clone(),parent:job.id,prompt:move prompt,direct,origin}
+    let skill=if is_skill { job.key.clone() } else { "" }
+    Turn {agent:job.agent.clone(),parent:job.id,prompt:move prompt,direct,origin,skill}
 }
 
 // Persist the claim before releasing the lock. Neither a second worker nor
@@ -113,7 +117,7 @@ fn Book.prepare(mut b:Book,path:str,a:Vec<str>) -> Option<Turn>
     let next=b.change(a,seconds())?
     b.append(path,move next)?
     let e=b.entries[b.entries.len()-1]
-    if e.kind=="user" { return .Some(b.turn(e,std.path.parent(path) ?? ".")) }
+    if e.kind=="user" || e.kind=="skill" { return .Some(b.turn(e,std.path.parent(path) ?? ".")) }
     emit_row(e.row())?
     .None
 }
@@ -157,13 +161,33 @@ fn team_cli(args:Vec<str>) needs {std.sys.Fs,std.sys.Clock,std.sys.Stdio,std.sys
         let job=b.prepare(path,a)?
         if job is .Some(turn) {
             let start=std.sys.Clock.now()
+            let home=std.path.parent(path) ?? "."
+            // `/skill-name` in chat: load the approved instructions for this bot.
+            // A skill that is not enabled for the bot, or changed since review,
+            // is refused here before any model call.
+            let work=turn.clone()
+            if !work.skill.is_empty() {
+                let loaded:Result<SkillTurn, SkillFailure> = skill_activate(home.clone(),work.agent.clone(),work.skill.clone())
+                match loaded {
+                    .Ok(skill) => {
+                        let joined="${skill_render_turn(skill.clone())}\n\n${work.prompt}"
+                        work.prompt=secrets_redact(home.clone(),secrets_prod_vault(home.clone()),joined)
+                        work.allowed_tools=skill.allowed_tools.clone()
+                        work.allowed_tool_ids=skill_turn_tool_ids(skill.allowed_tools.clone(),comp_agent_tool_ids())
+                    }
+                    .Err(SkillFailure { message }) => {
+                        b.finish(path,work.clone(),"error","Skill /${work.skill} is not available: ${message}",0u64)?
+                        if !daemon || once { std.sys.Process.exit(1) }
+                        continue
+                    }
+                }
+            }
             let result:Option<str> = try {
                 if vendor.is_empty() {
-                    let home=std.path.parent(path) ?? "."
-                    if computer_agent_handles(home.clone(),turn.agent.clone()) { computer_agent_turn(home.clone(),turn.clone())? }
-                    else { bagvision.teammate(turn.prompt)? }
+                    if computer_agent_handles(home.clone(),work.agent.clone()) { computer_agent_turn(home.clone(),work.clone())? }
+                    else { bagvision.teammate(work.prompt)? }
                 }
-                else { vendor_reply(vendor,turn.prompt)? }
+                else { vendor_reply(vendor,work.prompt)? }
             }
             let elapsed=(std.sys.Clock.now()-start)/1_000_000
             if result is .Some(answer) {

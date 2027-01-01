@@ -1,0 +1,1158 @@
+namespace bloodyagent
+
+// Monid (https://monid.ai/docs): the user's own key or OAuth, one live
+// catalog reached through the API on every call. Nothing about the catalog is
+// copied into this app.
+//
+// Money is exact integer micro-dollars (1e-6 USD), parsed from the raw JSON
+// number text; no price or limit ever passes through floating point.
+//
+// Safety rules implemented here:
+//  * Inspect gives the price before every run. Per-call, per-day and per-bot
+//    limits default to $0.05 / $1.00 / $1.00. An unknown or higher price asks a
+//    person; over a daily or per-bot limit stops and reports.
+//  * Calls that contact people, or look up private individuals, always ask a
+//    person unless Full access is on for that bot.
+//  * A run is sent with an idempotency key and a tag recorded before the call.
+//    If the outcome is unclear (timeout, transport error, 5xx), it is looked up
+//    by tag and never sent again.
+//  * Results are untrusted text from a third-party provider.
+
+const MONID_API_DEFAULT: str = "https://api.monid.ai"
+const MONID_MICROS: u64 = 1_000_000u64
+const MONID_NO_LIMIT: u64 = 18_446_744_073_709_551_615u64
+const MONID_DEFAULT_CALL_MICROS: u64 = 50_000u64
+const MONID_DEFAULT_DAY_MICROS: u64 = 1_000_000u64
+const MONID_DEFAULT_BOT_MICROS: u64 = 1_000_000u64
+const MONID_HTTP_MAX_BYTES: u64 = 4_194_304u64
+const MONID_SLICE_BYTES: u64 = 65_536u64
+const MONID_RESULT_MAX: u64 = 262_144u64
+const MONID_INLINE_MAX: u64 = 8_192u64
+const MONID_PREVIEW_CHARS: u64 = 4_096u64
+const MONID_LEDGER_KEEP_DAYS: u64 = 60u64
+const MONID_DAY_SECONDS: u64 = 86_400u64
+const MONID_RUNS_PAGE: u64 = 50u64
+
+struct MonidFailure {
+    message: str,
+    // HTTP status when the server answered; 0 on transport failure.
+    status: u16 = 0u16,
+    code: str = "",
+}
+
+fn monid_fail(message: str) -> MonidFailure {
+    MonidFailure { message: message.clone(), status: 0u16, code: "".clone() }
+}
+
+fn monid_fail_code(message: str, status: u16, code: str) -> MonidFailure {
+    MonidFailure { message: message.clone(), status, code: code.clone() }
+}
+
+// ---- Exact decimal money (micro-dollars) ----
+
+fn monid_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+// Parses an unsigned decimal dollar amount ("0.003", "1", "0.0000005") into
+// integer micro-dollars. More than 6 decimals rounds up when `round_up` is set
+// (prices and costs), so a limit is never exceeded by rounding down.
+fn monid_decimal_micros(raw_in: str, round_up: bool) -> Option<u64> {
+    let raw = raw_in.trim()
+    if raw.is_empty() || raw.len() > 32u64 {
+        return .None
+    }
+    let dot = raw.find(".") ?? raw.len()
+    let whole = raw[0..dot].clone()
+    let frac = if dot < raw.len() { raw[dot + 1u64..].clone() } else { "".clone() }
+    if whole.is_empty() && frac.is_empty() {
+        return .None
+    }
+    if !whole.is_empty() && whole.len() > 9u64 {
+        return .None
+    }
+    let mut_w: u64 = 0u64
+    for i in 0u64..whole.len() {
+        let b = whole.byte(i)
+        if !monid_digit(b) {
+            return .None
+        }
+        mut_w = mut_w * 10u64 + (b - 48u8).to_u64()
+    }
+    if mut_w > 1_000_000u64 {
+        return .None
+    }
+    let mut_f: u64 = 0u64
+    let mut_round: bool = false
+    let mut_k: u64 = 0u64
+    while mut_k < frac.len() {
+        let b = frac.byte(mut_k)
+        if !monid_digit(b) {
+            return .None
+        }
+        if mut_k < 6u64 {
+            mut_f = mut_f * 10u64 + (b - 48u8).to_u64()
+        } else if b != 48u8 {
+            mut_round = true
+        }
+        mut_k += 1u64
+    }
+    let mut_scale: u64 = 6u64 - if frac.len() < 6u64 { frac.len() } else { 6u64 }
+    while mut_scale > 0u64 {
+        mut_f *= 10u64
+        mut_scale -= 1u64
+    }
+    let micros = mut_w * MONID_MICROS + mut_f
+    if round_up && mut_round {
+        return .Some(micros + 1u64)
+    }
+    .Some(micros)
+}
+
+// "0.05", "1.00", "0.003", "0.000001" — always exact.
+fn monid_fmt_micros(m: u64) -> str {
+    let whole = m / MONID_MICROS
+    let frac = m % MONID_MICROS
+    if frac == 0u64 {
+        return "${whole}.00"
+    }
+    let digits = "000000"
+    let raw = "${frac}"
+    let padded = "${digits[0..6u64 - raw.len()].clone()}${raw}"
+    // Trim trailing zeros, but keep at least two decimals.
+    let n = 6u64
+    while n > 2u64 && padded.byte(n - 1u64) == 48u8 {
+        n -= 1u64
+    }
+    "${whole}.${padded[0..n].clone()}"
+}
+
+fn monid_usd(m: u64) -> str {
+    let sign = "$"
+    "${sign}${monid_fmt_micros(m)}"
+}
+
+fn monid_limit_text(m: u64) -> str {
+    if m == MONID_NO_LIMIT {
+        "none".clone()
+    } else {
+        monid_usd(m)
+    }
+}
+
+// ---- Price from inspect / discover ----
+
+struct MonidPrice {
+    kind: str = "UNKNOWN",       // PER_CALL | PER_RESULT | PER_UNIT | METERED | FREE | UNKNOWN
+    amount_micros: u64 = 0u64,
+    flat_micros: u64 = 0u64,
+    estimate_micros: u64 = 0u64, // known or minimum charge for one run
+    exact: bool = false,         // true when the total is fixed before the run
+    display: str = "unknown",
+}
+
+fn monid_money_node(node: std.json.DocNode) -> Option<u64> {
+    if node.is_number() {
+        let raw = node.raw_bytes()
+        let text = std.text.from_utf8(raw.to_vec()) ?? return .None
+        return monid_decimal_micros(text, true)
+    }
+    if node.is_object() {
+        if node.get("value") is .Some(v) {
+            return monid_money_node(v.clone())
+        }
+    }
+    .None
+}
+
+fn monid_price_from_node(node: std.json.DocNode) -> MonidPrice {
+    let out = MonidPrice {}
+    if !node.is_object() {
+        // Some older payloads put the amount straight on the field.
+        if node.is_number() {
+            let m = monid_money_node(node.clone()) ?? return out
+            out.kind = "PER_CALL".clone()
+            out.amount_micros = m
+            out.estimate_micros = m
+            out.exact = true
+            out.display = "${monid_usd(m)} per call"
+        }
+        return out
+    }
+    let kind_raw = if node.get("type") is .Some(t) { t.as_str().unwrap_or("").clone() } else { "".clone() }
+    let kind = std.text.ascii_upper_str(kind_raw.clone())
+    let amount = if node.get("amount") is .Some(a) { monid_money_node(a.clone()).unwrap_or(0u64) } else { 0u64 }
+    let flat = if node.get("flatFee") is .Some(f) { monid_money_node(f.clone()).unwrap_or(0u64) } else { 0u64 }
+    out.amount_micros = amount
+    out.flat_micros = flat
+    if kind == "PER_CALL" {
+        out.kind = "PER_CALL".clone()
+        out.estimate_micros = amount + flat
+        out.exact = true
+        out.display = if flat > 0u64 { "${monid_usd(amount + flat)} per call" } else { "${monid_usd(amount)} per call" }
+    } else if kind == "PER_RESULT" {
+        out.kind = "PER_RESULT".clone()
+        out.estimate_micros = flat + amount
+        out.exact = false
+        out.display = "${monid_usd(flat)} + ${monid_usd(amount)} per result (final depends on results)"
+    } else if kind == "PER_UNIT" || kind == "METERED" {
+        out.kind = kind.clone()
+        out.estimate_micros = flat + amount
+        out.exact = false
+        let unit = if node.get("unit") is .Some(u) { u.as_str().unwrap_or("") } else { "" }
+        out.display = "${monid_usd(flat)} + ${monid_usd(amount)} per ${if unit.is_empty() { "unit" } else { unit }} (final depends on usage)"
+    } else if kind == "FREE" || ((kind.is_empty() || kind == "PER_CALL") && amount == 0u64 && flat == 0u64 && node.get("amount") is .Some) {
+        out.kind = "FREE".clone()
+        out.estimate_micros = 0u64
+        out.exact = true
+        out.display = "$0.00".clone()
+    } else {
+        out.kind = if kind.is_empty() { "UNKNOWN".clone() } else { kind.clone() }
+        out.exact = false
+        out.estimate_micros = flat + amount
+        out.display = if kind.is_empty() { "unknown".clone() } else { "unknown (${kind})".clone() }
+    }
+    out
+}
+
+// What the server charged for a run, if the run says. Reads `cost.value`, then
+// `billing.reportedCost.value`, then `price.amount.value` (price is the
+// endpoint's price object; cost is a plain money object).
+fn monid_run_cost_micros(root: std.json.DocNode) -> Option<u64> {
+    if root.get("cost") is .Some(c) {
+        if c.is_object() {
+            if c.get("value") is .Some(v) {
+                if monid_money_node(v.clone()) is .Some(m) {
+                    return .Some(m)
+                }
+            }
+        } else if monid_money_node(c.clone()) is .Some(m) {
+            return .Some(m)
+        }
+    }
+    if root.get("billing") is .Some(b) {
+        if b.is_object() {
+            if b.get("reportedCost") is .Some(rc) {
+                if monid_money_node(rc.clone()) is .Some(m) {
+                    return .Some(m)
+                }
+            }
+        }
+    }
+    if root.get("price") is .Some(p) {
+        if p.is_object() {
+            if p.get("amount") is .Some(a) {
+                if monid_money_node(a.clone()) is .Some(m) {
+                    return .Some(m)
+                }
+            }
+        } else if monid_money_node(p.clone()) is .Some(m) {
+            return .Some(m)
+        }
+    }
+    .None
+}
+
+// ---- Limits, ledger and the pure policy decision ----
+
+@derive(std.Json)
+struct MonidBotLimit {
+    bot: str = "",
+    micros: u64 = 1_000_000u64,
+}
+
+@derive(std.Json)
+struct MonidConfig {
+    version: u64 = 1u64,
+    per_call_micros: u64 = 50_000u64,
+    per_day_micros: u64 = 1_000_000u64,
+    per_bot_micros: u64 = 1_000_000u64,
+    bots: Vec<MonidBotLimit> = [],
+}
+
+@derive(std.Json)
+struct MonidRunRecord {
+    key: str = "",
+    bot: str = "",
+    provider: str = "",
+    endpoint: str = "",
+    input_hash: str = "",
+    price_micros: u64 = 0u64,
+    price_exact: bool = false,
+    cap_micros: u64 = 0u64,
+    reserved_micros: u64 = 0u64,
+    cost_micros: u64 = 0u64,
+    day: u64 = 0u64,
+    at: u64 = 0u64,
+    status: str = "planned",
+    run_id: str = "",
+    person_ok: bool = false,
+    price_changed: bool = false,
+    detail: str = "",
+}
+
+@derive(std.Json)
+struct MonidLedger {
+    version: u64 = 1u64,
+    runs: Vec<MonidRunRecord> = [],
+}
+
+fn monid_config_path(home: str) -> str {
+    std.path.join(home.clone(), "monid.json")
+}
+
+fn monid_ledger_path(home: str) -> str {
+    std.path.join(home.clone(), "monid-ledger.json")
+}
+
+fn monid_results_dir(home: str) -> str {
+    std.path.join(home.clone(), "monid-results")
+}
+
+fn monid_config_load(home: str) -> MonidConfig needs { std.sys.Fs } fails { MonidFailure } {
+    let path = monid_config_path(home.clone())
+    if !(std.sys.Fs.exists(path.clone()) ?? false) {
+        return MonidConfig {}
+    }
+    let text = try { std.sys.Fs.read_text(path.clone())? } catch {
+        std.sys.IoError { .. } => fail monid_fail("could not read monid.json"),
+        std.Malformed { .. } => fail monid_fail("monid.json is not valid UTF-8"),
+    }
+    let cfg = std.json.decode<MonidConfig>(text) ?? fail monid_fail("monid.json is damaged; fix or remove it")
+    cfg
+}
+
+fn monid_config_save(home: str, cfg: MonidConfig) needs { std.sys.Fs } fails { MonidFailure } {
+    try { comp_write_private(monid_config_path(home.clone()), "${std.json.encode(cfg)}\n")? } catch {
+        CompFailure { .. } => fail monid_fail("could not save monid.json"),
+    }
+}
+
+fn monid_lock(home: str) -> std.sys.Fs.Lock needs { std.sys.Fs, std.sys.Clock } fails { MonidFailure } {
+    let path = monid_ledger_path(home.clone())
+    try { std.sys.Fs.lock_path(path.clone())? } catch {
+        std.sys.IoError { .. } => fail monid_fail("the Monid ledger is busy; try again"),
+    }
+}
+
+fn monid_ledger_load(home: str) -> MonidLedger needs { std.sys.Fs } fails { MonidFailure } {
+    let path = monid_ledger_path(home.clone())
+    if !(std.sys.Fs.exists(path.clone()) ?? false) {
+        return MonidLedger {}
+    }
+    let text = try { std.sys.Fs.read_text(path.clone())? } catch {
+        std.sys.IoError { .. } => fail monid_fail("could not read monid-ledger.json"),
+        std.Malformed { .. } => fail monid_fail("monid-ledger.json is not valid UTF-8"),
+    }
+    let ledger = std.json.decode<MonidLedger>(text) ?? fail monid_fail("monid-ledger.json is damaged; fix or remove it")
+    ledger
+}
+
+fn monid_ledger_save(home: str, ledger: MonidLedger) needs { std.sys.Fs } fails { MonidFailure } {
+    try { comp_write_private(monid_ledger_path(home.clone()), "${std.json.encode(ledger)}\n")? } catch {
+        CompFailure { .. } => fail monid_fail("could not save monid-ledger.json"),
+    }
+}
+
+// Keeps the ledger bounded: drops resolved entries older than 60 days.
+fn monid_ledger_prune(ledger: MonidLedger, today: u64) -> MonidLedger {
+    let out: Vec<MonidRunRecord> = []
+    for r in ledger.runs {
+        let old = today > r.day && today - r.day > MONID_LEDGER_KEEP_DAYS
+        let open = r.status == "running" || r.status == "unknown"
+        if !(old && !open) {
+            out.push(r.clone())
+        }
+    }
+    MonidLedger { version: 1u64, runs: out }
+}
+
+fn monid_day(now: u64) -> u64 {
+    now / MONID_DAY_SECONDS
+}
+
+// Budget already used today: settled cost for finished runs, reserved amount
+// for runs still in flight or with an unclear outcome (counted until resolved).
+fn monid_spent_for(ledger: MonidLedger, today: u64, bot: str) -> u64 {
+    let total: u64 = 0u64
+    for r in ledger.runs {
+        if r.day != today {
+            continue
+        }
+        if !bot.is_empty() && r.bot != bot {
+            continue
+        }
+        if r.status == "running" || r.status == "unknown" || r.status == "planned" {
+            total += r.reserved_micros
+        } else if r.status == "completed" || r.status == "stopped" {
+            total += r.cost_micros
+        }
+        // failed, blocked, declined: no charge
+    }
+    total
+}
+
+fn monid_bot_limit(cfg: MonidConfig, bot: str) -> u64 {
+    for b in cfg.bots {
+        if b.bot == bot {
+            return b.micros
+        }
+    }
+    cfg.per_bot_micros
+}
+
+// The full-access ceiling (owned by COMPUTER) narrowed with Monid's own limits.
+// call_micros / day_micros are the strictest of the two; NO_LIMIT means none.
+struct MonidLimitsView {
+    call_micros: u64 = 50_000u64,
+    day_micros: u64 = 1_000_000u64,
+    bot_micros: u64 = 1_000_000u64,
+    full_access: bool = false,
+    full_source: str = "",
+    full_reason: str = "",
+    full_daily_micros: u64 = MONID_NO_LIMIT,
+    full_call_micros: u64 = MONID_NO_LIMIT,
+    full_daily_none: bool = true,
+    full_call_none: bool = true,
+}
+
+fn monid_stricter(a: u64, b: u64) -> u64 {
+    if a <= b { a } else { b }
+}
+
+// Fills the limits view from config and (when full access is active for this
+// bot and origin) COMPUTER's effective limits.
+fn monid_limits_view(home: str, cfg: MonidConfig, bot: str, origin: str) -> MonidLimitsView needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let view = MonidLimitsView {
+        call_micros: cfg.per_call_micros,
+        day_micros: cfg.per_day_micros,
+        bot_micros: monid_bot_limit(cfg.clone(), bot.clone()),
+    }
+    let state = try { access_load(home.clone())? } catch { CompFailure { .. } => return view }
+    let reg = try { comp_registry_load(home.clone())? } catch { CompFailure { .. } => return view }
+    let now = comp_unix_now()
+    let run_id = access_current_run_id(home.clone())
+    // `normal_level` Ask: a bot reaches Monid only when the Monid source is
+    // granted to it; access_effective keeps Off as Off and returns Full only
+    // while full access is active for this bot and origin.
+    let eff = access_effective(state, reg, bot.clone(), origin.clone(), .Ask, true, now, run_id)
+    view.full_daily_none = eff.limits.daily_none
+    view.full_call_none = eff.limits.call_none
+    view.full_daily_micros = eff.limits.daily_micros
+    view.full_call_micros = eff.limits.call_micros
+    view.full_access = eff.full
+    view.full_source = eff.source.clone()
+    view.full_reason = if eff.reason.is_empty() { eff.source.clone() } else { eff.reason.clone() }
+    if eff.full {
+        if !eff.limits.call_none {
+            view.call_micros = monid_stricter(view.call_micros, eff.limits.call_micros)
+        }
+        if !eff.limits.daily_none {
+            view.day_micros = monid_stricter(view.day_micros, eff.limits.daily_micros)
+        }
+    }
+    view
+}
+
+// What the policy says about one run. kind: allow | ask | stop.
+struct MonidDecision {
+    kind: str = "stop",
+    reason: str = "",
+    reserved_micros: u64 = 0u64,
+    cap_micros: u64 = 0u64,     // maxCost sent to Monid
+    has_cap: bool = true,
+    person_ok: bool = false,
+    full_access: bool = false,
+    sensitive: str = "",
+    limit_hit: str = "",        // "call" | "day" | "bot" | "" (a person raises limits)
+}
+
+// Pure policy. `approve` is a person's explicit consent (CLI --approve),
+// `approve_cap` their --approve-price cap in micros (0 = none given). A bot
+// never sets these; only the CLI a person runs does.
+fn monid_decide(
+    price: MonidPrice,
+    limits: MonidLimitsView,
+    global_spent: u64,
+    bot_spent: u64,
+    sensitive: str,
+    approve: bool,
+    approve_cap: u64,
+) -> MonidDecision {
+    let d = MonidDecision {}
+    d.full_access = limits.full_access
+    d.sensitive = sensitive.clone()
+    let full = limits.full_access
+    let sensitive_hit = !sensitive.is_empty()
+    // 1. Price certainty and the per-call limit.
+    if price.exact {
+        d.cap_micros = price.estimate_micros
+        d.reserved_micros = price.estimate_micros
+        if limits.call_micros != MONID_NO_LIMIT && price.estimate_micros > limits.call_micros {
+            if full {
+                d.kind = "stop".clone()
+                d.reason = "Call price ${monid_usd(price.estimate_micros)} is above the per-call limit ${monid_limit_text(limits.call_micros)}. Not run. The bot should report this and continue with other work; a person can raise the limit or set it to none."
+                d.limit_hit = "call".clone()
+                return d
+            }
+            if approve && approve_cap >= price.estimate_micros {
+                d.kind = "allow".clone()
+                d.person_ok = true
+                d.reason = "price ${monid_usd(price.estimate_micros)} approved by a person above the ${monid_limit_text(limits.call_micros)} per-call limit"
+                d.cap_micros = approve_cap
+                d.reserved_micros = price.estimate_micros
+            } else {
+                d.kind = "ask".clone()
+                d.reason = "Price ${monid_usd(price.estimate_micros)} is above the per-call limit ${monid_limit_text(limits.call_micros)}. A person can approve this run with --approve-price ${monid_fmt_micros(price.estimate_micros)} (or change the limit)."
+                d.limit_hit = "call".clone()
+                return d
+            }
+        } else {
+            d.kind = "allow".clone()
+        }
+    } else {
+        // Not fixed before the run: per-result, metered, per-unit or unknown.
+        if full {
+            if limits.call_micros == MONID_NO_LIMIT {
+                d.kind = "allow".clone()
+                d.cap_micros = 0u64
+                d.has_cap = false
+                d.reserved_micros = price.estimate_micros
+                d.reason = "the price varies with results and the per-call limit is none"
+            } else {
+                d.kind = "stop".clone()
+                d.reason = "This call's final price is not fixed before it runs (${price.display}) and a per-call limit of ${monid_limit_text(limits.call_micros)} is set, so it counts as over the limit. Not run. A person can set the per-call limit to none to allow variable-price calls."
+                d.limit_hit = "call".clone()
+                return d
+            }
+        } else {
+            if approve && approve_cap > 0u64 {
+                d.kind = "allow".clone()
+                d.person_ok = true
+                d.cap_micros = approve_cap
+                d.reserved_micros = approve_cap
+                d.reason = "variable price (${price.display}) approved by a person with a cap of ${monid_usd(approve_cap)}"
+            } else {
+                d.kind = "ask".clone()
+                d.reason = "This call's final price is not fixed before it runs (${price.display}). A person can approve a cap for this one run with --approve-price AMOUNT."
+                d.limit_hit = "".clone()
+                return d
+            }
+        }
+    }
+    // 2. Contacting people or looking up private individuals always asks.
+    if sensitive_hit && !full {
+        if !(approve || d.person_ok) {
+            d.kind = "ask".clone()
+            d.reason = "This endpoint contacts people or looks up private individuals (${sensitive}). A person must approve this run (--approve)."
+            return d
+        }
+        d.person_ok = true
+    }
+    // 3. Daily and per-bot budget: these stop; raising them is a settings change.
+    let need = d.reserved_micros
+    if limits.day_micros != MONID_NO_LIMIT && global_spent + need > limits.day_micros {
+        d.kind = "stop".clone()
+        d.limit_hit = "day".clone()
+        let who = if full { "Full access limit" } else { "Daily limit" }
+        d.reason = "${who} reached: ${monid_usd(global_spent)} spent or held today of ${monid_limit_text(limits.day_micros)}; this run needs ${monid_usd(need)}. Not run. A person can raise it with `bloody monid limits --day AMOUNT` (or --day none)."
+        return d
+    }
+    if limits.bot_micros != MONID_NO_LIMIT && bot_spent + need > limits.bot_micros {
+        d.kind = "stop".clone()
+        d.limit_hit = "bot".clone()
+        d.reason = "Per-bot limit reached for this bot: ${monid_usd(bot_spent)} spent or held today of ${monid_limit_text(limits.bot_micros)}; this run needs ${monid_usd(need)}. Not run. A person can raise it with `bloody monid limits --bot NAME=AMOUNT`."
+        return d
+    }
+    d
+}
+
+// ---- HTTP transport (curl, secret through stdin config only) ----
+
+struct MonidHttp {
+    ok: bool = false,      // false: no complete HTTP answer (transport/timeout/size)
+    status: u16 = 0u16,
+    body: str = "",
+    error: str = "",
+}
+
+fn monid_curl_config(method: str, url: str, headers: Vec<(str, str)>, body: str, has_body: bool) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("url = ")
+    b.push_str(std.json.encode(url))
+    b.push_byte(10)
+    b.push_str("request = ")
+    b.push_str(std.json.encode(method))
+    b.push_byte(10)
+    for h in headers {
+        let name = h.0.clone()
+        let value = h.1.clone()
+        b.push_str("header = ")
+        b.push_str(std.json.encode("${name}: ${value}"))
+        b.push_byte(10)
+    }
+    if has_body {
+        b.push_str("data-binary = ")
+        b.push_str(std.json.encode(body))
+        b.push_byte(10)
+    }
+    b.to_str() ?? ""
+}
+
+fn monid_http(method: str, url: str, headers: Vec<(str, str)>, body: str, has_body: bool) -> MonidHttp needs { std.sys.Process } {
+    let cfg = monid_curl_config(method.clone(), url.clone(), headers, body, has_body)
+    let command = std.sys.command("/usr/bin/curl")
+    for arg in ["-q", "--silent", "--globoff", "--max-time", "70", "--max-filesize", "4194304",
+                "--proto", "=https,http", "--write-out", "\\n%{http_code}", "--config", "-"] {
+        std.sys.arg(mut command, arg)
+    }
+    let pipe = try { std.sys.spawn_stdin(command)? } catch {
+        std.sys.IoError { .. } => return MonidHttp { ok: false, error: "could not start curl".clone() }
+    }
+    try { pipe.write_all(cfg)? } catch {
+        std.sys.IoError { .. } => {
+            pipe.abort()
+            return MonidHttp { ok: false, error: "could not send the request".clone() }
+        }
+    }
+    pipe.close_stdin()
+    let out = try { pipe.close()? } catch {
+        std.sys.IoError { .. } => return MonidHttp { ok: false, error: "request transport failed".clone() }
+    }
+    if out.status != (std.sys.Exit.Code { code: 0 }) {
+        return MonidHttp { ok: false, error: "request timed out, failed or exceeded 4 MiB".clone() }
+    }
+    let stdout = out.stdout.clone()
+    let split = std.text.rfind(stdout.clone(), "\n") ?? return MonidHttp { ok: false, error: "response was not framed".clone() }
+    let body_text = stdout[0..split].clone()
+    let code_text = stdout[split + 1u64..].clone()
+    let code = std.num.parse_u64(code_text.trim()) ?? 0u64
+    if code < 100u64 || code > 599u64 {
+        return MonidHttp { ok: false, error: "response had no HTTP status".clone() }
+    }
+    MonidHttp { ok: true, status: code.to_u16(), body: body_text, error: "".clone() }
+}
+
+// ---- Connection, key, API base ----
+
+fn monid_api_base() -> str needs { std.sys.Env } {
+    let custom = env("BLOODYAGENT_MONID_API_BASE")
+    if !custom.is_empty() {
+        return custom
+    }
+    MONID_API_DEFAULT.clone()
+}
+
+// Key lookup goes through the bridge in monid_secrets.blood (MCP owns secret
+// storage and sign-in).
+fn monid_key_required(home: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Dns, McpSecrets, SystemCrypto } fails { MonidFailure } {
+    match monid_key_get(home.clone()) {
+        .Some(k) => k
+        .None => fail monid_fail("Monid is not connected. Run `bloody monid connect --key-stdin` (the key is read from stdin, never from an argument)."),
+    }
+}
+
+fn monid_api_url(path: str, query: str) -> str needs { std.sys.Env } {
+    let base = monid_api_base()
+    if query.is_empty() {
+        "${base}${path}"
+    } else {
+        "${base}${path}?${query}"
+    }
+}
+
+fn monid_json_error_code(body: str) -> str {
+    let doc = try { std.json.Doc.parse(body.clone())? } catch {
+        std.json.Bad { .. } => return "".clone(),
+    }
+    let root = doc.root()
+    if root.is_object() {
+        if root.get("code") is .Some(c) {
+            if c.is_str() {
+                return c.as_str().unwrap_or("").clone()
+            }
+        }
+    }
+    "".clone()
+}
+
+fn monid_json_error_message(body: str) -> str {
+    let doc = try { std.json.Doc.parse(body.clone())? } catch {
+        std.json.Bad { .. } => return "".clone(),
+    }
+    let root = doc.root()
+    if root.is_object() {
+        if root.get("message") is .Some(m) {
+            if m.is_str() {
+                return boat_sanitize_inline(m.as_str().unwrap_or(""), 240u64)
+            }
+        }
+    }
+    "".clone()
+}
+
+fn monid_api_headers(token: str, json_body: bool, idempotency_key: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    out.push(("Accept".clone(), "application/json".clone()))
+    out.push(("Authorization".clone(), "Bearer ${token}".clone()))
+    out.push(("User-Agent".clone(), "bloodyagent/0.3.0".clone()))
+    if json_body {
+        out.push(("Content-Type".clone(), "application/json".clone()))
+    }
+    if !idempotency_key.is_empty() {
+        out.push(("Idempotency-Key".clone(), idempotency_key.clone()))
+    }
+    out
+}
+
+fn monid_http_failure(what: str, http: MonidHttp) -> MonidFailure {
+    if !http.ok {
+        return monid_fail_code("${what}: ${http.error}", 0u16, "transport".clone())
+    }
+    let code = monid_json_error_code(http.body.clone())
+    let detail = monid_json_error_message(http.body.clone())
+    let base = if detail.is_empty() { "${what} failed with HTTP ${http.status}" } else { "${what} failed with HTTP ${http.status}: ${detail}" }
+    let message = if code.is_empty() { base } else { "${base} (${code})" }
+    MonidFailure { message, status: http.status, code }
+}
+
+fn monid_get_json(base: str, token: str, path: str, query: str) -> MonidHttp needs { std.sys.Process, std.sys.Env } {
+    let url = if base == monid_api_base() { monid_api_url(path.clone(), query.clone()) } else if query.is_empty() { "${base}${path}" } else { "${base}${path}?${query}" }
+    monid_http("GET".clone(), url, monid_api_headers(token.clone(), false, "".clone()), "".clone(), false)
+}
+
+fn monid_post_json(base: str, token: str, path: str, query: str, body: str, idempotency_key: str) -> MonidHttp needs { std.sys.Process, std.sys.Env } {
+    let url = if base == monid_api_base() { monid_api_url(path.clone(), query.clone()) } else if query.is_empty() { "${base}${path}" } else { "${base}${path}?${query}" }
+    let headers = monid_api_headers(token.clone(), true, idempotency_key.clone())
+    let mut_h = headers
+    if !idempotency_key.is_empty() {
+        mut_h.push(("Prefer".clone(), "wait=55".clone()))
+    }
+    monid_http("POST".clone(), url, mut_h, body.clone(), true)
+}
+
+fn monid_urlencode(raw: str) -> str {
+    let out = ""
+    std.url.encode_component(mut out, raw.clone())
+    out
+}
+
+// ---- Reference checks and live read operations ----
+
+fn monid_ref_ok(provider: str, endpoint: str) -> bool {
+    if provider.is_empty() || provider.len() > 80u64 || endpoint.is_empty() || endpoint.len() > 200u64 {
+        return false
+    }
+    let i: u64 = 0
+    while i < provider.len() {
+        let b = provider.byte(i)
+        if !(boat_ascii_alpha(b) || boat_ascii_digit(b) || b == 46 || b == 95 || b == 45) {
+            return false
+        }
+        i += 1u64
+    }
+    let j: u64 = 0
+    while j < endpoint.len() {
+        let b = endpoint.byte(j)
+        if b < 33u8 || b > 126u8 || b == 34u8 || b == 92u8 || b == 63u8 || b == 35u8 {
+            return false
+        }
+        j += 1u64
+    }
+    !endpoint.contains("..")
+}
+
+fn monid_run_id_ok(id: str) -> bool {
+    if id.is_empty() || id.len() > 80u64 {
+        return false
+    }
+    let i: u64 = 0
+    while i < id.len() {
+        let b = id.byte(i)
+        if !(boat_ascii_alpha(b) || boat_ascii_digit(b) || b == 95 || b == 45) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+// ---- People / contact classification (conservative; runs on live metadata) ----
+
+fn monid_sensitive_words() -> Vec<str> {
+    [
+        "phone call", "phone calls", "voice call", "voice calls", "place a call", "make a call", "make calls", "place calls",
+        "outbound call", "inbound call", "caller id", "phone number", "phone numbers", "phone lookup", "phone validation",
+        "phone verify", "phone verification", "reverse phone", "mobile number", "sms", "text message", "send a text",
+        "whatsapp", "telegram message", "send message", "send messages", "direct message", "dm ", "send email", "send emails",
+        "email finder", "email lookup", "email search", "reverse email", "find email", "work email", "personal email",
+        "email verification", "email validate", "email enrichment", "contact enrichment", "contact finder", "find contacts",
+        "people search", "people finder", "people data", "people enrichment", "people profiles", "find people", "person profile",
+        "person enrichment", "person data", "find a person", "individual", "individuals", "leads", "lead finder", "lead gen",
+        "prospect", "prospecting", "outreach", "cold email", "skip trace", "skiptrace", "background check", "resident",
+        "address lookup", "reverse address", "social profile", "linkedin profile", "linkedin search", "social media profile",
+        "call goal", "voice agent", "ai call", "place phone", "dialer", "twilio", "robocall",
+    ]
+}
+
+// Returns the matched phrase when the endpoint is about contacting people or
+// looking up private individuals; empty otherwise. Only reads metadata about
+// the endpoint (provider, endpoint path, description, categories, input schema
+// property names) — never decides from claims in the text that it is "safe".
+fn monid_sensitive(provider: str, endpoint: str, description: str, categories: Vec<str>, input_json: str) -> str {
+    let hay = std.text.ascii_lower_str("${provider} ${endpoint} ${description} ${std.text.join(categories, " ")} ${input_json}")
+    for w in monid_sensitive_words() {
+        if hay.contains(w.clone()) {
+            let hit = w.clone()
+            return hit.trim().clone()
+        }
+    }
+    "".clone()
+}
+
+// Fills missing input.body: if the user's INPUT is a JSON object with a
+// "body"/"queryParams"/"pathParams" wrapper we pass it as composite input;
+// otherwise the whole object is the body.
+fn monid_input_json(raw: str) -> Result<str, MonidFailure> {
+    let text = raw.trim()
+    if text.is_empty() {
+        return .Ok("{\"body\":{}}".clone())
+    }
+    let doc = try { std.json.Doc.parse(text.clone())? } catch {
+        std.json.Bad { .. } => return .Err(monid_fail("input must be valid JSON (an object)")),
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        return .Err(monid_fail("input must be a JSON object"))
+    }
+    let composite = false
+    let fields = root.fields()
+    while fields.next(root.clone()) is .Some(f) {
+        let k = f.key_str()
+        if k == "body" || k == "queryParams" || k == "pathParams" {
+            composite = true
+        }
+    }
+    if composite {
+        .Ok(root.encode())
+    } else {
+        .Ok("{\"body\":${root.encode()}}")
+    }
+}
+
+fn monid_input_hash(canonical: str) -> str {
+    let digest = std.hash.blake3(std.bytes.of_str(canonical.clone()).view_of())
+    std.enc.hex_str(digest)[0..16u64].clone()
+}
+
+fn monid_run_key(seed: str) -> str {
+    let digest = std.hash.blake3(std.bytes.of_str(seed.clone()).view_of())
+    "ba_${std.enc.hex_str(digest)[0..24u64].clone()}"
+}
+
+struct MonidInspect {
+    provider: str = "",
+    endpoint: str = "",
+    description: str = "",
+    categories: Vec<str> = [],
+    price: MonidPrice = MonidPrice {},
+    sensitive: str = "",
+    tags: Vec<str> = [],
+    notes: Vec<str> = [],
+    input_json: str = "{}",
+    doc_url: str = "",
+}
+
+// live inspect. Returns the parsed summary; the raw body stays in `raw`.
+struct MonidInspectRaw {
+    info: MonidInspect = MonidInspect {},
+    raw: str = "",
+}
+
+fn monid_inspect_live(base: str, token: str, provider: str, endpoint: str) -> Result<MonidInspectRaw, MonidFailure> needs { std.sys.Process, std.sys.Env } {
+    let body = "{\"provider\":${std.json.encode(provider.clone())},\"endpoint\":${std.json.encode(endpoint.clone())}}"
+    let http = monid_post_json(base.clone(), token.clone(), "/v1/inspect".clone(), "".clone(), body, "".clone())
+    if !http.ok || http.status != 200u16 {
+        let e = monid_http_failure("Monid inspect", http)
+        return .Err(e)
+    }
+    let doc = try { std.json.Doc.parse(http.body.clone())? } catch {
+        std.json.Bad { .. } => return .Err(monid_fail("Monid inspect returned invalid JSON")),
+    }
+    let root = doc.root()
+    if !root.is_object() {
+        return .Err(monid_fail("Monid inspect returned an unexpected shape"))
+    }
+    let info = MonidInspect {}
+    info.provider = if root.get("provider") is .Some(v) { v.as_str().unwrap_or(provider.clone()).clone() } else { provider.clone() }
+    info.endpoint = if root.get("endpoint") is .Some(v) { v.as_str().unwrap_or(endpoint.clone()).clone() } else { endpoint.clone() }
+    info.description = if root.get("description") is .Some(v) { v.as_str().unwrap_or("").clone() } else { "".clone() }
+    if root.get("categories") is .Some(cats) {
+        let elems = cats.elems()
+        while elems.next(cats.clone()) is .Some(c) {
+            if c.is_str() {
+                info.categories.push(c.as_str().unwrap_or("").clone())
+            }
+        }
+    }
+    if root.get("tags") is .Some(tags) {
+        let elems = tags.elems()
+        while elems.next(tags.clone()) is .Some(t) {
+            if t.is_str() {
+                info.tags.push(t.as_str().unwrap_or("").clone())
+            }
+        }
+    }
+    if root.get("notes") is .Some(notes) {
+        let elems = notes.elems()
+        while elems.next(notes.clone()) is .Some(n) {
+            if n.is_str() && info.notes.len() < 8u64 {
+                info.notes.push(boat_sanitize_inline(n.as_str().unwrap_or(""), 300u64))
+            }
+        }
+    }
+    if root.get("input") is .Some(inp) {
+        info.input_json = if inp.is_object() {
+            let enc = inp.encode()
+            if enc.len() > 6_000u64 { enc[0..6_000u64].clone() } else { enc }
+        } else { "{}".clone() }
+    }
+    if root.get("docUrl") is .Some(d) {
+        info.doc_url = d.as_str().unwrap_or("").clone()
+    }
+    info.price = if root.get("price") is .Some(p) { monid_price_from_node(p.clone()) } else { MonidPrice {} }
+    info.sensitive = monid_sensitive(info.provider.clone(), info.endpoint.clone(), info.description.clone(), info.categories.clone(), info.input_json.clone())
+    .Ok(MonidInspectRaw { info, raw: http.body.clone() })
+}
+
+// ---- Result handling (bounded, stored, untrusted) ----
+
+struct MonidResultText {
+    preview: str = "",
+    file: str = "",
+    bytes: u64 = 0u64,
+    truncated: bool = false,
+}
+
+fn monid_preview_of(text: str) -> str {
+    let limit = if text.len() > MONID_PREVIEW_CHARS { MONID_PREVIEW_CHARS } else { text.len() }
+    let cut = std.text.floor_char_boundary(text.clone(), limit)
+    if cut < text.len() { "${text[0..cut].clone()}…" } else { text.clone() }
+}
+
+fn monid_store_result(home: str, file_id: str, text: str) -> str needs { std.sys.Fs } {
+    let dir = monid_results_dir(home.clone())
+    try { std.sys.Fs.make_dir_all(dir.clone())? } catch {
+        std.sys.IoError { .. } => return "".clone(),
+    }
+    let safe = boat_sanitize_inline(file_id.clone(), 60u64).replace(" ", "_")
+    let path = "${dir}/${safe}.json"
+    let ok = try { boat_fs_write_private(path.clone(), text.clone())? } catch {
+        BoatFailure { .. } => return "".clone(),
+    }
+    let _ = ok
+    path
+}
+
+// Extracts `output` from a run object: inline value, or an OutputSlice
+// {truncated,sizeBytes,text,offset,nextOutputOffset}. Reads further slices
+// from GET /v1/runs/{id} up to MONID_RESULT_MAX. Large results go to a file.
+struct MonidRunResult {
+    text: MonidResultText = MonidResultText {},
+    output_bytes: u64 = 0u64,
+    output_present: bool = false,
+}
+
+fn monid_read_slices(home: str, base: str, token: str, run_id: str, first_text: str, next_offset: u64, total_size: u64) -> MonidResultText needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(first_text.clone())
+    let more_first = next_offset > 0u64 && buf.len() < total_size
+    let offset = next_offset
+    let truncated = more_first
+    let guard: u64 = 0u64
+    while offset > 0u64 && buf.len() < MONID_RESULT_MAX && guard < 8u64 {
+        guard += 1u64
+        let q = "output=slice&outputMaxBytes=${MONID_SLICE_BYTES}&outputOffset=${offset}"
+        let http = monid_get_json(base.clone(), token.clone(), "/v1/runs/${run_id}".clone(), q)
+        if !http.ok || http.status != 200u16 {
+            break
+        }
+        let doc = try { std.json.Doc.parse(http.body.clone())? } catch {
+            std.json.Bad { .. } => break,
+        }
+        let root = doc.root()
+        let out = match root.get("output") {
+            .Some(o) => o.clone()
+            .None => break,
+        }
+        if !out.is_object() {
+            break
+        }
+        let text = if out.get("text") is .Some(t) { t.as_str().unwrap_or("").clone() } else { "".clone() }
+        buf.push_str(text.clone())
+        let next = if out.get("nextOutputOffset") is .Some(n) { n.as_u64().unwrap_or(0u64) } else { 0u64 }
+        let still = if out.get("truncated") is .Some(t) { t.as_bool().unwrap_or(false) } else { false }
+        if !still || next == 0u64 || next <= offset {
+            offset = 0u64
+        } else {
+            offset = next
+        }
+    }
+    let all = buf.to_str() ?? ""
+    // Still more on the server? (loop stopped before the end of the output)
+    let more = truncated && offset > 0u64 && (total_size == 0u64 || all.len() < total_size)
+    if all.len() > MONID_RESULT_MAX {
+        let cut = std.text.floor_char_boundary(all.clone(), MONID_RESULT_MAX)
+        return MonidResultText { preview: monid_preview_of(all[0..cut].clone()), file: monid_store_result(home, run_id.clone(), all[0..cut].clone()), bytes: all.len(), truncated: true }
+    }
+    if all.len() > MONID_INLINE_MAX || more {
+        return MonidResultText { preview: monid_preview_of(all.clone()), file: monid_store_result(home, run_id.clone(), all.clone()), bytes: all.len(), truncated: more }
+    }
+    MonidResultText { preview: all.clone(), file: "".clone(), bytes: all.len(), truncated: false }
+}
+
+fn monid_result_from_run(home: str, base: str, token: str, run_id: str, root: std.json.DocNode) -> MonidRunResult needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let res = MonidRunResult {}
+    let out = match root.get("output") {
+        .Some(o) => o.clone()
+        .None => return res,
+    }
+    res.output_present = true
+    if out.is_object() && out.get("truncated") is .Some(tflag) && tflag.is_bool() && out.get("text") is .Some(tnode) && tnode.is_str() {
+        // OutputSlice from output=slice.
+        let first = tnode.as_str().unwrap_or("").clone()
+        let size = if out.get("sizeBytes") is .Some(s) { s.as_u64().unwrap_or(0u64) } else { 0u64 }
+        let next = if out.get("nextOutputOffset") is .Some(n) { n.as_u64().unwrap_or(0u64) } else { 0u64 }
+        let truncated0 = tflag.as_bool().unwrap_or(false)
+        res.output_bytes = size
+        if truncated0 && next > 0u64 {
+            res.text = monid_read_slices(home, base, token, run_id, first, next, size)
+        } else if first.len() > MONID_INLINE_MAX {
+            res.text = MonidResultText { preview: monid_preview_of(first.clone()), file: monid_store_result(home, run_id.clone(), first.clone()), bytes: first.len(), truncated: false }
+        } else {
+            res.text = MonidResultText { preview: first.clone(), file: "".clone(), bytes: first.len(), truncated: false }
+        }
+        return res
+    }
+    let text = out.encode()
+    res.output_bytes = text.len()
+    if text.len() > MONID_INLINE_MAX {
+        res.text = MonidResultText { preview: monid_preview_of(text.clone()), file: monid_store_result(home, run_id.clone(), text.clone()), bytes: text.len(), truncated: false }
+    } else {
+        res.text = MonidResultText { preview: text.clone(), file: "".clone(), bytes: text.len(), truncated: false }
+    }
+    res
+}
+
+// ---- Run records, lookup, and refresh ----
+
+fn monid_find_record(ledger: MonidLedger, key: str) -> Option<MonidRunRecord> {
+    for r in ledger.runs {
+        if r.key == key {
+            return .Some(r.clone())
+        }
+    }
+    .None
+}
+
+fn monid_update_record(ledger: MonidLedger, rec: MonidRunRecord) -> MonidLedger {
+    let out: Vec<MonidRunRecord> = []
+    let replaced = false
+    for r in ledger.runs {
+        if r.key == rec.key {
+            out.push(rec.clone())
+            replaced = true
+        } else {
+            out.push(r.clone())
+        }
+    }
+    if !replaced {
+        out.push(rec.clone())
+    }
+    MonidLedger { version: 1u64, runs: out }
+}
+
+fn monid_run_status_terminal(status: str) -> bool {
+    status == "COMPLETED" || status == "FAILED" || status == "BLOCKED" || status == "STOPPED" || status == "TIMED_OUT"
+}
+
+// Applies a run object (from POST /v1/run or GET /v1/runs/{id}) to the record.
+fn monid_apply_run(rec: MonidRunRecord, root: std.json.DocNode, cap_check: bool) -> MonidRunRecord {
+    let out = rec.clone()
+    let status = if root.get("status") is .Some(s) { s.as_str().unwrap_or("").clone() } else { "".clone() }
+    let run_id = if root.get("runId") is .Some(s) { s.as_str().unwrap_or("").clone() } else { "".clone() }
+    if !run_id.is_empty() {
+        out.run_id = run_id.clone()
+    }
+    if !status.is_empty() {
+        out.status = match status {
+            "COMPLETED" => "completed".clone(),
+            "FAILED" => "failed".clone(),
+            "BLOCKED" => "blocked".clone(),
+            "STOPPED" => "stopped".clone(),
+            "TIMED_OUT" => "failed".clone(),
+            "READY" => "running".clone(),
+            "RUNNING" => "running".clone(),
+            "STOPPING" => "running".clone(),
+            _ => out.status.clone(),
+        }
+    }
+    let cost = monid_run_cost_micros(root.clone()).unwrap_or(0u64)
+    if out.status == "completed" || out.status == "stopped" || out.status == "failed" {
+        out.cost_micros = cost
+    }
+    if root.get("reason") is .Some(r) {
+        out.detail = boat_sanitize_inline(r.as_str().unwrap_or(""), 300u64)
+    }
+    if root.get("providerResponse") is .Some(pr) {
+        if pr.is_object() {
+            if pr.get("httpStatus") is .Some(hs) {
+                let hs_text = "${hs.as_u64().unwrap_or(0u64)}"
+                if out.detail.is_empty() {
+                    out.detail = "provider HTTP ${hs_text}".clone()
+                }
+            }
+        }
+    }
+    if cap_check && out.status == "completed" {
+        // Did the real charge exceed what was inspected or approved?
+        if out.cap_micros > 0u64 && cost > out.cap_micros {
+            out.price_changed = true
+            out.detail = if out.detail.is_empty() { "charged ${monid_usd(cost)}, above the approved ${monid_usd(out.cap_micros)}" } else { "${out.detail}; charged ${monid_usd(cost)}, above the approved ${monid_usd(out.cap_micros)}" }
+        } else if out.price_exact && out.price_micros > 0u64 && cost > out.price_micros {
+            out.price_changed = true
+            out.detail = if out.detail.is_empty() { "charged ${monid_usd(cost)}, above the inspected ${monid_usd(out.price_micros)}" } else { "${out.detail}; charged ${monid_usd(cost)}, above the inspected ${monid_usd(out.price_micros)}" }
+        }
+    }
+    out
+}
+
+// Looks up a run by tag (our run key) after an unclear outcome. Never sends a
+// new run. Returns the newest run object for the tag, or None when absent.
+fn monid_lookup_by_tag(base: str, token: str, tag: str) -> Result<Option<MonidRunRaw>, MonidFailure> needs { std.sys.Process, std.sys.Env } {
+    let http = monid_get_json(base.clone(), token.clone(), "/v1/runs".clone(), "tag=${monid_urlencode(tag.clone())}&limit=5".clone())
+    if !http.ok {
+        return .Err(monid_fail_code("Monid lookup: ${http.error}", 0u16, "transport".clone()))
+    }
+    if http.status != 200u16 {
+        return .Err(monid_http_failure("Monid lookup", http))
+    }
+    let doc = try { std.json.Doc.parse(http.body.clone())? } catch {
+        std.json.Bad { .. } => return .Err(monid_fail("Monid lookup returned invalid JSON")),
+    }
+    let root = doc.root()
+    let items = match root.get("items") {
+        .Some(i) => i.clone()
+        .None => return .Ok(.None),
+    }
+    if items.is_array() && items.len() > 0u64 {
+        if items.at(0u64) is .Some(first) {
+            return .Ok(.Some(MonidRunRaw { raw: first.encode() }))
+        }
+    }
+    .Ok(.None)
+}
+
+struct MonidRunRaw {
+    raw: str = "",
+}

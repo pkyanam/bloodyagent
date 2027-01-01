@@ -1,0 +1,273 @@
+namespace bloodyagent
+
+// Tool-finding tests and the 40-request measurement: with a catalog of many
+// tools, find_tool + describe_tool cost far fewer tokens than sending every
+// schema, and the right tool is still found.
+
+fn tf_schema(names: Vec<str>) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"type\":\"object\",\"properties\":{")
+    let first = true
+    for n in names {
+        if !first {
+            b.push_byte(44)
+        }
+        b.push_str("${std.json.encode(n.clone())}:{\"type\":\"string\",\"description\":\"The ${n} field for this tool call\"}")
+        first = false
+    }
+    b.push_str("},\"required\":[${if names.is_empty() { "".clone() } else { std.json.encode(names[0].clone()) }}],\"additionalProperties\":false}")
+    b.to_str() ?? "{}"
+}
+
+fn tf_def(source: str, kind: str, name: str, title: str, description: str, fields: Vec<str>) -> ToolDef fails { CompFailure } {
+    tools_make_def(source.clone(), kind.clone(), name.clone(), title, description, tf_schema(fields), "ask".clone(), false, "v1".clone())?
+}
+
+fn tf_catalog() -> Vec<ToolDef> fails { CompFailure } {
+    let out: Vec<ToolDef> = []
+    // Connector tools (MCP servers) — realistic names, descriptions and schemas.
+    out.push(tf_def("mcp:github".clone(), "mcp".clone(), "create_issue".clone(), "Create a GitHub issue".clone(), "Open a new issue in a repository with a title, body and labels.".clone(), ["owner".clone(), "repo".clone(), "title".clone(), "body".clone(), "labels".clone()])?)
+    out.push(tf_def("mcp:github".clone(), "mcp".clone(), "search_code".clone(), "Search GitHub code".clone(), "Search code across GitHub repositories by keywords or qualifiers.".clone(), ["query".clone(), "per_page".clone()])?)
+    out.push(tf_def("mcp:github".clone(), "mcp".clone(), "list_pull_requests".clone(), "List pull requests".clone(), "List pull requests in a repository, optionally filtered by state (open or closed) or author.".clone(), ["owner".clone(), "repo".clone(), "state".clone()])?)
+    out.push(tf_def("mcp:github".clone(), "mcp".clone(), "create_pull_request".clone(), "Create a pull request".clone(), "Open a pull request from a head branch into a base branch with a title and description.".clone(), ["owner".clone(), "repo".clone(), "head".clone(), "base".clone(), "title".clone(), "body".clone()])?)
+    out.push(tf_def("mcp:linear".clone(), "mcp".clone(), "create_issue".clone(), "Create a Linear issue".clone(), "Create a new issue in a Linear team with a title, description and optional assignee.".clone(), ["teamId".clone(), "title".clone(), "description".clone(), "assigneeId".clone()])?)
+    out.push(tf_def("mcp:linear".clone(), "mcp".clone(), "list_issues".clone(), "List Linear issues".clone(), "List issues in a Linear team filtered by status, assignee or priority.".clone(), ["teamId".clone(), "status".clone(), "assigneeId".clone()])?)
+    out.push(tf_def("mcp:linear".clone(), "mcp".clone(), "update_issue".clone(), "Update a Linear issue".clone(), "Change an issue's status, assignee, priority or title.".clone(), ["issueId".clone(), "title".clone(), "status".clone(), "assigneeId".clone()])?)
+    out.push(tf_def("mcp:notion".clone(), "mcp".clone(), "search".clone(), "Search Notion".clone(), "Search pages and databases in the connected Notion workspace by title.".clone(), ["query".clone(), "filter".clone()])?)
+    out.push(tf_def("mcp:notion".clone(), "mcp".clone(), "create_page".clone(), "Create a Notion page".clone(), "Create a new page in a Notion database or under a parent page.".clone(), ["parent_id".clone(), "title".clone(), "content".clone()])?)
+    out.push(tf_def("mcp:notion".clone(), "mcp".clone(), "fetch_page".clone(), "Fetch a Notion page".clone(), "Read a Notion page's content and properties.".clone(), ["page_id".clone()])?)
+    out.push(tf_def("mcp:slack".clone(), "mcp".clone(), "search_messages".clone(), "Search Slack messages".clone(), "Search messages across Slack channels by keyword, date or user.".clone(), ["query".clone(), "channel".clone(), "after".clone()])?)
+    out.push(tf_def("mcp:slack".clone(), "mcp".clone(), "post_message".clone(), "Post to Slack".clone(), "Send a message to a Slack channel or thread.".clone(), ["channel".clone(), "text".clone(), "thread_ts".clone()])?)
+    out.push(tf_def("mcp:slack".clone(), "mcp".clone(), "list_channels".clone(), "List Slack channels".clone(), "List channels in the Slack workspace with their ids and topics.".clone(), ["limit".clone(), "cursor".clone()])?)
+    out.push(tf_def("mcp:figma".clone(), "mcp".clone(), "get_file".clone(), "Read a Figma file".clone(), "Read a design file's frames, components and styles.".clone(), ["file_key".clone(), "depth".clone()])?)
+    out.push(tf_def("mcp:figma".clone(), "mcp".clone(), "get_comments".clone(), "List Figma comments".clone(), "List comments on a Figma design file.".clone(), ["file_key".clone()])?)
+    out.push(tf_def("mcp:sentry".clone(), "mcp".clone(), "list_issues".clone(), "List Sentry issues".clone(), "List unresolved error issues in a Sentry project.".clone(), ["project".clone(), "query".clone()])?)
+    out.push(tf_def("mcp:sentry".clone(), "mcp".clone(), "get_issue".clone(), "Read a Sentry issue".clone(), "Read one Sentry error issue with its stack trace and events.".clone(), ["issue_id".clone()])?)
+    out.push(tf_def("mcp:vercel".clone(), "mcp".clone(), "list_deployments".clone(), "List Vercel deployments".clone(), "List recent deployments for a Vercel project.".clone(), ["project".clone(), "limit".clone()])?)
+    out.push(tf_def("mcp:vercel".clone(), "mcp".clone(), "get_deployment_logs".clone(), "Read Vercel deployment logs".clone(), "Fetch build and runtime logs for one Vercel deployment.".clone(), ["deployment_id".clone()])?)
+    out.push(tf_def("mcp:cloudflare".clone(), "mcp".clone(), "list_zones".clone(), "List Cloudflare zones".clone(), "List DNS zones in the Cloudflare account.".clone(), ["name".clone()])?)
+    out.push(tf_def("mcp:cloudflare".clone(), "mcp".clone(), "list_dns_records".clone(), "List Cloudflare DNS records".clone(), "List DNS records for a Cloudflare zone.".clone(), ["zone_id".clone()])?)
+    out.push(tf_def("mcp:cloudflare".clone(), "mcp".clone(), "update_dns_record".clone(), "Update Cloudflare DNS record".clone(), "Change a DNS record's content, TTL or proxy setting.".clone(), ["zone_id".clone(), "record_id".clone(), "content".clone()])?)
+    out.push(tf_def("mcp:stripe".clone(), "mcp".clone(), "list_customers".clone(), "List Stripe customers".clone(), "List customers with emails and payment methods from Stripe.".clone(), ["email".clone(), "limit".clone()])?)
+    out.push(tf_def("mcp:stripe".clone(), "mcp".clone(), "list_invoices".clone(), "List Stripe invoices".clone(), "List invoices and their payment status.".clone(), ["customer".clone(), "status".clone()])?)
+    out.push(tf_def("mcp:stripe".clone(), "mcp".clone(), "create_payment_link".clone(), "Create a Stripe payment link".clone(), "Create a payable link for a product or price.".clone(), ["price".clone(), "quantity".clone()])?)
+    out.push(tf_def("mcp:posthog".clone(), "mcp".clone(), "query_insights".clone(), "Query PostHog insights".clone(), "Run product analytics queries and return insight results.".clone(), ["query".clone(), "project".clone()])?)
+    out.push(tf_def("mcp:posthog".clone(), "mcp".clone(), "list_feature_flags".clone(), "List PostHog feature flags".clone(), "List feature flags and their rollout conditions.".clone(), ["project".clone()])?)
+    out.push(tf_def("mcp:huggingface".clone(), "mcp".clone(), "search_models".clone(), "Search Hugging Face models".clone(), "Search models on the Hugging Face Hub by task or name.".clone(), ["query".clone(), "task".clone()])?)
+    out.push(tf_def("mcp:huggingface".clone(), "mcp".clone(), "search_datasets".clone(), "Search Hugging Face datasets".clone(), "Search datasets on the Hugging Face Hub.".clone(), ["query".clone()])?)
+    out.push(tf_def("mcp:exa".clone(), "mcp".clone(), "web_search".clone(), "Exa web search".clone(), "Search the web with Exa and return ranked results with text snippets.".clone(), ["query".clone(), "numResults".clone()])?)
+    out.push(tf_def("mcp:exa".clone(), "mcp".clone(), "get_contents".clone(), "Exa fetch page contents".clone(), "Fetch clean text contents for a list of web page URLs.".clone(), ["urls".clone()])?)
+    out.push(tf_def("mcp:context7".clone(), "mcp".clone(), "resolve_library".clone(), "Resolve a library id".clone(), "Find the Context7 library id for a package or framework name.".clone(), ["query".clone()])?)
+    out.push(tf_def("mcp:context7".clone(), "mcp".clone(), "get_docs".clone(), "Read Context7 documentation".clone(), "Fetch current documentation snippets for a library and topic from Context7.".clone(), ["library".clone(), "topic".clone()])?)
+    out.push(tf_def("mcp:supabase".clone(), "mcp".clone(), "list_tables".clone(), "List Supabase tables".clone(), "List tables in the project's database schema.".clone(), ["schemas".clone()])?)
+    out.push(tf_def("mcp:supabase".clone(), "mcp".clone(), "run_query".clone(), "Run Supabase SQL".clone(), "Run a read-only SQL query against a Supabase project.".clone(), ["sql".clone()])?)
+    // Skill tools.
+    out.push(tf_def("skill:deploy-notes".clone(), "skill".clone(), "deploy-notes".clone(), "Skill · deploy-notes".clone(), "Load the \"deploy-notes\" skill instructions. Write release notes from merged changes before a release.".clone(), ["task".clone()])?)
+    out.push(tf_def("skill:invoice-chaser".clone(), "skill".clone(), "invoice-chaser".clone(), "Skill · invoice-chaser".clone(), "Load the \"invoice-chaser\" skill instructions. Draft polite payment reminders for overdue invoices.".clone(), ["task".clone()])?)
+    // Monid tools.
+    out.push(tf_def("monid".clone(), "monid".clone(), "discover".clone(), "Monid · search the catalog".clone(), "Search Monid's live catalog of paid data endpoints by what you need.".clone(), ["query".clone(), "limit".clone()])?)
+    out.push(tf_def("monid".clone(), "monid".clone(), "inspect".clone(), "Monid · inspect an endpoint".clone(), "Read one Monid endpoint's live description, price and input schema.".clone(), ["provider".clone(), "endpoint".clone()])?)
+    out.push(tf_def("monid".clone(), "monid".clone(), "run".clone(), "Monid · run an endpoint".clone(), "Run one Monid endpoint once with inputs matching the inspected schema.".clone(), ["provider".clone(), "endpoint".clone(), "input".clone()])?)
+    out.push(tf_def("monid".clone(), "monid".clone(), "stop".clone(), "Monid · stop a run".clone(), "Ask Monid to stop a run that is still in progress.".clone(), ["run_id".clone()])?)
+    out.push(tf_def("monid".clone(), "monid".clone(), "balance".clone(), "Monid · wallet balance".clone(), "Read the live Monid wallet balance and the amount held for runs in progress.".clone(), Vec.new<str>())?)
+    // A few other MCP tools.
+    out.push(tf_def("mcp:weather".clone(), "mcp".clone(), "forecast".clone(), "Weather forecast".clone(), "Get the weather forecast for a city.".clone(), ["city".clone(), "days".clone()])?)
+    out.push(tf_def("mcp:calendar".clone(), "mcp".clone(), "create_event".clone(), "Create calendar event".clone(), "Create a calendar event with a title, time and attendees.".clone(), ["title".clone(), "start".clone(), "end".clone(), "attendees".clone()])?)
+    out.push(tf_def("mcp:calendar".clone(), "mcp".clone(), "list_events".clone(), "List calendar events".clone(), "List events on a calendar for a date range.".clone(), ["from".clone(), "to".clone()])?)
+    out.push(tf_def("mcp:payments".clone(), "mcp".clone(), "refund_charge".clone(), "Refund a charge".clone(), "Refund a customer payment charge by charge id.".clone(), ["charge_id".clone(), "amount".clone()])?)
+    out.push(tf_def("mcp:payments".clone(), "mcp".clone(), "create_charge".clone(), "Charge a customer".clone(), "Charge a customer's card for an amount.".clone(), ["customer_id".clone(), "amount".clone()])?)
+    // The built-in shared-computer tools.
+    for spec in tools_computer_specs() {
+        out.push(tools_make_def("computer".clone(), "computer".clone(), spec.name.clone(), "Computer · ${spec.name}".clone(), spec.description.clone(), spec.parameters_json.clone(), "full".clone(), perm_is_read_only_tool(spec.name.clone()), "1".clone())?)
+    }
+    out
+}
+
+// 40 fixed requests: (what the person asks, the tool that should be found).
+fn tf_requests() -> Vec<(str, str)> {
+    [
+        ("open a new issue on github", "mcp:github/create_issue"),
+        ("file a pull request for my branch", "mcp:github/create_pull_request"),
+        ("find code in our repositories", "mcp:github/search_code"),
+        ("show open pull requests", "mcp:github/list_pull_requests"),
+        ("create a linear ticket", "mcp:linear/create_issue"),
+        ("list my linear issues", "mcp:linear/list_issues"),
+        ("change the status of a linear issue", "mcp:linear/update_issue"),
+        ("search notion pages", "mcp:notion/search"),
+        ("write a new notion page", "mcp:notion/create_page"),
+        ("read a notion page", "mcp:notion/fetch_page"),
+        ("search slack messages", "mcp:slack/search_messages"),
+        ("send a message to a slack channel", "mcp:slack/post_message"),
+        ("list slack channels", "mcp:slack/list_channels"),
+        ("read a figma design file", "mcp:figma/get_file"),
+        ("show comments on a figma file", "mcp:figma/get_comments"),
+        ("list sentry errors", "mcp:sentry/list_issues"),
+        ("read a sentry issue stack trace", "mcp:sentry/get_issue"),
+        ("list recent vercel deployments", "mcp:vercel/list_deployments"),
+        ("get the build logs for a vercel deployment", "mcp:vercel/get_deployment_logs"),
+        ("list cloudflare dns zones", "mcp:cloudflare/list_zones"),
+        ("show dns records in cloudflare", "mcp:cloudflare/list_dns_records"),
+        ("change a cloudflare dns record", "mcp:cloudflare/update_dns_record"),
+        ("list stripe customers", "mcp:stripe/list_customers"),
+        ("show stripe invoices", "mcp:stripe/list_invoices"),
+        ("create a payment link in stripe", "mcp:stripe/create_payment_link"),
+        ("run a posthog analytics query", "mcp:posthog/query_insights"),
+        ("list feature flags in posthog", "mcp:posthog/list_feature_flags"),
+        ("search hugging face models", "mcp:huggingface/search_models"),
+        ("find datasets on huggingface", "mcp:huggingface/search_datasets"),
+        ("web search with exa", "mcp:exa/web_search"),
+        ("fetch the web page contents of a url", "mcp:exa/get_contents"),
+        ("find the context7 library id for react", "mcp:context7/resolve_library"),
+        ("read documentation for a library with context7", "mcp:context7/get_docs"),
+        ("list the tables in supabase", "mcp:supabase/list_tables"),
+        ("run a sql query on supabase", "mcp:supabase/run_query"),
+        ("write release notes before a release", "skill:deploy-notes/deploy-notes"),
+        ("draft a payment reminder for an overdue invoice", "skill:invoice-chaser/invoice-chaser"),
+        ("find a paid data endpoint to scrape a website", "monid/discover"),
+        ("take a screenshot of the screen", "computer/screenshot"),
+        ("refund a customer charge", "mcp:payments/refund_charge"),
+    ].to_vec()
+}
+
+fn tf_keywords(query: str) -> str {
+    let out = ""
+    let stop = toolfind_stopwords()
+    for w in toolfind_words(query.clone()) {
+        if stop.contains(w.clone()) {
+            continue
+        }
+        if !out.is_empty() {
+            out.push(" ")
+        }
+        out.push(w.clone())
+    }
+    out
+}
+
+test "tool-finding: ranking picks the right tool on 40 fixed requests and saves most schema tokens" {
+    let catalog = tf_catalog()?
+    let requests = tf_requests()
+    assert catalog.len() >= 50u64 && requests.len() == 40u64
+    // camelCase and separators.
+    assert toolfind_words("create_pullRequest mcp:github/readFile".clone()) == ["create".clone(), "pull".clone(), "request".clone(), "mcp".clone(), "github".clone(), "read".clone(), "file".clone()].to_vec()
+    assert toolfind_singular("invoices".clone()) == "invoice" && toolfind_singular("queries".clone()) == "query"
+    // One query still returns one tool (all words must match) and empty returns the first N.
+    let one = toolfind_rank(catalog.clone(), "sentry stack trace".clone(), 5u64)
+    assert one.len() == 1u64 && one[0].id == "mcp:sentry/get_issue"
+    assert toolfind_rank(catalog.clone(), "".clone(), 7u64).len() == 7u64
+    // Nonsense matches nothing rather than guessing.
+    assert toolfind_rank(catalog.clone(), "zzzqqq".clone(), 5u64).is_empty()
+
+    // Measure top-1 and top-3 accuracy for the ranking and for the old substring rule.
+    let rank_top1 = 0u64
+    let rank_top3 = 0u64
+    let base_top1 = 0u64
+    let base_top3 = 0u64
+    let rank_tokens = 0u64
+    let base_tokens = 0u64
+    let misses = ""
+    for r in requests.clone() {
+        let (query, want) = r
+        let ranked = toolfind_rank(catalog.clone(), query.clone(), 10u64)
+        if ranked.len() > 0u64 && ranked[0].id == want {
+            rank_top1 += 1u64
+        } else if ranked.len() > 0u64 {
+            let _ = dbg("  top-1 miss: ${query} -> ${ranked[0].id} (want ${want})")
+        }
+        let in3 = false
+        let k: u64 = 0u64
+        let found = false
+        for t in ranked.clone() {
+            if t.id == want {
+                found = true
+                if k < 3u64 {
+                    in3 = true
+                }
+            }
+            k += 1u64
+        }
+        if in3 {
+            rank_top3 += 1u64
+        }
+        if !found {
+            misses.push("\\n  not found: ${query} (want ${want})")
+        }
+        let old = toolfind_baseline(catalog.clone(), query.clone(), 10u64)
+        if old.len() > 0u64 && old[0].id == want {
+            base_top1 += 1u64
+        }
+        let oin3 = false
+        let ok: u64 = 0u64
+        for t in old {
+            if t.id == want && ok < 3u64 {
+                oin3 = true
+            }
+            ok += 1u64
+        }
+        if oin3 {
+            base_top3 += 1u64
+        }
+        // Tokens the model would read for this request under each scheme:
+        // old: every tool's full schema is already in context (counted once, below);
+        //      here count zero per query. New: find_tool + describe_tool specs plus
+        //      the card list for this query and the one described schema.
+        if ranked.len() > 0u64 {
+            rank_tokens += toolfind_card_cost(ranked.clone()) + toolfind_def_cost(ranked[0].clone())
+        }
+    }
+    let full = toolfind_full_cost(catalog.clone())
+    let discovery_specs = 0u64
+    for spec in tools_discovery_specs() {
+        discovery_specs += toolfind_token_estimate(spec.name.len() + spec.description.len() + spec.parameters_json.len())
+    }
+    // Per request in discovery mode: the two meta-tool specs (in the system
+    // prompt) plus the find result cards plus one described tool schema.
+    let avg_rank = rank_tokens / 40u64
+    let per_request_new = avg_rank + discovery_specs
+    let saved_percent = if full > 0u64 { ((full - per_request_new) * 100u64) / full } else { 0u64 }
+    dbg("tool-finding: catalog=${catalog.len()} tools · full schemas ≈ ${full} tokens · discovery (find+describe+cards+one schema) ≈ ${per_request_new} tokens per request · saved ${saved_percent}%")
+    dbg("tool-finding: ranking top-1 ${rank_top1}/40, top-3 ${rank_top3}/40 · old substring rule top-1 ${base_top1}/40, top-3 ${base_top3}/40")
+    if !misses.is_empty() {
+        let _ = dbg("${misses}")
+    }
+    // Assert the bars so a regression fails the test.
+    assert rank_top3 == 40u64
+    assert rank_top1 >= 36u64
+    assert rank_top1 > base_top1
+    assert saved_percent >= 70u64
+    if !misses.is_empty() {
+        let _ = dbg("${misses}")
+    }
+}
+
+test "tool-find CLI: find and describe print JSON for the app" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodyagent-toolfind")?
+        defer comp_test_cleanup(move tmp)
+        let home = st_home(tmp.path())
+        let tools = tools_catalog(home.clone(), "atlas".clone())
+        assert tools.len() == 6u64
+        let ranked = toolfind_rank(tools.clone(), "wallet balance".clone(), 10u64)
+        assert ranked.len() == 1u64 && ranked[0].id == "monid/balance"
+        let json = tools_discovery_json(tools.clone(), "run an endpoint".clone(), 5u64)
+        assert json.contains("\"command\":\"tools.find\"") && json.contains("monid/run")
+        let d = toolfind_describe_json(ranked[0].clone())
+        assert d.contains("\"untrusted_text\":true") && d.contains("monid/balance")
+        // The registry's own find now uses the same ranking.
+        tools_register_source(home.clone(), monid_tools_source())?
+        let file = tools_load(home.clone())?
+        file.grants.insert("atlas/monid".clone(), "ask".clone())
+        let found = tools_find(file.clone(), "atlas".clone(), "stop a run".clone(), .Ask)
+        assert found.len() == 1u64 && found[0].id == "monid/stop"
+    }
+}
+
+fn tools_catalog(home: str, bot: str) -> Vec<ToolDef> needs { std.sys.Fs, std.sys.Clock } {
+    let _ = home
+    let _ = bot
+    let out: Vec<ToolDef> = []
+    for t in monid_tools_source().tools {
+        out.push(t.clone())
+    }
+    out
+}

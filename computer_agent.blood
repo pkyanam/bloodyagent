@@ -93,7 +93,18 @@ fn comp_agent_tool_allowed(allowed_ids: Vec<str>, name: str) -> bool {
     if allowed_ids.is_empty() {
         return true
     }
-    allowed_ids.contains("computer/${name}")
+    allowed_ids.contains(comp_agent_tool_id(name))
+}
+
+fn comp_agent_tool_id(name: str) -> str {
+    let source = if name == "request_secret" || name == "delete_secret" || name == "list_secrets" { "secrets" } else { "computer" }
+    "${source}/${name}"
+}
+
+fn comp_agent_tool_ids() -> Vec<str> {
+    let out: Vec<str> = []
+    for t in comp_agent_tools() { out.push(comp_agent_tool_id(t.name)) }
+    out
 }
 
 fn comp_agent_tools_offered(allowed_ids: Vec<str>) -> Vec<bagvision.ToolSpec> {
@@ -940,6 +951,15 @@ pub fn computer_agent_turn(home: str, turn: Turn) -> str needs { std.sys.Env, st
                 let text = "Invalid tool call: ${mut_req.error}".clone()
                 comp_note_simple(home, agent, turn.parent, comp_id, boat_sanitize_inline(tool_name.clone(), 40), "error", text.clone(), "")
                 let fit = comp_fit_text(text.clone(), budget)
+                budget -= fit.1
+                msgs.push(bagvision.AgentMsg { role: "tool", text: fit.0, call_id: call.id.clone(), name: tool_name })
+                continue
+            }
+            // A skill's command rule, such as Bash(git:*), applies to this command.
+            if mut_req.name == "run_command" && !turn.allowed_tools.is_empty() && skill_narrow_tools(turn.allowed_tools.clone(), ["computer/run_command"], mut_req.command.clone()).is_empty() {
+                let text = "This command is outside what the skill allows (${turn.allowed_tools}). Nothing ran."
+                comp_note_simple(home, agent, turn.parent, comp_id, "run_command", "denied", text.clone(), "")
+                let fit = comp_fit_text(text, budget)
                 budget -= fit.1
                 msgs.push(bagvision.AgentMsg { role: "tool", text: fit.0, call_id: call.id.clone(), name: tool_name })
                 continue

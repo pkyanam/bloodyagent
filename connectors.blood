@@ -1,0 +1,685 @@
+namespace bloodyagent
+
+// Connectors: checked recipes (connectors.json in the repository) plus the
+// ones a person adds. A recipe names the official endpoint, how to sign in,
+// which scopes, the provider page it was checked on and the date, and that
+// its tools start on Ask. Sign-in and the MCP connection are owned by MCP;
+// this file only keeps the list and the person's additions (names only, no
+// logos). When MCP connects a server and lists its tools, it registers them
+// with `connectors_register_source` (kind "connector", id "connector:<id>").
+
+struct ConnectorError {
+    message: str,
+}
+
+fn connector_fail(message: str) -> ConnectorError {
+    ConnectorError { message: message.clone() }
+}
+
+struct ConnectorRecipe {
+    id: str = "",
+    name: str = "",
+    category: str = "",
+    endpoint: str = "",
+    transport: str = "",
+    auth: str = "",
+    sign_in: str = "",
+    scopes: str = "",
+    tools_start: str = "",
+    source: str = "",
+    checked: str = "",
+    leaves: str = "",
+}
+
+@derive(std.Json)
+struct ConnectorAdded {
+    id: str = "",
+    recipe: str = "",
+    name: str = "",
+    endpoint: str = "",
+    transport: str = "",
+    auth: str = "",
+    bots: Vec<str> = [],
+    added_at: u64 = 0u64,
+    source: str = "",
+}
+
+@derive(std.Json)
+struct ConnectorFile {
+    version: u64 = 1u64,
+    connectors: Vec<ConnectorAdded> = [],
+}
+
+fn connector_id_ok(id: str) -> bool {
+    if id.is_empty() || id.len() > 40u64 {
+        return false
+    }
+    let b0 = id.byte(0)
+    if !(b0 >= 97u8 && b0 <= 122u8) && !(b0 >= 48u8 && b0 <= 57u8) {
+        return false
+    }
+    let i: u64 = 0
+    while i < id.len() {
+        let b = id.byte(i)
+        if !((b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 45u8) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+fn connector_date_ok(d: str) -> bool {
+    if d.len() != 10u64 {
+        return false
+    }
+    let i: u64 = 0
+    while i < 10u64 {
+        let b = d.byte(i)
+        if i == 4u64 || i == 7u64 {
+            if b != 45u8 {
+                return false
+            }
+        } else if !monid_digit(b) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+fn connector_url_https(raw: str) -> bool {
+    let text = raw.trim()
+    if !text.starts_with("https://") || text.len() < 12u64 || text.len() > 300u64 {
+        return false
+    }
+    let host = text[8..].clone()
+    let slash = host.find("/") ?? host.len()
+    let h = if slash < host.len() { host[0..slash].clone() } else { host.clone() }
+    if h.is_empty() || h == "localhost" || h.starts_with("127.") {
+        return false
+    }
+    let i: u64 = 0
+    while i < text.len() {
+        let b = text.byte(i)
+        if b <= 32u8 || b >= 127u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+fn connector_mcp_endpoint_ok(raw: str) -> bool {
+    if raw.starts_with("stdio:") {
+        let cmd = raw[6..].trim()
+        return cmd.len() >= 1u64 && cmd.len() <= 200u64
+    }
+    connector_url_https(raw.clone())
+}
+
+fn connector_auth_valid(a: str) -> bool {
+    a == "oauth" || a == "oauth-or-token" || a == "oauth-or-apikey" || a == "none-or-apikey" || a == "none" || a == "apikey" || a == "stdio-env" || a == "varies"
+}
+
+fn connector_recipe_from_node(node: std.json.DocNode) -> ConnectorRecipe fails { ConnectorError } {
+    if !node.is_object() {
+        fail connector_fail("a connector recipe must be a JSON object")
+    }
+    let r = ConnectorRecipe {}
+    r.id = if node.get("id") is .Some(v) { v.as_str().unwrap_or("").clone() } else { "".clone() }
+    r.name = if node.get("name") is .Some(v) { v.as_str().unwrap_or("").clone() } else { "".clone() }
+    r.category = if node.get("category") is .Some(v) { v.as_str().unwrap_or("").clone() } else { "".clone() }
+    r.endpoint = if node.get("endpoint") is .Some(v) { v.as_str().unwrap_or("").clone() } else { "".clone() }
+    r.transport = if node.get("transport") is .Some(v) { v.as_str().unwrap_or("").clone() } else { "".clone() }
+    r.auth = if node.get("auth") is .Some(v) { v.as_str().unwrap_or("").clone() } else { "".clone() }
+    r.sign_in = if node.get("sign_in") is .Some(v) { v.as_str().unwrap_or("").clone() } else { "".clone() }
+    r.scopes = if node.get("scopes") is .Some(v) { v.as_str().unwrap_or("").clone() } else { "".clone() }
+    r.tools_start = if node.get("tools_start") is .Some(v) { v.as_str().unwrap_or("").clone() } else { "".clone() }
+    r.source = if node.get("source") is .Some(v) { v.as_str().unwrap_or("").clone() } else { "".clone() }
+    r.checked = if node.get("checked") is .Some(v) { v.as_str().unwrap_or("").clone() } else { "".clone() }
+    r.leaves = if node.get("leaves") is .Some(v) { v.as_str().unwrap_or("").clone() } else { "".clone() }
+    r
+}
+
+// A checked recipe must be complete and safe to show: an official https
+// endpoint (empty only for "custom"), a provider page and the date checked,
+// and tools that start on Ask.
+fn connector_validate(r: ConnectorRecipe) fails { ConnectorError } {
+    if !connector_id_ok(r.id.clone()) {
+        fail connector_fail("connector recipe has an invalid id")
+    }
+    if r.name.trim().is_empty() || r.name.len() > 60u64 {
+        fail connector_fail("connector ${r.id}: name is missing or too long")
+    }
+    if r.tools_start != "ask" {
+        fail connector_fail("connector ${r.id}: tools must start on Ask")
+    }
+    if !connector_auth_valid(r.auth.clone()) {
+        fail connector_fail("connector ${r.id}: unknown sign-in kind \"${boat_sanitize_inline(r.auth.clone(), 40)}\"")
+    }
+    if !connector_date_ok(r.checked.clone()) {
+        fail connector_fail("connector ${r.id}: checked date must be YYYY-MM-DD")
+    }
+    if r.id == "custom" {
+        if !r.endpoint.is_empty() || r.transport != "custom" {
+            fail connector_fail("connector custom must have no fixed endpoint")
+        }
+    } else {
+        if !connector_url_https(r.endpoint.clone()) {
+            fail connector_fail("connector ${r.id}: endpoint must be an official https URL")
+        }
+        if r.transport != "streamable-http" && r.transport != "sse" && r.transport != "stdio" {
+            fail connector_fail("connector ${r.id}: unknown transport")
+        }
+        if !connector_url_https(r.source.clone()) {
+            fail connector_fail("connector ${r.id}: source must be the https page that was checked")
+        }
+    }
+    if r.sign_in.trim().is_empty() || r.scopes.trim().is_empty() {
+        fail connector_fail("connector ${r.id}: sign-in and scopes must be described")
+    }
+    if r.leaves.trim().is_empty() {
+        fail connector_fail("connector ${r.id}: say plainly what leaves the Mac")
+    }
+}
+
+fn connectors_parse(text: str) -> Vec<ConnectorRecipe> fails { ConnectorError } {
+    let doc = try { std.json.Doc.parse(text.clone())? } catch {
+        std.json.Bad { .. } => fail connector_fail("connectors.json is not valid JSON"),
+    }
+    let root = doc.root()
+    let list = match root.get("connectors") {
+        .Some(l) => l.clone()
+        .None => fail connector_fail("connectors.json has no connectors list"),
+    }
+    if !list.is_array() {
+        fail connector_fail("connectors.json connectors must be a list")
+    }
+    let out: Vec<ConnectorRecipe> = []
+    let seen: Vec<str> = []
+    let elems = list.elems()
+    while elems.next(list.clone()) is .Some(node) {
+        let r = connector_recipe_from_node(node.clone())?
+        connector_validate(r.clone())?
+        if seen.contains(r.id.clone()) {
+            fail connector_fail("connectors.json lists ${r.id} twice")
+        }
+        seen.push(r.id.clone())
+        out.push(r)
+    }
+    out
+}
+
+fn connectors_data_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    let explicit = env("BLOODYAGENT_CONNECTORS")
+    if !explicit.is_empty() {
+        return explicit
+    }
+    // 1. next to the working directory (the repository checkout)
+    if std.sys.Fs.exists("connectors.json".clone()) ?? false {
+        return "connectors.json".clone()
+    }
+    // 2. next to the executable, or in the app bundle's Resources
+    let args = std.os.args()
+    if args.len() > 0u64 {
+        let exe = args[0].clone()
+        let dir = std.path.parent(exe.clone()) ?? ""
+        if !dir.is_empty() {
+            for cand in ["${dir}/connectors.json".clone(), "${dir}/../Resources/connectors.json".clone(), "${dir}/../../Resources/connectors.json".clone()] {
+                if std.sys.Fs.exists(cand.clone()) ?? false {
+                    return cand.clone()
+                }
+            }
+        }
+    }
+    // 3. the workspace home's copy of the repository data (if installed there)
+    "connectors.json".clone()
+}
+
+fn connectors_load_at(path: str) -> Vec<ConnectorRecipe> needs { std.sys.Fs } fails { ConnectorError } {
+    let text = try { std.sys.Fs.read_text(path.clone())? } catch {
+        std.sys.IoError { .. } => fail connector_fail("could not read the connector list (connectors.json)"),
+        std.Malformed { .. } => fail connector_fail("connectors.json is not valid UTF-8"),
+    }
+    connectors_parse(text)?
+}
+
+fn connectors_load() -> Vec<ConnectorRecipe> needs { std.sys.Env, std.sys.Fs } fails { ConnectorError } {
+    connectors_load_at(connectors_data_path())?
+}
+
+fn connector_find(list: Vec<ConnectorRecipe>, id: str) -> Option<ConnectorRecipe> {
+    for c in list {
+        if c.id == id {
+            return .Some(c.clone())
+        }
+    }
+    .None
+}
+
+// ---- The person's added connectors ----
+
+fn connectors_added_path(home: str) -> str {
+    std.path.join(home.clone(), "connectors.json")
+}
+
+fn connectors_added_load(home: str) -> ConnectorFile needs { std.sys.Fs } fails { ConnectorError } {
+    let path = connectors_added_path(home.clone())
+    if !(std.sys.Fs.exists(path.clone()) ?? false) {
+        return ConnectorFile {}
+    }
+    let text = try { std.sys.Fs.read_text(path.clone())? } catch {
+        std.sys.IoError { .. } => fail connector_fail("could not read your connectors.json"),
+        std.Malformed { .. } => fail connector_fail("your connectors.json is not valid UTF-8"),
+    }
+    let file = std.json.decode<ConnectorFile>(text) ?? fail connector_fail("your connectors.json is damaged; fix or remove it")
+    file
+}
+
+fn connectors_added_save(home: str, file: ConnectorFile) needs { std.sys.Fs } fails { ConnectorError } {
+    try { comp_write_private(connectors_added_path(home.clone()), "${std.json.encode(file)}\n")? } catch {
+        CompFailure { .. } => fail connector_fail("could not save your connectors.json"),
+    }
+}
+
+fn connectors_added_lock(home: str) -> std.sys.Fs.Lock needs { std.sys.Fs, std.sys.Clock } fails { ConnectorError } {
+    try { std.sys.Fs.lock_path(connectors_added_path(home.clone()))? } catch {
+        std.sys.IoError { .. } => fail connector_fail("your connectors file is busy; try again"),
+    }
+}
+
+fn connector_source_id(instance: str) -> str {
+    "connector:${instance}"
+}
+
+// Called by MCP after it connects a server for added connector `instance`:
+// registers the connector's tools in the registry, always at level "ask".
+fn connectors_register_source(home: str, instance: str, title: str, version: str, tools: Vec<ToolDef>) needs { std.sys.Fs, std.sys.Clock } fails { CompFailure } {
+    let id = connector_source_id(instance.clone())
+    let fixed: Vec<ToolDef> = []
+    for t in tools {
+        // Connector tools always start on Ask, whatever level the server reports.
+        let d = tools_make_def(id.clone(), "connector".clone(), t.name.clone(), t.title.clone(), t.description.clone(), t.input_schema.clone(), "ask".clone(), t.read_only, t.version.clone())?
+        fixed.push(d)
+    }
+    let src = tools_make_source(id, "connector".clone(), title, true, version, fixed)?
+    tools_register_source(home, src)?
+}
+
+// -- JSON helpers
+
+fn connector_recipe_json(r: ConnectorRecipe) -> str {
+    "{\"id\":${std.json.encode(r.id)},\"name\":${std.json.encode(r.name)},\"category\":${std.json.encode(r.category)},\"endpoint\":${std.json.encode(r.endpoint)},\"transport\":${std.json.encode(r.transport)},\"auth\":${std.json.encode(r.auth)},\"sign_in\":${std.json.encode(r.sign_in)},\"scopes\":${std.json.encode(r.scopes)},\"tools_start\":${std.json.encode(r.tools_start)},\"source\":${std.json.encode(r.source)},\"checked\":${std.json.encode(r.checked)},\"leaves\":${std.json.encode(r.leaves)}}"
+}
+
+fn connector_added_json(a: ConnectorAdded) -> str {
+    "{\"id\":${std.json.encode(a.id)},\"recipe\":${std.json.encode(a.recipe)},\"name\":${std.json.encode(a.name)},\"endpoint\":${std.json.encode(a.endpoint)},\"transport\":${std.json.encode(a.transport)},\"auth\":${std.json.encode(a.auth)},\"bots\":${skill_bots_json(a.bots.clone())},\"added_at\":${a.added_at},\"source\":${std.json.encode(a.source)}}"
+}
+
+const CONNECT_CLI_HELP: str = r#"bloody connect · checked connector recipes (names only)
+  list [--json]                       recipes and the ones you added
+  show NAME [--json]                  endpoint, sign-in, scopes, provider page and date checked
+  add NAME [--bot BOT ...] [--json]   add a recipe for your workspace (tools start on Ask)
+  add custom --name NAME --endpoint URL|stdio:COMMAND [--auth oauth|apikey|none|headers]
+             [--bot BOT ...] [--source DOCURL] [--json]
+  remove NAME [--json]                remove one of your added connectors
+Sign-in and secrets are handled by the MCP client, never here.
+"#
+
+fn connect_cli_out(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(text)?
+}
+
+fn connect_cli_err(json: bool, message: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if json {
+        std.sys.Stdio.write_out("{\"ok\":false,\"error\":${std.json.encode(message)}}\n")?
+    } else {
+        std.sys.Stdio.write_out("error: ${message}\n")?
+    }
+}
+
+fn connect_cli_home() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let home = team_home()?
+    let _ = journal_path(home.clone())?
+    home
+}
+
+fn connect_cli_flags(args: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in args {
+        if a.starts_with("--") {
+            out.push(a.clone())
+        }
+    }
+    out
+}
+
+fn connect_cli_value(args: Vec<str>, flag: str) -> str {
+    let i: u64 = 0
+    while i + 1u64 < args.len() {
+        if args[i] == flag {
+            return args[i + 1u64].clone()
+        }
+        i += 1u64
+    }
+    "".clone()
+}
+
+fn connect_cli_values(args: Vec<str>, flag: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i + 1u64 < args.len() {
+        if args[i] == flag {
+            out.push(args[i + 1u64].clone())
+            i += 2u64
+            continue
+        }
+        i += 1u64
+    }
+    out
+}
+
+fn connect_cli_positional(args: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let value_flags: Vec<str> = ["--bot".clone(), "--name".clone(), "--endpoint".clone(), "--auth".clone(), "--source".clone(), "--as".clone()]
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a.starts_with("--") {
+            let takes = value_flags.contains(a.clone())
+            i += if takes { 2u64 } else { 1u64 }
+            continue
+        }
+        out.push(a.clone())
+        i += 1u64
+    }
+    out
+}
+
+fn connect_cli_list(home: str, json: bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let recipes = try { connectors_load()? } catch {
+        ConnectorError { message } => {
+            connect_cli_err(json, message)?
+            std.sys.Process.exit(2)
+            return
+        }
+    }
+    let added = connectors_added_load(home.clone()) ?? ConnectorFile {}
+    if json {
+        for r in recipes {
+            connect_cli_out("{\"command\":\"connect.list\",\"installed\":false,\"recipe\":${connector_recipe_json(r)}}\n")?
+        }
+        for a in added.connectors {
+            connect_cli_out("{\"command\":\"connect.list\",\"installed\":true,\"added\":${connector_added_json(a)}}\n")?
+        }
+        return
+    }
+    let s = "Checked recipes (tools start on Ask):\n"
+    for r in recipes {
+        s.push("  ${r.id}  ${r.name} · ${if r.endpoint.is_empty() { "any server you name" } else { r.endpoint.clone() }} · sign-in: ${r.auth}\n")
+    }
+    if added.connectors.is_empty() {
+        s.push("Added for this workspace: none. Add one with: bloody connect add github --bot atlas\n")
+    } else {
+        s.push("Added for this workspace:\n")
+        for a in added.connectors {
+            s.push("  ${a.id}  ${a.name} · ${a.endpoint} · ${a.auth}${if a.bots.is_empty() { "" } else { " · bots: ${std.text.join(a.bots.clone(), ",")}" }}\n")
+        }
+    }
+    connect_cli_out(s)?
+}
+
+fn connect_cli_show(home: str, name: str, json: bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let recipes = try { connectors_load()? } catch {
+        ConnectorError { message } => {
+            connect_cli_err(json, message)?
+            std.sys.Process.exit(2)
+            return
+        }
+    }
+    let added = connectors_added_load(home.clone()) ?? ConnectorFile {}
+    if connector_find(recipes.clone(), name.clone()) is .Some(r) {
+        if json {
+            connect_cli_out("{\"command\":\"connect.show\",\"recipe\":${connector_recipe_json(r)}}\n")?
+        } else {
+            let s = "${r.name} (${r.id})\n  endpoint: ${if r.endpoint.is_empty() { "(none; any MCP server)" } else { r.endpoint.clone() }}\n  sign-in: ${r.sign_in}\n  scopes: ${r.scopes}\n  tools start on: ${r.tools_start}\n  checked on: ${r.checked} · ${r.source}\n  what leaves the Mac: ${r.leaves}\n"
+            connect_cli_out(s)?
+        }
+        return
+    }
+    for a in added.connectors {
+        if a.id == name {
+            if json {
+                connect_cli_out("{\"command\":\"connect.show\",\"added\":${connector_added_json(a.clone())}}\n")?
+            } else {
+                connect_cli_out("${a.name} (${a.id}) · recipe ${a.recipe}\n  endpoint: ${a.endpoint}\n  sign-in: ${a.auth}\n  bots: ${if a.bots.is_empty() { "(none yet)" } else { std.text.join(a.bots.clone(), ",") }}\n")?
+            }
+            return
+        }
+    }
+    connect_cli_err(json, "unknown connector \"${skill_clean_line(name.clone(), 40)}\" (see `bloody connect list`)")?
+    std.sys.Process.exit(2)
+}
+
+fn connect_cli_add(home: str, pos: Vec<str>, rest: Vec<str>, json: bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    if pos.is_empty() {
+        connect_cli_err(json, "usage: bloody connect add NAME [--bot BOT ...] [--json]")?
+        std.sys.Process.exit(2)
+    }
+    let name = pos[0].clone()
+    let recipes = try { connectors_load()? } catch {
+        ConnectorError { message } => {
+            connect_cli_err(json, message)?
+            std.sys.Process.exit(2)
+            return
+        }
+    }
+    let bots = connect_cli_values(rest.clone(), "--bot")
+    for b in bots {
+        if !name_ok(b.clone()) || b == "shared" {
+            connect_cli_err(json, "invalid bot name \"${skill_clean_line(b.clone(), 40)}\"")?
+            std.sys.Process.exit(2)
+        }
+    }
+    let add = ConnectorAdded {}
+    add.added_at = comp_unix_now()
+    add.bots = bots.clone()
+    let endpoint_arg = connect_cli_value(rest.clone(), "--endpoint")
+    let is_custom = name == "custom" || !endpoint_arg.is_empty()
+    if is_custom {
+        let label = connect_cli_value(rest.clone(), "--name")
+        let auth = connect_cli_value(rest.clone(), "--auth")
+        let instance = connect_cli_value(rest.clone(), "--as")
+        add.id = if !instance.is_empty() { instance.clone() } else { "custom".clone() }
+        add.recipe = "custom".clone()
+        add.name = if label.is_empty() { "Custom MCP server".clone() } else { label.clone() }
+        add.endpoint = endpoint_arg.clone()
+        add.auth = if auth.is_empty() { "oauth".clone() } else { auth.clone() }
+        add.source = connect_cli_value(rest.clone(), "--source")
+        if add.endpoint.is_empty() {
+            connect_cli_err(json, "a custom connector needs --endpoint URL (https) or --endpoint stdio:COMMAND")?
+            std.sys.Process.exit(2)
+        }
+        if !connector_mcp_endpoint_ok(add.endpoint.clone()) {
+            connect_cli_err(json, "endpoint must be an https URL, or stdio:COMMAND for a local server")?
+            std.sys.Process.exit(2)
+        }
+        add.transport = if add.endpoint.starts_with("stdio:") { "stdio".clone() } else { "streamable-http".clone() }
+        let auths: Vec<str> = ["oauth".clone(), "apikey".clone(), "none".clone(), "headers".clone()]
+        if !auths.contains(add.auth.clone()) {
+            connect_cli_err(json, "--auth must be oauth, apikey, none or headers")?
+            std.sys.Process.exit(2)
+        }
+        if !add.source.is_empty() && !connector_url_https(add.source.clone()) {
+            connect_cli_err(json, "--source must be an https page")?
+            std.sys.Process.exit(2)
+        }
+    } else {
+        let recipe = match connector_find(recipes.clone(), name.clone()) {
+            .Some(r) => r
+            .None => {
+                connect_cli_err(json, "unknown connector \"${skill_clean_line(name.clone(), 40)}\". Run `bloody connect list`, or add a custom server with: bloody connect add custom --name NAME --endpoint URL")?
+                std.sys.Process.exit(2)
+                return
+            }
+        }
+        if recipe.id == "custom" {
+            connect_cli_err(json, "custom needs a name and an endpoint: bloody connect add custom --name NAME --endpoint URL")?
+            std.sys.Process.exit(2)
+        }
+        let instance = connect_cli_value(rest.clone(), "--as")
+        add.id = if !instance.is_empty() { instance.clone() } else { recipe.id.clone() }
+        add.recipe = recipe.id.clone()
+        add.name = recipe.name.clone()
+        add.endpoint = recipe.endpoint.clone()
+        add.transport = recipe.transport.clone()
+        add.auth = recipe.auth.clone()
+        add.source = recipe.source.clone()
+    }
+    if !connector_id_ok(add.id.clone()) {
+        connect_cli_err(json, "connector id must be lowercase letters, digits and -")?
+        std.sys.Process.exit(2)
+    }
+    let lock = try { connectors_added_lock(home.clone())? } catch {
+        ConnectorError { message } => {
+            connect_cli_err(json, message)?
+            std.sys.Process.exit(2)
+            return
+        }
+    }
+    defer std.sys.Fs.Lock.release(move lock)
+    let file = try { connectors_added_load(home.clone())? } catch {
+        ConnectorError { message } => {
+            connect_cli_err(json, message)?
+            std.sys.Process.exit(2)
+            return
+        }
+    }
+    for a in file.connectors {
+        if a.id == add.id {
+            connect_cli_err(json, "connector \"${add.id}\" is already added. Remove it first or use --as OTHER-ID for a second account.")?
+            std.sys.Process.exit(2)
+        }
+    }
+    let updated = file.clone()
+    updated.connectors.push(add.clone())
+    try { connectors_added_save(home.clone(), updated.clone())? } catch {
+        ConnectorError { message } => {
+            connect_cli_err(json, message)?
+            std.sys.Process.exit(2)
+            return
+        }
+    }
+    // Enabling for bots is a per-bot grant in the one registry, at Ask.
+    let granted: Vec<str> = []
+    for b in bots.clone() {
+        let res = try { tools_set_grant(home.clone(), b.clone(), connector_source_id(add.id.clone()), "ask".clone())? } catch {
+            CompFailure { message } => {
+                connect_cli_err(json, "could not grant the connector: ${message}")?
+                std.sys.Process.exit(2)
+                return
+            }
+        }
+        let _ = res
+        granted.push(b.clone())
+    }
+    if json {
+        connect_cli_out("{\"command\":\"connect.add\",\"ok\":true,\"added\":${connector_added_json(add.clone())}}\n")?
+    } else {
+        let s = "Added ${add.name} (${add.id}) → ${add.endpoint}\n"
+        if granted.is_empty() {
+            s.push("  Not granted to any bot yet. Grant it in settings (per-bot grant on connector:${add.id} at Ask).\n")
+        } else {
+            s.push("  Granted at Ask to: ${std.text.join(granted, ", ")}. Sign-in happens through the MCP client; tools start on Ask.\n")
+        }
+        let where = if add.endpoint.starts_with("https://") { "tool calls and arguments go to ${add.endpoint}." } else { "this local server runs on the shared computer." }
+        s.push("  What leaves the Mac: ${where}\n")
+        connect_cli_out(s)?
+    }
+}
+
+fn connect_cli_remove(home: str, pos: Vec<str>, json: bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    if pos.is_empty() {
+        connect_cli_err(json, "usage: bloody connect remove NAME")?
+        std.sys.Process.exit(2)
+    }
+    let id = pos[0].clone()
+    let lock = try { connectors_added_lock(home.clone())? } catch {
+        ConnectorError { message } => {
+            connect_cli_err(json, message)?
+            std.sys.Process.exit(2)
+            return
+        }
+    }
+    defer std.sys.Fs.Lock.release(move lock)
+    let file = connectors_added_load(home.clone()) ?? ConnectorFile {}
+    let out: Vec<ConnectorAdded> = []
+    let found = false
+    for a in file.connectors {
+        if a.id == id {
+            found = true
+        } else {
+            out.push(a.clone())
+        }
+    }
+    if !found {
+        connect_cli_err(json, "connector \"${id}\" was not added (recipes are always listed; only added ones can be removed)")?
+        std.sys.Process.exit(2)
+    }
+    let updated = ConnectorFile { version: 1u64, connectors: out }
+    try { connectors_added_save(home.clone(), updated.clone())? } catch {
+        ConnectorError { message } => {
+            connect_cli_err(json, message)?
+            std.sys.Process.exit(2)
+            return
+        }
+    }
+    // Revoke its grants and drop any registered tools for it.
+    try { tools_remove_source(home.clone(), connector_source_id(id.clone()))? } catch { CompFailure { .. } => {} }
+    if json {
+        connect_cli_out("{\"command\":\"connect.remove\",\"ok\":true,\"id\":${std.json.encode(id)}}\n")?
+    } else {
+        connect_cli_out("Removed ${id} and revoked its bot grants. Sign-in tokens for it are removed in the MCP client.\n")?
+    }
+}
+
+fn connect_cli(args: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let sub = args.get_cloned(1).unwrap_or("".clone())
+    let rest = if args.len() > 2u64 { args[2..].to_vec() } else { Vec.new<str>() }
+    let flags = connect_cli_flags(rest.clone())
+    let mut_json = false
+    for f in flags {
+        if f == "--json" {
+            mut_json = true
+        }
+    }
+    let json = mut_json
+    if sub == "" || sub == "help" || sub == "--help" || sub == "-h" {
+        connect_cli_out(CONNECT_CLI_HELP)?
+        return
+    }
+    let home = try { connect_cli_home()? } catch {
+        std.sys.IoError { .. } => {
+            connect_cli_err(json, "cannot locate the workspace home; set BLOODYAGENT_HOME")?
+            return
+        }
+    }
+    let pos = connect_cli_positional(rest.clone())
+    if sub == "list" {
+        connect_cli_list(home, json)?
+    } else if sub == "show" {
+        if pos.is_empty() {
+            connect_cli_err(json, "usage: bloody connect show NAME")?
+            std.sys.Process.exit(2)
+        }
+        connect_cli_show(home, pos[0].clone(), json)?
+    } else if sub == "add" {
+        connect_cli_add(home, pos, rest, json)?
+    } else if sub == "remove" {
+        connect_cli_remove(home, pos, json)?
+    } else {
+        connect_cli_err(json, "unknown connect command \"${skill_clean_line(sub.clone(), 40)}\". Run `bloody connect help`.")?
+        std.sys.Process.exit(2)
+    }
+}
