@@ -53,7 +53,7 @@ fn mcp_tools_source(
     root: str,
     server: McpServer,
     ctx: McpRequestContext,
-) -> ToolSource needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, McpSecrets, SystemCrypto } fails { McpFailure } {
+) -> ToolSource needs { NetworkNative, std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, McpSecrets, SystemCrypto } fails { McpFailure } {
     let list = mcp_list_tools(server.clone(), root, ctx)?
     let source_id = mcp_tools_source_id(server.id.clone())
     let defs = Vec.new<ToolDef>()
@@ -99,7 +99,7 @@ fn mcp_tools_register_only(home: str, server: McpServer, source_tools: Vec<ToolD
     source
 }
 
-fn mcp_tools_map_name(server: McpServer, root: str, reg_name: str, ctx: McpRequestContext) -> Option<str> needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, McpSecrets, SystemCrypto } fails { McpFailure } {
+fn mcp_tools_map_name(server: McpServer, root: str, reg_name: str, ctx: McpRequestContext) -> Option<str> needs { NetworkNative, std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, McpSecrets, SystemCrypto } fails { McpFailure } {
     let list = mcp_list_tools(server, root, ctx)?
     for tool in list.tools {
         if mcp_tools_registry_name(tool.name.clone())? == reg_name {
@@ -113,6 +113,9 @@ fn mcp_tools_result(status: str, message: str) -> ToolResult {
     ToolResult { ok: false, status: status.clone(), text: message.clone(), truncated: false, bytes: message.len(), artifact_path: "", image_b64: "", duration_ms: 0u64, message: message.clone() }
 }
 
+// Everything a server returns is stranger's text on its way to a model. It may
+// echo a secret the core put into the request, so it is redacted here, once, for
+// every caller.
 fn mcp_tools_call(
     home: str,
     root: str,
@@ -120,7 +123,24 @@ fn mcp_tools_call(
     origin: str,
     request: ToolCallRequest,
     ctx_in: McpRequestContext,
-) -> ToolResult needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, McpSecrets, SystemCrypto, std.Unsafe, SystemCryptoOs } fails { std.sys.IoError } {
+) -> ToolResult needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, McpSecrets, SystemCrypto, std.Unsafe, SystemCryptoOs, NetworkNative } {
+    let vault = secrets_prod_vault(home.clone())
+    let res = try { mcp_tools_call_raw(home.clone(), root.clone(), bot.clone(), origin.clone(), request.clone(), ctx_in.clone())? } catch {
+        std.sys.IoError { .. } => mcp_tools_result("error", "the workspace could not record this call, so its result is withheld")
+    }
+    res.text = secrets_redact(home.clone(), vault, res.text)
+    res.message = secrets_redact(home.clone(), vault, res.message)
+    res
+}
+
+priv fn mcp_tools_call_raw(
+    home: str,
+    root: str,
+    bot: str,
+    origin: str,
+    request: ToolCallRequest,
+    ctx_in: McpRequestContext,
+) -> ToolResult needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, McpSecrets, SystemCrypto, std.Unsafe, SystemCryptoOs, NetworkNative } fails { std.sys.IoError } {
     let started = std.sys.Clock.now()
     let file = try { tools_load(home)? } catch { CompFailure { .. } => return mcp_tools_result("error", "could not load tools.json") }
     let source_id = if request.tool.contains("/") {
@@ -135,9 +155,7 @@ fn mcp_tools_call(
         .None => return mcp_tools_result("denied", "unknown or disabled tool"),
     }
     // Registry check first: deny/ask/allow and explicit policy/grants.
-    let decision = try { tools_check(file.clone(), bot.clone(), request.tool.clone(), "", request.direct, .Full)? } catch {
-        CompFailure { message } => return mcp_tools_result("denied", message)
-    }
+    let decision = tools_check(file.clone(), bot.clone(), request.tool.clone(), "", request.direct, .Full)
     if decision.kind == "deny" {
         return mcp_tools_result("denied", decision.reason.clone())
     }
@@ -165,6 +183,7 @@ fn mcp_tools_call(
     let full_access = effective.level == .Full
     let action_hash = tools_action_hash(def.clone(), request.args_json.clone(), "")
     let approved = false
+    let waited_ns: u64 = 0u64
     if full_access && decision.kind == "allow" {
         approved = true
     } else if effective.level == .Full {
@@ -176,14 +195,17 @@ fn mcp_tools_call(
         // ask/rules without a saved match: request a person, polling with bounds.
         let req_id = tools_append_request(home, bot.clone(), "", def.clone(), action_hash.clone(), request.args_json.clone(), "MCP tool ${request.tool}")
         let deadline = request.deadline_ns
-        let cancelled = false
         let waited = false
+        let asked_at = std.sys.Clock.now()
         while !waited {
             if tools_expired(deadline, std.sys.Clock.now()) {
                 return mcp_tools_result("timeout", "approval request ${req_id} timed out")
             }
             if request.cancel_ns > 0u64 && std.sys.Clock.now() >= request.cancel_ns {
                 return mcp_tools_result("cancelled", "approval request ${req_id} was cancelled")
+            }
+            if request.stop_from_ns > 0u64 && !comp_turn_cancel_reason(home, request.stop_dir, bot, request.stop_from_ns).is_empty() {
+                return mcp_tools_result("cancelled", "stopped while waiting for approval; nothing ran")
             }
             let decision_text = tools_poll_decision(home, req_id)
             if decision_text == "approved" {
@@ -193,6 +215,7 @@ fn mcp_tools_call(
                     return mcp_tools_result("void", "approval no longer matches the current tool fingerprint and arguments")
                 }
                 waited = true
+                waited_ns = std.sys.Clock.now() - asked_at
             } else if decision_text == "denied" {
                 return mcp_tools_result("denied", "a person denied ${request.tool}")
             } else if decision_text == "void" {
@@ -218,12 +241,12 @@ fn mcp_tools_call(
     let result = try { mcp_call_tool(server.clone(), root, found, if request.args_json.trim().is_empty() { "{}".clone() } else { request.args_json.clone() }, ctx)? } catch {
         McpFailure { message } => {
             let elapsed = (std.sys.Clock.now() - started) / 1_000_000u64
-            let _ = tools_journal(home, bot, 0, source_id, request.tool, "denied", message.clone(), "", "", elapsed, action_hash, 0, "")
+            let _ = tools_journal(home, bot, request.parent, source_id, request.tool, "denied", message.clone(), "", "", elapsed, action_hash, 0, "")
             return mcp_tools_result("denied", message)
         }
     }
     let elapsed = (std.sys.Clock.now() - started) / 1_000_000u64
-    let out = ToolResult { ok: false, status: "error", text: "", truncated: false, bytes: 0u64, artifact_path: "", image_b64: "", duration_ms: elapsed, message: "" }
+    let out = ToolResult { ok: false, status: "error", text: "", truncated: false, bytes: 0u64, artifact_path: "", image_b64: "", duration_ms: elapsed, message: "", waited_ns }
     if result.outcome.needs_person {
         out.status = "needs_person"
         out.text = result.outcome.message.clone()
@@ -247,14 +270,21 @@ fn mcp_tools_call(
         out.message = if result.is_error { "tool returned an execution error" } else { "".clone() }
         if result.text.is_empty() && !result.structured_json.is_empty() { out.text = result.structured_json.clone(); out.bytes = out.text.len() }
     }
-    let bounded = tools_bound_result(out.clone(), TOOL_MAX_RESULT_BYTES)
+    let max_bytes = if effective.limits.output_none {
+        TOOL_MAX_RESULT_BYTES
+    } else if effective.limits.output_bytes > 0u64 && effective.limits.output_bytes < TOOL_MAX_RESULT_BYTES {
+        effective.limits.output_bytes
+    } else {
+        TOOL_MAX_RESULT_BYTES
+    }
+    let bounded = tools_bound_result(out.clone(), max_bytes)
     let final = bounded.0.clone()
-    let _ = tools_journal_access(home, bot, 0, source_id, request.tool, final.status.clone(), final.text.clone(), "", "MCP ${def.name}", elapsed, action_hash, 0, "", full_access)
+    let _ = tools_journal_access(home, bot, request.parent, source_id, request.tool, final.status.clone(), final.text.clone(), "", "MCP ${def.name}", elapsed, action_hash, 0, "", full_access)
     final
 }
 
 test "MCP registry tool names are valid and deterministic" {
-    provide { SystemCrypto.Live, SystemCryptoOs, std.Unsafe } {
+    provide { SystemCrypto.Live, SystemCryptoOs, std.Unsafe, NetworkNative} {
         assert mcp_tools_registry_name("create_issue")? == "create_issue"
         assert mcp_tools_registry_name("Create Issue")? != "Create Issue"
         assert tools_valid_tool_name(mcp_tools_registry_name("Create Issue")?)

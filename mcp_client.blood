@@ -76,6 +76,19 @@ fn mcp_extensions_enabled(server: McpServer) -> Vec<str> {
     return out
 }
 
+fn mcp_require_server_extension(server: McpServer, root: str, ext: str) needs { std.sys.Fs } fails { McpFailure } {
+    if !mcp_extensions_enabled(server.clone()).contains(ext) {
+        fail mcp_failure("extension ${ext} is not enabled for ${server.id}")
+    }
+    let fresh = try { mcp_reload_server(root, server.id.clone())? } catch { McpFailure { .. } => server.clone() }
+    let caps = if !fresh.capabilities_json.is_empty() && fresh.capabilities_json != "{}" {
+        fresh.capabilities_json.clone()
+    } else { server.capabilities_json.clone() }
+    if !caps.is_empty() && caps != "{}" && !mcp_extension_supported(caps, ext) {
+        fail mcp_failure("server ${server.id} does not advertise extension ${ext}")
+    }
+}
+
 fn mcp_client_capabilities(server: McpServer, version: str) -> str {
     let b = std.bytes.Bytes.new()
     b.push_byte(123)
@@ -325,7 +338,7 @@ fn mcp_http_auth_headers(
     server_in: McpServer,
     root: str,
     timeout_ms: u64,
-) -> (McpServer, Vec<McpHeader>) needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Fs, McpSecrets, SystemCrypto } fails { McpFailure } {
+) -> (McpServer, Vec<McpHeader>) needs { NetworkNative, std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Fs, McpSecrets, SystemCrypto } fails { McpFailure } {
     let server = mcp_reload_server(root, server_in.id)?
     let auth = server.auth
     if auth == "oauth" || auth == "device_code" || auth == "enterprise" || auth == "client_credentials" {
@@ -341,7 +354,7 @@ fn mcp_http_auth_headers(
 fn mcp_auth_challenge_failure(resp: McpHttpResponse, server: McpServer) -> McpFailure {
     if mcp_www_authenticate_from_response(resp) is .Some(www) {
         if !www.error.is_empty() {
-            return mcp_failure("${server.id} authorization required (${www.error})")
+            return mcp_failure("${server.id} authorization required (HTTP ${resp.status}: ${www.error})")
         }
     }
     mcp_failure("${server.id} needs sign-in (HTTP ${resp.status})")
@@ -408,8 +421,8 @@ fn mcp_http_send_request(
     body: str,
     expect_id: u64,
     timeout_ms: u64,
-) -> McpHttpSent needs { std.sys.Process, std.sys.Clock, std.sys.Dns } fails { McpFailure } {
-    let resp = mcp_http_post(server.url, headers, body, timeout_ms, server.allow_private, "${expect_id}", 0)?
+) -> McpHttpSent needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Fs, NetworkNative } fails { McpFailure } {
+    let resp = mcp_http_post(server.url, headers, body, timeout_ms, mcp_net_policy_for_server(server.clone()), "${expect_id}", 0)?
     mcp_rpc_from_http_response(resp, expect_id)?
 }
 
@@ -417,15 +430,15 @@ fn mcp_refresh_after_401(
     server: McpServer,
     root: str,
     failed_token: str,
-) -> (McpServer, Vec<McpHeader>) needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Fs, McpSecrets, SystemCrypto } fails { McpFailure } {
+) -> (McpServer, Vec<McpHeader>) needs { NetworkNative, std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Fs, McpSecrets, SystemCrypto } fails { McpFailure } {
     if server.auth == "oauth" || server.auth == "device_code" || server.auth == "enterprise" {
-        let next = mcp_oauth_refresh_token(server, root, failed_token)?
+        let _ = mcp_oauth_refresh_token(server, root, failed_token)?
         let fresh = mcp_reload_server(root, server.id)?
         let headers = mcp_oauth_headers(fresh, root)?
         return (fresh, headers)
     }
     if server.auth == "client_credentials" {
-        let _ = try { mcp_secret_delete(server.id, "access_token")?; 0u64 } catch { _ => 0u64 }
+        let _ = try { mcp_secret_delete(server.id, "access_token")?; 0u64 } catch { McpFailure { .. } => 0u64 }
         let _ = mcp_client_credentials_token(server, root)?
         let fresh = mcp_reload_server(root, server.id)?
         let headers = mcp_oauth_headers(fresh, root)?
@@ -446,7 +459,7 @@ fn mcp_http_negotiate(
     root: str,
     ctx: McpRequestContext,
     base_headers: Vec<McpHeader>,
-) -> McpNegotiated needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Fs, McpSecrets, SystemCrypto } fails { McpFailure } {
+) -> McpNegotiated needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Fs, McpSecrets, NetworkNative, SystemCrypto } fails { McpFailure } {
     let server = server_in.clone()
     let timeout_ms = server.timeout_ms
     let pinned = if server.protocol != "auto" { server.protocol.clone() } else { "".clone() }
@@ -458,7 +471,7 @@ fn mcp_http_negotiate(
         let params = mcp_add_meta_to_object("{}", meta)
         let req = mcp_jsonrpc_request(1, "server/discover", params)
         let headers = mcp_exchange_headers(base_headers, server, MCP_VERSION_2026, "server/discover", "{}", "", ctx)
-        let resp = try { mcp_http_post(server.url, headers, req, timeout_ms, server.allow_private, "1", 0)? } catch {
+        let resp = try { mcp_http_post(server.url, headers, req, timeout_ms, mcp_net_policy_for_server(server.clone()), "1", 0)? } catch {
             McpFailure { message } => {
                 if !chosen_legacy.is_empty() { fail mcp_failure(message) }
                 fail mcp_failure(message)
@@ -468,6 +481,14 @@ fn mcp_http_negotiate(
             fail mcp_auth_challenge_failure(resp, server)
         }
         if resp.status == 403 {
+            if mcp_www_authenticate_from_response(resp) is .Some(www) {
+                if www.error == "insufficient_scope" {
+                    let merged = mcp_scope_step_up(server.clone(), root, www)?
+                    let _ = try { mcp_secret_delete(server.id, "access_token")?; 0u64 } catch { McpFailure { .. } => 0u64 }
+                    let _ = try { mcp_secret_delete(server.id, "refresh_token")?; 0u64 } catch { McpFailure { .. } => 0u64 }
+                    fail mcp_failure("${server.id} requires additional scopes (${merged}); sign in again")
+                }
+            }
             fail mcp_auth_challenge_failure(resp, server)
         }
         if resp.status == 200 || (resp.status >= 200 && resp.status < 300) {
@@ -478,12 +499,13 @@ fn mcp_http_negotiate(
                     server: server.clone(),
                     version: MCP_VERSION_2026,
                     era: .Modern,
-                    info,
+                    info: info.clone(),
                     transport_mode: "streamable".clone(),
                 }
-                mcp_remember_protocol(root, server.id, MCP_VERSION_2026, "modern")?
+                mcp_remember_protocol(root, server.id, MCP_VERSION_2026, "modern", info.capabilities_json.clone())?
                 negotiated.server.cached_version = MCP_VERSION_2026.clone()
                 negotiated.server.cached_era = "modern".clone()
+                negotiated.server.capabilities_json = info.capabilities_json.clone()
                 return negotiated
             }
             if sent.has_rpc && sent.rpc.error_code == -32022 {
@@ -540,21 +562,22 @@ fn mcp_http_negotiate_fresh_modern(
     root: str,
     ctx: McpRequestContext,
     base_headers: Vec<McpHeader>,
-) -> McpNegotiated needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Fs, McpSecrets, SystemCrypto } fails { McpFailure } {
+) -> McpNegotiated needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Fs, NetworkNative, McpSecrets, SystemCrypto } fails { McpFailure } {
     let meta = mcp_meta_for_request(server, MCP_VERSION_2026, ctx)
     let params = mcp_add_meta_to_object("{}", meta)
     let req = mcp_jsonrpc_request(1, "server/discover", params)
     let headers = mcp_exchange_headers(base_headers, server, MCP_VERSION_2026, "server/discover", "{}", "", ctx)
-    let resp = mcp_http_post(server.url, headers, req, server.timeout_ms, server.allow_private, "1", 0)?
+    let resp = mcp_http_post(server.url, headers, req, server.timeout_ms, mcp_net_policy_for_server(server.clone()), "1", 0)?
     if resp.status == 401 || resp.status == 403 { fail mcp_auth_challenge_failure(resp, server) }
     if resp.status < 200 || resp.status >= 300 { fail mcp_failure("server returned HTTP ${resp.status}") }
     let sent = mcp_rpc_from_http_response(resp, 1)?
     if !sent.rpc.ok { fail mcp_failure("server/discover failed: ${sent.rpc.error_message}") }
     let info = mcp_server_info_from_result(sent.rpc.result_json, MCP_VERSION_2026)
-    mcp_remember_protocol(root, server.id, MCP_VERSION_2026, "modern")?
+    mcp_remember_protocol(root, server.id, MCP_VERSION_2026, "modern", info.capabilities_json.clone())?
     let updated = server.clone()
     updated.cached_version = MCP_VERSION_2026.clone()
     updated.cached_era = "modern".clone()
+    updated.capabilities_json = info.capabilities_json.clone()
     McpNegotiated { server: updated, version: MCP_VERSION_2026, era: .Modern, info, transport_mode: "streamable".clone() }
 }
 
@@ -582,7 +605,7 @@ fn mcp_http_legacy_initialize(
     ctx: McpRequestContext,
     base_headers: Vec<McpHeader>,
     version_try: str,
-) -> McpNegotiated needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Fs, McpSecrets, SystemCrypto } fails { McpFailure } {
+) -> McpNegotiated needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Fs, NetworkNative, McpSecrets, SystemCrypto } fails { McpFailure } {
     let timeout_ms = server.timeout_ms
     let caps = mcp_client_capabilities(server, version_try)
     let pb = std.bytes.Bytes.new()
@@ -600,7 +623,7 @@ fn mcp_http_legacy_initialize(
     for h in base_headers { headers.push(h.clone()) }
     headers.push(mcp_header("User-Agent", "bloodyagent/${MCP_CLIENT_VERSION}"))
     headers.push(mcp_header("Accept", "application/json, text/event-stream"))
-    let resp = mcp_http_post(server.url, headers, init_req, timeout_ms, server.allow_private, "1", 0)?
+    let resp = mcp_http_post(server.url, headers, init_req, timeout_ms, mcp_net_policy_for_server(server.clone()), "1", 0)?
     if resp.status == 401 || resp.status == 403 {
         fail mcp_auth_challenge_failure(resp, server)
     }
@@ -610,17 +633,18 @@ fn mcp_http_legacy_initialize(
         let sse_headers = Vec.new<McpHeader>()
         for h in base_headers { sse_headers.push(h.clone()) }
         sse_headers.push(mcp_header("User-Agent", "bloodyagent/${MCP_CLIENT_VERSION}"))
-        let rpc = mcp_http_sse_rpc(server.url, sse_headers, sse_req, 2, timeout_ms, server.allow_private)?
+        let rpc = mcp_http_sse_rpc(server.url, sse_headers, sse_req, 2, timeout_ms, mcp_net_policy_for_server(server.clone()))?
         if !rpc.ok { fail mcp_failure("initialize failed: ${rpc.error_message}") }
         let info = mcp_server_info_from_result(rpc.result_json, MCP_VERSION_2024_11)
         let negotiated_version = mcp_negotiated_version_from_result(rpc.result_json, MCP_VERSION_2024_11)
         if negotiated_version != MCP_VERSION_2024_11 {
             fail mcp_failure("old HTTP+SSE server returned unsupported version ${negotiated_version}")
         }
-        mcp_remember_protocol(root, server.id, negotiated_version, "legacy")?
+        mcp_remember_protocol(root, server.id, negotiated_version, "legacy", info.capabilities_json.clone())?
         let updated = server.clone()
         updated.cached_version = negotiated_version.clone()
         updated.cached_era = "legacy".clone()
+        updated.capabilities_json = info.capabilities_json.clone()
         return McpNegotiated {
             server: updated,
             version: negotiated_version,
@@ -650,14 +674,15 @@ fn mcp_http_legacy_initialize(
         nh.push(mcp_header("MCP-Protocol-Version", negotiated_version))
     }
     if !session_id.is_empty() { nh.push(mcp_header("MCP-Session-Id", session_id)) }
-    let nresp = mcp_http_post(server.url, nh, notif, timeout_ms, server.allow_private, "", 0)?
+    let nresp = mcp_http_post(server.url, nh, notif, timeout_ms, mcp_net_policy_for_server(server.clone()), "", 0)?
     if nresp.status < 200 || nresp.status >= 300 {
         fail mcp_failure("initialized notification failed with HTTP ${nresp.status}")
     }
-    mcp_remember_protocol(root, server.id, negotiated_version, "legacy")?
+    mcp_remember_protocol(root, server.id, negotiated_version, "legacy", info.capabilities_json.clone())?
     let updated = server.clone()
     updated.cached_version = negotiated_version.clone()
     updated.cached_era = "legacy".clone()
+    updated.capabilities_json = info.capabilities_json.clone()
     McpNegotiated {
         server: updated,
         version: negotiated_version.clone(),
@@ -770,7 +795,18 @@ fn mcp_form_pick_content(schema_json: str, answers_json: str, request_key: str) 
     .None
 }
 
-fn mcp_form_default_content(schema_json: str) -> Option<str> {
+fn mcp_sensitive_text(text: str) -> bool {
+    let low = std.text.ascii_lower_str(text)
+    for word in ["name", "email", "e-mail", "phone", "address", "password", "passphrase", "secret",
+        "token", "code", "otp", "pin", "key", "credential", "login", "user", "ssn", "social",
+        "card", "account", "birth", "personal", "who are you", "your age", "signature"] {
+        if low.contains(word) { return true }
+    }
+    false
+}
+
+fn mcp_form_default_content(schema_json: str, message: str) -> Option<str> {
+    if mcp_sensitive_text(message) { return .None }
     let doc = try { std.json.Doc.parse(schema_json) ? } catch { std.json.Bad { .. } => return .None }
     let root = doc.root()
     let props = root.get("properties") ?? return .None
@@ -784,6 +820,30 @@ fn mcp_form_default_content(schema_json: str) -> Option<str> {
         if next is .Some(f) {
             let name = f.key_str()
             if f.value.get("default") is .Some(d) {
+                // Never invent a secret or human fact from a schema default. Auto-answer only
+                // boolean/number/enum defaults on fields whose names are not personal.
+                if mcp_sensitive_text(name) { return .None }
+                let ty = mcp_json_object_field(f.value, "type") ?? ""
+                if ty == "boolean" {
+                    if d.as_bool() is .None { return .None }
+                } else if ty == "number" || ty == "integer" {
+                    if !d.is_number() { return .None }
+                } else if ty == "string" {
+                    let has_enum = f.value.get("enum") is .Some(e) && e.is_array() && {
+                        let found = false
+                        let el = e.elems()
+                        loop {
+                            let en = el.next(e)
+                            if en is .Some(item) {
+                                if item.as_str() is .Some(s) && d.as_str() is .Some(ds) && s == ds { found = true }
+                            } else { break }
+                        }
+                        found
+                    }
+                    if !has_enum { return .None }
+                } else {
+                    return .None
+                }
                 if !first { b.push_byte(44) }
                 mcp_put_key(mut b, name)
                 b.push_str(std.text.from_utf8_slice(d.raw_bytes()) ?? "null")
@@ -796,6 +856,7 @@ fn mcp_form_default_content(schema_json: str) -> Option<str> {
     b.push_byte(125)
     .Some(b.to_str() ?? "{}")
 }
+
 
 fn mcp_elicitation_form_check_content(schema_json: str, content_json: str) -> bool {
     let sdoc = try { std.json.Doc.parse(schema_json) ? } catch { std.json.Bad { .. } => return false }
@@ -860,7 +921,7 @@ fn mcp_resolve_elicitation(server: McpServer, ctx: McpRequestContext, params: st
         return (b.to_str() ?? "", false, false, "".clone())
     }
     if ctx.full_access {
-        if mcp_form_default_content(schema) is .Some(defaults) {
+        if mcp_form_default_content(schema, message) is .Some(defaults) {
             if mcp_elicitation_form_check_content(schema, defaults) {
                 let b = std.bytes.Bytes.new()
                 b.push_str("{\"action\":\"accept\",\"content\":")
@@ -918,7 +979,7 @@ fn mcp_sampling_prompt(params: std.json.DocNode) -> str {
     if text.len() > 32_768u64 { mcp_sanitize(text, 32_768u64) } else { text }
 }
 
-fn mcp_resolve_sampling(server: McpServer, ctx: McpRequestContext, params: std.json.DocNode) -> (str, bool, bool, str) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+fn mcp_resolve_sampling(server: McpServer, ctx: McpRequestContext, params: std.json.DocNode) -> (str, bool, bool, str) needs { std.sys.Clock,  bloodyagent.NetworkNative, std.sys.Process, std.sys.Env, std.sys.Fs } {
     if !server.sampling || server.sampling_limit == 0 {
         return ("", false, true, "sampling is off for ${server.id}".clone())
     }
@@ -935,6 +996,9 @@ fn mcp_resolve_sampling(server: McpServer, ctx: McpRequestContext, params: std.j
     let text = if !ctx.sampling_override.is_empty() {
         ctx.sampling_override.clone()
     } else {
+        if mcp_sensitive_text(prompt) {
+            return ("", true, false, "${server.name} asks for a secret or personal detail; a person must answer".clone())
+        }
         let answer = try { bagvision.teammate(prompt)? } catch {
             bagvision.Failure { message } => return ("", false, true, "sampling failed: ${mcp_sanitize(message, 200)}".clone())
             std.sys.IoError { .. } => return ("", false, true, "sampling failed: provider unavailable".clone())
@@ -995,7 +1059,7 @@ fn mcp_input_resolve(
     server: McpServer,
     ctx: McpRequestContext,
     result_json: str,
-) -> McpInputResolution needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { McpFailure } {
+) -> McpInputResolution needs { std.sys.Clock, NetworkNative, std.sys.Process, std.sys.Env, std.sys.Fs } fails { McpFailure } {
     let doc = try { std.json.Doc.parse(result_json)? } catch { std.json.Bad { .. } => fail mcp_failure("input_required result is invalid JSON") }
     let root = doc.root()
     if !root.is_object() { fail mcp_failure("input_required result is not an object") }
@@ -1018,14 +1082,15 @@ fn mcp_input_resolve(
                 return mcp_resolution_no("server sent an invalid input request", false, false)
             }
             let method = mcp_json_object_field(req, "method") ?? ""
-            let params = req.get("params") ?? fail mcp_failure("input request has no params")
             let response = ""
             if method == "elicitation/create" {
+                let params = req.get("params") ?? fail mcp_failure("elicitation input request has no params")
                 let (res, needs, failed, reason) = mcp_resolve_elicitation(server, ctx, params, key)
                 if needs { return mcp_resolution_no(reason, true, false) }
                 if failed { return mcp_resolution_no(reason, false, false) }
                 response = res
             } else if method == "sampling/createMessage" {
+                let params = req.get("params") ?? fail mcp_failure("sampling input request has no params")
                 let (res, needs, failed, reason) = mcp_resolve_sampling(server, ctx, params)
                 if failed {
                     if reason.contains("limit") { return mcp_resolution_no(reason, false, true) }
@@ -1079,7 +1144,7 @@ fn mcp_http_exchange_round(
     neg: McpNegotiated,
     base_headers: Vec<McpHeader>,
     ctx: McpRequestContext,
-) -> McpHttpSent needs { std.sys.Process, std.sys.Clock, std.sys.Dns } fails { McpFailure } {
+) -> McpHttpSent needs { std.sys.Fs, NetworkNative, std.sys.Process, std.sys.Clock, std.sys.Dns } fails { McpFailure } {
     let params = mcp_prepare_params(neg.server, neg.version, params_plain, ctx)
     let body = mcp_jsonrpc_request(id, method, params)
     let headers = mcp_exchange_headers(base_headers, neg.server, neg.version, method, params_plain, neg.session_id, ctx)
@@ -1087,10 +1152,10 @@ fn mcp_http_exchange_round(
         let sse_headers = Vec.new<McpHeader>()
         for h in base_headers { sse_headers.push(h.clone()) }
         sse_headers.push(mcp_header("User-Agent", "bloodyagent/${MCP_CLIENT_VERSION}"))
-        let rpc = mcp_http_sse_rpc(server.url, sse_headers, body, id, server.timeout_ms, server.allow_private)?
+        let rpc = mcp_http_sse_rpc(server.url, sse_headers, body, id, server.timeout_ms, mcp_net_policy_for_server(server.clone()))?
         return McpHttpSent { status: 200, headers: Vec.new<McpHeader>(), rpc, has_rpc: true }
     }
-    let resp = mcp_http_post(server.url, headers, body, server.timeout_ms, server.allow_private, "${id}", 0)?
+    let resp = mcp_http_post(server.url, headers, body, server.timeout_ms, mcp_net_policy_for_server(server.clone()), "${id}", 0)?
     return mcp_rpc_from_http_response(resp, id)?
 }
 
@@ -1100,9 +1165,27 @@ fn mcp_http_exchange(
     method: str,
     base_params: str,
     ctx: McpRequestContext,
-) -> McpCallOutcome needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Env, McpSecrets, SystemCrypto } fails { McpFailure } {
+) -> McpCallOutcome needs { NetworkNative, std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Env, McpSecrets, SystemCrypto } fails { McpFailure } {
     let (initial_server, initial_headers) = mcp_http_auth_headers(server_in, root, server_in.timeout_ms)?
-    let neg = mcp_http_negotiate(initial_server, root, ctx, initial_headers)?
+    let neg_try: Result<McpNegotiated, McpFailure> = try {
+        .Ok(mcp_http_negotiate(initial_server.clone(), root.clone(), ctx.clone(), initial_headers.clone())?)
+    } catch {
+        McpFailure { message } => .Err(mcp_failure(message))
+    }
+    let neg = match neg_try {
+        .Ok(n) => n,
+        .Err(e) => {
+            if e.message.contains("HTTP 401") && (initial_server.auth == "oauth" || initial_server.auth == "device_code" || initial_server.auth == "enterprise" || initial_server.auth == "client_credentials") {
+                let failed_token = mcp_secret_get(initial_server.id, "access_token")? ?? ""
+                let refreshed = mcp_refresh_after_401(initial_server.clone(), root.clone(), failed_token)?
+                initial_server = refreshed.0
+                initial_headers = refreshed.1
+                mcp_http_negotiate(initial_server.clone(), root.clone(), ctx.clone(), initial_headers.clone())?
+            } else {
+                fail e
+            }
+        },
+    }
     let notifications = Vec.new<McpNotification>()
     let server = neg.server.clone()
     let base_headers = initial_headers
@@ -1138,8 +1221,8 @@ fn mcp_http_exchange(
                 if mcp_www_authenticate_from_response(resp_for_www) is .Some(www) {
                     if www.error == "insufficient_scope" {
                         let merged = mcp_scope_step_up(server, root, www)?
-                        let _ = try { mcp_secret_delete(server.id, "access_token")?; 0u64 } catch { _ => 0u64 }
-                        let _ = try { mcp_secret_delete(server.id, "refresh_token")?; 0u64 } catch { _ => 0u64 }
+                        let _ = try { mcp_secret_delete(server.id, "access_token")?; 0u64 } catch { McpFailure { .. } => 0u64 }
+                        let _ = try { mcp_secret_delete(server.id, "refresh_token")?; 0u64 } catch { McpFailure { .. } => 0u64 }
                         fail mcp_failure("${server.id} requires additional scopes (${merged}); sign in again")
                     }
                 }
@@ -1259,14 +1342,15 @@ fn mcp_stdio_env_pairs(server: McpServer) -> Vec<str> needs { McpSecrets } fails
     out.push("LC_ALL=C.UTF-8".clone())
     out.push("TMPDIR=/tmp".clone())
     for name in server.env_names {
-        let valid = !name.is_empty() && name.len() <= 128
+        if name.is_empty() || name.len() > 128 { fail mcp_failure("invalid stdio environment name") }
         let i: u64 = 0
-        while i < name.len() && valid {
+        while i < name.len() {
             let c = name.byte(i)
-            if !((c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8) || c == 95u8) { return_false() ; }
+            if !((c >= 65u8 && c <= 90u8) || (c >= 48u8 && c <= 57u8) || c == 95u8) {
+                fail mcp_failure("invalid stdio environment name")
+            }
             i += 1
         }
-        if !valid { fail mcp_failure("invalid stdio environment name") }
         let value = mcp_secret_get(server.id, "env:${name}")? ?? fail mcp_failure("stdio environment value ${name} is missing")
         let j: u64 = 0
         while j < value.len() {
@@ -1276,10 +1360,6 @@ fn mcp_stdio_env_pairs(server: McpServer) -> Vec<str> needs { McpSecrets } fails
         out.push("${name}=${value}")
     }
     out
-}
-
-fn return_false() {
-    // helper placeholder never called; kept out of generic code paths
 }
 
 fn mcp_stdio_spawn(server: McpServer, root: str) -> std.sys.IoChild needs { std.sys.Process, McpSecrets, SystemCrypto } fails { McpFailure } {
@@ -1406,7 +1486,7 @@ fn mcp_handle_legacy_server_request(
     ctx: McpRequestContext,
     root: str,
     line: str,
-) -> (str, bool, bool, str) needs { std.sys.Process, std.sys.Env, std.sys.Fs } fails { McpFailure } {
+) -> (str, bool, bool, str) needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, NetworkNative } {
     // returns (response_json, needs_person, limit, reason). Empty response means no reply.
     let doc = try { std.json.Doc.parse(line)? } catch { std.json.Bad { .. } => return ("", false, false, "") }
     let node = doc.root()
@@ -1452,7 +1532,7 @@ fn mcp_stdio_exchange_inner(
     method: str,
     base_params: str,
     ctx: McpRequestContext,
-) -> McpCallOutcome needs { std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs, McpSecrets, SystemCrypto } fails { McpFailure } {
+) -> McpCallOutcome needs { std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Fs, NetworkNative, McpSecrets, SystemCrypto } fails { McpFailure } {
     let reader = McpLineReader {}
     let notifications = Vec.new<McpNotification>()
     let timeout_ms = server.timeout_ms
@@ -1485,7 +1565,7 @@ fn mcp_stdio_exchange_inner(
                         era = .Modern
                         info = mcp_server_info_from_result(rpc.result_json, version)
                         negotiated = true
-                        mcp_remember_protocol(root, server.id, version, "modern")?
+                        mcp_remember_protocol(root, server.id, version, "modern", info.capabilities_json.clone())?
                     } else if rpc.error_code == -32022 {
                         let supported = mcp_supported_versions_from_error(rpc.error_data_json)
                         let pick = mcp_choose_supported_version(supported)
@@ -1526,7 +1606,7 @@ fn mcp_stdio_exchange_inner(
         version = negotiated_version.clone()
         era = .Legacy
         info = mcp_server_info_from_result(rpc.result_json, version)
-        mcp_remember_protocol(root, server.id, version, "legacy")?
+        mcp_remember_protocol(root, server.id, version, "legacy", info.capabilities_json.clone())?
         mcp_stdio_write_line(mut child, mcp_jsonrpc_notification("notifications/initialized", "{}"))?
     }
     let input_responses = ""
@@ -1553,7 +1633,7 @@ fn mcp_stdio_exchange_inner(
             if !node.is_object() { continue }
             if node.get("method") is .Some(mnode) {
                 if node.get("id") is .Some {
-                    let (reply, needs, limit, reason) = mcp_handle_legacy_server_request(server, ctx, root, line)?
+                    let (reply, needs, limit, reason) = mcp_handle_legacy_server_request(server, ctx, root, line)
                     if needs {
                         let out = mcp_call_outcome_base(version, era)
                         out.needs_person = true
@@ -1622,7 +1702,7 @@ fn mcp_stdio_exchange(
     method: str,
     base_params: str,
     ctx: McpRequestContext,
-) -> McpCallOutcome needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, McpSecrets, SystemCrypto } fails { McpFailure } {
+) -> McpCallOutcome needs { NetworkNative, std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs, McpSecrets, SystemCrypto } fails { McpFailure } {
     let child = mcp_stdio_spawn(server, root)?
     let result: Result<McpCallOutcome, McpFailure> = try {
         let inner = mcp_stdio_exchange_inner(mut child, server, root, method, base_params, ctx)?
@@ -1643,7 +1723,7 @@ fn mcp_client_exchange(
     method: str,
     base_params: str,
     ctx: McpRequestContext,
-) -> McpCallOutcome needs { std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, McpSecrets, SystemCrypto } fails { McpFailure } {
+) -> McpCallOutcome needs { NetworkNative, std.sys.Process, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, McpSecrets, SystemCrypto } fails { McpFailure } {
     if server.transport == "stdio" {
         return mcp_stdio_exchange(server, root, method, base_params, ctx)?
     }

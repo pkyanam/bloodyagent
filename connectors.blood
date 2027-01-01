@@ -283,10 +283,22 @@ fn connectors_added_save(home: str, file: ConnectorFile) needs { std.sys.Fs } fa
     }
 }
 
-fn connectors_added_lock(home: str) -> std.sys.Fs.Lock needs { std.sys.Fs, std.sys.Clock } fails { ConnectorError } {
+fn connectors_added_lock(home: str) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { ConnectorError } {
     try { std.sys.Fs.lock_path(connectors_added_path(home.clone()))? } catch {
         std.sys.IoError { .. } => fail connector_fail("your connectors file is busy; try again"),
     }
+}
+
+fn connector_mcp_server(add: ConnectorAdded) -> McpServer {
+    let server = McpServer { id: add.id.clone(), name: add.name.clone(), source: "connector:${add.recipe}" }
+    if add.endpoint.starts_with("stdio:") {
+        server.transport = "stdio"
+        for part in add.endpoint[6..].trim().split(" ") { if !part.is_empty() { server.command.push(part.clone()) } }
+    } else {
+        server.url = add.endpoint.clone()
+    }
+    server.auth = if add.auth.starts_with("oauth") { "oauth" } else if add.auth == "apikey" { "api_key" } else { "none" }
+    server
 }
 
 fn connector_source_id(instance: str) -> str {
@@ -397,7 +409,7 @@ fn connect_cli_positional(args: Vec<str>) -> Vec<str> {
     out
 }
 
-fn connect_cli_list(home: str, json: bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+fn connect_cli_list(home: str, json: bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
     let recipes = try { connectors_load()? } catch {
         ConnectorError { message } => {
             connect_cli_err(json, message)?
@@ -430,7 +442,7 @@ fn connect_cli_list(home: str, json: bool) needs { std.sys.Stdio, std.sys.Fs, st
     connect_cli_out(s)?
 }
 
-fn connect_cli_show(home: str, name: str, json: bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+fn connect_cli_show(home: str, name: str, json: bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
     let recipes = try { connectors_load()? } catch {
         ConnectorError { message } => {
             connect_cli_err(json, message)?
@@ -571,10 +583,21 @@ fn connect_cli_add(home: str, pos: Vec<str>, rest: Vec<str>, json: bool) needs {
             return
         }
     }
-    // Enabling for bots is a per-bot grant in the one registry, at Ask.
+    // The recipe becomes an MCP server with the same id: that is what connects,
+    // signs in and is called. Its tools start on Ask for the bots named here.
+    let root = "${home}/mcp"
+    try {
+        mcp_upsert_server(root, connector_mcp_server(add))?
+        for b in bots { mcp_set_bot_enabled(root, b, add.id, true)? }
+    } catch {
+        McpFailure { message } => {
+            connect_cli_err(json, "could not set up the connection: ${message}")?
+            std.sys.Process.exit(2)
+        }
+    }
     let granted: Vec<str> = []
     for b in bots.clone() {
-        let res = try { tools_set_grant(home.clone(), b.clone(), connector_source_id(add.id.clone()), "ask".clone())? } catch {
+        let res = try { tools_set_grant(home.clone(), b.clone(), mcp_tools_source_id(add.id.clone()), "ask".clone())? } catch {
             CompFailure { message } => {
                 connect_cli_err(json, "could not grant the connector: ${message}")?
                 std.sys.Process.exit(2)
@@ -589,17 +612,18 @@ fn connect_cli_add(home: str, pos: Vec<str>, rest: Vec<str>, json: bool) needs {
     } else {
         let s = "Added ${add.name} (${add.id}) → ${add.endpoint}\n"
         if granted.is_empty() {
-            s.push("  Not granted to any bot yet. Grant it in settings (per-bot grant on connector:${add.id} at Ask).\n")
+            s.push("  No bot may use it yet: bloody mcp enable ${add.id} --bot NAME\n")
         } else {
-            s.push("  Granted at Ask to: ${std.text.join(granted, ", ")}. Sign-in happens through the MCP client; tools start on Ask.\n")
+            s.push("  ${std.text.join(granted, ", ")} may use it and asks you each time.\n")
         }
+        s.push("  Next: ${if add.auth.starts_with("none") { "" } else { "bloody mcp login ${add.id}, then " }}bloody mcp tools ${add.id} --approve\n")
         let where = if add.endpoint.starts_with("https://") { "tool calls and arguments go to ${add.endpoint}." } else { "this local server runs on the shared computer." }
         s.push("  What leaves the Mac: ${where}\n")
         connect_cli_out(s)?
     }
 }
 
-fn connect_cli_remove(home: str, pos: Vec<str>, json: bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+fn connect_cli_remove(home: str, pos: Vec<str>, json: bool) needs { McpSecrets, std.sys.Stdio, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     if pos.is_empty() {
         connect_cli_err(json, "usage: bloody connect remove NAME")?
         std.sys.Process.exit(2)
@@ -637,7 +661,8 @@ fn connect_cli_remove(home: str, pos: Vec<str>, json: bool) needs { std.sys.Stdi
     }
     // Revoke its grants and drop any registered tools for it. A failure here
     // would leave the connector's grants behind, so it is reported, not ignored.
-    let unregistered = try { tools_remove_source(home.clone(), connector_source_id(id.clone()))?; true } catch { CompFailure { .. } => false }
+    let root = "${home}/mcp"
+    let unregistered = try { tools_remove_source(home.clone(), connector_source_id(id.clone()))?; tools_remove_source(home.clone(), mcp_tools_source_id(id.clone()))?; let _ = mcp_remove_server(root, id)?; true } catch { CompFailure { .. } | McpFailure { .. } => false }
     if !unregistered {
         connect_cli_err(json, "removed ${id} from your list, but its tool grants could not be revoked; check the registry file")?
         std.sys.Process.exit(2)
@@ -645,11 +670,11 @@ fn connect_cli_remove(home: str, pos: Vec<str>, json: bool) needs { std.sys.Stdi
     if json {
         connect_cli_out("{\"command\":\"connect.remove\",\"ok\":true,\"id\":${std.json.encode(id)}}\n")?
     } else {
-        connect_cli_out("Removed ${id} and revoked its bot grants. Sign-in tokens for it are removed in the MCP client.\n")?
+        connect_cli_out("Removed ${id}, its access for every bot, and its saved sign-in.\n")?
     }
 }
 
-fn connect_cli(args: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+fn connect_cli(args: Vec<str>) needs { McpSecrets, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
     let sub = args.get_cloned(1).unwrap_or("".clone())
     let rest = if args.len() > 2u64 { args[2..].to_vec() } else { Vec.new<str>() }
     let flags = connect_cli_flags(rest.clone())

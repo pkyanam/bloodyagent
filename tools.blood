@@ -84,6 +84,7 @@ struct ToolResult {
     image_b64: str = "",
     duration_ms: u64 = 0u64,
     message: str = "",
+    waited_ns: u64 = 0u64,      // spent waiting for a person
 }
 
 struct ToolCallRequest {
@@ -93,6 +94,9 @@ struct ToolCallRequest {
     direct: bool = true,
     deadline_ns: u64 = 0u64,
     cancel_ns: u64 = 0u64,
+    parent: u64 = 0u64,         // the message this call belongs to
+    stop_from_ns: u64 = 0u64,   // also stop waiting when the turn is stopped
+    stop_dir: str = "",
 }
 
 fn tools_valid_level(level: str) -> bool {
@@ -636,7 +640,7 @@ fn tools_rule_matches(rule: ToolRule, bot: str, tool_id: str, command: str, dire
 // extra_ceiling lets a source add its own cap (for the computer source: the
 // strictest of computer workspace policy, the bot's grant for that computer
 // and the provider policy). Returns allow, ask or deny.
-fn tools_check(file: ToolsFile, bot: str, tool_id: str, command: str, direct: bool, extra_ceiling: Perm) -> PermDecision fails { CompFailure } {
+fn tools_check(file: ToolsFile, bot: str, tool_id: str, command: str, direct: bool, extra_ceiling: Perm) -> PermDecision {
     let def = match tools_find_in(file.clone(), tool_id.clone()) {
         .Some(d) => d
         .None => return perm_decision("deny", "unknown or disabled tool: ${boat_sanitize_inline(tool_id.clone(), 80)}"),
@@ -775,7 +779,7 @@ fn tools_action_hash(def: ToolDef, canonical_args: str, extra: str) -> str {
 // Polls the approval decision for a request id: pending, approved, denied or
 // void. An approval counts only when computer, tool and action hash match the
 // stored request exactly.
-fn tools_poll_decision(home: str, req_id: u64) -> str needs { std.sys.Fs, std.sys.Clock } {
+fn tools_poll_decision(home: str, req_id: u64) -> str needs { std.sys.Fs } {
     let path = try { journal_path(home)? } catch { std.sys.IoError { .. } => return "void" }
     let b = fresh_book()
     let lock = try { std.sys.Fs.lock_path(path)? } catch { std.sys.IoError { .. } => return "void" }
@@ -838,7 +842,7 @@ fn tools_append_request(home: str, bot: str, computer: str, def: ToolDef, action
 
 // True when the approval recorded in the journal still matches the current
 // tool definition (fingerprint) and exact action.
-fn tools_approval_binding_ok(home: str, req_id: u64, def: ToolDef, expected_hash: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+fn tools_approval_binding_ok(home: str, req_id: u64, def: ToolDef, expected_hash: str) -> bool needs { std.sys.Fs } {
     let path = try { journal_path(home)? } catch { std.sys.IoError { .. } => return false }
     let b = fresh_book()
     let lock = try { std.sys.Fs.lock_path(path)? } catch { std.sys.IoError { .. } => return false }
@@ -1018,51 +1022,51 @@ test "tools registry: per-bot grants by source, strictest ceiling and one check"
     ])?
     file.sources.push(off_disabled)
     // No grant: nothing external is on for a bot by accident.
-    let d0 = tools_check(file.clone(), "ivy", "mcp:github/create_issue", "", true, .Full)?
+    let d0 = tools_check(file.clone(), "ivy", "mcp:github/create_issue", "", true, .Full)
     assert d0.kind == "deny"
     // Grant default is Off for external sources; computer defaults to full.
     assert tools_grant_level(file.clone(), "ivy", "mcp:github") == .Off
     assert tools_grant_level(file.clone(), "ivy", "computer") == .Full
     file.grants.insert("ivy/mcp:github", "ask")
-    let d1 = tools_check(file.clone(), "ivy", "mcp:github/create_issue", "", true, .Full)?
+    let d1 = tools_check(file.clone(), "ivy", "mcp:github/create_issue", "", true, .Full)
     assert d1.kind == "ask"
     // Another bot is unaffected.
-    assert tools_check(file.clone(), "atlas", "mcp:github/create_issue", "", true, .Full)?.kind == "deny"
+    assert tools_check(file.clone(), "atlas", "mcp:github/create_issue", "", true, .Full).kind == "deny"
     // A disabled source is unknown even when granted.
     file.grants.insert("ivy/mcp:off", "full")
-    assert tools_check(file.clone(), "ivy", "mcp:off/run", "", true, .Full)?.kind == "deny"
+    assert tools_check(file.clone(), "ivy", "mcp:off/run", "", true, .Full).kind == "deny"
     // Full grant + ask tool level = ask (the tool's declared level is a floor).
     file.grants.insert("ivy/mcp:github", "full")
-    assert tools_check(file.clone(), "ivy", "mcp:github/create_issue", "", true, .Full)?.kind == "ask"
+    assert tools_check(file.clone(), "ivy", "mcp:github/create_issue", "", true, .Full).kind == "ask"
     // Workspace ceiling can lower it to off.
     let strict = file.clone()
     strict.policy = "off"
-    assert tools_check(strict, "ivy", "mcp:github/create_issue", "", true, .Full)?.kind == "deny"
+    assert tools_check(strict, "ivy", "mcp:github/create_issue", "", true, .Full).kind == "deny"
     // Watch as a workspace ceiling is not a usable registry tool level.
     let watch = file.clone()
     watch.policy = "watch"
-    assert tools_check(watch, "ivy", "mcp:github/create_issue", "", true, .Full)?.kind == "deny"
+    assert tools_check(watch, "ivy", "mcp:github/create_issue", "", true, .Full).kind == "deny"
     // Rules: exact simple command allowed, everything else asks.
     let ruled = file.clone()
     ruled.policy = "rules"
     ruled.grants.insert("ivy/mcp:github", "rules")
     ruled.grants.insert("ivy/computer", "rules")
     ruled.rules.push(ToolRule { bot: "ivy", tool: "computer/run_command", program: "pytest", args: ["-q", "tests"], direct_only: true })
-    let allow = tools_check(ruled.clone(), "ivy", "computer/run_command", "pytest -q tests", true, .Full)?
+    let allow = tools_check(ruled.clone(), "ivy", "computer/run_command", "pytest -q tests", true, .Full)
     assert allow.kind == "allow"
-    assert tools_check(ruled.clone(), "ivy", "computer/run_command", "pytest -q tests", false, .Full)?.kind == "ask"
-    assert tools_check(ruled.clone(), "ivy", "computer/run_command", "pytest -q tests; id", true, .Full)?.kind == "ask"
-    assert tools_check(ruled.clone(), "ivy", "mcp:github/get_issue", "", true, .Full)?.kind == "ask"
+    assert tools_check(ruled.clone(), "ivy", "computer/run_command", "pytest -q tests", false, .Full).kind == "ask"
+    assert tools_check(ruled.clone(), "ivy", "computer/run_command", "pytest -q tests; id", true, .Full).kind == "ask"
+    assert tools_check(ruled.clone(), "ivy", "mcp:github/get_issue", "", true, .Full).kind == "ask"
     // The computer source obeys its own extra ceiling (computer permissions).
-    let comp_allow = tools_check(file.clone(), "ivy", "computer/run_command", "ls", true, .Full)?
+    let comp_allow = tools_check(file.clone(), "ivy", "computer/run_command", "ls", true, .Full)
     assert comp_allow.kind == "allow"
-    let comp_ask = tools_check(file.clone(), "ivy", "computer/run_command", "ls", true, .Ask)?
+    let comp_ask = tools_check(file.clone(), "ivy", "computer/run_command", "ls", true, .Ask)
     assert comp_ask.kind == "ask"
     let combined = tools_combine_decisions(comp_ask, comp_allow)
     assert combined.kind == "ask"
     assert tools_combine_decisions(perm_decision("allow", ""), perm_decision("deny", "")).kind == "deny"
     // Unknown tools are denied.
-    assert tools_check(file.clone(), "ivy", "mcp:github/nope", "", true, .Full)?.kind == "deny"
+    assert tools_check(file.clone(), "ivy", "mcp:github/nope", "", true, .Full).kind == "deny"
 }
 
 test "tools registry: visibility limit, find and describe" {
@@ -1119,7 +1123,7 @@ test "tools registry: approval hash binds fingerprint and args; result bounds" {
     assert tools_expired(100u64, 100u64) && !tools_expired(100u64, 99u64) && !tools_expired(0u64, 999u64)
 }
 
-priv fn tools_test_book(home: str) -> Book needs { std.sys.Fs, std.sys.Clock } {
+priv fn tools_test_book(home: str) -> Book needs { std.sys.Fs } {
     let out = fresh_book()
     let path = try { journal_path(home)? } catch { std.sys.IoError { .. } => return out }
     let lock = try { std.sys.Fs.lock_path(path)? } catch { std.sys.IoError { .. } => return out }
@@ -1162,7 +1166,7 @@ priv fn tools_test_approve(home: str, req_id: u64) -> bool needs { std.sys.Fs, s
 }
 
 test "tools registry: grants persist and journal carries source, tool and fingerprint-bound hash" {
-    provide { std.sys.Host, std.Unsafe, SystemCryptoOs } {
+    provide { std.sys.Host, std.Unsafe, SystemCryptoOs, NetworkNative} {
         let tmp = std.r#test.TempDir.with_prefix("bloodyagent-tools")?
         defer comp_test_cleanup(move tmp)
         let home = tmp.path()

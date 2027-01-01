@@ -305,3 +305,119 @@ test "CoreGraphics preserves fractional scroll and mouse targets without posting
         }
     }
 }
+
+// ---- Protected targets --------------------------------------------------
+// Mac Control refuses to send input to bloodyagent's own windows, System
+// Settings privacy pages, password or Touch ID panels, and the secure form.
+// AppKit is asked only for the frontmost application's bundle id/name and a
+// window owner's pid; window titles and contents are never read.
+
+fn app_text(o: Option<ObjId>) -> str needs { Apps } {
+    match o {
+        .Some(s) => {
+            let text = std.ffi.CStr.to_str(Apps.utf8(s)) ?? ""
+            text.clone()
+        }
+        .None => "",
+    }
+}
+
+fn app_is_protected(app: Option<ObjId>) -> bool needs { Apps } {
+    match app {
+        .Some(a) => protected_app(app_text(Apps.bundle_id(a)), app_text(Apps.localized_name(a))),
+        .None => false,
+    }
+}
+
+/// True when the app that would receive key, text or scroll input is protected.
+pub fn front_target_protected() -> bool needs { Apps } {
+    let ws = Apps.shared_workspace(Apps.workspace_class())
+    app_is_protected(Apps.frontmost(ws))
+}
+
+fn pid_is_protected(pid: i64) -> bool needs { Apps } {
+    if pid <= 0i64 {
+        return false
+    }
+    app_is_protected(Apps.app_for_pid(Apps.running_app_class(), pid.to_i32()))
+}
+
+fn read_window_owner_pid(dict: u64, key: u64) -> i64 needs { Cg } {
+    let ptr = Cg.dictionary_get_value(dict, key)
+    if ptr == 0u64 {
+        return 0i64
+    }
+    let pid: i64 = 0i64
+    let got = Cg.number_get_value(ptr, CF_NUMBER_SINT64_TYPE, mut pid)
+    if got {
+        pid
+    } else {
+        0i64
+    }
+}
+
+/// True when any window under the point belongs to a protected app or to this
+/// process. A click at the point would land in that window.
+pub fn point_target_protected(point: CGPoint, own_pid: i64) -> bool needs { Cg, Apps } {
+    let layer_key = Cg.string_create_with_c_string(0u64, c"kCGWindowLayer", CF_STRING_ENCODING_UTF8)
+    if layer_key == 0u64 {
+        return true
+    }
+    defer Cg.cf_release(layer_key)
+    let bounds_key = Cg.string_create_with_c_string(0u64, c"kCGWindowBounds", CF_STRING_ENCODING_UTF8)
+    if bounds_key == 0u64 {
+        return true
+    }
+    defer Cg.cf_release(bounds_key)
+    let pid_key = Cg.string_create_with_c_string(0u64, c"kCGWindowOwnerPID", CF_STRING_ENCODING_UTF8)
+    if pid_key == 0u64 {
+        return true
+    }
+    defer Cg.cf_release(pid_key)
+    let options = WINDOW_LIST_ON_SCREEN_ONLY | WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS
+    let list = Cg.window_list_copy_window_info(options, 0u32)
+    if list == 0u64 {
+        return false
+    }
+    defer Cg.cf_release(list)
+    let count = Cg.array_get_count(list)
+    let i: i64 = 0i64
+    while i < count {
+        let dict = Cg.array_get_value_at_index(list, i)
+        i += 1i64
+        if dict == 0u64 {
+            continue
+        }
+        let geometry = read_window_geometry(dict, layer_key, bounds_key)
+        if geometry is .None {
+            continue
+        }
+        let win = geometry ?? continue
+        // Layer 0 is the normal app layer; higher layers are panels, menus and
+        // overlays that can also take a click. Negative layers are wallpaper,
+        // the Dock backdrop and other non-interactive system windows.
+        if win.layer < 0i64 {
+            continue
+        }
+        if !rect_contains(win.bounds, point.x, point.y) {
+            continue
+        }
+        let owner = read_window_owner_pid(dict, pid_key)
+        if !click_target_allowed(owner, own_pid, pid_is_protected(owner)) {
+            return true
+        }
+    }
+    false
+}
+
+/// Empty when input may be sent; otherwise the fixed refusal reason. Callers
+/// pass the click point when the action has one.
+pub fn input_refusal(has_point: bool, point: CGPoint, own_pid: i64) -> str needs { Cg, Apps } {
+    if front_target_protected() {
+        return PROTECTED_REFUSAL.clone()
+    }
+    if has_point && point_target_protected(point, own_pid) {
+        return PROTECTED_REFUSAL.clone()
+    }
+    ""
+}

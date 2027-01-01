@@ -14,7 +14,7 @@ Give your Mac a goal by voice. Try “Find the total in this document and tell m
 
 The Apple silicon app includes the official Hex worker and English Parakeet speech model. Move the extracted app to Applications. Open the speech bubble for chat without a microphone. Connect a [model](#free-form-requests) for free-form tasks.
 
-The standalone `bloody` CLI runs teammates and the daemon on macOS and Linux. Download the matching binary, verify its SHA-256 against the release, and install it as `bloody` on your PATH. From a source checkout, `make install-cli` installs to `~/.local/bin` and backs up an existing command. Model calls need curl. The Linux build has no desktop or microphone driver.
+The standalone `bloody` CLI runs teammates and the daemon on macOS and Linux. Download the matching binary, verify its SHA-256 against the release, and install it as `bloody` on your PATH. From a source checkout, `make install-cli` installs to `~/.local/bin` and backs up an existing command. Model calls use the system network stack on macOS; the Linux build needs curl built with OpenSSL 3.5 or newer and has no desktop or microphone driver. See [network and system cryptography](docs/network.md) and `bloody security`.
 
 ```sh
 bloody agent add ivy 'Design reviewer'
@@ -27,7 +27,7 @@ bloody daemon --once
 bloody history atlas
 ```
 
-[Teammates, routines and Docker](docs/teammates.md) · [Mascots and styles](docs/mascots.md) · [Boat sign-in and inspection](docs/boat.md) · [Optional continuous perception](docs/perception.md) · [Benchmarks](benchmarks/README.md)
+[Teammates, routines and Docker](docs/teammates.md) · [Mascots and styles](docs/mascots.md) · [Boat sign-in and inspection](docs/boat.md) · [Network and system cryptography](docs/network.md) · [Optional continuous perception](docs/perception.md) · [Benchmarks](benchmarks/README.md)
 
 ## Build on Apple silicon
 
@@ -106,6 +106,31 @@ BLOODYAGENT_SKYCUA_URL=http://127.0.0.1:8000 /Applications/bloodyagent.app/Conte
 Use HTTPS off the local machine. Set `BLOODYAGENT_SKYCUA_KEY` separately if required. Visual requests go to `/v1/cua/act` with the current JPEG, task, recent actions and conversation context. No older images are attached. Text-only requests still use your regular provider.
 
 The client requests dual routing, flags repeated actions or unchanged frames and requires native verification for completion. It accepts one supported action at a time. Local approvals still apply. The app does not include SkyCUA weights or a training runtime. See [attribution and changes](NOTICE).
+
+## One core per workspace
+
+The app and every command now talk to one long-lived process, `bloody core`,
+over a private local socket in the workspace folder (`core.sock`, mode 0600,
+same user id only). It owns the journal, turns, screen leases, the secret
+form's socket and timers. It starts on demand, answers in milliseconds, and
+stops by itself when nothing is open, running or scheduled. Each turn runs in
+a worker process (`bloody core turn`) off the core's event loop, one turn at a
+time per bot and several bots at once, so one bot's slow model or long command
+never blocks another bot, history, events, approvals or stop. `bloody daemon`
+stays attached as a daemon client; `bloody core watch` prints journal events.
+
+```sh
+bloody core status          # is a core running, since when, connected clients
+bloody core stop | restart  # restart replaces an idle core, never running work
+bloody core keepalive on|off  # keep it after clients leave (off by default)
+bloody access full --confirm  # raising power asks Touch ID or the login password
+```
+
+Calls that raise power (full access on, limits up, keeping a secret) are asked
+by the core itself through LocalAuthentication, bound to the exact request,
+single use and short-lived; bots cannot ask, and `access.json` carries a seal
+the core checks. The wire protocol, client library and the exact guarantees
+are in [docs/core-protocol.md](docs/core-protocol.md).
 
 ## Development
 

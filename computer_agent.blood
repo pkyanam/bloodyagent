@@ -628,7 +628,7 @@ fn comp_first_word(command: str) -> str {
 
 // ---- Tool execution ----
 
-fn comp_tool_run_command(ref: ProviderRef, home: str, agent: str, req: CompToolRequest, deadline_ns: u64, turn_start_ns: u64, env: Map<str, str>, stdin_text: str, has_stdin: bool) -> CompCallResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+fn comp_tool_run_command(ref: ProviderRef, home: str, agent: str, req: CompToolRequest, deadline_ns: u64, turn_start_ns: u64, env: Map<str, str>, stdin_text: str, has_stdin: bool) -> CompCallResult needs { bloodyagent.NetworkNative, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.Unsafe, bloodyagent.NodeCryptoDyn } {
     let now_ms = comp_now_ms()
     let now_ns = std.sys.Clock.now()
     let mut_remaining_ms = if deadline_ns > now_ns { (deadline_ns - now_ns) / 1_000_000u64 } else { 0u64 }
@@ -655,7 +655,7 @@ fn comp_tool_run_command(ref: ProviderRef, home: str, agent: str, req: CompToolR
     }
 }
 
-fn comp_tool_read_file(ref: ProviderRef, req: CompToolRequest) -> CompCallResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+fn comp_tool_read_file(ref: ProviderRef, req: CompToolRequest) -> CompCallResult needs { bloodyagent.NetworkNative, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.Unsafe, bloodyagent.NodeCryptoDyn } {
     let res = try { comp_provider_read_file(ref, req.path.clone(), "utf8")? }
     match res {
         .Ok(read) => {
@@ -671,7 +671,7 @@ fn comp_tool_read_file(ref: ProviderRef, req: CompToolRequest) -> CompCallResult
     }
 }
 
-fn comp_tool_write_file(ref: ProviderRef, agent: str, req: CompToolRequest) -> CompCallResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+fn comp_tool_write_file(ref: ProviderRef, agent: str, req: CompToolRequest) -> CompCallResult needs { bloodyagent.NetworkNative, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.Unsafe, bloodyagent.NodeCryptoDyn } {
     // Make sure the bot's own folder exists for relative writes.
     if req.path.starts_with(comp_bot_workdir(agent)) {
         let parent = std.path.parent(req.path) ?? ""
@@ -697,7 +697,7 @@ fn comp_tool_write_file(ref: ProviderRef, agent: str, req: CompToolRequest) -> C
     }
 }
 
-fn comp_tool_list_files(ref: ProviderRef, req: CompToolRequest) -> CompCallResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+fn comp_tool_list_files(ref: ProviderRef, req: CompToolRequest) -> CompCallResult needs { bloodyagent.NetworkNative, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.Unsafe, bloodyagent.NodeCryptoDyn } {
     let res = try { comp_provider_list_files(ref, req.path.clone())? }
     match res {
         .Ok(list) => {
@@ -780,7 +780,7 @@ fn computer_agent_handles(home: str, agent: str) -> bool needs { std.sys.Fs } {
 
 // Runs the teammate turn for a bot with an assigned computer. Falls back to a
 // plain text reply when the computer is stopped, unavailable or Off.
-pub fn computer_agent_turn(home: str, turn: Turn) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.Unsafe, SystemCryptoOs } fails { bagvision.Failure, std.sys.IoError } {
+pub fn computer_agent_turn(home: str, turn: Turn) -> str needs { McpSecrets, std.sys.Dns, SystemCrypto, bloodyagent.NetworkNative, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.Unsafe, SystemCryptoOs, bloodyagent.NodeCryptoDyn } fails { bagvision.Failure, std.sys.IoError } {
     let agent = turn.agent.clone()
     let vcfg = secrets_prod_vault(home.clone())
     let origin = access_origin_normalize(turn.origin.clone())
@@ -789,10 +789,10 @@ pub fn computer_agent_turn(home: str, turn: Turn) -> str needs { std.sys.Env, st
     let comp_id = comp_bot_computer_id(reg, agent.clone())
     let entry = match comp_find_computer(reg, comp_id.clone()) {
         .Some(e) => e
-        .None => return bagvision.teammate(turn.prompt.clone())?,
+        .None => return bot_agent_turn(home, turn.clone())?,
     }
     if !comp_agent_available(home, reg.clone(), entry.clone(), agent.clone(), turn.clone(), direct) {
-        return bagvision.teammate(turn.prompt.clone())?
+        return bot_agent_turn(home, turn.clone())?
     }
     let ref = ProviderRef { home: home.clone(), computer: entry.clone(), api_url: "", org: "" }
     let status_res = try { comp_provider_status(ref.clone())? }
@@ -806,7 +806,9 @@ pub fn computer_agent_turn(home: str, turn: Turn) -> str needs { std.sys.Env, st
         } else {
             "note: your computer \"${comp_id}\" is not available right now (${status.state}). Answer from the conversation only and tell the user if computer work is needed."
         }
-        return bagvision.teammate("${turn.prompt}\n\n[${note}]")?
+        let plain = turn.clone()
+        plain.prompt = "${turn.prompt}\n\n[${note}]"
+        return bot_agent_turn(home, plain)?
     }
     // Full access state and effective limits (off by default). Read fresh at
     // the start of every action so turning it off is immediate.
@@ -839,6 +841,7 @@ pub fn computer_agent_turn(home: str, turn: Turn) -> str needs { std.sys.Env, st
     let ctx = comp_perm_context(reg.clone(), agent.clone(), comp_id.clone(), direct)
     let ceiling = perm_strictest(perm_strictest(ctx.workspace, ctx.grant), ctx.provider)
     let cfg = bagvision.agent_config()?
+    let silent = bot_tools_refresh(home, agent, comp_unix_now())
     let tools_loaded = try { tools_load(home.clone())? }
     let tools_file = match tools_loaded {
         .Ok(f) => f
@@ -851,6 +854,10 @@ pub fn computer_agent_turn(home: str, turn: Turn) -> str needs { std.sys.Env, st
     let system = "${COMP_AGENT_SYSTEM}\n\nComputer: \"${comp_id}\" (${entry.kind}). You are @${agent}. Your working folder: ${comp_bot_workdir(agent)} (relative paths resolve here). Permission level: ${perm_name(ceiling)}. Request origin: ${origin}. ${full_note}${narrow_note}"
     let msgs: Vec<bagvision.AgentMsg> = [bagvision.AgentMsg { role: "user", text: turn.prompt.clone() }]
     let tools = comp_agent_tools_offered(allowed_ids)
+    let box = bot_toolbox(tools_file, agent, allowed_ids, tools.len())
+    let box_ctx = BotToolCtx { home: home.clone(), bot: agent.clone(), origin: origin.clone(), parent: turn.parent, comp_dir: comp_dir.clone(), start_ns, allowed_ids: allowed_ids.clone() }
+    for t in box.specs { tools.push(t.clone()) }
+    if !box.specs.is_empty() { system = "${system}\n\n${BOT_TOOLS_SYSTEM}\n${silent}" }
     let steps: u64 = 0u64
     let budget: u64 = if limits.output_none { 67_108_864u64 } else { limits.output_bytes }
     let screenshots: u64 = 0u64
@@ -920,6 +927,15 @@ pub fn computer_agent_turn(home: str, turn: Turn) -> str needs { std.sys.Env, st
             steps += 1u64
             let call_started = std.sys.Clock.now()
             let tool_name = call.name.clone()
+            // Connected tools (MCP, Monid) have their own path with the same checks.
+            if bot_toolbox_has(box, call.name) {
+                let res = bot_tool_run(box_ctx, box, call)
+                mut_deadline_ns += res.waited_ns
+                let fit = comp_fit_text(res.text, budget)
+                budget -= fit.1
+                msgs.push(bagvision.AgentMsg { role: "tool", text: fit.0, call_id: call.id.clone(), name: tool_name })
+                continue
+            }
             // Re-check the turn's tool narrowing before anything else (before
             // leases, approvals, Full access or the provider): a hidden tool the
             // model names anyway is refused and nothing runs.
@@ -1033,11 +1049,8 @@ pub fn computer_agent_turn(home: str, turn: Turn) -> str needs { std.sys.Env, st
             // One permission check: the computer permission model and the tool
             // registry check are both applied; the stricter answer wins.
             let comp_decision = perm_evaluate(ctx, agent, comp_id, mut_req.name.clone(), mut_req.command.clone())
-            let reg_decision = try { tools_check(tools_file, agent, "computer/${mut_req.name}", mut_req.command.clone(), direct, ceiling)? }
-            let normal_decision = match reg_decision {
-                .Ok(rd) => tools_combine_decisions(comp_decision, rd)
-                .Err(e) => perm_decision("deny", e.message),
-            }
+            let reg_decision = tools_check(tools_file, agent, "computer/${mut_req.name}", mut_req.command.clone(), direct, ceiling)
+            let normal_decision = tools_combine_decisions(comp_decision, reg_decision)
             // The one function every source calls: Full access promotes any
             // granted source to Full for this bot and origin; Off stays Off.
             // Read access.json fresh so turning it off applies before this action.
@@ -1056,7 +1069,7 @@ pub fn computer_agent_turn(home: str, turn: Turn) -> str needs { std.sys.Env, st
             }
             let reg_ceiling = perm_strictest(perm_strictest(comp_perm_from_name(tools_file.policy), comp_perm_from_name(tool_def_for_level.level.clone())), tools_grant_level(tools_file, agent, "computer"))
             let normal_level = perm_strictest(ceiling, reg_ceiling)
-            let access_level = access_effective(access_now.clone(), reg_now, agent, origin, normal_level, comp_provider_allows_full(entry.kind), comp_unix_now(), access_current_run_id(home))
+            let access_level = access_effective(access_now.clone(), reg_now, agent, origin, normal_level, comp_provider_allows_full(home, entry), comp_unix_now(), access_current_run_id(home))
             let decision = normal_decision
             let mut_call_full = false
             if access_level.full && access_level.level == .Full {
@@ -1130,11 +1143,8 @@ pub fn computer_agent_turn(home: str, turn: Turn) -> str needs { std.sys.Env, st
                     .Err(_) => tools_default(),
                 }
                 let fresh_comp = perm_evaluate(fresh_ctx.clone(), agent, comp_id, mut_req.name.clone(), mut_req.command.clone())
-                let fresh_reg_dec = try { tools_check(fresh_tools.clone(), agent, "computer/${mut_req.name}", mut_req.command.clone(), direct, fresh_ceiling)? }
-                let fresh_decision = match fresh_reg_dec {
-                    .Ok(rd) => tools_combine_decisions(fresh_comp, rd)
-                    .Err(e) => perm_decision("deny", e.message),
-                }
+                let fresh_reg_dec = tools_check(fresh_tools.clone(), agent, "computer/${mut_req.name}", mut_req.command.clone(), direct, fresh_ceiling)
+                let fresh_decision = tools_combine_decisions(fresh_comp, fresh_reg_dec)
                 let mut_def_now = match tools_find_in(tools_default(), "computer/${mut_req.name}") {
                     .Some(d) => d
                     .None => return "Unknown computer tool.",
@@ -1144,7 +1154,7 @@ pub fn computer_agent_turn(home: str, turn: Turn) -> str needs { std.sys.Env, st
                     .Ok(a) => a
                     .Err(_) => access_default(),
                 }
-                let fresh_level = access_effective(fresh_access, fresh_reg.clone(), agent, origin, perm_strictest(fresh_ceiling, reg_ceil2), comp_provider_allows_full(entry.kind), comp_unix_now(), access_current_run_id(home))
+                let fresh_level = access_effective(fresh_access, fresh_reg.clone(), agent, origin, perm_strictest(fresh_ceiling, reg_ceil2), comp_provider_allows_full(home, entry), comp_unix_now(), access_current_run_id(home))
                 if fresh_level.full && fresh_level.level == .Full && fresh_decision.kind != "deny" {
                     fresh_decision = perm_decision("allow", fresh_level.reason.clone())
                 }
@@ -1258,17 +1268,20 @@ pub fn computer_agent_turn(home: str, turn: Turn) -> str needs { std.sys.Env, st
                 continue
             }
 
-            // Execute the exact action that was evaluated.
+            // Execute the exact action that was evaluated. call_ref carries
+            // whether this call runs under Full access (a node only promotes to
+            // Full when its own switch allows it and the workspace asks for Full).
             let started_exec = std.sys.Clock.now()
+            let call_ref = ProviderRef { home: ref.home.clone(), computer: ref.computer.clone(), api_url: ref.api_url.clone(), org: ref.org.clone(), full_access: mut_call_full }
             let mut_result = CompCallResult { text: "", status: "error" }
             if mut_req.name == "run_command" {
-                mut_result = comp_tool_run_command(ref.clone(), home.clone(), agent.clone(), mut_req.clone(), mut_deadline_ns, start_ns, mut_env, mut_stdin, mut_resolved_stdin)
+                mut_result = comp_tool_run_command(call_ref.clone(), home.clone(), agent.clone(), mut_req.clone(), mut_deadline_ns, start_ns, mut_env, mut_stdin, mut_resolved_stdin)
             } else if mut_req.name == "read_file" {
-                mut_result = comp_tool_read_file(ref, mut_req.clone())
+                mut_result = comp_tool_read_file(call_ref, mut_req.clone())
             } else if mut_req.name == "write_file" {
-                mut_result = comp_tool_write_file(ref, agent, mut_req.clone())
+                mut_result = comp_tool_write_file(call_ref, agent, mut_req.clone())
             } else if mut_req.name == "list_files" {
-                mut_result = comp_tool_list_files(ref, mut_req.clone())
+                mut_result = comp_tool_list_files(call_ref, mut_req.clone())
             } else if mut_req.name == "screenshot" {
                 // Person control check: screenshots while a person has control
                 // are refused before the provider is called and never kept.
@@ -1278,7 +1291,7 @@ pub fn computer_agent_turn(home: str, turn: Turn) -> str needs { std.sys.Env, st
                 } else if screenshots >= COMP_SCREENSHOT_MAX_PER_TURN {
                     mut_result = CompCallResult { text: "Screenshot limit reached for this turn (4).", status: "limit" }
                 } else {
-                    let shot_res = try { comp_provider_screenshot(ref, agent)? }
+                    let shot_res = try { comp_provider_screenshot(call_ref.clone(), agent)? }
                     match shot_res {
                         .Ok(shot) => {
                             if shot.png_base64.len() > COMP_SCREENSHOT_MAX_B64 {
@@ -1319,7 +1332,7 @@ pub fn computer_agent_turn(home: str, turn: Turn) -> str needs { std.sys.Env, st
                     }
                     mut_result = CompCallResult { text: why, status: "stale" }
                 } else {
-                    let in_res = try { comp_provider_input(ref, comp_screen_action_for(mut_req.clone()))? }
+                    let in_res = try { comp_provider_input(call_ref, comp_screen_action_for(mut_req.clone()))? }
                     match in_res {
                         .Ok(r) => {
                             if r.ok {

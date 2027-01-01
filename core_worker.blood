@@ -1,0 +1,167 @@
+namespace bloodyagent
+
+// `bloody core turn`: one worker process per running turn, started by the
+// core. A worker is a separate process (not a task) because the turn code
+// (model HTTP, sandbox commands, approvals) uses the single-threaded host
+// services and blocking calls; a process keeps the core's event loop free
+// without making that code thread-safe. The core stays the only writer of
+// turn lifecycle rows: the worker reads its Turn from a private file, does
+// the work, and hands the result back over the core socket (`turn.finish`);
+// the core redacts, splits the interface and appends the reply or error.
+//
+// Workers never outlive the core: a small watchdog (a `/bin/sh` loop started
+// beside the worker, in a different process group) kills the worker's whole
+// process group as soon as the core (or the worker) is gone. The worker also
+// refuses to deliver a result when the core is no longer alive.
+
+const CORE_TURN_DIR: str = ".core-turns"
+
+fn core_turn_dir(home: str) -> str {
+    std.path.join(home.clone(), CORE_TURN_DIR)
+}
+
+fn core_turn_file(home: str, token: str) -> str {
+    std.path.join(core_turn_dir(home), "${token}.json")
+}
+
+fn core_pid_alive(pid: u32) -> bool needs { std.sys.Process } {
+    if pid == 0u32 {
+        return false
+    }
+    let _ = std.sys.Process.kill(pid.to_u64(), 0i32) ?? return false
+    true
+}
+
+// Makes the private turn folder and deletes turn files left by an earlier
+// core (kill -9 while a turn waited).
+fn core_turn_dir_clean(home: str) -> () needs { std.sys.Fs } {
+    let dir = core_turn_dir(home)
+    let made = try { std.sys.Fs.create_dir_mode(dir.clone(), 448u32)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind != .Exists {
+                return
+            }
+        }
+    }
+    let _ = made
+    let listed = std.sys.Fs.list(dir.clone()) ?? return
+    for ent in listed {
+        let _ = secrets_try_remove(std.path.join(dir.clone(), ent.name.clone()))
+    }
+}
+
+fn core_worker_arg(args: Vec<str>, name: str) -> str {
+    let i = 1u64
+    while i + 1u64 < args.len() {
+        if args[i] == name {
+            return args[i + 1u64].clone()
+        }
+        i += 1u64
+    }
+    ""
+}
+
+// Best-effort watchdog. Core and worker are checked twice a second; when either
+// is gone the worker's process group is killed, so SIGKILL of the core never
+// leaves a turn running.
+fn core_worker_watchdog(core_pid: u32, self_pid: u32) needs { std.sys.Process } {
+    if core_pid == 0u32 || self_pid == 0u32 {
+        return
+    }
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "while kill -0 ${core_pid} 2>/dev/null && kill -0 ${self_pid} 2>/dev/null; do sleep 0.5; done; pkill -9 -P ${self_pid} 2>/dev/null; kill -9 -${self_pid} 2>/dev/null; kill -9 ${self_pid} 2>/dev/null; exit 0")
+    let child_opt: Option<std.sys.IoChild> = try {
+        let c = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true })?
+        .Some(c)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    match child_opt {
+        .Some(child) => {
+            match child.detach() {
+                .Ok(pid) => { let _ = pid }
+                .Err(fail_det) => {
+                    let std.sys.IoDetachError { child: inner, error } = move fail_det
+                    let _ = error
+                    std.sys.IoChild.abort(move inner)
+                }
+            }
+        }
+        .None => {}
+    }
+}
+
+// The turn itself, run outside the core: skill activation, then the computer
+// agent, a plain teammate or a vendor CLI. Returns (kind, text) for the core.
+fn core_worker_turn(home: str, work_in: Turn, vendor: str) -> (str, str) needs { McpSecrets, std.sys.Dns, SystemCrypto, NetworkNative, NodeCryptoDyn, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.Unsafe, SystemCryptoOs } {
+    let work = work_in.clone()
+    if !work.skill.is_empty() {
+        let loaded: Result<SkillTurn, SkillFailure> = skill_activate(home.clone(), work.agent.clone(), work.skill.clone())
+        match loaded {
+            .Ok(skill) => {
+                let joined = "${skill_render_turn(skill.clone())}\n\n${work.prompt}"
+                work.prompt = secrets_redact(home.clone(), secrets_prod_vault(home.clone()), joined)
+                work.allowed_tools = skill.allowed_tools.clone()
+                work.allowed_tool_ids = skill_turn_tool_ids(skill.allowed_tools.clone(), bot_tools_ids(home.clone(), work.agent.clone()))
+            }
+            .Err(SkillFailure { message }) => {
+                return ("error".clone(), "Skill /${work.skill} is not available: ${message}".clone())
+            }
+        }
+    }
+    let result: Option<str> = try {
+        if vendor.is_empty() {
+            if computer_agent_handles(home.clone(), work.agent.clone()) {
+                computer_agent_turn(home.clone(), work.clone())?
+            } else {
+                bot_agent_turn(home.clone(), work.clone())?
+            }
+        } else {
+            vendor_reply(vendor.clone(), work.prompt.clone())?
+        }
+    }
+    match result {
+        .Some(answer) => ("reply".clone(), answer),
+        .None => ("error".clone(), "No reply. Check the model connection or sign-in.".clone()),
+    }
+}
+
+fn core_worker_send(home: str, token: str, job: u64, agent: str, kind: str, text: str) -> bool needs { std.sys.Fs, std.sys.Unix, std.os.Libc } {
+    let line = "{\"v\":${CORE_PROTO_VERSION},\"id\":\"turn-${token}\",\"op\":\"turn.finish\",\"args\":{\"token\":${std.json.encode(token)},\"job\":${job},\"agent\":${std.json.encode(agent)},\"kind\":${std.json.encode(kind)},\"text\":${std.json.encode(text)}}}\n"
+    let reply = core_client_call(home, line, 15_000i32) ?? return false
+    reply.contains("\"ok\":true")
+}
+
+pub fn core_worker_main(args: Vec<str>) -> u8 needs { McpSecrets, std.sys.Dns, SystemCrypto, NetworkNative, NodeCryptoDyn, std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.Unix, std.os.Libc, std.Unsafe, SystemCryptoOs } {
+    let home = core_worker_arg(args.clone(), "--home")
+    let token = core_worker_arg(args.clone(), "--token")
+    let job = std.num.parse_u64(core_worker_arg(args.clone(), "--job")) ?? 0u64
+    let agent = core_worker_arg(args.clone(), "--agent")
+    let vendor = core_worker_arg(args.clone(), "--vendor")
+    let core_pid = std.num.parse_u64(core_worker_arg(args.clone(), "--core-pid")) ?? 0u64
+    if home.is_empty() || token.is_empty() || job == 0u64 || agent.is_empty() {
+        return 2u8
+    }
+    let core_pid32 = core_pid.to_u32()
+    core_worker_watchdog(core_pid32, std.sys.Process.pid())
+    let file = core_turn_file(home.clone(), token.clone())
+    let text = std.sys.Fs.read_text(file.clone()) ?? return 3u8
+    let _ = secrets_try_remove(file)
+    let turn: Turn = std.json.decode<Turn>(text) ?? return 3u8
+    if !core_pid_alive(core_pid32) {
+        return 4u8
+    }
+    let started = std.sys.Clock.now()
+    let (kind, reply) = core_worker_turn(home.clone(), turn.clone(), vendor.clone())
+    let elapsed = (std.sys.Clock.now() - started) / 1_000_000u64
+    let _ = elapsed
+    if !core_pid_alive(core_pid32) {
+        return 4u8
+    }
+    if core_worker_send(home, token, job, agent, kind, reply) {
+        0u8
+    } else {
+        5u8
+    }
+}

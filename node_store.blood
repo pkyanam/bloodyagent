@@ -1,0 +1,721 @@
+namespace bloodyagent
+
+// On-disk state for a node (key, policy, device registry, pairing codes,
+// approvals, status) and for a workspace (pinned computers). Every path is
+// derived from an explicit home directory so tests use temporary folders.
+// Secrets and registry files are written atomically with mode 0600.
+
+@derive(std.Json)
+struct DeviceJson {
+    id: str = ""
+    // OpenSSH public key line of the workspace device, pinned at pairing and
+    // required again on every later SSH connection to this node.
+    client_pub: str = ""
+    // Short phrase shown on the node's screen during pairing for the person
+    // to compare with the workspace's screen.
+    phrase: str = ""
+    name: str = ""
+    status: str = "pending"
+    granted: u32 = 0u32
+    requested: u32 = 0u32
+    tailnet_node: str = ""
+    tailnet_login: str = ""
+    paired_ms: u64 = 0u64
+    approved_ms: u64 = 0u64
+    revoked_ms: u64 = 0u64
+    // For a post-quantum key upgrade: the approved Ed25519 device this pending
+    // key replaces. Approving the new device removes the old one.
+    upgrade_from: str = ""
+}
+
+@derive(std.Json)
+struct DevicesFile {
+    version: u32 = 1u32
+    devices: Vec<DeviceJson> = []
+}
+
+@derive(std.Json)
+struct PairingFile {
+    version: u32 = 1u32
+    code_hash: str = ""
+    expires_ms: u64 = 0u64
+    attempts: u32 = 0u32
+    created_ms: u64 = 0u64
+    // True when the owner explicitly opened an older-device pairing window
+    // (`bloody node pair --older`): a post-quantum node then accepts an
+    // Ed25519 device key, which is not post-quantum, until it is upgraded.
+    allow_older: bool = false
+}
+
+@derive(std.Json)
+struct ApprovalRequestFile {
+    id: str = ""
+    kind: str = ""
+    summary: str = ""
+    device: str = ""
+    req: u64 = 0u64
+    created_ms: u64 = 0u64
+    expires_ms: u64 = 0u64
+}
+
+@derive(std.Json)
+struct DecisionFile {
+    approve: bool = false
+}
+
+@derive(std.Json)
+struct NodeStatusFile {
+    pid: u32 = 0u32
+    port: u16 = 0u16
+    mode: str = ""
+    addr: str = ""
+    started_ms: u64 = 0u64
+    watching: bool = false
+    controlling: bool = false
+    lease_bot: str = ""
+    lease_fencing: u64 = 0u64
+    device: str = ""
+    workspace: str = ""
+}
+
+// Workspace-side link to a paired node. The computer itself lives in the core
+// registry (computers.blood, computers.json, kind "node"); this file keeps the
+// node transport details the core does not own.
+@derive(std.Json)
+struct NodeLinkEntry {
+    name: str = ""
+    message: str = ""
+    // Pinned OpenSSH host public key of the node (exact line from known_hosts)
+    // and its device ID (hex SHA-256 of the key blob).
+    node_host_pub: str = ""
+    node_id: str = ""
+    addr: str = "127.0.0.1"
+    port: u16 = 0u16
+    user: str = ""
+    created_ms: u64 = 0u64
+    policy: Vec<u32> = []
+    full_access: bool = false
+    pq_signin: bool = false
+    // ML-DSA device key waiting for the node operator's one-time approval.
+    pending_pq_pub: str = ""
+}
+
+@derive(std.Json)
+struct NodeLinksFile {
+    version: u32 = 1u32
+    links: Vec<NodeLinkEntry> = []
+}
+
+// ---------- paths ----------
+
+fn env_or_empty(name: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var(name).unwrap_or("")
+}
+
+fn user_home_dir() -> str needs { std.sys.Env } {
+    if std.os.windows() { env_or_empty("USERPROFILE") } else { env_or_empty("HOME") }
+}
+
+fn node_home_path() -> str needs { std.sys.Env } {
+    let custom = env_or_empty("BLOODYAGENT_NODE_HOME")
+    if !custom.is_empty() { return custom }
+    let home = user_home_dir()
+    if std.os.macos() { return "${home}/Library/Application Support/bloodyagent/node" }
+    let xdg = env_or_empty("XDG_DATA_HOME")
+    if !xdg.is_empty() { return "${xdg}/bloodyagent/node" }
+    "${home}/.local/share/bloodyagent/node"
+}
+
+fn node_ssh_dir(home: str) -> str { "${home}/ssh" }
+fn node_policy_path(home: str) -> str { "${home}/policy.json" }
+fn node_devices_path(home: str) -> str { "${home}/devices.json" }
+fn node_pairing_path(home: str) -> str { "${home}/pairing.json" }
+fn node_status_path(home: str) -> str { "${home}/status.json" }
+fn node_stop_path(home: str) -> str { "${home}/stop" }
+fn node_pending_dir(home: str) -> str { "${home}/pending" }
+fn node_decisions_dir(home: str) -> str { "${home}/decisions" }
+fn node_work_dir(home: str) -> str { "${home}/work" }
+fn pairing_open_path(home: str) -> str { "${home}/ssh/pairing.open" }
+fn authorized_keys_path(home: str) -> str { "${home}/ssh/authorized_keys" }
+fn pending_path(home: str, id: str) -> str { "${home}/pending/${id}.json" }
+fn decision_path(home: str, id: str) -> str { "${home}/decisions/${id}.json" }
+
+fn expand_tilde(path: str, home: str) -> str {
+    if path == "~" { return home.clone() }
+    if path.starts_with("~/") { return "${home}/${path[2..path.len()]}" }
+    path.clone()
+}
+
+// ---------- small IO helpers ----------
+
+fn read_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        let text = std.sys.Fs.read_text(path)?
+        .Some(text)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+}
+
+fn exists_opt(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+fn remove_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+fn ensure_dir(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.make_dir_all(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+fn ensure_ready_dir(path: str) -> bool needs { std.sys.Fs } {
+    ensure_dir(path)
+    ensure_dir(node_pending_dir(path))
+    ensure_dir(node_decisions_dir(path))
+    exists_opt(path)
+}
+
+// Atomic private write: sibling temp file created with mode 0600, written
+// completely, then renamed over the destination.
+fn write_private(path: str, bytes: [u8]) -> bool needs { std.sys.Fs, std.sys.Random } {
+    let suffix_raw = node_rand(6u64) ?? []
+    let suffix = if suffix_raw.is_empty() { "fixed" } else { std.enc.hex_str(suffix_raw) }
+    let tmp = "${path}.tmp.${suffix}"
+    let fd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), std.sys.OpenHow.ReadWriteCreateNew, 384u32)? } catch {
+        std.sys.IoError { .. } => return false
+    }
+    let ok = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if !ok {
+        remove_quiet(tmp)
+        return false
+    }
+    let renamed = try { std.sys.Fs.rename(tmp, path)?; true } catch { std.sys.IoError { .. } => false }
+    if !renamed {
+        remove_quiet(tmp)
+        return false
+    }
+    true
+}
+
+fn write_private_text(path: str, text: str) -> bool needs { std.sys.Fs, std.sys.Random } {
+    write_private(path, std.bytes.of_str(text))
+}
+
+// ---------- device key ----------
+
+fn node_links_remove(workspace_home: str, name: str) -> bool needs { std.sys.Fs, std.sys.Random } {
+    let f = node_links_load(workspace_home)
+    let out: Vec<NodeLinkEntry> = []
+    for c in f.links {
+        if c.name != name { out.push(c.clone()) }
+    }
+    let changed = out.len() != f.links.len()
+    let next = NodeLinksFile { version: 1u32, links: out }
+    let _ = node_links_save(workspace_home, next)
+    changed
+}
+
+// ---------- policy file ----------
+
+fn policy_root_default() -> str needs { std.sys.Env } {
+    "${user_home_dir()}/bloodyagent-node-work"
+}
+
+fn node_policy_ensure(home: str) -> bool needs { std.sys.Fs, std.sys.Random, std.sys.Env } {
+    ensure_dir(home)
+    if exists_opt(node_policy_path(home)) { return true }
+    let default_root = policy_root_default()
+    let json = NodePolicyJson {
+        version: 1u32, default: "ask".clone(), exec: "ask".clone(), files: "ask".clone(),
+        screen: "ask".clone(), input: "ask".clone(), allowFullAccess: false, roots: [default_root], rules: [],
+    }
+    write_private_text(node_policy_path(home), "${std.json.encode(json)}\n")
+}
+
+fn node_policy_load(home: str, user_home: str) -> NodePolicy needs { std.sys.Fs } {
+    let default_root = if user_home.is_empty() {
+        node_work_dir(home)
+    } else {
+        "${user_home}/bloodyagent-node-work"
+    }
+    let .Some(raw) = read_opt(node_policy_path(home)) else { return safe_default_policy(default_root) }
+    // Expand a leading ~/ before parsing so roots in the file can use it.
+    let expanded = raw.replace("\"~/", "\"${user_home}/")
+    let p = node_policy_parse(expanded, default_root) ?? return safe_default_policy(default_root)
+    p
+}
+
+fn node_policy_write(home: str, p: NodePolicy) -> bool needs { std.sys.Fs, std.sys.Random } {
+    let text = policy_required_text(p)
+    write_private_text(node_policy_path(home), "${text}\n")
+}
+
+// ---------- device registry ----------
+
+fn devices_load(home: str) -> DevicesFile needs { std.sys.Fs } {
+    let .Some(text) = read_opt(node_devices_path(home)) else { return DevicesFile {} }
+    let f = try { std.json.decode<DevicesFile>(text)? } catch { std.json.Bad { .. } => return DevicesFile {} }
+    if f.version != 1u32 { return DevicesFile {} }
+    f
+}
+
+fn devices_save(home: str, f: DevicesFile) -> bool needs { std.sys.Fs, std.sys.Random } {
+    write_private_text(node_devices_path(home), "${std.json.encode(f)}\n")
+}
+
+fn device_status_valid(status: str) -> bool {
+    status == "pending" || status == "approved" || status == "revoked"
+}
+
+fn device_index_of(ds: DevicesFile, id: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < ds.devices.len() {
+        if ds.devices[i].id == id { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+fn device_find_prefix(ds: DevicesFile, prefix: str) -> Option<DeviceJson> {
+    let needle = std.text.lower(prefix.trim())
+    if needle.len() < 8u64 { return .None }
+    let hit: Option<DeviceJson> = .None
+    let count: u64 = 0u64
+    for d in ds.devices {
+        if d.id.starts_with(needle) {
+            hit = .Some(d.clone())
+            count += 1u64
+        }
+    }
+    if count == 1u64 { hit } else { .None }
+}
+
+fn device_by_id(home: str, id: str) -> Option<DeviceJson> needs { std.sys.Fs } {
+    let ds = devices_load(home)
+    .Some(ds.devices[device_index_of(ds, id) ?? return .None].clone())
+}
+
+// Record a device that just proved the pairing code. A new device is pending
+// with no capabilities; an existing device keeps its approval state.
+fn device_register_pair(home: str, id: str, client_pub: str, phrase: str, name: str, requested_caps: u32, tailnet_node: str, tailnet_login: str, now: u64) -> Option<DeviceJson> needs { std.sys.Fs, std.sys.Random } {
+    let ds = devices_load(home)
+    let found = device_index_of(ds, id)
+    if found is .Some(idx) {
+        let existing = ds.devices[idx].clone()
+        if existing.status == "revoked" { return .Some(existing) }
+        ds.devices[idx].name = name.clone()
+        ds.devices[idx].client_pub = client_pub.clone()
+        ds.devices[idx].phrase = phrase.clone()
+        if !tailnet_node.is_empty() {
+            ds.devices[idx].tailnet_node = tailnet_node.clone()
+            ds.devices[idx].tailnet_login = tailnet_login.clone()
+        }
+        let d = ds.devices[idx].clone()
+        if !devices_save(home, ds) { return .None }
+        return .Some(d)
+    }
+    let d = DeviceJson {
+        id: id.clone(), client_pub: client_pub.clone(), phrase: phrase.clone(), name: name.clone(),
+        status: "pending".clone(), granted: 0u32, requested: requested_caps & CAP_ALL,
+        tailnet_node: tailnet_node.clone(), tailnet_login: tailnet_login.clone(), paired_ms: now,
+    }
+    ds.devices.push(d.clone())
+    if !devices_save(home, ds) { return .None }
+    .Some(d)
+}
+
+// Register a new ML-DSA key for an already approved device (post-quantum
+// upgrade). The new key stays pending until the operator approves it once;
+// approving it removes the old Ed25519 key.
+fn device_register_upgrade(home: str, old_id: str, new_id: str, new_pub: str, name: str, requested_caps: u32, now: u64) -> Option<DeviceJson> needs { std.sys.Fs, std.sys.Random } {
+    if old_id == new_id || old_id.is_empty() || new_id.is_empty() { return .None }
+    let ds = devices_load(home)
+    let old_opt = device_by_id(home.clone(), old_id.clone())
+    let .Some(old) = old_opt else { return .None }
+    if old.status != "approved" { return .None }
+    let found = device_index_of(ds, new_id)
+    if found is .Some(idx) {
+        // A pending upgrade may be requested again (e.g. after a lost reply).
+        if ds.devices[idx].status == "revoked" { return .Some(ds.devices[idx].clone()) }
+        ds.devices[idx].name = name.clone()
+        ds.devices[idx].client_pub = new_pub.clone()
+        ds.devices[idx].upgrade_from = old_id.clone()
+        ds.devices[idx].requested = requested_caps & CAP_ALL
+        let d = ds.devices[idx].clone()
+        if !devices_save(home, ds) { return .None }
+        return .Some(d)
+    }
+    let d = DeviceJson {
+        id: new_id.clone(), client_pub: new_pub.clone(), phrase: "".clone(), name: name.clone(),
+        status: "pending".clone(), granted: 0u32, requested: requested_caps & CAP_ALL,
+        tailnet_node: old.tailnet_node.clone(), tailnet_login: old.tailnet_login.clone(), paired_ms: now,
+        upgrade_from: old_id.clone(),
+    }
+    ds.devices.push(d.clone())
+    if !devices_save(home, ds) { return .None }
+    .Some(d)
+}
+
+// Local operator approval. Approving a pending device moves it to approved;
+// capabilities in `caps` are added to its grant (CAP_ALL grants everything
+// currently offered). Passing caps = 0 keeps the existing grant, which makes
+// device approval and capability approval two separate steps.
+fn device_approve(home: str, prefix: str, caps: u32, now: u64) -> Option<DeviceJson> needs { std.sys.Fs, std.sys.Random } {
+    let ds = devices_load(home)
+    let d = device_find_prefix(ds, prefix) ?? return .None
+    let idx = device_index_of(ds, d.id) ?? return .None
+    if ds.devices[idx].status == "revoked" { return .None }
+    ds.devices[idx].status = "approved".clone()
+    ds.devices[idx].granted = (ds.devices[idx].granted | (caps & CAP_ALL)) & CAP_ALL
+    if ds.devices[idx].approved_ms == 0u64 { ds.devices[idx].approved_ms = now }
+    let out = ds.devices[idx].clone()
+    // Approving an upgraded ML-DSA key removes the old Ed25519 device in the
+    // same write, so the next authorized_keys sync drops the old key.
+    if !out.upgrade_from.is_empty() {
+        let keep: Vec<DeviceJson> = []
+        for d in ds.devices {
+            if d.id != out.upgrade_from { keep.push(d.clone()) }
+        }
+        ds.devices = keep
+    }
+    if !devices_save(home, ds) { return .None }
+    .Some(out)
+}
+
+// True while any device that is not revoked still uses an Ed25519 key. The
+// node keeps accepting Ed25519 device and host keys during the upgrade window
+// and drops them once every remaining device is post-quantum.
+priv fn devices_use_ed25519(home: str) -> bool needs { std.sys.Fs } {
+    for d in devices_load(home).devices {
+        if d.status != "revoked" && ssh_pubkey_type(d.client_pub) == "ssh-ed25519" { return true }
+    }
+    false
+}
+
+fn device_revoke(home: str, prefix: str, now: u64) -> Option<DeviceJson> needs { std.sys.Fs, std.sys.Random } {
+    let ds = devices_load(home)
+    let d = device_find_prefix(ds, prefix) ?? return .None
+    let idx = device_index_of(ds, d.id) ?? return .None
+    ds.devices[idx].status = "revoked".clone()
+    ds.devices[idx].granted = 0u32
+    ds.devices[idx].revoked_ms = now
+    let out = ds.devices[idx].clone()
+    if !devices_save(home, ds) { return .None }
+    .Some(out)
+}
+
+fn device_is_revoked(home: str, id: str) -> bool needs { std.sys.Fs } {
+    let d = device_by_id(home, id) ?? return false
+    d.status == "revoked"
+}
+
+// ---------- pairing codes ----------
+
+fn pairing_create(home: str, now: u64) -> Option<(str, u64)> needs { std.sys.Fs, std.sys.Random, std.Unsafe, bloodyagent.NodeCryptoDyn } {
+    pairing_create_older(home, now, false)
+}
+
+fn pairing_create_older(home: str, now: u64, allow_older: bool) -> Option<(str, u64)> needs { std.sys.Fs, std.sys.Random, std.Unsafe, bloodyagent.NodeCryptoDyn } {
+    ensure_dir(home)
+    let code = pairing_code_generate() ?? return .None
+    let norm = pairing_code_normalize(code) ?? return .None
+    let hash = pairing_code_hash(norm)
+    let expires = now + NODE_PAIRING_TTL_MS
+    let f = PairingFile {
+        version: 1u32, code_hash: std.enc.hex_str(hash), expires_ms: expires, attempts: 0u32, created_ms: now, allow_older,
+    }
+    if !write_private_text(node_pairing_path(home), "${std.json.encode(f)}\n") { return .None }
+    ensure_dir(node_ssh_dir(home))
+    let _ = write_private_text(pairing_open_path(home), "1\n")
+    .Some((code, expires))
+}
+
+// Whether the current pairing window explicitly allows an older (Ed25519)
+// device key on a post-quantum node.
+fn pairing_older_allowed(home: str) -> bool needs { std.sys.Fs } {
+    let .Some(f) = pairing_load(home) else { return false }
+    f.allow_older
+}
+
+// Can this node accept a pairing request from a device of `client_type`?
+// Returns PAIR_KEY_OK, PAIR_KEY_NEEDS_OLDER or PAIR_KEY_UNSUPPORTED. Pure so
+// both pairing directions can be tested without real ML-DSA OpenSSH.
+const PAIR_KEY_OK: u8 = 0u8
+const PAIR_KEY_NEEDS_OLDER: u8 = 1u8
+const PAIR_KEY_UNSUPPORTED: u8 = 2u8
+
+fn pair_key_verdict(client_type: str, node_pq: bool, older_ok: bool) -> u8 {
+    let is_ed = client_type == SSH_PUB_ED25519
+    let is_pq = client_type == SSH_PUB_MLDSA || client_type == SSH_PUB_MLDSA_KEY
+    if !is_ed && !is_pq { return PAIR_KEY_UNSUPPORTED }
+    if is_pq && !node_pq { return PAIR_KEY_UNSUPPORTED }
+    if is_ed && node_pq && !older_ok { return PAIR_KEY_NEEDS_OLDER }
+    PAIR_KEY_OK
+}
+
+fn pairing_load(home: str) -> Option<PairingFile> needs { std.sys.Fs } {
+    let .Some(text) = read_opt(node_pairing_path(home)) else { return .None }
+    let f = try { std.json.decode<PairingFile>(text)? } catch { std.json.Bad { .. } => return .None }
+    if f.version != 1u32 { return .None }
+    .Some(f)
+}
+
+fn pairing_clear(home: str) needs { std.sys.Fs } {
+    remove_quiet(node_pairing_path(home))
+    remove_quiet(pairing_open_path(home))
+}
+
+// Rewrites <home>/ssh/authorized_keys with the OpenSSH public keys of every
+// paired device that is not revoked (pending and approved devices may log in;
+// the forced command only serves PairRequest to pending ones). Called after
+// pairing, approval, denial and revocation.
+fn ssh_sync_authorized_keys(home: str) -> bool needs { std.sys.Fs, std.sys.Random } {
+    ensure_dir(node_ssh_dir(home))
+    let out = std.bytes.Bytes.new()
+    for d in devices_load(home).devices {
+        if d.status != "revoked" && !d.client_pub.is_empty() {
+            out.push_str("restrict ${d.client_pub}\n")
+        }
+    }
+    write_private_text(authorized_keys_path(home), out.to_str() ?? "")
+}
+
+// Returns PAIR_PENDING_DEVICE on success (the code is consumed), PAIR_BAD_CODE,
+// PAIR_EXPIRED, or PAIR_TOO_MANY. Missing, malformed or already-used codes are
+// all bad codes. Five wrong attempts destroy the code.
+fn pairing_consume(home: str, attempt: str, now: u64) -> u8 needs { std.sys.Fs, std.sys.Random, std.Unsafe, bloodyagent.NodeCryptoDyn } {
+    let .Some(f) = pairing_load(home) else { return PAIR_BAD_CODE }
+    if now > f.expires_ms {
+        pairing_clear(home)
+        return PAIR_EXPIRED
+    }
+    if f.attempts >= NODE_PAIRING_MAX_ATTEMPTS {
+        pairing_clear(home)
+        return PAIR_TOO_MANY
+    }
+    let stored = hex_to_32(f.code_hash) ?? return PAIR_BAD_CODE
+    let norm = pairing_code_normalize(attempt)
+    let ok = if norm is .Some(n) { code_hash_equal(pairing_code_hash(n), stored) } else { false }
+    if ok {
+        pairing_clear(home)
+        return PAIR_PENDING_DEVICE
+    }
+    let next = f.attempts + 1u32
+    if next >= NODE_PAIRING_MAX_ATTEMPTS {
+        pairing_clear(home)
+        return PAIR_TOO_MANY
+    }
+    f.attempts = next
+    let _ = write_private_text(node_pairing_path(home), "${std.json.encode(f)}\n")
+    PAIR_BAD_CODE
+}
+
+// ---------- approvals ----------
+
+fn approval_create(home: str, kind: str, summary: str, device: str, req: u64, now: u64) -> Option<ApprovalRequestFile> needs { std.sys.Fs, std.sys.Random } {
+    ensure_dir(node_pending_dir(home))
+    ensure_dir(node_decisions_dir(home))
+    let id = std.enc.hex_str(rand16() ?? [0u8; 16])
+    let f = ApprovalRequestFile {
+        id: id.clone(), kind: kind.clone(), summary: summary.clone(), device: device.clone(),
+        req, created_ms: now, expires_ms: now + NODE_APPROVAL_TTL_MS,
+    }
+    if !write_private_text(pending_path(home, id), "${std.json.encode(f)}\n") { return .None }
+    .Some(f)
+}
+
+fn approval_load(home: str, id: str) -> Option<ApprovalRequestFile> needs { std.sys.Fs } {
+    if id.len() != 32u64 || hex_to_bytes(id).is_none() { return .None }
+    let .Some(text) = read_opt(pending_path(home, id)) else { return .None }
+    let f = try { std.json.decode<ApprovalRequestFile>(text)? } catch { std.json.Bad { .. } => return .None }
+    .Some(f)
+}
+
+fn approval_pending_list(home: str) -> Vec<ApprovalRequestFile> needs { std.sys.Fs } {
+    let out: Vec<ApprovalRequestFile> = []
+    let entries = try { std.sys.Fs.list(node_pending_dir(home))? } catch { std.sys.IoError { .. } => return out }
+    for e in entries {
+        if !e.name.ends_with(".json") { continue }
+        let id = e.name[0..e.name.len() - 5u64].clone()
+        if approval_load(home, id) is .Some(a) { out.push(a) }
+    }
+    out
+}
+
+// -1 no decision yet, 1 approved, 0 denied.
+fn approval_decision(home: str, id: str) -> i32 needs { std.sys.Fs } {
+    let .Some(text) = read_opt(decision_path(home, id)) else { return -1i32 }
+    let d = try { std.json.decode<DecisionFile>(text)? } catch { std.json.Bad { .. } => return -1i32 }
+    if d.approve { 1i32 } else { 0i32 }
+}
+
+fn approval_decide(home: str, id: str, approve: bool) -> bool needs { std.sys.Fs, std.sys.Random } {
+    if approval_load(home, id).is_none() { return false }
+    ensure_dir(node_decisions_dir(home))
+    let d = DecisionFile { approve }
+    write_private_text(decision_path(home, id), "${std.json.encode(d)}\n")
+}
+
+fn approval_clear(home: str, id: str) needs { std.sys.Fs } {
+    remove_quiet(pending_path(home, id))
+    remove_quiet(decision_path(home, id))
+}
+
+// ---------- status and stop ----------
+
+fn status_save(home: str, st: NodeStatusFile) -> bool needs { std.sys.Fs, std.sys.Random } {
+    write_private_text(node_status_path(home), "${std.json.encode(st)}\n")
+}
+
+fn status_load(home: str) -> Option<NodeStatusFile> needs { std.sys.Fs } {
+    let .Some(text) = read_opt(node_status_path(home)) else { return .None }
+    let f = try { std.json.decode<NodeStatusFile>(text)? } catch { std.json.Bad { .. } => return .None }
+    .Some(f)
+}
+
+fn status_clear(home: str) needs { std.sys.Fs } {
+    remove_quiet(node_status_path(home))
+}
+
+fn stop_request(home: str) -> bool needs { std.sys.Fs, std.sys.Random } {
+    write_private_text(node_stop_path(home), "stop\n")
+}
+
+fn stop_check(home: str) -> bool needs { std.sys.Fs } {
+    exists_opt(node_stop_path(home))
+}
+
+fn stop_clear(home: str) needs { std.sys.Fs } {
+    remove_quiet(node_stop_path(home))
+}
+
+fn pid_alive(pid: u32) -> bool needs { std.sys.Process } {
+    if pid == 0u32 { return false }
+    let ok = try { std.sys.Process.kill(pid.to_u64(), 0i32)?; true } catch { std.os.Errno { .. } => false }
+    ok
+}
+
+// ---------- workspace computers ----------
+
+fn node_links_load(workspace_home: str) -> NodeLinksFile needs { std.sys.Fs } {
+    let .Some(text) = read_opt("${workspace_home}/node-links.json") else { return NodeLinksFile {} }
+    let f = try { std.json.decode<NodeLinksFile>(text)? } catch { std.json.Bad { .. } => return NodeLinksFile {} }
+    if f.version != 1u32 { return NodeLinksFile {} }
+    f
+}
+
+fn node_links_save(workspace_home: str, f: NodeLinksFile) -> bool needs { std.sys.Fs, std.sys.Random } {
+    write_private_text("${workspace_home}/node-links.json", "${std.json.encode(f)}\n")
+}
+
+fn node_links_upsert(workspace_home: str, e: NodeLinkEntry) -> bool needs { std.sys.Fs, std.sys.Random } {
+    let f = node_links_load(workspace_home)
+    let i: u64 = 0u64
+    let replaced = false
+    while i < f.links.len() {
+        if f.links[i].name == e.name {
+            f.links[i] = e.clone()
+            replaced = true
+        }
+        i += 1u64
+    }
+    if !replaced { f.links.push(e.clone()) }
+    node_links_save(workspace_home, f)
+}
+
+fn workspace_policy_from_entry(e: NodeLinkEntry) -> [u8; 4] {
+    if e.policy.len() != 4u64 { return workspace_policy_full() }
+    [e.policy[0].to_u8(), e.policy[1].to_u8(), e.policy[2].to_u8(), e.policy[3].to_u8()]
+}
+
+test "node store: pairing limits, devices, approvals use private files" {
+    provide { std.sys.Host, std.Unsafe, NodeCryptoDyn } {
+        let t = std.r#test.TempDir.with_prefix("node-store")?
+        defer t.close()?
+        let home = t.path().clone()
+
+        // Pairing code is valid once and for ten minutes.
+        let now = 1_000_000u64
+        let (code, expires) = pairing_create(home, now) ?? fail std.Malformed { at: 2 }
+        assert expires == now + 600_000u64
+        assert pairing_load(home).is_some()
+        assert pairing_consume(home, "WRONG123", now + 1u64) == PAIR_BAD_CODE
+        assert pairing_load(home).unwrap_or(PairingFile {}).attempts == 1u32
+        assert pairing_consume(home, code, now + 2u64) == PAIR_PENDING_DEVICE
+        assert pairing_consume(home, code, now + 3u64) == PAIR_BAD_CODE
+        // Expired code is refused and removed.
+        let (c2, _) = pairing_create(home, now) ?? fail std.Malformed { at: 3 }
+        assert pairing_consume(home, c2, now + 600_001u64) == PAIR_EXPIRED
+        assert pairing_load(home).is_none()
+        // Five wrong attempts destroy the code.
+        let (c3, _) = pairing_create(home, now) ?? fail std.Malformed { at: 4 }
+        assert pairing_consume(home, "AAAAAAAA", now) == PAIR_BAD_CODE
+        assert pairing_consume(home, "AAAAAAAA", now) == PAIR_BAD_CODE
+        assert pairing_consume(home, "AAAAAAAA", now) == PAIR_BAD_CODE
+        assert pairing_consume(home, "AAAAAAAA", now) == PAIR_BAD_CODE
+        assert pairing_consume(home, "AAAAAAAA", now) == PAIR_TOO_MANY
+        assert pairing_consume(home, c3, now) == PAIR_BAD_CODE
+
+        // Device approval and capability approval are separate.
+        let dev = "aa".repeat(32u64)
+        let reg = device_register_pair(home, dev.clone(), "ssh-ed25519 AAAA test".clone(), "ABCD-EFGH".clone(), "laptop", CAP_ALL, "", "", now) ?? fail std.Malformed { at: 5 }
+        assert reg.status == "pending" && reg.granted == 0u32 && reg.phrase == "ABCD-EFGH"
+        let step1 = device_approve(home, "aaaaaaaa", 0u32, now) ?? fail std.Malformed { at: 6 }
+        assert step1.status == "approved" && step1.granted == 0u32
+        let step2 = device_approve(home, "aaaaaaaa", CAP_EXEC | CAP_FILES, now) ?? fail std.Malformed { at: 7 }
+        assert step2.granted == (CAP_EXEC | CAP_FILES)
+        let rev = device_revoke(home, "aaaaaaaa", now + 1u64) ?? fail std.Malformed { at: 8 }
+        assert rev.status == "revoked" && rev.granted == 0u32
+        assert device_approve(home, "aaaaaaaa", CAP_ALL, now + 2u64).is_none()
+        assert device_is_revoked(home, dev)
+        // Short or ambiguous prefixes are refused.
+        assert device_find_prefix(devices_load(home), "aaaa").is_none()
+
+        // Approval requests are decided only by the local operator.
+        let a = approval_create(home, "exec", "run /bin/echo hi", dev, 3u64, now) ?? fail std.Malformed { at: 9 }
+        assert approval_decision(home, a.id) == -1i32
+        assert approval_pending_list(home).len() == 1u64
+        assert approval_decide(home, a.id, true)
+        assert approval_decision(home, a.id) == 1i32
+        assert approval_clear(home, a.id) == ()
+        assert approval_pending_list(home).is_empty()
+        // Path traversal ids are rejected.
+        assert approval_decide(home, "../../devices", true) == false
+    }
+}
+
+test "node store: policy file and workspace computers round trip" {
+    provide { std.sys.Host, std.Unsafe, NodeCryptoDyn } {
+        let t = std.r#test.TempDir.with_prefix("node-policy")?
+        defer t.close()?
+        let home = t.path().clone()
+        let uh = user_home_dir()
+        assert node_policy_ensure(home)
+        let p = node_policy_load(home, uh)
+        assert p.exec_level == LEVEL_ASK && p.roots.len() == 1u64
+        assert p.roots[0] == "${uh}/bloodyagent-node-work"
+        let changed = NodePolicy { exec_level: LEVEL_FULL, files_level: LEVEL_WATCH, screen_level: LEVEL_OFF, input_level: LEVEL_ASK, roots: ["/tmp/work".clone()].to_vec(), rules: [] }
+        assert node_policy_write(home, changed)
+        let p2 = node_policy_load(home, uh)
+        assert p2.exec_level == LEVEL_FULL && p2.files_level == LEVEL_WATCH && p2.screen_level == LEVEL_OFF && p2.roots[0] == "/tmp/work"
+        // A corrupt policy file fails closed to Ask with no rules.
+        std.sys.Fs.write(node_policy_path(home), std.bytes.of_str("garbage"))?
+        let p3 = node_policy_load(home, uh)
+        assert p3.exec_level == LEVEL_ASK && p3.files_level == LEVEL_ASK && p3.input_level == LEVEL_ASK
+
+        let e = NodeLinkEntry { name: "studio-mac".clone(), node_host_pub: "ssh-ed25519 AAAA host".clone(), node_id: "ab".repeat(32u64), addr: "100.64.0.2".clone(), port: 48765u16, user: "ada".clone(), created_ms: 5u64, policy: [2u32, 2u32, 2u32, 2u32].to_vec(), full_access: false, pq_signin: false }
+        assert node_links_upsert(home, e)
+        let f = node_links_load(home)
+        assert f.links.len() == 1u64 && f.links[0].name == "studio-mac"
+        assert workspace_policy_from_entry(f.links[0]) == [LEVEL_ASK, LEVEL_ASK, LEVEL_ASK, LEVEL_ASK]
+        assert workspace_policy_from_entry(NodeLinkEntry {}) == workspace_policy_full()
+    }
+}

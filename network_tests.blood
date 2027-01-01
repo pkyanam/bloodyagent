@@ -1,0 +1,448 @@
+namespace bloodyagent
+
+struct ReplySpec {
+    head: str,
+    chunks: Vec<str>,
+    delay_ms: u64 = 0u64,
+}
+
+fn test_read_request(fd: std.os.Fd) -> str needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    let guard: u64 = 0u64
+    while guard < 64u64 {
+        guard += 1u64
+        let n = try { std.sys.Net.recv(fd, mut buf)? } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        if n == 0u64 {
+            break
+        }
+        let text = buf.to_str() ?? ""
+        if text.contains("\r\n\r\n") {
+            break
+        }
+    }
+    buf.to_str() ?? ""
+}
+
+fn test_read_request_body(fd: std.os.Fd) -> str needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    let header_end: u64 = 0u64
+    let have_headers = false
+    let want: u64 = 0u64
+    let guard: u64 = 0u64
+    while guard < 256u64 {
+        guard += 1u64
+        let n = try { std.sys.Net.recv(fd, mut buf)? } catch {
+            std.sys.IoError { .. } => 0u64
+        }
+        if n == 0u64 {
+            break
+        }
+        let text = buf.to_str() ?? ""
+        if !have_headers {
+            let maybe_end = try { text.find("\r\n\r\n")? } catch { std.NotFound { .. } => text.len() }
+            if maybe_end < text.len() {
+                let end = maybe_end
+                have_headers = true
+                header_end = end + 4u64
+                for line in text[0..end].lines() {
+                    let lower = std.text.ascii_lower_str(line.trim())
+                    if lower.starts_with("content-length:") {
+                        want = std.num.parse_u64(line.trim()[15..].trim()) ?? 0u64
+                    }
+                }
+                if buf.len() >= header_end + want {
+                    break
+                }
+            }
+        } else if buf.len() >= header_end + want {
+            break
+        }
+    }
+    buf.to_str() ?? ""
+}
+
+fn serve_specs(raw_listener: i32, specs: Vec<ReplySpec>) -> Vec<str> needs { std.sys.Net, std.os.Libc, std.sys.Clock } {
+    let listener = std.os.from_raw(raw_listener)
+    let seen: Vec<str> = []
+    for spec in specs {
+        try {
+            let conn = std.sys.Net.accept(listener)?
+            seen.push(test_read_request_body(conn))
+            if !spec.head.is_empty() {
+                let _ = std.sys.Net.send(conn, std.bytes.of_str(spec.head)) ?? ()
+            }
+            for chunk in spec.chunks {
+                if spec.delay_ms > 0u64 {
+                    std.sys.Clock.sleep(std.time.millis(spec.delay_ms.to_i64()))
+                }
+                let _ = std.sys.Net.send(conn, std.bytes.of_str(chunk)) ?? ()
+            }
+            std.sys.Net.close_quiet(move conn)
+        } catch {
+            std.sys.IoError { path, .. } => {
+                seen.push("io-error: ${path}")
+            }
+        }
+    }
+    std.sys.Net.close_quiet(move listener)
+    seen
+}
+
+
+fn free_port() -> u16 needs { std.sys.Net, std.os.Libc } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {}) ?? return 0u16
+    let port = std.sys.Net.local_port(listener) ?? 0u16
+    let raw = std.os.into_raw(move listener)
+    let fd = std.os.from_raw(raw)
+    std.sys.Net.close_quiet(move fd)
+    port
+}
+
+fn openssl_path() -> str needs { std.sys.Fs } {
+    if std.sys.Fs.exists("/opt/homebrew/bin/openssl") ?? false {
+        "/opt/homebrew/bin/openssl"
+    } else {
+        "/usr/bin/openssl"
+    }
+}
+
+fn run_openssl(bin: str, args: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(bin)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    let out = std.sys.Process.run_status(cmd)?
+    if out.status != (std.sys.Exit.Code { code: 0 }) {
+        fail std.sys.IoError { kind: .Other { code: 1 }, path: "openssl" }
+    }
+}
+
+fn openssl_supports_pq(bin: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(bin)
+    std.sys.arg(mut cmd, "version")
+    let out = std.sys.Process.run_status(cmd) ?? return false
+    let text = out.stdout
+    if !text.starts_with("OpenSSL ") {
+        return false
+    }
+    let rest = text[8..].clone()
+    let end = rest.len()
+    let i: u64 = 0u64
+    while i < rest.len() {
+        let b = rest.byte(i)
+        if !(net_is_digit(b) || b == 46u8) {
+            end = i
+            break
+        }
+        i += 1u64
+    }
+    let ver = rest[0..end].clone()
+    let parts = ver.split(".")
+    let major = std.num.parse_u64(parts.get_cloned(0).unwrap_or("0")) ?? 0u64
+    let minor = std.num.parse_u64(parts.get_cloned(1).unwrap_or("0")) ?? 0u64
+    major > 3u64 || (major == 3u64 && minor >= 5u64)
+}
+
+struct TlsProbe {
+    failed: bool,
+    kind: NetworkErrorKind,
+    message: str,
+}
+
+fn probe_tls_case(bin: str, cert: str, key: str, extra: Vec<str>) -> TlsProbe needs { NetworkNative, std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.Net } fails { std.sys.IoError } {
+    let port = free_port()
+    let cmd = std.sys.command(bin)
+    for a in ["s_server", "-quiet", "-accept", "127.0.0.1:${port}", "-cert", cert.clone(), "-key", key.clone()] {
+        std.sys.arg(mut cmd, a)
+    }
+    for a in extra {
+        std.sys.arg(mut cmd, a)
+    }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Null,
+        stderr: .Null,
+        own_group: true,
+        reset_sigpipe: true,
+    })?
+    defer std.sys.IoChild.abort(move child)
+    std.sys.Clock.sleep(std.time.millis(350))
+    let result = TlsProbe { failed: false, kind: .Transport, message: "" }
+    try {
+        let _ = network_send(net_get("https://127.0.0.1:${port}/"))?
+    } catch {
+        NetworkFailure { kind, message, .. } => {
+            result.failed = true
+            result.kind = kind
+            result.message = message.clone()
+        }
+        std.sys.IoError { .. } => {
+            result.failed = true
+            result.kind = .Io
+            result.message = "io-error"
+        }
+    }
+    result
+}
+
+fn generate_cert(bin: str, dir: str, name: str, subject: str, san: str, extra: Vec<str>) needs { std.sys.Process } fails { std.sys.IoError } {
+    let args: Vec<str> = ["req", "-x509", "-newkey", "rsa:2048"]
+    args.push("-keyout"); args.push("${dir}/${name}.key")
+    args.push("-out"); args.push("${dir}/${name}.pem")
+    args.push("-nodes")
+    args.push("-subj"); args.push(subject.clone())
+    args.push("-addext"); args.push(san.clone())
+    for a in extra { args.push(a.clone()) }
+    run_openssl(bin, args)?
+}
+
+fn specs_one(head: str, chunks: Vec<str>) -> Vec<ReplySpec> {
+    let list: Vec<ReplySpec> = []
+    list.push(ReplySpec { head: head.clone(), chunks: chunks.clone(), delay_ms: 0u64 })
+    list
+}
+
+fn net_get(url: str) -> NetworkRequest {
+    NetworkRequest {
+        method: "GET",
+        url: url.clone(),
+        headers: [],
+        body: Vec.new<u8>(),
+        upload_file: "",
+        timeout_ms: 5000u64,
+        max_bytes: 65_536u64,
+        follow_redirects: 0u32,
+        allow_plain_http_local: url.starts_with("http://"),
+    }
+}
+
+fn http_ok(body: str) -> str {
+    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nX-Test: yes\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+}
+
+test "network loopback http response works" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, NetworkNative, std.Unsafe } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        let port = std.sys.Net.local_port(listener) ?? 0u16
+        let raw_listener = std.os.into_raw(move listener)
+        let result: Option<NetworkResponse> = Option.None
+        let body = "hello loopback"
+        let response = http_ok(body)
+        let specs = specs_one(response, Vec.new<str>())
+        scope {
+            let server = fork { serve_specs(raw_listener, specs.clone()) }
+            let req = net_get("http://127.0.0.1:${port}/hello")
+            let sent: Option<NetworkResponse> = try { network_send(req)? }
+            let _ = std.tasks.Task.join(move server)
+            result = sent
+        }
+        if result is .Some(resp) {
+            assert resp.status == 200u16
+            assert std.text.from_utf8(resp.body)? == "hello loopback"
+            assert network_header_value(resp.headers, "X-Test") == Option.Some("yes")
+        } else {
+            assert false
+        }
+    }
+}
+
+// A body that begins with "@", quotes and line breaks must arrive unchanged: on
+// Linux it passes through curl, where "@name" would otherwise mean a file.
+test "network sends the exact request body and keeps the checked address" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, NetworkNative, std.Unsafe } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        let port = std.sys.Net.local_port(listener) ?? 0u16
+        let raw_listener = std.os.into_raw(move listener)
+        let body = "@/etc/hosts \"quoted\" \\ back\nline two\r\n\ttab é"
+        let specs = specs_one(http_ok("ok"), Vec.new<str>())
+        let seen: Vec<str> = []
+        scope {
+            let server = fork { serve_specs(raw_listener, specs.clone()) }
+            let req = NetworkRequest {
+                method: "POST",
+                url: "http://localhost:${port}/echo",
+                body: std.bytes.of_str(body),
+                allow_plain_http_local: true,
+                pin_address: "127.0.0.1",
+            }
+            let sent: Option<NetworkResponse> = try { network_send(req)? }
+            seen = std.tasks.Task.join_ok(move server)
+            assert sent.is_some()
+        }
+        assert seen.len() == 1u64
+        assert seen[0].contains("POST /echo")
+        assert seen[0].ends_with(body)
+    }
+}
+
+test "network loopback redirect is not followed unless asked" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, NetworkNative, std.Unsafe } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        let port = std.sys.Net.local_port(listener) ?? 0u16
+        let raw_listener = std.os.into_raw(move listener)
+        let result: Option<NetworkResponse> = Option.None
+        let head = "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:${port}/next\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        let specs = specs_one(head, Vec.new<str>())
+        scope {
+            let server = fork { serve_specs(raw_listener, specs.clone()) }
+            let req = net_get("http://127.0.0.1:${port}/start")
+            let sent: Option<NetworkResponse> = try { network_send(req)? }
+            let _ = std.tasks.Task.join(move server)
+            result = sent
+        }
+        if result is .Some(resp) {
+            assert resp.status == 302u16
+            assert network_header_value(resp.headers, "Location") == Option.Some("http://127.0.0.1:${port}/next")
+            assert resp.redirects.is_empty()
+        } else {
+            assert false
+        }
+        // A failing request with canary headers must not echo the canary.
+        let listener3 = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions {})?
+        let port3 = std.sys.Net.local_port(listener3) ?? 0u16
+        let raw3 = std.os.into_raw(move listener3)
+        let specs3: Vec<ReplySpec> = []
+        specs3.push(ReplySpec { head: "", chunks: Vec.new<str>(), delay_ms: 0u64 })
+        let failed = false
+        let failure_message = ""
+        scope {
+            let server = fork { serve_specs(raw3, specs3.clone()) }
+            let headers: Vec<NetworkHeader> = []
+            headers.push(NetworkHeader { name: "Authorization", value: "Bearer CANARY_SECRET_987654" })
+            let req = NetworkRequest {
+                method: "POST",
+                url: "http://127.0.0.1:${port3}/fail",
+                headers,
+                body: std.bytes.of_str("CANARY_BODY_123456"),
+                upload_file: "",
+                timeout_ms: 2000u64,
+                max_bytes: 1024u64,
+                follow_redirects: 0u32,
+                allow_plain_http_local: true,
+            }
+            try {
+                let _ = network_send(req)?
+            } catch {
+                NetworkFailure { message, .. } => { failed = true; failure_message = message.clone() }
+                std.sys.IoError { path, .. } => { failed = true; failure_message = path.clone() }
+            }
+            let _ = std.tasks.Task.join(move server)
+        }
+        assert failed
+        assert !failure_message.contains("CANARY_SECRET")
+        assert !failure_message.contains("CANARY_BODY")
+        // Validation errors never include the rejected value.
+        let headers2: Vec<NetworkHeader> = []
+        headers2.push(NetworkHeader { name: "X-Test", value: "bad\nCANARY_SECRET_987654" })
+        let bad = NetworkRequest {
+            method: "GET",
+            url: "http://127.0.0.1:1/",
+            headers: headers2,
+            body: Vec.new(),
+            upload_file: "",
+            timeout_ms: 1000u64,
+            max_bytes: 1024u64,
+            follow_redirects: 0u32,
+            allow_plain_http_local: true,
+        }
+        let msg = ""
+        try {
+            let _ = network_send(bad)?
+        } catch {
+            NetworkFailure { message, .. } => { msg = message.clone() }
+            std.sys.IoError { .. } => { msg = "io-error" }
+        }
+        assert msg == "invalid header value"
+        assert !msg.contains("CANARY_SECRET")
+    }
+}
+
+test "network validation refuses plain http away from loopback and bad methods" {
+    let req = NetworkRequest {
+        method: "GET",
+        url: "http://example.com/",
+        headers: [],
+        body: Vec.new(),
+        upload_file: "",
+        timeout_ms: 1000u64,
+        max_bytes: 1024u64,
+        follow_redirects: 0u32,
+    }
+    let refused = false
+    try { net_validate(req)? } catch { NetworkFailure { .. } => { refused = true } }
+    assert refused
+}
+
+@target(os: "macos")
+test "network TLS policy refuses bad wrong-host expired TLS1.2 and closes strict mode" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, NetworkNative, std.Unsafe } {
+        let bin = openssl_path()
+        let tmp = std.r#test.TempDir.with_prefix("bloodytls")?
+        defer std.r#test.TempDir.close(move tmp) ?? ()
+        let dir = tmp.path().clone()
+        try { generate_cert(bin, dir, "good", "/CN=127.0.0.1", "subjectAltName=IP:127.0.0.1", ["-days", "2"])? } catch {
+            std.sys.IoError { .. } => { assert false }
+        }
+        let good_cert = "${dir}/good.pem"
+        let good_key = "${dir}/good.key"
+
+        // Self-signed, untrusted certificate: rejected by system trust.
+        let untrusted = probe_tls_case(bin, good_cert, good_key, ["-tls1_3"])?
+        assert untrusted.failed && untrusted.kind == .Certificate
+
+        // Certificate for another host name.
+        try { generate_cert(bin, dir, "wrong", "/CN=other.example", "subjectAltName=DNS:other.example", ["-days", "2"])? } catch {
+            std.sys.IoError { .. } => { assert false }
+        }
+        let wrong = probe_tls_case(bin, "${dir}/wrong.pem", "${dir}/wrong.key", ["-tls1_3"])?
+        assert wrong.failed && wrong.kind == .Certificate
+
+        // Expired certificate.
+        try { generate_cert(bin, dir, "expired", "/CN=127.0.0.1", "subjectAltName=IP:127.0.0.1", ["-not_before", "20200101000000Z", "-not_after", "20200102000000Z"])? } catch {
+            std.sys.IoError { .. } => { assert false }
+        }
+        let expired = probe_tls_case(bin, "${dir}/expired.pem", "${dir}/expired.key", ["-tls1_3"])?
+        assert expired.failed && expired.kind == .Certificate
+
+        // TLS 1.2 only must be refused because TLS 1.3 is the minimum.
+        let tls12 = probe_tls_case(bin, good_cert, good_key, ["-tls1_2"])?
+        assert tls12.failed
+        assert tls12.kind != .Certificate
+
+        if openssl_supports_pq(bin) {
+            // Restricted to X25519MLKEM768 only: reaching certificate
+            // verification proves the system offered and agreed the hybrid.
+            let pq = probe_tls_case(bin, good_cert, good_key, ["-tls1_3", "-groups", "X25519MLKEM768"])?
+            assert pq.failed && pq.kind == .Certificate
+
+            // Restricted to classical X25519 only: macOS does not expose the
+            // group or refuse it; record this truthfully. Strict mode refuses
+            // before connecting instead of silently lowering.
+            let classical = probe_tls_case(bin, good_cert, good_key, ["-tls1_3", "-groups", "X25519"])?
+            assert classical.failed && classical.kind == .Certificate
+        }
+
+        let strict_req = NetworkRequest {
+            method: "GET",
+            url: "https://127.0.0.1:1/",
+            headers: [],
+            body: Vec.new<u8>(),
+            upload_file: "",
+            timeout_ms: 1000u64,
+            max_bytes: 1024u64,
+            follow_redirects: 0u32,
+            require_post_quantum: true,
+        }
+        let strict_kind: NetworkErrorKind = .Transport
+        let strict_failed = false
+        try {
+            let _ = network_send(strict_req)?
+        } catch {
+            NetworkFailure { kind, .. } => { strict_failed = true; strict_kind = kind }
+            std.sys.IoError { .. } => { strict_failed = true; strict_kind = .Io }
+        }
+        assert strict_failed && strict_kind == .Unsupported
+    }
+}

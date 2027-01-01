@@ -1,0 +1,500 @@
+namespace bloodyagent
+
+// Node provider for the shared computer core (computer_provider.blood):
+// implements the node branches of caps, status, exec, files, screenshot and
+// input on top of the OpenSSH transport (node_ssh.blood). Every call opens an
+// SSH session to the node's own sshd with ML-KEM-768 key exchange required;
+// the node keeps its own local policy, approvals and fenced input enforcement.
+
+fn node_link_for(home: str, computer_id: str) -> Option<NodeLinkEntry> needs { std.sys.Fs } {
+    let f = node_links_load(home)
+    for c in f.links {
+        if c.name == computer_id { return .Some(c.clone()) }
+    }
+    .None
+}
+
+fn node_provider_caps() -> ProviderCaps {
+    ProviderCaps { commands: true, files: true, screen: true, viewer: false, cost: false }
+}
+
+struct NodeProbe {
+    reachable: bool = false
+    state: str = "offline"
+    detail: str = ""
+    node_name: str = ""
+    offered: u32 = 0u32
+    granted: u32 = 0u32
+    needed: u32 = 0u32
+    effective: [u8; 4] = [0u8; 4]
+    desktop: bool = false
+    allow_full_access: bool = false
+}
+
+fn node_probe(home: str, link_in: NodeLinkEntry) -> NodeProbe needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, NodeCryptoDyn, std.Unsafe, std.sys.Env } {
+    let up = ws_upgrade_step(home.clone(), link_in.clone())
+    let link = if up.changed { let _ = node_links_upsert(home.clone(), up.link.clone()); up.link.clone() } else { link_in.clone() }
+    let ws_policy = workspace_policy_from_entry(link.clone())
+    let opened = ssh_open_link(home.clone(), link.clone(), "".clone(), 0u64, ws_policy)
+    if !opened.ok {
+        let why = opened.detail.clone()
+        opened.ssh.close()
+        return NodeProbe { state: "offline".clone(), detail: why }
+    }
+    let ready = opened.ready
+    opened.ssh.close()
+    let p = NodeProbe {
+        reachable: true, state: "running".clone(), detail: "ready".clone(), node_name: ready.node_name.clone(),
+        offered: ready.offered_caps, granted: ready.granted_caps, needed: ready.approval_needed, effective: ready.effective,
+        desktop: ready.offered_caps & CAP_SCREEN != 0u32, allow_full_access: ready.allow_full_access,
+    }
+    if ready.state == SESSION_READY { return p }
+    if ready.state == SESSION_PENDING_DEVICE {
+        return NodeProbe { reachable: true, state: "starting".clone(), detail: "waiting for device approval on the node (bloody node approve <device>)", node_name: ready.node_name.clone(), offered: ready.offered_caps, granted: 0u32, needed: ready.offered_caps }
+    }
+    if ready.state == SESSION_PENDING_CAPS {
+        return NodeProbe { reachable: true, state: "starting".clone(), detail: "waiting for capability approval on the node (${cap_names(ready.approval_needed)})", node_name: ready.node_name.clone(), offered: ready.offered_caps, granted: ready.granted_caps, needed: ready.approval_needed }
+    }
+    if ready.state == SESSION_REVOKED {
+        return NodeProbe { reachable: true, state: "error".clone(), detail: "this workspace was revoked on the node".clone(), node_name: ready.node_name.clone() }
+    }
+    NodeProbe { reachable: true, state: "not_setup".clone(), detail: "pair this workspace with the node again (bloody computer add-node)".clone(), node_name: ready.node_name.clone() }
+}
+
+// True only when the node's owner turned on its local "allow full access"
+// switch. The workspace never decides this; it asks the node over SSH.
+fn node_provider_allows_full(home: str, computer: ComputerEntry) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.Unsafe, bloodyagent.NodeCryptoDyn, std.sys.Env } {
+    let .Some(link) = node_link_for(home, computer.id) else { return false }
+    let p = node_probe(home, link)
+    p.reachable && p.allow_full_access
+}
+
+fn node_provider_status(ref: ProviderRef) -> ProviderStatus needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.Unsafe, bloodyagent.NodeCryptoDyn, std.sys.Env } {
+    let .Some(link) = node_link_for(ref.home, ref.computer.id) else {
+        return ProviderStatus { state: "not_setup".clone(), detail: "no node link for ${ref.computer.id}; pair it with bloody computer add-node".clone(), running: false }
+    }
+    let p = node_probe(ref.home, link)
+    let running = p.state == "running"
+    let display = if p.node_name.is_empty() { ref.computer.name.clone() } else { p.node_name.clone() }
+    let detail = p.detail.clone()
+    let desktop = p.desktop
+    ProviderStatus { state: p.state, name: display, detail, desktop_available: desktop, running }
+}
+
+struct NodeReady {
+    ok: bool = false
+    detail: str = ""
+    ssh: NodeSsh = NodeSsh {}
+    ready: SessionReady = SessionReady {}
+}
+
+// Opens a ready SSH session to the node behind this computer, or explains why
+// it cannot (in CompFailure terms for callers).
+fn node_open_ready(ref: ProviderRef) -> NodeReady needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, NodeCryptoDyn, std.Unsafe, std.sys.Env } {
+    let home = ref.home.clone()
+    let computer_id = ref.computer.id.clone()
+    let .Some(link0) = node_link_for(home.clone(), computer_id.clone()) else {
+        return NodeReady { detail: "computer ${computer_id} is not linked to a node; pair it with bloody computer add-node".clone() }
+    }
+    let up = ws_upgrade_step(home.clone(), link0.clone())
+    let link = if up.changed { let _ = node_links_upsert(home.clone(), up.link.clone()); up.link.clone() } else { link0.clone() }
+    // Under Full access the workspace tells the node it has Full; the node
+    // promotes a capability only when its own switch allows it, otherwise its
+    // local level still prompts there.
+    let ws_policy = if ref.full_access { workspace_policy_full() } else { workspace_policy_from_entry(link.clone()) }
+    let opened = ssh_open_link(home, link.clone(), "".clone(), 0u64, ws_policy)
+    if !opened.ok {
+        let why = opened.detail.clone()
+        opened.ssh.close()
+        return NodeReady { detail: why }
+    }
+    if opened.ready.state == SESSION_READY { return NodeReady { ok: true, detail: "".clone(), ssh: opened.ssh, ready: opened.ready } }
+    opened.ssh.close()
+    let s = opened.ready.state
+    let why = if s == SESSION_PENDING_DEVICE { "waiting for device approval on the node; run: bloody node approve <workspace-device>".clone() }
+        else if s == SESSION_PENDING_CAPS { "waiting for capability approval on the node (${cap_names(opened.ready.approval_needed)}); run: bloody node approve <workspace-device> --caps ...".clone() }
+        else if s == SESSION_REVOKED { "this workspace was revoked on the node".clone() }
+        else { "pair this workspace again with bloody computer add-node".clone() }
+    NodeReady { detail: why }
+}
+
+fn node_refuse(detail: str) -> CompFailure {
+    comp_fail(detail, 0, "provider_unavailable")
+}
+
+fn node_error_failure(code: u8, text: str) -> CompFailure {
+    let name = node_error_name(code)
+    let friendly = if code == NODE_E_APPROVAL_DENIED { "the node's operator denied the request".clone() }
+        else if code == NODE_E_APPROVAL_TIMEOUT { "the node's operator did not answer the approval request in time".clone() }
+        else if code == NODE_E_DENIED_POLICY { "refused by the node's local policy (${text})".clone() }
+        else if code == NODE_E_OUTSIDE_ROOTS { "path is outside the node's allowed roots (${text})".clone() }
+        else if code == NODE_E_STALE_FENCING { "the node rejected a stale fencing number; the person may have taken over there".clone() }
+        else if code == NODE_E_NOT_APPROVED { "the device is not approved on the node".clone() }
+        else { text.clone() }
+    comp_fail(friendly, 0, name)
+}
+
+fn node_hex16(id: [u8; 16]) -> str {
+    std.enc.hex_str(id)
+}
+
+fn node_bytes_text(bytes: [u8]) -> str {
+    let v = bytes.to_vec()
+    std.sys.decode_utf8_lossy(v)
+}
+
+fn node_provider_exec(ref: ProviderRef, agent: str, command: str, cwd: str, timeout_ms: u64, capture_bytes: u64, deadline_ns: u64, cancel_from_ns: u64, env: Map<str, str>, stdin: str, has_stdin: bool) -> CompRunOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.Unsafe, bloodyagent.NodeCryptoDyn, std.sys.Env } fails { CompFailure } {
+    let _ = agent
+    let _ = cancel_from_ns
+    let nr = node_open_ready(ref.clone())
+    if !nr.ok {
+        let why = nr.detail.clone()
+        nr.ssh.close()
+        fail node_refuse(why)
+    }
+    let s = nr.ssh
+    let req_id = rand16() ?? [0u8; 16]
+    // The core runs shell command lines; the node sees this exact argv and the
+    // operator's approval shows it verbatim. Rules never auto-allow a shell.
+    let argv: Vec<str> = ["/bin/sh".clone(), "-c".clone(), command.clone()]
+    let tmo_u64 = std.num.clamp(if timeout_ms == 0u64 { 120_000u64 } else { timeout_ms }, 1000u64, NODE_MAX_EXEC_TIMEOUT_MS.to_u64())
+    let cap_u64 = std.num.clamp(if capture_bytes == 0u64 { 65_536u64 } else { capture_bytes }, 1024u64, NODE_MAX_OUTPUT_LIMIT.to_u64())
+    // Secrets go to the node only inside the ExecStart record: env values and
+    // stdin text, never in argv, and the node never logs them. The node passes
+    // env straight to the child's environment and stdin through a pipe.
+    let env_pairs: Vec<str> = []
+    for name in env.keys_view() {
+        env_pairs.push("${name}=${env.get(name) ?? ""}".clone())
+    }
+    let stdin_text = if has_stdin { stdin } else { "" }
+    let req = s.begin_request()
+    let ok = s.send(MSG_EXEC_START, req, encode_exec_start(ExecStart { req, req_id, argv, cwd: cwd.clone(), timeout_ms: tmo_u64.to_u32(), max_output: cap_u64.to_u32(), env: env_pairs, has_stdin, stdin: stdin_text.clone() }).view_of())
+    if !ok {
+        s.close()
+        fail node_refuse("node ${ref.computer.id}: SSH channel closed while starting the command")
+    }
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    let t0 = std.sys.Clock.now()
+    let done = false
+    let lost = false
+    let outcome = CompRunOutcome { reason: "exited".clone(), exit_code: .Some(0i64) }
+    while !done {
+        let r = s.recv(200i64)
+        if r.status == .Timeout {
+            if deadline_ns != 0u64 && std.sys.Clock.now() >= deadline_ns {
+                let (creq, _) = client_exec_cancel_ssh(mut s, req_id)
+                let _ = creq
+                outcome = CompRunOutcome { reason: "timeout".clone(), exit_code: .None, stdout: node_bytes_text(out.view_of()), stdout_bytes: out.len(), stderr: "".clone(), stderr_bytes: 0u64, truncated: false, duration_ms: (std.sys.Clock.now() - t0) / 1_000_000u64, command_id: node_hex16(req_id), message: "cancel sent to the node".clone() }
+                done = true
+            }
+            continue
+        }
+        if r.status != .Record { lost = true; done = true; continue }
+        let .Some(m) = r.msg else { lost = true; done = true; continue }
+        if m.msg_type == MSG_EXEC_OUTPUT {
+            let .Some(o) = decode_exec_output(m.body.view_of()) else { continue }
+            if o.req_id == req_id && out.len() < cap_u64 {
+                let take = std.num.min(cap_u64 - out.len(), o.data.len())
+                out.push_bytes(o.data.view_of()[0u64..take])
+            }
+        } else if m.msg_type == MSG_EXEC_EXIT {
+            let .Some(ex) = decode_exec_exit(m.body.view_of()) else { continue }
+            if ex.req_id != req_id { continue }
+            let reason = if ex.cancelled { "cancelled".clone() } else if ex.truncated { "truncated".clone() } else if ex.code == 124i32 { "timeout".clone() } else { "exited".clone() }
+            let msg = if ex.cancelled { "cancelled on the node".clone() } else if ex.truncated { "output limit reached; the node stopped the command".clone() } else { "".clone() }
+            outcome = CompRunOutcome { reason, exit_code: .Some(ex.code.to_i64()), stdout: node_bytes_text(out.view_of()), stderr: "".clone(), stdout_bytes: out.len(), stderr_bytes: 0u64, truncated: ex.truncated, duration_ms: (std.sys.Clock.now() - t0) / 1_000_000u64, command_id: node_hex16(req_id), message: msg }
+            done = true
+        } else if m.msg_type == MSG_ERROR {
+            let .Some((erq, ecode, etext)) = decode_error(m.body.view_of()) else { continue }
+            if erq == req {
+                outcome = CompRunOutcome { reason: "refused".clone(), exit_code: .None, message: "node refused the command: ${etext}".clone(), command_id: node_hex16(req_id), stdout: "".clone(), stderr: "".clone(), stdout_bytes: 0u64, stderr_bytes: 0u64, duration_ms: (std.sys.Clock.now() - t0) / 1_000_000u64 }
+                done = true
+            }
+        }
+        // ApprovalRequest and other informational records keep us waiting.
+    }
+    s.close()
+    if lost {
+        return CompRunOutcome { reason: "connection_lost".clone(), exit_code: .None, message: "SSH connection lost; the command may still be running on the node".clone(), command_id: node_hex16(req_id), stdout: "".clone(), stderr: "".clone(), stdout_bytes: 0u64, stderr_bytes: 0u64, truncated: false, duration_ms: (std.sys.Clock.now() - t0) / 1_000_000u64 }
+    }
+    outcome
+}
+
+fn client_exec_cancel_ssh(mut s: NodeSsh, req_id: [u8; 16]) -> (u64, bool) needs { std.sys.Process } {
+    let req = s.begin_request()
+    let ok = s.send(MSG_EXEC_CANCEL, req, encode_exec_cancel(req, req_id).view_of())
+    (req, ok)
+}
+
+fn node_provider_read_file(ref: ProviderRef, path: str, encoding: str) -> CompFileRead needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.Unsafe, bloodyagent.NodeCryptoDyn, std.sys.Env } fails { CompFailure } {
+    let nr = node_open_ready(ref.clone())
+    if !nr.ok {
+        let why = nr.detail.clone()
+        nr.ssh.close()
+        fail node_refuse(why)
+    }
+    let s = nr.ssh
+    let data = std.bytes.Bytes.with_capacity(4096u64)
+    let offset: u64 = 0u64
+    let done = false
+    let failure: Option<CompFailure> = .None
+    while !done {
+        let req = s.begin_request()
+        let sent = s.send(MSG_FILE_READ, req, encode_file_read(FileRead { req, path: path.clone(), offset, max: NODE_FILE_READ_CHUNK.to_u32() }).view_of())
+        if !sent { failure = .Some(comp_fail("SSH channel closed during read", 0, "offline")); break }
+        let skip: Vec<SealedMessage> = []
+        let reply = s.await_req(req, 30_000i64, mut skip)
+        if reply is .None { failure = .Some(comp_fail("the node did not answer the read", 0, "offline")); break }
+        let m = reply ?? SealedMessage {}
+        if m.msg_type == MSG_ERROR {
+            let .Some((erq, ecode, etext)) = decode_error(m.body.view_of()) else { failure = .Some(comp_fail("malformed error", 0, "protocol")); break }
+            let _ = erq
+            failure = .Some(node_error_failure(ecode, etext))
+            break
+        }
+        if m.msg_type != MSG_FILE_CHUNK { failure = .Some(comp_fail("unexpected reply to the read", 0, "protocol")); break }
+        let .Some(chunk) = decode_file_chunk(m.body.view_of()) else { failure = .Some(comp_fail("malformed file chunk", 0, "protocol")); break }
+        data.push_bytes(chunk.data.view_of())
+        if chunk.eof || chunk.data.is_empty() { done = true }
+        offset = offset + chunk.data.len()
+    }
+    s.close()
+    if failure is .Some(f) { fail f }
+    let content = if encoding == "base64" { std.enc.base64_str(data.view_of(), std.enc.Base64.Standard) } else { node_bytes_text(data.view_of()) }
+    CompFileRead { path: path.clone(), encoding: encoding.clone(), size: data.len(), content }
+}
+
+fn node_provider_write_file(ref: ProviderRef, path: str, content: str, encoding: str) -> CompFileWrite needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.Unsafe, bloodyagent.NodeCryptoDyn, std.sys.Random, std.sys.Env } fails { CompFailure } {
+    let data: Vec<u8> = if encoding == "base64" {
+        try { std.enc.base64_decode_vec(content, std.enc.Base64.Standard)? } catch { std.Malformed { .. } => fail comp_fail("content is not valid base64", 0, "bad_request") }
+    } else {
+        std.bytes.of_str(content)
+    }
+    if data.len() > NODE_FILE_WRITE_MAX {
+        fail comp_fail("node writes are limited to 512 KiB per call (${data.len()} bytes)", 0, "too_large")
+    }
+    let nr = node_open_ready(ref.clone())
+    if !nr.ok {
+        let why = nr.detail.clone()
+        nr.ssh.close()
+        fail node_refuse(why)
+    }
+    let s = nr.ssh
+    let req = s.begin_request()
+    let hash = os_sha256(data.view_of())
+    let sent = s.send(MSG_FILE_WRITE, req, encode_file_write(FileWrite { req, path: path.clone(), mode: 0u8, data, sha256: hash }).view_of())
+    if !sent { s.close(); fail comp_fail("SSH channel closed during write", 0, "offline") }
+    let skip: Vec<SealedMessage> = []
+    let reply = s.await_req(req, 150_000i64, mut skip)
+    s.close()
+    let .Some(m) = reply else { fail comp_fail("the node did not answer the write (connection lost or approval pending)", 0, "offline") }
+    if m.msg_type == MSG_ERROR {
+        let .Some((erq, ecode, etext)) = decode_error(m.body.view_of()) else { fail comp_fail("malformed error", 0, "protocol") }
+        let _ = erq
+        fail node_error_failure(ecode, etext)
+    }
+    let .Some((wrq, wpath, wsize)) = decode_file_written(m.body.view_of()) else { fail comp_fail("malformed write reply", 0, "protocol") }
+    let _ = wrq
+    CompFileWrite { path: wpath, encoding: encoding.clone(), size: wsize }
+}
+
+fn node_provider_list_files(ref: ProviderRef, path: str) -> CompFileList needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.Unsafe, bloodyagent.NodeCryptoDyn, std.sys.Env } fails { CompFailure } {
+    let nr = node_open_ready(ref.clone())
+    if !nr.ok {
+        let why = nr.detail.clone()
+        nr.ssh.close()
+        fail node_refuse(why)
+    }
+    let s = nr.ssh
+    let req = s.begin_request()
+    let sent = s.send(MSG_FILE_LIST, req, encode_file_path_req(req, path.clone()).view_of())
+    if !sent { s.close(); fail comp_fail("SSH channel closed during list", 0, "offline") }
+    let skip: Vec<SealedMessage> = []
+    let reply = s.await_req(req, 60_000i64, mut skip)
+    s.close()
+    let .Some(m) = reply else { fail comp_fail("the node did not answer the listing", 0, "offline") }
+    if m.msg_type == MSG_ERROR {
+        let .Some((erq, ecode, etext)) = decode_error(m.body.view_of()) else { fail comp_fail("malformed error", 0, "protocol") }
+        let _ = erq
+        fail node_error_failure(ecode, etext)
+    }
+    let .Some((lrq, entries)) = decode_file_list_result(m.body.view_of()) else { fail comp_fail("malformed listing", 0, "protocol") }
+    let _ = lrq
+    let files: Vec<CompFileEntry> = []
+    for e in entries {
+        let full = join_root(path.clone(), e.name.clone())
+        files.push(CompFileEntry { name: e.name.clone(), path: full, is_dir: e.kind == 2u8, is_symlink: e.kind == 3u8, size: e.size, mode: "".clone(), modified_at: "".clone() })
+    }
+    CompFileList { path: path.clone(), files, truncated: false }
+}
+
+fn node_provider_mkdir(ref: ProviderRef, path: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.Unsafe, bloodyagent.NodeCryptoDyn, std.sys.Env } fails { CompFailure } {
+    let nr = node_open_ready(ref.clone())
+    if !nr.ok {
+        let why = nr.detail.clone()
+        nr.ssh.close()
+        fail node_refuse(why)
+    }
+    let s = nr.ssh
+    let req_id = rand16() ?? [0u8; 16]
+    let argv: Vec<str> = ["/bin/mkdir".clone(), "-p".clone(), path.clone()]
+    let req = s.begin_request()
+    let sent = s.send(MSG_EXEC_START, req, encode_exec_start(ExecStart { req, req_id, argv, cwd: "".clone(), timeout_ms: 20_000u32, max_output: 65_536u32, env: [], has_stdin: false, stdin: "".clone() }).view_of())
+    if !sent { s.close(); fail comp_fail("SSH channel closed during mkdir", 0, "offline") }
+    let done = false
+    let failure: Option<CompFailure> = .None
+    while !done {
+        let r = s.recv(200i64)
+        if r.status == .Timeout { continue }
+        if r.status != .Record { failure = .Some(comp_fail("SSH connection lost during mkdir", 0, "offline")); break }
+        let .Some(m) = r.msg else { failure = .Some(comp_fail("SSH connection lost during mkdir", 0, "offline")); break }
+        if m.msg_type == MSG_EXEC_EXIT {
+            let .Some(ex) = decode_exec_exit(m.body.view_of()) else { continue }
+            if ex.req_id != req_id { continue }
+            if ex.code == 0i32 && !ex.cancelled { done = true } else { failure = .Some(comp_fail("mkdir failed on the node (exit ${ex.code})", 0, "io")); done = true }
+        } else if m.msg_type == MSG_ERROR {
+            let .Some((erq, ecode, etext)) = decode_error(m.body.view_of()) else { continue }
+            if erq == req { failure = .Some(node_error_failure(ecode, etext)); done = true }
+        }
+    }
+    s.close()
+    if failure is .Some(f) { fail f }
+    path.clone()
+}
+
+fn node_provider_screenshot(ref: ProviderRef, agent: str) -> ScreenShot needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.Unsafe, bloodyagent.NodeCryptoDyn, std.sys.Env } fails { CompFailure } {
+    let _ = agent
+    let nr = node_open_ready(ref.clone())
+    if !nr.ok {
+        let why = nr.detail.clone()
+        nr.ssh.close()
+        fail node_refuse(why)
+    }
+    let s = nr.ssh
+    let req = s.begin_request()
+    let sent = s.send(MSG_SCREENSHOT, req, encode_screenshot(req, 70u8, NODE_FRAME_MAX.to_u32()).view_of())
+    if !sent { s.close(); fail comp_fail("SSH channel closed during screenshot", 0, "offline") }
+    let skip: Vec<SealedMessage> = []
+    let reply = s.await_req(req, 30_000i64, mut skip)
+    s.close()
+    let .Some(m) = reply else { fail comp_fail("the node did not return a frame (screen capture unavailable?)", 0, "screen_failed") }
+    if m.msg_type == MSG_ERROR {
+        let .Some((erq, ecode, etext)) = decode_error(m.body.view_of()) else { fail comp_fail("malformed error", 0, "protocol") }
+        let _ = erq
+        fail node_error_failure(ecode, etext)
+    }
+    let .Some(f) = decode_frame(m.body.view_of()) else { fail comp_fail("malformed frame", 0, "protocol") }
+    ScreenShot { png_base64: std.enc.base64_str(f.data.view_of(), std.enc.Base64.Standard), width: f.width.to_u64(), height: f.height.to_u64(), bytes: f.data.len(), display: "primary".clone(), mime: "image/jpeg".clone() }
+}
+
+fn node_lease_id(computer_id: str, fence: u64) -> [u8; 16] needs { NodeCryptoDyn, std.Unsafe } {
+    let msg = std.bytes.Bytes.new()
+    msg.push_str("bloody-node/1 lease")
+    msg.push_str(computer_id)
+    msg.push_u64_be(fence)
+    let h = os_sha256(msg.view_of())
+    let out = [0u8; 16]
+    for i in 0u64..16u64 { out[i] = h[i] }
+    out
+}
+
+fn node_fence_path(home: str, computer_id: str) -> str {
+    "${comp_computer_dir(home, computer_id)}/node-fence"
+}
+
+fn node_last_fence(home: str, computer_id: str) -> u64 needs { std.sys.Fs } {
+    let .Some(text) = read_opt(node_fence_path(home, computer_id)) else { return 0u64 }
+    std.num.parse_u64(text.trim()) ?? 0u64
+}
+
+fn node_save_fence(home: str, computer_id: str, fence: u64) needs { std.sys.Fs, std.sys.Random } {
+    let _ = write_private_text(node_fence_path(home, computer_id), "${fence}")
+}
+
+fn node_input_for(action: ScreenAction) -> (u8, i64, i64, str) {
+    match action {
+        ScreenAction.Click { x, y, button, count } => {
+            let _ = button
+            let _ = count
+            let nx = std.num.clamp(x, 0.0f64, 1.0f64) * 1000.0f64
+            let ny = std.num.clamp(y, 0.0f64, 1.0f64) * 1000.0f64
+            (INPUT_CLICK, nx.to_i64(), ny.to_i64(), "".clone())
+        }
+        ScreenAction.TypeText { text } => (INPUT_TYPE, 0i64, 0i64, text.clone()),
+        ScreenAction.PressKey { key, modifiers } => {
+            let chord = std.bytes.Bytes.new()
+            for m in modifiers { chord.push_str(m); chord.push_byte(45u8) }
+            chord.push_str(key)
+            (INPUT_KEY, 0i64, 0i64, chord.to_str() ?? key.clone())
+        }
+        ScreenAction.Scroll { direction, amount, x, y, has_point } => {
+            let _ = x
+            let _ = y
+            let _ = has_point
+            let units = if amount == 0u64 { 6i64 } else { std.num.min(amount, 100u64).to_i64() }
+            let signed = if direction == "up" || direction == "left" { units } else { 0i64 - units }
+            (INPUT_SCROLL, signed, 0i64, "".clone())
+        }
+    }
+}
+
+fn node_provider_input(ref: ProviderRef, action: ScreenAction) -> ScreenResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, NodeCryptoDyn, std.Unsafe, std.sys.Random, std.sys.Env } fails { CompFailure } {
+    let lease = comp_lease_peek(ref.home, ref.computer.id)
+    if lease.holder.is_empty() || lease.person || lease.fence == 0u64 {
+        fail comp_fail("no screen lease is held on ${ref.computer.id}; request the lease first", 0, "no_lease")
+    }
+    let now_mono = comp_now_ms()
+    if now_mono >= lease.expires_ms {
+        fail comp_fail("the screen lease on ${ref.computer.id} expired; request it again", 0, "lease_expired")
+    }
+    let fence = lease.fence
+    let lease_id = node_lease_id(ref.computer.id.clone(), fence)
+    let remaining = lease.expires_ms - now_mono
+    let epoch_expiry = now_ms() + remaining
+    let nr = node_open_ready(ref.clone())
+    if !nr.ok {
+        let why = nr.detail.clone()
+        nr.ssh.close()
+        fail node_refuse(why)
+    }
+    let s = nr.ssh
+    let skip: Vec<SealedMessage> = []
+    if node_last_fence(ref.home, ref.computer.id) != fence {
+        let greq = s.begin_request()
+        let gsent = s.send(MSG_LEASE_GRANT, greq, encode_lease_grant(LeaseGrantMsg { req: greq, lease_id, bot: lease.holder.clone(), screen: "main".clone(), reason: lease.reason.clone(), fencing: fence, expires_ms: epoch_expiry }).view_of())
+        if !gsent { s.close(); fail comp_fail("SSH channel closed while granting the lease", 0, "offline") }
+        let greply = s.await_req(greq, 10_000i64, mut skip)
+        if greply is .Some(gm) {
+            if gm.msg_type == MSG_ERROR {
+                let .Some((erq, ecode, etext)) = decode_error(gm.body.view_of()) else { s.close(); fail comp_fail("malformed lease error", 0, "protocol") }
+                let _ = erq
+                s.close()
+                fail node_error_failure(ecode, etext)
+            }
+        }
+        node_save_fence(ref.home, ref.computer.id, fence)
+    }
+    let input = node_input_for(action)
+    let ireq = s.begin_request()
+    let isent = s.send(MSG_INPUT_EVENT, ireq, encode_input_event(InputEventMsg { req: ireq, lease_id, fencing: fence, kind: input.0, a: input.1, b: input.2, text: input.3.clone() }).view_of())
+    if !isent { s.close(); fail comp_fail("SSH channel closed while sending input", 0, "offline") }
+    let skip2: Vec<SealedMessage> = []
+    let reply = s.await_req(ireq, 150_000i64, mut skip2)
+    s.close()
+    let .Some(m) = reply else { return ScreenResult { ok: false, message: "the node did not answer the input (approval pending or connection lost)", detail: "" } }
+    if m.msg_type == MSG_ERROR {
+        let .Some((erq, ecode, etext)) = decode_error(m.body.view_of()) else { return ScreenResult { ok: false, message: "malformed error", detail: "" } }
+        let _ = erq
+        return ScreenResult { ok: false, message: etext, detail: node_error_name(ecode) }
+    }
+    let .Some(res) = decode_input_result(m.body.view_of()) else { return ScreenResult { ok: false, message: "malformed input reply", detail: "" } }
+    if res.accepted { return ScreenResult { ok: true, message: "sent", detail: "fence ${res.fencing}" } }
+    let why = if res.code == 7u8 { "stale fencing number; the person may have taken over on the node" }
+        else if res.code == 9u8 { "lease expired on the node" }
+        else if res.code == 8u8 { "node has no matching active lease" }
+        else if res.code == 2u8 { "input denied by the node's local policy" }
+        else if res.code == 11u8 || res.code == 12u8 { "input was not approved on the node" }
+        else if res.code == 10u8 { "input helper unavailable on the node" }
+        else { "input refused" }
+    ScreenResult { ok: false, message: "${why} (${res.text})", detail: node_error_name(res.code) }
+}

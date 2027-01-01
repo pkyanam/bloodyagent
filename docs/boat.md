@@ -2,8 +2,9 @@
 
 `boat.blood` (with `boat_http.blood` and `boat_session.blood`) implements a
 small, documented subset of the [Boat.dev](https://docs.boat.dev/) HTTP API v1.
-All network access goes through `/usr/bin/curl` using a config file on stdin;
-there is no shell, no `curl` argv credential, and no credential in local logs.
+All network access goes through `network.blood` (the system network stack on
+macOS; curl with OpenSSL 3.5+ on Linux); there is no shell, no argv credential,
+and no credential in local logs. See [network](network.md).
 
 Root contract:
 
@@ -101,17 +102,19 @@ refused if another `--api-url` is requested. The provider CLI's own
 
 ## Transport and security rules
 
-- `/usr/bin/curl` runs with `-q` (ignore curlrc), `--silent`, `--globoff`,
-  `--proto =https,http`, a 20 s timeout, a 4 MiB response cap, and no redirects.
-- URL, method, headers and body are written to curl as a config document on
-  stdin; credentials never appear in argv.
+- `boat_network_transport` uses `network.blood`: TLS 1.3 minimum, system certificate
+  checks, no cookies, no cache, no proxies, a 20 s timeout, a 4 MiB response
+  cap, and no automatic redirects (`follow_redirects = 0`).
+- Headers and body stay in memory on macOS; on Linux they are written to curl
+  through stdin config in a private `0700` temp folder. Credentials never
+  appear in argv or errors.
 - Header names/values and URLs are validated; CR/LF/NUL and control characters
   are refused. Request bodies are JSON-encoded.
 - OAuth endpoints discovered from metadata must be same-origin with the API
   origin. The verification link must be HTTP(S), and HTTP is allowed only for
   loopback.
-- Tokens are validated as `boat_`/`box_` tokens before use or storage. API/curl
-  errors are redacted against the active token.
+- Tokens are validated as `boat_`/`box_` tokens before use or storage. API and
+  transport errors are redacted against the active token.
 - HTTP responses are checked for status and `ok:false` envelopes; documented
   error codes/messages are surfaced with a short hint for 401/403.
 
@@ -138,9 +141,10 @@ refused if another `--api-url` is requested. The provider CLI's own
 - **No automatic retries.** 429/5xx responses are reported; the client does not
   retry or wait for `Retry-After`.
 - **No custom CA setting.** The official CLI's `BOAT_CA_CERTIFICATE` knob is
-  not implemented; curl uses its normal trust store.
-- **Transport host.** `/usr/bin/curl` is assumed, matching the project's
-  existing transport convention (macOS).
+  not implemented; the system trust store is used on macOS and libcrypto's
+  default trust store on Linux.
+- **Transport host.** macOS uses `NSURLSession`; Linux uses curl with OpenSSL;
+  3.5 or newer gives a post-quantum exchange, an older one is reported as not ready.
 
 All endpoints and fields above were checked against the live Boat docs
 (`docs.boat.dev`, including `api/v1.md`, `agent-auth.md`, `ai-credentials.md`,

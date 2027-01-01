@@ -41,4 +41,5 @@ chmod +x "$HOME/.local/bin/codex"
 cp "$HOME/.local/bin/codex" "$HOME/.local/bin/grok"
 "$cli" ask codex ivy 'Question' | grep test-passed
 "$cli" ask grok ivy 'Question' | grep test-passed
+"$cli" core stop >/dev/null 2>&1 || true
 echo 'verified'

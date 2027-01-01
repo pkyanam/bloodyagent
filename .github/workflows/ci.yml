@@ -1,0 +1,55 @@
+name: CI
+on:
+  push:
+    branches: [main, next, ci]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      targets: ${{ steps.plan.outputs.targets }}
+      code: ${{ steps.plan.outputs.code }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { fetch-depth: 2, persist-credentials: false }
+      - id: plan
+        run: |
+          echo "targets=$(jq -c . .github/ci/targets.json)" >> "$GITHUB_OUTPUT"
+          # A change to only the site or the documents does not need the compilers.
+          changed=$(git diff --name-only HEAD^ HEAD 2>/dev/null || echo unknown)
+          if [ -n "$changed" ] && ! grep -qvE '^(site/|docs/|docs-site/|artwork/|[A-Z-]+\.md$|LICENSE|NOTICE)' <<< "$changed"; then code=false; else code=true; fi
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+  policy:
+    uses: ./.github/workflows/policy.yml
+  site:
+    uses: ./.github/workflows/site.yml
+  test:
+    needs: plan
+    if: needs.plan.outputs.code == 'true'
+    uses: ./.github/workflows/test.yml
+    with:
+      targets: ${{ needs.plan.outputs.targets }}
+  build:
+    needs: plan
+    if: needs.plan.outputs.code == 'true'
+    uses: ./.github/workflows/build.yml
+  # The only check a branch rule needs to require.
+  passed:
+    name: CI passed
+    if: always()
+    needs: [plan, policy, site, test, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "$RESULTS"
+          for r in $RESULTS; do case $r in success|skipped) ;; *) exit 1 ;; esac; done

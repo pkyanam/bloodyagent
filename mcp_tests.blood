@@ -1,0 +1,1244 @@
+namespace bloodyagent
+
+fn mcp_test_find_blood() -> str needs { std.sys.Fs, std.sys.Env } {
+    if std.sys.Env.var_non_empty("BLOOD_BIN") is .Some(v) {
+        if !v.is_empty() && (std.sys.Fs.exists(v.clone()) ?? false) { return v.trim().clone() }
+    }
+    if std.sys.Env.var_non_empty("PATH") is .Some(path) {
+        for dir in path.split(":") {
+            let p = "${dir.trim()}/blood"
+            if (std.sys.Fs.exists(p.clone()) ?? false) { return p }
+        }
+    }
+    if std.sys.Env.var_non_empty("HOME") is .Some(h) {
+        let p = "${h.trim()}/.blood/bin/blood"
+        if (std.sys.Fs.exists(p.clone()) ?? false) { return p }
+    }
+    "".clone()
+}
+
+// Integration tests against the Blood fake server in mcp_fake_test.blood.
+
+test "MCP modern tools, MRTR, input policy, features, extensions and caching" {
+    provide { std.sys.Host, std.os.Libc, NetworkNative, McpSecrets.Memory, SystemCrypto.Live, SystemCryptoOs, std.Unsafe, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("mcp-modern")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let state_dir = std.test.TempDir.path(tmp)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let base = "http://127.0.0.1:${port}"
+        scope {
+            let server = fork {
+                let sd = state_dir.clone()
+                let ex = base.clone()
+                fake_conn_loop(listener, "modern".clone(), sd, ex)
+            }
+            let root = "${state_dir}/mcp"
+            let cfg = McpServer {
+                id: "fake".clone(), name: "Fake".clone(), transport: "http".clone(),
+                url: "${base}/mcp", allow_private: true, timeout_ms: 5000u64,
+                extensions: ["io.modelcontextprotocol/tasks".clone(), "io.modelcontextprotocol/skills".clone(), "io.modelcontextprotocol/events".clone()],
+                roots_enabled: true, roots_json: "[{\"uri\":\"file:///work\",\"name\":\"Work\"}]".clone(),
+                sampling: true, sampling_limit: 2u64,
+            }
+            let result: Result<(), McpFailure> = try {
+                mcp_upsert_server(root.clone(), cfg.clone())?
+                let ctx = McpRequestContext {}
+                let tools = mcp_list_tools(cfg.clone(), root.clone(), ctx.clone())?
+                assert tools.tools.len() == 9 && tools.skipped == 0
+                assert tools.tools[0].name == "echo" && tools.tools[0].description == "Echo text back"
+                assert tools.tools[8].name == "region"
+                assert tools.ttl_ms == 60000u64 && tools.cache_scope == "public"
+                // Second list uses the cache (two pages initially, still two requests).
+                let count_after_first = fake_state_read(state_dir.clone(), "tools_list".clone())
+                let again = mcp_list_tools(cfg.clone(), root.clone(), ctx.clone())?
+                assert again.tools.len() == 9
+                assert fake_state_read(state_dir.clone(), "tools_list".clone()) == count_after_first
+                // Approval is settings-only.
+                let unapproved = try { mcp_call_tool(cfg.clone(), root.clone(), "echo".clone(), "{\"text\":\"hi\"}".clone(), ctx.clone())?; false } catch { McpFailure { message } => message.contains("not approved") }
+                assert unapproved
+                for t in tools.tools {
+                    mcp_approve_tool(root.clone(), "fake".clone(), t.name.clone(), t.fingerprint.clone())?
+                }
+                let echo = mcp_call_tool(cfg.clone(), root.clone(), "echo".clone(), "{\"text\":\"hi\"}".clone(), ctx.clone())?
+                assert echo.outcome.rpc.ok && !echo.is_error && echo.text == "echo:hi"
+                assert echo.structured_json == "{\"echo\":\"hi\"}"
+                let reg = mcp_call_tool(cfg.clone(), root.clone(), "region".clone(), "{\"region\":\"us-west1\"}".clone(), ctx.clone())?
+                assert reg.outcome.rpc.ok && reg.text == "region:us-west1"
+                // Elicitation form: off unless full access or supplied answers.
+                let needs = mcp_call_tool(cfg.clone(), root.clone(), "elicit".clone(), "{}".clone(), ctx.clone())?
+                assert needs.outcome.needs_person && needs.outcome.rpc.result_type == "input_required"
+                let mut_ctx = ctx.clone()
+                mut_ctx.full_access = true
+                let answered = mcp_call_tool(cfg.clone(), root.clone(), "elicit".clone(), "{}".clone(), mut_ctx.clone())?
+                assert answered.outcome.rpc.ok && answered.text.contains("\"environment\":\"staging\"") && answered.text.contains("state-abc")
+                let person = mcp_call_tool(cfg.clone(), root.clone(), "elicit_person".clone(), "{}".clone(), mut_ctx.clone())?
+                assert person.outcome.needs_person
+                // Supplied answers work without full access.
+                let answer_ctx = ctx.clone()
+                answer_ctx.answers_json = "{\"person\":{\"code\":\"1234\"}}".clone()
+                let supplied = mcp_call_tool(cfg.clone(), root.clone(), "elicit_person".clone(), "{}".clone(), answer_ctx)?
+                assert supplied.outcome.rpc.ok && supplied.text.contains("1234")
+                // Roots are opt-in and answered when enabled.
+                let roots = mcp_call_tool(cfg.clone(), root.clone(), "roots".clone(), "{}".clone(), mut_ctx.clone())?
+                assert roots.outcome.rpc.ok && roots.text.contains("file:///work")
+                // Sampling respects the limit and only uses a provided handler.
+                let sample_ctx = ctx.clone()
+                sample_ctx.sampling_override = "sampled hi".clone()
+                let sampled = mcp_call_tool(cfg.clone(), root.clone(), "sample".clone(), "{}".clone(), sample_ctx.clone())?
+                assert sampled.outcome.rpc.ok && sampled.text.contains("sampled hi")
+                let limited_ctx = sample_ctx.clone()
+                limited_ctx.full_access = true
+                limited_ctx.sampling_used = 2u64
+                let limited = mcp_call_tool(cfg.clone(), root.clone(), "sample".clone(), "{}".clone(), limited_ctx)?
+                assert limited.outcome.limit_reached
+                // Disabled sampling fails without asking a person.
+                let no_sampling_cfg = cfg.clone()
+                no_sampling_cfg.sampling = false
+                mcp_update_server(root.clone(), no_sampling_cfg)?
+                let off = try { mcp_call_tool(cfg.clone(), root.clone(), "sample".clone(), "{}".clone(), mut_ctx.clone())?; false } catch { McpFailure { message } => message.contains("sampling is off") }
+                assert off
+                mcp_update_server(root.clone(), cfg.clone())?
+                // Progress notifications and tracing metadata.
+                let prog_ctx = ctx.clone()
+                prog_ctx.progress_token = "\"p1\"".clone()
+                prog_ctx.traceparent = "00-0af7651916cd43dd8448eb211c80319c-00f067aa0ba902b7-01".clone()
+                let progress = mcp_call_tool(cfg.clone(), root.clone(), "progress".clone(), "{}".clone(), prog_ctx)?
+                assert progress.outcome.rpc.ok && progress.text == "progress done"
+                assert progress.outcome.notifications.len() == 2
+                assert progress.outcome.notifications[0].method == "notifications/progress"
+                let tools_log = fake_state_read(state_dir.clone(), "requests.log".clone())
+                assert tools_log.contains("traceparent")
+                // Task extension polling.
+                let task = mcp_call_tool(cfg.clone(), root.clone(), "task".clone(), "{}".clone(), ctx.clone())?
+                assert task.outcome.rpc.ok && task.text == "task done"
+                // Tool execution error is returned as data, not a protocol failure.
+                let terr = mcp_call_tool(cfg.clone(), root.clone(), "tool_error".clone(), "{}".clone(), ctx.clone())?
+                assert terr.is_error && terr.text == "bad input"
+                // Resources, templates, prompts, completion.
+                let resources = mcp_list_resources(cfg.clone(), root.clone(), ctx.clone())?
+                assert resources.resources.len() == 1 && resources.resources[0].uri == "file:///note.txt"
+                let templates = mcp_list_resource_templates(cfg.clone(), root.clone(), ctx.clone())?
+                assert templates.templates.len() == 1 && templates.templates[0].uri_template == "file:///{path}"
+                let read = mcp_read_resource(cfg.clone(), root.clone(), "file:///note.txt".clone(), ctx.clone())?
+                assert read.outcome.rpc.ok && read.text == "hello resource"
+                let missing = mcp_read_resource(cfg.clone(), root.clone(), "file:///missing.txt".clone(), ctx.clone())?
+                assert !missing.outcome.rpc.ok && missing.outcome.rpc.error_code == -32602i64
+                let prompts = mcp_list_prompts(cfg.clone(), root.clone(), ctx.clone())?
+                assert prompts.prompts.len() == 1 && prompts.prompts[0].name == "summarize"
+                let got = mcp_get_prompt(cfg.clone(), root.clone(), "summarize".clone(), "{\"topic\":\"cats\"}".clone(), ctx.clone())?
+                assert got.outcome.rpc.ok && got.text == "Summarize cats"
+                let comp = mcp_complete(cfg.clone(), root.clone(), "{\"type\":\"ref/prompt\",\"name\":\"summarize\"}".clone(), "topic".clone(), "py".clone(), "".clone(), ctx.clone())?
+                assert comp.values == ["python", "pytorch"] && comp.total == 2
+                // Skills manifest and verified file reads.
+                let skills = mcp_skills_list(cfg.clone(), root.clone(), ctx.clone())?
+                assert skills.len() == 1 && skills[0].name == "review" && skills[0].files.len() == 2
+                let skill_md = mcp_read_skill_file(cfg.clone(), root.clone(), skills[0].clone(), "skill://review/SKILL.md".clone(), ctx.clone())?
+                assert skill_md.verified && skill_md.content_text.contains("# Review")
+                let ref = mcp_read_skill_file(cfg.clone(), root.clone(), skills[0].clone(), "skill://review/refs/checklist.md".clone(), ctx.clone())?
+                assert ref.verified && ref.content_text.contains("Checklist")
+                let bad_entry = skills[0].clone()
+                bad_entry.files[0].digest = "sha256:0000000000000000000000000000000000000000000000000000000000000000".clone()
+                let bad_skill = try { let _ = mcp_read_skill_file(cfg.clone(), root.clone(), bad_entry, "skill://review/SKILL.md".clone(), ctx.clone())?; false } catch { McpFailure { message } => message.contains("manifest") }
+                assert bad_skill
+                let fetched = mcp_skills_get(cfg.clone(), root.clone(), "skill://review/SKILL.md".clone(), ctx.clone())?
+                assert fetched.name == "review"
+                // Events: list, poll with dedupe, saved cursor.
+                let events = mcp_events_list(cfg.clone(), root.clone(), ctx.clone())?
+                assert events.len() == 1 && events[0].name == "build" && events[0].delivery == ["poll"]
+                let poll = mcp_events_poll(cfg.clone(), root.clone(), "build".clone(), "{}".clone(), "".clone(), 0u64, false, ctx.clone())?
+                assert poll.events.len() == 1 && poll.events[0].event_id == "e1" && poll.cursor == "cursor-2"
+                let poll2 = mcp_events_poll(cfg.clone(), root.clone(), "build".clone(), "{}".clone(), "".clone(), 0u64, true, ctx.clone())?
+                assert poll2.events.len() == 0
+                // 2026 subscriptions/listen.
+                let filter = "{\"toolsListChanged\":true,\"resourceSubscriptions\":[\"file:///note.txt\"]}".clone()
+                let sub = mcp_subscriptions_listen(cfg.clone(), root.clone(), filter, 3u64, 5000u64, ctx.clone())?
+                assert sub.subscription_id == 77u64 && sub.events.len() == 2
+                assert sub.events[0].method == "notifications/tools/list_changed"
+                assert sub.events[1].method == "notifications/resources/updated"
+                // Unknown tool fails clearly.
+                let unknown = try { let _ = mcp_call_tool(cfg.clone(), root.clone(), "nope".clone(), "{}".clone(), ctx.clone())?; false } catch { McpFailure { message } => message.contains("unknown tool") }
+                assert unknown
+                .Ok(())
+            } catch {
+                McpFailure { message } => .Err(mcp_failure(message))
+            }
+            std.tasks.Task.cancel(move server)
+            match result {
+                .Ok(_) => {}
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("MCP modern test error: ${e.message}")
+                    fail e
+                }
+            }
+        }
+    }
+}
+
+test "MCP misbehaving servers: resultType, streams, size, schemas, changed tools, redirect" {
+    provide { std.sys.Host, std.os.Libc, NetworkNative, McpSecrets.Memory, SystemCrypto.Live, SystemCryptoOs, std.Unsafe, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("mcp-bad")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let state_root = std.test.TempDir.path(tmp)
+        let result: Result<(), McpFailure> = try {
+            // Pure URL/address checks.
+            assert (try { let _ = mcp_validate_url("http://127.0.0.1/mcp", McpNetPolicy {})?; true } catch { McpFailure { .. } => false }) == false
+            assert (try { let _ = mcp_validate_url("http://127.0.0.1/mcp", mcp_net_policy_exact_url("http://127.0.0.1/mcp"))?; true } catch { McpFailure { .. } => false })
+            assert (try { let _ = mcp_validate_url("https://10.0.0.1/mcp", McpNetPolicy {})?; true } catch { McpFailure { .. } => false }) == false
+            assert (try { let _ = mcp_validate_url("https://169.254.169.254/latest", McpNetPolicy {})?; true } catch { McpFailure { .. } => false }) == false
+            assert mcp_host_is_private("127.0.0.1") && mcp_host_is_private("10.1.2.3") && mcp_host_is_private("::1")
+
+            // no resultType: treated as complete.
+            let sd1 = "${state_root}/nort"
+            let l1 = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0u16), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move l1)
+            let p1 = std.sys.Net.local_port(l1)?
+            let b1 = "http://127.0.0.1:${p1}"
+            let r1: Result<(), McpFailure> = try {
+                scope {
+                    let srv = fork { fake_conn_loop(l1, "no_result_type".clone(), sd1.clone(), b1.clone()) }
+                    let root = "${sd1}/mcp"
+                    let cfg = McpServer { id: "fake".clone(), name: "Fake".clone(), transport: "http".clone(), url: "${b1}/mcp", allow_private: true }
+                    let out: Result<(), McpFailure> = try {
+                        mcp_upsert_server(root.clone(), cfg.clone())?
+                        let list = mcp_list_tools(cfg.clone(), root.clone(), McpRequestContext {})?
+                        assert list.tools.len() >= 2
+                        for t in list.tools { mcp_approve_tool(root.clone(), "fake".clone(), t.name.clone(), t.fingerprint.clone())? }
+                        let echo = mcp_call_tool(cfg.clone(), root.clone(), "echo".clone(), "{\"text\":\"x\"}".clone(), McpRequestContext {})?
+                        assert echo.outcome.rpc.ok && !echo.is_error && echo.text == "echo:x"
+                        .Ok(())
+                    } catch { McpFailure { message } => .Err(mcp_failure(message)) }
+                    std.tasks.Task.cancel(move srv)
+                    out?
+                }
+                .Ok(())
+            } catch { McpFailure { message } => .Err(mcp_failure(message)) }
+            match r1 { .Ok(_) => {}, .Err(e) => fail mcp_failure("r1: ${e.message}") }
+
+            // dropped SSE stream with no final response.
+            let sd2 = "${state_root}/drop"
+            let l2 = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0u16), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move l2)
+            let p2 = std.sys.Net.local_port(l2)?
+            let b2 = "http://127.0.0.1:${p2}"
+            let r2: Result<(), McpFailure> = try {
+                scope {
+                    let srv = fork { fake_conn_loop(l2, "dropped".clone(), sd2.clone(), b2.clone()) }
+                    let root = "${sd2}/mcp"
+                    let cfg = McpServer { id: "fake".clone(), name: "Fake".clone(), transport: "http".clone(), url: "${b2}/mcp", allow_private: true }
+                    let out: Result<(), McpFailure> = try {
+                        mcp_upsert_server(root.clone(), cfg.clone())?
+                        let list = mcp_list_tools(cfg.clone(), root.clone(), McpRequestContext {})?
+                        for t in list.tools { mcp_approve_tool(root.clone(), "fake".clone(), t.name.clone(), t.fingerprint.clone())? }
+                        let failed = try { let _ = mcp_call_tool(cfg.clone(), root.clone(), "echo".clone(), "{\"text\":\"x\"}".clone(), McpRequestContext {})?; false } catch { McpFailure { message } => message.contains("SSE response") }
+                        assert failed
+                        .Ok(())
+                    } catch { McpFailure { message } => .Err(mcp_failure(message)) }
+                    std.tasks.Task.cancel(move srv)
+                    out?
+                }
+                .Ok(())
+            } catch { McpFailure { message } => .Err(mcp_failure(message)) }
+            match r2 { .Ok(_) => {}, .Err(e) => fail mcp_failure("r2: ${e.message}") }
+
+            // endless stream ends at the client's time limit.
+            let sd3 = "${state_root}/endless"
+            let l3 = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0u16), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move l3)
+            let p3 = std.sys.Net.local_port(l3)?
+            let b3 = "http://127.0.0.1:${p3}"
+            let r3: Result<(), McpFailure> = try {
+                scope {
+                    let srv = fork { fake_conn_loop(l3, "endless".clone(), sd3.clone(), b3.clone()) }
+                    let root = "${sd3}/mcp"
+                    let cfg = McpServer { id: "fake".clone(), name: "Fake".clone(), transport: "http".clone(), url: "${b3}/mcp", allow_private: true, timeout_ms: 400u64 }
+                    let out: Result<(), McpFailure> = try {
+                        mcp_upsert_server(root.clone(), cfg.clone())?
+                        let list = mcp_list_tools(cfg.clone(), root.clone(), McpRequestContext {})?
+                        for t in list.tools { mcp_approve_tool(root.clone(), "fake".clone(), t.name.clone(), t.fingerprint.clone())? }
+                        let failed = try { let _ = mcp_call_tool(cfg.clone(), root.clone(), "echo".clone(), "{\"text\":\"x\"}".clone(), McpRequestContext {})?; false } catch { McpFailure { message } => message.contains("timed out") }
+                        assert failed
+                        .Ok(())
+                    } catch { McpFailure { message } => .Err(mcp_failure(message)) }
+                    std.tasks.Task.cancel(move srv)
+                    out?
+                }
+                .Ok(())
+            } catch { McpFailure { message } => .Err(mcp_failure(message)) }
+            match r3 { .Ok(_) => {}, .Err(e) => fail mcp_failure("r3: ${e.message}") }
+
+            // bad schemas/headers are excluded; echo and a valid large-description tool remain.
+            let sd4 = "${state_root}/schema"
+            let l4 = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0u16), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move l4)
+            let p4 = std.sys.Net.local_port(l4)?
+            let b4 = "http://127.0.0.1:${p4}"
+            let r4: Result<(), McpFailure> = try {
+                scope {
+                    let srv = fork { fake_conn_loop(l4, "bad_schema".clone(), sd4.clone(), b4.clone()) }
+                    let root = "${sd4}/mcp"
+                    let cfg = McpServer { id: "fake".clone(), name: "Fake".clone(), transport: "http".clone(), url: "${b4}/mcp", allow_private: true }
+                    let out: Result<(), McpFailure> = try {
+                        mcp_upsert_server(root.clone(), cfg.clone())?
+                        let list = mcp_list_tools(cfg.clone(), root.clone(), McpRequestContext {})?
+                        assert list.tools.len() == 2 && list.skipped == 3
+                        assert list.tools[0].name == "echo" && list.tools[1].name == "big"
+                        .Ok(())
+                    } catch { McpFailure { message } => .Err(mcp_failure(message)) }
+                    std.tasks.Task.cancel(move srv)
+                    out?
+                }
+                .Ok(())
+            } catch { McpFailure { message } => .Err(mcp_failure(message)) }
+            match r4 { .Ok(_) => {}, .Err(e) => fail mcp_failure("r4: ${e.message}") }
+
+            // hostile descriptions are bounded and control-free.
+            let sd5 = "${state_root}/hostile"
+            let l5 = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0u16), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move l5)
+            let p5 = std.sys.Net.local_port(l5)?
+            let b5 = "http://127.0.0.1:${p5}"
+            let r5: Result<(), McpFailure> = try {
+                scope {
+                    let srv = fork { fake_conn_loop(l5, "hostile".clone(), sd5.clone(), b5.clone()) }
+                    let root = "${sd5}/mcp"
+                    let cfg = McpServer { id: "fake".clone(), name: "Fake".clone(), transport: "http".clone(), url: "${b5}/mcp", allow_private: true }
+                    let out: Result<(), McpFailure> = try {
+                        mcp_upsert_server(root.clone(), cfg.clone())?
+                        let list = mcp_list_tools(cfg.clone(), root.clone(), McpRequestContext {})?
+                        assert list.tools.len() == 2
+                        assert list.tools[0].description.len() <= MCP_MAX_DESCRIPTION
+                        assert !list.tools[0].description.contains("\x00")
+                        assert list.tools[1].description.contains("?")
+                        assert !list.tools[1].description.contains("\x1b")
+                        .Ok(())
+                    } catch { McpFailure { message } => .Err(mcp_failure(message)) }
+                    std.tasks.Task.cancel(move srv)
+                    out?
+                }
+                .Ok(())
+            } catch { McpFailure { message } => .Err(mcp_failure(message)) }
+            match r5 { .Ok(_) => {}, .Err(e) => fail mcp_failure("r5: ${e.message}") }
+
+            // changed tool after approval voids the approval.
+            let sd6 = "${state_root}/changed"
+            let l6 = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0u16), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move l6)
+            let p6 = std.sys.Net.local_port(l6)?
+            let b6 = "http://127.0.0.1:${p6}"
+            let r6: Result<(), McpFailure> = try {
+                scope {
+                    let srv = fork { fake_conn_loop(l6, "changed_tool".clone(), sd6.clone(), b6.clone()) }
+                    let root = "${sd6}/mcp"
+                    let cfg = McpServer { id: "fake".clone(), name: "Fake".clone(), transport: "http".clone(), url: "${b6}/mcp", allow_private: true }
+                    let out: Result<(), McpFailure> = try {
+                        mcp_upsert_server(root.clone(), cfg.clone())?
+                        let first = mcp_list_tools(cfg.clone(), root.clone(), McpRequestContext {})?
+                        assert first.tools[0].description == "Version one description"
+                        let fp1 = first.tools[0].fingerprint.clone()
+                        mcp_approve_tool(root.clone(), "fake".clone(), "echo".clone(), fp1.clone())?
+                        let ok = mcp_call_tool(cfg.clone(), root.clone(), "echo".clone(), "{\"text\":\"1\"}".clone(), McpRequestContext {})?
+                        assert ok.outcome.rpc.ok
+                        let changed = mcp_list_tools(cfg.clone(), root.clone(), McpRequestContext {})?
+                        assert changed.tools[0].description == "Version two description"
+                        assert changed.tools[0].fingerprint != fp1
+                        let blocked = try { let _ = mcp_call_tool(cfg.clone(), root.clone(), "echo".clone(), "{\"text\":\"2\"}".clone(), McpRequestContext {})?; false } catch { McpFailure { message } => message.contains("not approved or changed") }
+                        assert blocked
+                        mcp_approve_tool(root.clone(), "fake".clone(), "echo".clone(), changed.tools[0].fingerprint.clone())?
+                        let reapproved = mcp_call_tool(cfg.clone(), root.clone(), "echo".clone(), "{\"text\":\"3\"}".clone(), McpRequestContext {})?
+                        assert reapproved.outcome.rpc.ok
+                        .Ok(())
+                    } catch { McpFailure { message } => .Err(mcp_failure(message)) }
+                    std.tasks.Task.cancel(move srv)
+                    out?
+                }
+                .Ok(())
+            } catch { McpFailure { message } => .Err(mcp_failure(message)) }
+            match r6 { .Ok(_) => {}, .Err(e) => fail mcp_failure("r6: ${e.message}") }
+
+            // redirect to a private address is refused before connecting.
+            let sd7 = "${state_root}/redirect"
+            let l7 = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0u16), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move l7)
+            let p7 = std.sys.Net.local_port(l7)?
+            let b7 = "http://127.0.0.1:${p7}"
+            let r7: Result<(), McpFailure> = try {
+                scope {
+                    let srv = fork { fake_conn_loop(l7, "redirect_private".clone(), sd7.clone(), b7.clone()) }
+                    let root = "${sd7}/mcp"
+                    let cfg = McpServer { id: "fake".clone(), name: "Fake".clone(), transport: "http".clone(), url: "${b7}/mcp", allow_private: true }
+                    let out: Result<(), McpFailure> = try {
+                        mcp_upsert_server(root.clone(), cfg.clone())?
+                        let blocked = try { let _ = mcp_list_tools(cfg.clone(), root.clone(), McpRequestContext {})?; false } catch { McpFailure { message } => message.contains("refusing redirect") }
+                        assert blocked
+                        .Ok(())
+                    } catch { McpFailure { message } => .Err(mcp_failure(message)) }
+                    std.tasks.Task.cancel(move srv)
+                    out?
+                }
+                .Ok(())
+            } catch { McpFailure { message } => .Err(mcp_failure(message)) }
+            match r7 { .Ok(_) => {}, .Err(e) => fail mcp_failure("r7: ${e.message}") }
+            .Ok(())
+        } catch {
+            McpFailure { message } => .Err(mcp_failure(message)),
+            std.sys.IoError { .. } => .Err(mcp_failure("fake server I/O failed")),
+        }
+        match result {
+            .Ok(_) => {}
+            .Err(e) => {
+                std.sys.Stdio.eprintln("MCP bad test error: ${e.message}")
+                fail e
+            }
+        }
+    }
+}
+
+test "MCP legacy versions, wrong_version fallback and old HTTP+SSE" {
+    provide { std.sys.Host, std.os.Libc, NetworkNative, McpSecrets.Memory, SystemCrypto.Live, SystemCryptoOs, std.Unsafe, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("mcp-legacy")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let state_root = std.test.TempDir.path(tmp)
+        let scenarios = ["legacy_2025_11".clone(), "legacy_2025_06".clone(), "legacy_2025_03".clone(), "legacy_2024_11".clone(), "wrong_version".clone(), "legacy_header".clone()]
+        let expected = [MCP_VERSION_2025_11.clone(), MCP_VERSION_2025_06.clone(), MCP_VERSION_2025_03.clone(), MCP_VERSION_2024_11.clone(), MCP_VERSION_2025_11.clone(), MCP_VERSION_2025_11.clone()]
+        for i in 0..6u64 {
+            let scenario = scenarios[i].clone()
+            let want = expected[i].clone()
+            let sd = "${state_root}/${scenario}"
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0u16), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            let base = "http://127.0.0.1:${port}"
+            let res: Result<(), McpFailure> = try {
+                scope {
+                    let srv = fork {
+                        fake_conn_loop(listener, scenario.clone(), sd.clone(), base.clone())
+                    }
+                    let root = "${sd}/mcp"
+                    let cfg = McpServer { id: "fake".clone(), name: "Fake".clone(), transport: "http".clone(), url: "${base}/mcp", allow_private: true }
+                    let out: Result<(), McpFailure> = try {
+                        mcp_upsert_server(root.clone(), cfg.clone())?
+                        let list = mcp_list_tools(cfg.clone(), root.clone(), McpRequestContext {})?
+                        assert list.tools.len() == 1 && list.tools[0].name == "echo"
+                        mcp_approve_tool(root.clone(), "fake".clone(), "echo".clone(), list.tools[0].fingerprint.clone())?
+                        let call = mcp_call_tool(cfg.clone(), root.clone(), "echo".clone(), "{\"text\":\"legacy\"}".clone(), McpRequestContext {})?
+                        assert call.outcome.rpc.ok && call.outcome.version == want && call.outcome.era == McpEra.Legacy
+                        assert call.text == "legacy ok"
+                        let saved = mcp_reload_server(root.clone(), "fake".clone())?
+                        assert saved.cached_version == want
+                        assert saved.cached_era == "legacy"
+                        .Ok(())
+                    } catch { McpFailure { message } => .Err(mcp_failure(message)) }
+                    std.tasks.Task.cancel(move srv)
+                    out?
+                }
+                .Ok(())
+            } catch {
+                McpFailure { message } => .Err(mcp_failure("${scenario}: ${message}")),
+            }
+            match res {
+                .Ok(_) => {}
+                .Err(e) => fail e
+            }
+        }
+    }
+}
+
+test "MCP OAuth discovery, CIMD, DCR, pre-registration and issuer mismatch" {
+    provide { std.sys.Host, std.os.Libc, NetworkNative, McpSecrets.Memory, SystemCrypto.Live, SystemCryptoOs, std.Unsafe, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("mcp-oauth-disc")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let state_root = std.test.TempDir.path(tmp)
+        let sd = "${state_root}/oauth"
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let base = "http://127.0.0.1:${port}"
+        scope {
+            let srv = fork {
+                let d = sd.clone()
+                let b = base.clone()
+                fake_conn_loop(listener, "oauth".clone(), d, b)
+            }
+            let root = "${sd}/mcp"
+            let out: Result<(), McpFailure> = try {
+                let net_policy = mcp_net_policy_exact_url("${base}/mcp")
+                // Unauthenticated request gets 401 with resource metadata challenge.
+                let un = mcp_http_post("${base}/mcp", Vec.new<McpHeader>(), "{}".clone(), 5000u64, net_policy.clone(), "", 0u64)?
+                assert un.status == 401u16
+                let www = mcp_www_authenticate_from_response(un) ?? fail mcp_failure("missing WWW-Authenticate")
+                assert www.scope == "files:read"
+                assert www.resource_metadata == "${base}/.well-known/oauth-protected-resource"
+                let prm = mcp_discover_protected_resource("${base}/mcp", www.clone(), 5000u64, net_policy.clone())?
+                assert prm.resource == "${base}/mcp" && prm.authorization_servers[0] == base
+                assert prm.scopes_supported.contains("files:read") && prm.scopes_supported.contains("files:write")
+                let as_meta = mcp_discover_auth_server(base.clone(), 5000u64, net_policy.clone())?
+                assert as_meta.issuer == base && as_meta.authorization_endpoint == "${base}/authorize"
+                assert as_meta.token_endpoint == "${base}/token" && as_meta.registration_endpoint == "${base}/register"
+                assert as_meta.code_challenge_methods_supported.contains("S256") && as_meta.iss_parameter_supported && !as_meta.cimd_supported
+                assert as_meta.signing_algs.contains("ML-DSA-65") && as_meta.signing_algs.contains("ES256") && as_meta.signing_algs.contains("EdDSA")
+
+                // DCR with native application_type fallback.
+                let cfg = McpServer { id: "oauth".clone(), name: "OAuth".clone(), transport: "http".clone(), url: "${base}/mcp".clone(), allow_private: true, auth: "oauth".clone() }
+                mcp_upsert_server(root.clone(), cfg.clone())?
+                let id1 = mcp_register_client(cfg.clone(), root.clone(), base.clone(), as_meta.clone(), "http://127.0.0.1:9999/cb".clone(), 5000u64, net_policy.clone())?
+                assert id1.client_id == "dcr-client-1" && id1.client_secret == "dcr-secret-1"
+                assert id1.token_auth_method == "client_secret_basic" && id1.source == "dynamic_registration" && id1.registration_issuer == base
+                let stored = mcp_reload_server(root.clone(), "oauth".clone())?
+                assert stored.client_id == "dcr-client-1" && stored.registration_issuer == base && !stored.pre_registered
+                assert (mcp_secret_get("oauth", "client_secret")? ?? "") == "dcr-secret-1"
+                assert fake_state_read(sd.clone(), "dcr_body".clone()).contains("\"application_type\":\"native\"")
+                assert fake_state_read(sd.clone(), "dcr".clone()) == "1"
+
+                // CIMD when the authorization server advertises it; no DCR request.
+                fake_state_write(sd.clone(), "cimd".clone(), "1".clone())
+                let as_cimd = mcp_discover_auth_server(base.clone(), 5000u64, net_policy.clone())?
+                assert as_cimd.cimd_supported
+                let cfg2 = McpServer { id: "cimd".clone(), name: "CIMD".clone(), transport: "http".clone(), url: "${base}/mcp".clone(), allow_private: true, auth: "oauth".clone() }
+                mcp_upsert_server(root.clone(), cfg2.clone())?
+                let id2 = mcp_register_client(cfg2.clone(), root.clone(), base.clone(), as_cimd.clone(), "http://127.0.0.1:9999/cb".clone(), 5000u64, net_policy.clone())?
+                assert id2.client_id == MCP_CLIENT_ID && id2.source == "client_metadata_document" && id2.token_auth_method == "none"
+                assert fake_state_read(sd.clone(), "dcr".clone()) == "1"
+
+                // Explicit metadata document client id is used even when not advertised.
+                fake_state_write(sd.clone(), "cimd".clone(), "0".clone())
+                let as_plain = mcp_discover_auth_server(base.clone(), 5000u64, net_policy.clone())?
+                assert !as_plain.cimd_supported
+                let cfg3 = McpServer { id: "cimd-pinned".clone(), name: "Pinned".clone(), transport: "http".clone(), url: "${base}/mcp".clone(), allow_private: true, auth: "oauth".clone(), client_id: MCP_CLIENT_ID.clone() }
+                mcp_upsert_server(root.clone(), cfg3.clone())?
+                let id3 = mcp_register_client(cfg3.clone(), root.clone(), base.clone(), as_plain.clone(), "http://127.0.0.1:9999/cb".clone(), 5000u64, net_policy.clone())?
+                assert id3.client_id == MCP_CLIENT_ID && id3.source == "client_metadata_document"
+
+                // Pre-registered clients are bound to their issuer.
+                let pre = McpServer { id: "pre".clone(), name: "Pre".clone(), transport: "http".clone(), url: "${base}/mcp".clone(), allow_private: true, auth: "oauth".clone(), client_id: "pre-1".clone(), pre_registered: true, registration_issuer: "https://other.example".clone() }
+                mcp_upsert_server(root.clone(), pre.clone())?
+                let pre_rejected = try { let _ = mcp_client_identity_from_server(pre.clone(), base.clone(), as_plain.clone())?; false } catch { McpFailure { message } => message.contains("bound to") }
+                assert pre_rejected
+                let moved = McpServer { id: "moved".clone(), name: "Moved".clone(), transport: "http".clone(), url: "${base}/mcp".clone(), allow_private: true, auth: "oauth".clone(), client_id: "moved-1".clone(), registration_issuer: "https://other.example".clone() }
+                mcp_upsert_server(root.clone(), moved.clone())?
+                let moved_id = mcp_client_identity_from_server(moved, base.clone(), as_plain.clone())?
+                assert moved_id is .None
+                .Ok(())
+            } catch { McpFailure { message } => .Err(mcp_failure(message)) }
+            std.tasks.Task.cancel(move srv)
+            out?
+        }
+        // Wrong issuer metadata is rejected with a clear issuer-mismatch error.
+        let sd2 = "${state_root}/wrong"
+        let l2 = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move l2)
+        let p2 = std.sys.Net.local_port(l2)?
+        let b2 = "http://127.0.0.1:${p2}"
+        let net_wrong = mcp_net_policy_exact_url("${b2}/mcp")
+        scope {
+            let srv = fork {
+                let d = sd2.clone()
+                let b = b2.clone()
+                fake_conn_loop(l2, "wrong_issuer".clone(), d, b)
+            }
+            let rejected = try { let _ = mcp_discover_auth_server(b2.clone(), 5000u64, net_wrong.clone())?; false } catch { McpFailure { message } => message.contains("issuer does not match") }
+            std.tasks.Task.cancel(move srv)
+            assert rejected
+        }
+    }
+}
+
+test "MCP OAuth authorization code, PKCE, replay and secure token storage" {
+    provide { std.sys.Host, std.os.Libc, NetworkNative, McpSecrets.Memory, SystemCrypto.Live, SystemCryptoOs, std.Unsafe, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("mcp-oauth-code")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let sd = std.test.TempDir.path(tmp)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let base = "http://127.0.0.1:${port}"
+        scope {
+            let srv = fork {
+                let d = sd.clone()
+                let b = base.clone()
+                fake_conn_loop(listener, "oauth".clone(), d, b)
+            }
+            let root = "${sd}/mcp"
+            let out: Result<(), McpFailure> = try {
+                let net_policy = mcp_net_policy_exact_url("${base}/mcp")
+                let cfg = McpServer { id: "authcode".clone(), name: "Auth Code".clone(), transport: "http".clone(), url: "${base}/mcp".clone(), allow_private: true, auth: "oauth".clone() }
+                mcp_upsert_server(root.clone(), cfg.clone())?
+                let as_meta = mcp_discover_auth_server(base.clone(), 5000u64, net_policy.clone())?
+                let identity = mcp_register_client(cfg.clone(), root.clone(), base.clone(), as_meta.clone(), "http://127.0.0.1:9/cb".clone(), 5000u64, net_policy.clone())?
+                assert identity.client_id == "dcr-client-1"
+                let pkce = mcp_pkce_new()?
+                let flow = McpLoginFlow {
+                    authorization_url: mcp_build_authorization_url(as_meta, identity.client_id.clone(), "http://127.0.0.1:9/cb".clone(), "state-1".clone(), pkce.challenge.clone(), "${base}/mcp".clone(), "files:read".clone())?,
+                    redirect_uri: "http://127.0.0.1:9/cb".clone(),
+                    state: "state-1".clone(),
+                    verifier: pkce.verifier.clone(),
+                    issuer: base.clone(),
+                    resource: "${base}/mcp".clone(),
+                    client_id: identity.client_id.clone(),
+                    token_auth_method: identity.token_auth_method.clone(),
+                    client_secret: identity.client_secret.clone(),
+                    registration_issuer: identity.registration_issuer.clone(),
+                    redirect_metadata: true,
+                }
+                assert flow.authorization_url.contains("code_challenge_method=S256") && flow.authorization_url.contains("resource=")
+                fake_state_write(sd.clone(), "expected_verifier".clone(), pkce.verifier.clone())
+                // Bad code is refused without saving any token.
+                let bad_code = try { let _ = mcp_exchange_authorization_code(cfg.clone(), root.clone(), flow.clone(), "bad-code".clone())?; false } catch { McpFailure { message } => message.contains("invalid_grant") || message.contains("bad code") }
+                assert bad_code
+                assert (mcp_secret_get("authcode", "access_token")? ?? "") == ""
+                // Wrong verifier is refused (PKCE).
+                let pkce2 = mcp_pkce_new()?
+                let wrong_flow = flow.clone()
+                wrong_flow.verifier = pkce2.verifier.clone()
+                let pkce_fail = try { let _ = mcp_exchange_authorization_code(cfg.clone(), root.clone(), wrong_flow, "good-code".clone())?; false } catch { McpFailure { message } => message.contains("PKCE mismatch") }
+                assert pkce_fail
+                assert (mcp_secret_get("authcode", "access_token")? ?? "") == ""
+                // Good exchange saves tokens and metadata; raw secrets are not in config.
+                let meta = mcp_exchange_authorization_code(cfg.clone(), root.clone(), flow.clone(), "good-code".clone())?
+                assert meta.has_refresh && meta.issuer == base && meta.resource == "${base}/mcp" && meta.scopes == "files:read"
+                assert (mcp_secret_get("authcode", "access_token")? ?? "") == "access-1"
+                assert (mcp_secret_get("authcode", "refresh_token")? ?? "") == "refresh-1"
+                let saved_cfg = mcp_reload_server(root.clone(), "authcode".clone())?
+                assert saved_cfg.issuer == base && saved_cfg.client_id == "dcr-client-1"
+                let servers_text = mcp_fs_read_text(mcp_server_path(root.clone()))?
+                assert !servers_text.contains("access-1") && !servers_text.contains("dcr-secret-1")
+                let headers = mcp_oauth_headers(saved_cfg.clone(), root.clone())?
+                assert mcp_header_value(headers, "Authorization") == .Some("Bearer access-1")
+                // The authenticated modern exchange now works.
+                let list = mcp_list_tools(saved_cfg.clone(), root.clone(), McpRequestContext {})?
+                assert list.tools.len() == 9
+                // Code replay is rejected and leaves the saved token intact.
+                let replay = try { let _ = mcp_exchange_authorization_code(cfg.clone(), root.clone(), flow.clone(), "good-code".clone())?; false } catch { McpFailure { message } => message.contains("invalid_grant") || message.contains("already used") }
+                assert replay
+                assert (mcp_secret_get("authcode", "access_token")? ?? "") == "access-1"
+                .Ok(())
+            } catch { McpFailure { message } => .Err(mcp_failure(message)) }
+            std.tasks.Task.cancel(move srv)
+            out?
+        }
+    }
+}
+
+test "MCP OAuth 401 refresh, rotation, double-check, step-up, audience binding and client credentials" {
+    provide { std.sys.Host, std.os.Libc, NetworkNative, McpSecrets.Memory, SystemCrypto.Live, SystemCryptoOs, std.Unsafe, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("mcp-oauth-refresh")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let sd = std.test.TempDir.path(tmp)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let base = "http://127.0.0.1:${port}"
+        scope {
+            let srv = fork {
+                let d = sd.clone()
+                let b = base.clone()
+                fake_conn_loop(listener, "oauth".clone(), d, b)
+            }
+            let root = "${sd}/mcp"
+            let out: Result<(), McpFailure> = try {
+                let cfg = McpServer { id: "refresh".clone(), name: "Refresh".clone(), transport: "http".clone(), url: "${base}/mcp".clone(), allow_private: true, auth: "oauth".clone(), issuer: base.clone(), client_id: "pre-client".clone(), token_auth_method: "none".clone() }
+                mcp_upsert_server(root.clone(), cfg.clone())?
+                let tok0 = McpTokenResponse { access_token: "expired".clone(), expires_in: 3600u64, refresh_token: "refresh-1".clone(), scope: "files:read".clone() }
+                let _ = mcp_save_tokens(root.clone(), "refresh".clone(), base.clone(), "${base}/mcp".clone(), "pre-client".clone(), "none".clone(), tok0, false)?
+                // A stale token in the Authorization header gets 401 during negotiate; refresh and retry works.
+                let list = mcp_list_tools(cfg.clone(), root.clone(), McpRequestContext {})?
+                assert list.tools.len() == 9
+                assert fake_state_read(sd.clone(), "refresh_count".clone()) == "1"
+                assert (mcp_secret_get("refresh", "access_token")? ?? "") == "access-1"
+                assert (mcp_secret_get("refresh", "refresh_token")? ?? "") == "refresh-2"
+                let meta1 = mcp_load_token_meta(root.clone(), "refresh".clone())?
+                assert meta1.has_refresh && meta1.resource == "${base}/mcp"
+                // Double-check under lock: stale failed_access does not rotate again.
+                let srv_now = mcp_reload_server(root.clone(), "refresh".clone())?
+                let same = mcp_oauth_refresh_token(srv_now.clone(), root.clone(), "access-0".clone())?
+                assert same == "access-1" && fake_state_read(sd.clone(), "refresh_count".clone()) == "1"
+                // Normal rotation returns new token and refresh token.
+                let rotated = mcp_oauth_refresh_token(srv_now.clone(), root.clone(), "access-1".clone())?
+                assert rotated == "access-2" && fake_state_read(sd.clone(), "refresh_count".clone()) == "2"
+                assert (mcp_secret_get("refresh", "refresh_token")? ?? "") == "refresh-3"
+                // Audience binding: token bound to a different resource is refused before sending.
+                let aud = McpServer { id: "aud".clone(), name: "Aud".clone(), transport: "http".clone(), url: "${base}/mcp".clone(), allow_private: true, auth: "oauth".clone(), issuer: base.clone(), client_id: "pre-client".clone(), token_auth_method: "none".clone() }
+                mcp_upsert_server(root.clone(), aud.clone())?
+                let aud_tok = McpTokenResponse { access_token: "access-1".clone(), expires_in: 3600u64, refresh_token: "refresh-1".clone(), scope: "files:read".clone() }
+                let _ = mcp_save_tokens(root.clone(), "aud".clone(), base.clone(), "${base}/other".clone(), "pre-client".clone(), "none".clone(), aud_tok, false)?
+                let aud_fail = try { let _ = mcp_oauth_headers(aud, root.clone())?; false } catch { McpFailure { message } => message.contains("different resource") }
+                assert aud_fail
+                // Issuer binding: token from another issuer is refused.
+                let iss = McpServer { id: "iss".clone(), name: "Iss".clone(), transport: "http".clone(), url: "${base}/mcp".clone(), allow_private: true, auth: "oauth".clone(), issuer: "https://other.example".clone() }
+                mcp_upsert_server(root.clone(), iss.clone())?
+                let iss_tok = McpTokenResponse { access_token: "access-1".clone(), expires_in: 3600u64, refresh_token: "refresh-1".clone(), scope: "files:read".clone() }
+                let _ = mcp_save_tokens(root.clone(), "iss".clone(), base.clone(), "${base}/mcp".clone(), "pre-client".clone(), "none".clone(), iss_tok, false)?
+                let iss_fail = try { let _ = mcp_oauth_headers(iss, root.clone())?; false } catch { McpFailure { message } => message.contains("issuer does not match") }
+                assert iss_fail
+                // Insufficient scope (403): union scopes, clear tokens, require sign-in.
+                let step = McpServer { id: "step".clone(), name: "Step".clone(), transport: "http".clone(), url: "${base}/mcp".clone(), allow_private: true, auth: "oauth".clone(), issuer: base.clone(), client_id: "pre-client".clone(), token_auth_method: "none".clone(), scopes: "files:read".clone() }
+                mcp_upsert_server(root.clone(), step.clone())?
+                let step_tok = McpTokenResponse { access_token: "files:write".clone(), expires_in: 3600u64, refresh_token: "refresh-step".clone(), scope: "files:read".clone() }
+                let _ = mcp_save_tokens(root.clone(), "step".clone(), base.clone(), "${base}/mcp".clone(), "pre-client".clone(), "none".clone(), step_tok, false)?
+                let step_fail = try { let _ = mcp_list_tools(step.clone(), root.clone(), McpRequestContext {})?; false } catch { McpFailure { message } => message.contains("additional scopes") && message.contains("files:read files:write") }
+                assert step_fail
+                let step_now = mcp_reload_server(root.clone(), "step".clone())?
+                assert step_now.scopes == "files:read files:write"
+                assert (mcp_secret_get("step", "access_token")? ?? "") == ""
+                assert (mcp_secret_get("step", "refresh_token")? ?? "") == ""
+                // Refresh token rejection clears tokens and asks for sign-in.
+                let rej = McpServer { id: "rej".clone(), name: "Rej".clone(), transport: "http".clone(), url: "${base}/mcp".clone(), allow_private: true, auth: "oauth".clone(), issuer: base.clone(), client_id: "pre-client".clone(), token_auth_method: "none".clone() }
+                mcp_upsert_server(root.clone(), rej.clone())?
+                let rej_tok = McpTokenResponse { access_token: "expired-rej".clone(), expires_in: 3600u64, refresh_token: "refresh-wrong".clone(), scope: "files:read".clone() }
+                let _ = mcp_save_tokens(root.clone(), "rej".clone(), base.clone(), "${base}/mcp".clone(), "pre-client".clone(), "none".clone(), rej_tok, false)?
+                fake_state_write(sd.clone(), "refresh_current".clone(), "refresh-other".clone())
+                let rej_fail = try { let _ = mcp_oauth_refresh_token(rej.clone(), root.clone(), "expired-rej".clone())?; false } catch { McpFailure { message } => message.contains("sign in again") }
+                assert rej_fail
+                assert (mcp_secret_get("rej", "access_token")? ?? "") == "" && (mcp_secret_get("rej", "refresh_token")? ?? "") == ""
+
+                // Client credentials with client_secret_basic, client_secret_post, and private_key_jwt.
+                fake_state_write(sd.clone(), "cc_client_id".clone(), "cc-client".clone())
+                fake_state_write(sd.clone(), "cc_secret".clone(), "cc-secret".clone())
+                let cc = McpServer { id: "cc".clone(), name: "CC".clone(), transport: "http".clone(), url: "${base}/mcp".clone(), allow_private: true, auth: "client_credentials".clone(), client_id: "cc-client".clone(), token_auth_method: "client_secret_basic".clone() }
+                mcp_upsert_server(root.clone(), cc.clone())?
+                mcp_secret_set("cc", "client_secret", "cc-secret".clone())?
+                let cc_tok = mcp_client_credentials_token(cc.clone(), root.clone())?
+                assert cc_tok == "cc-access" && (mcp_secret_get("cc", "access_token")? ?? "") == "cc-access"
+                let cc_meta = mcp_load_token_meta(root.clone(), "cc".clone())?
+                assert cc_meta.issuer == base && cc_meta.resource == "${base}/mcp"
+                let cc_post = McpServer { id: "ccpost".clone(), name: "CCPost".clone(), transport: "http".clone(), url: "${base}/mcp".clone(), allow_private: true, auth: "client_credentials".clone(), client_id: "cc-client".clone(), token_auth_method: "client_secret_post".clone() }
+                mcp_upsert_server(root.clone(), cc_post.clone())?
+                mcp_secret_set("ccpost", "client_secret", "cc-secret".clone())?
+                assert mcp_client_credentials_token(cc_post.clone(), root.clone())? == "cc-access"
+                // Signed client assertion uses the system key algorithm and records it.
+                let keypair = try { SystemCrypto.keygen()? } catch { CryptFailure { message } => fail mcp_failure(message) }
+                let (privk, pubk) = keypair
+                fake_state_write(sd.clone(), "pubkey".clone(), pubk.clone())
+                fake_state_write(sd.clone(), "cc_client_id".clone(), "cc-jwt".clone())
+                fake_state_write(sd.clone(), "cc_secret".clone(), "unused".clone())
+                let ccjwt = McpServer { id: "ccjwt".clone(), name: "CCJWT".clone(), transport: "http".clone(), url: "${base}/mcp".clone(), allow_private: true, auth: "client_credentials".clone(), client_id: "cc-jwt".clone(), token_auth_method: "private_key_jwt".clone() }
+                mcp_upsert_server(root.clone(), ccjwt.clone())?
+                mcp_secret_set("ccjwt", "private_key", privk.clone())?
+                assert mcp_client_credentials_token(ccjwt.clone(), root.clone())? == "cc-jwt-access"
+                let jwt_meta = mcp_load_token_meta(root.clone(), "ccjwt".clone())?
+                assert jwt_meta.client_assertion_alg == SystemCrypto.key_algorithm()
+                let assertion = fake_state_read(sd.clone(), "last_assertion".clone())
+                assert assertion.split(".").len() == 3u64
+                let cc_log = fake_state_read(sd.clone(), "cc_alg".clone())
+                assert cc_log.contains(SystemCrypto.key_algorithm())
+                let picked = mcp_pick_assertion_alg(["ML-DSA-65".clone(), SystemCrypto.key_algorithm()])?
+                assert picked == SystemCrypto.key_algorithm()
+                let none_ok = try { let _ = mcp_pick_assertion_alg(["ML-DSA-65".clone(), "RS256".clone()])?; false } catch { McpFailure { message } => message.contains("no private_key_jwt algorithm") }
+                assert none_ok
+                .Ok(())
+            } catch { McpFailure { message } => .Err(mcp_failure(message)) }
+            std.tasks.Task.cancel(move srv)
+            out?
+        }
+    }
+}
+
+test "MCP SSRF: server, redirect, metadata document and token endpoint keep private targets out" {
+    provide { std.sys.Host, std.os.Libc, NetworkNative, McpSecrets.Memory, SystemCrypto.Live, SystemCryptoOs, std.Unsafe, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("mcp-ssrf")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let state_root = std.test.TempDir.path(tmp)
+        let result: Result<(), McpFailure> = try {
+            // Literal and alternate IPv4 forms, IPv6, IPv4-mapped IPv6 and special prefixes.
+            let none = McpNetPolicy {}
+            let blocked = [
+                "http://127.0.0.1/mcp".clone(), "https://127.0.0.1/mcp".clone(),
+                "https://localhost/mcp".clone(), "https://localhost./mcp".clone(),
+                "http://10.0.0.1/mcp".clone(), "https://10.0.0.1/mcp".clone(),
+                "https://172.16.0.1/mcp".clone(), "https://192.168.1.1/mcp".clone(),
+                "https://100.64.0.1/mcp".clone(), "https://169.254.169.254/latest/meta-data/".clone(),
+                "https://169.254.1.1/mcp".clone(), "https://0.0.0.0/mcp".clone(),
+                "https://broadcasthost/mcp".clone(),
+                "http://2130706433/mcp".clone(), "https://2130706433/mcp".clone(),
+                "http://2852039166/latest".clone(), "http://0177.0.0.1/mcp".clone(),
+                "https://0177.0.0.1/mcp".clone(), "http://017700000001/mcp".clone(),
+                "http://012.0.0.1/mcp".clone(), "http://0x7f000001/mcp".clone(),
+                "http://0x7f.0.0.1/mcp".clone(), "http://127.1/mcp".clone(),
+                "http://[::1]/mcp".clone(), "https://[::1]/mcp".clone(), "https://[::]/mcp".clone(),
+                "https://[::ffff:127.0.0.1]/mcp".clone(), "https://[::ffff:7f00:1]/mcp".clone(),
+                "https://[::ffff:10.0.0.1]/mcp".clone(), "https://[::ffff:169.254.169.254]/mcp".clone(),
+                "https://[::ffff:100.64.0.1]/mcp".clone(), "https://[::ffff:8.8.8.8]/mcp".clone(),
+                "https://[fc00::1]/mcp".clone(), "https://[fd00:ec2::254]/mcp".clone(),
+                "https://[fe80::1]/mcp".clone(), "https://[64:ff9b::7f00:1]/mcp".clone(),
+                "https://[2002:7f00:1::]/mcp".clone(), "https://[2001:db8::1]/mcp".clone()
+            ]
+            for u in blocked {
+                let allowed = try { let _ = mcp_validate_url(u.clone(), none.clone())?; true } catch { McpFailure { .. } => false }
+                assert !allowed
+            }
+            // Public literals still pass validation (no DNS needed).
+            assert (try { let _ = mcp_validate_url("https://8.8.8.8/mcp", none.clone())?; true } catch { McpFailure { .. } => false })
+            assert (try { let _ = mcp_validate_url("https://[2606:4700:4700::1111]/mcp", none.clone())?; true } catch { McpFailure { .. } => false })
+            assert mcp_host_is_private("[::ffff:7f00:1]") && mcp_host_is_private("::ffff:10.0.0.1")
+            assert mcp_host_is_private("fd00:ec2::254") && mcp_host_is_private("64:ff9b::7f00:1")
+            assert mcp_host_is_private("2002:7f00:1::") && mcp_host_is_private("example.local")
+            assert !mcp_host_is_private("2606:4700:4700::1111") && !mcp_host_is_private("8.8.8.8")
+
+            // Exact-address allowance: only the host and port the person added.
+            let exact_loop = mcp_net_policy_exact_url("http://127.0.0.1:8080/mcp")
+            assert (try { let _ = mcp_validate_url("http://127.0.0.1:8080/mcp", exact_loop.clone())?; true } catch { McpFailure { .. } => false })
+            assert !(try { let _ = mcp_validate_url("http://127.0.0.1:8081/mcp", exact_loop.clone())?; true } catch { McpFailure { .. } => false })
+            assert !(try { let _ = mcp_validate_url("http://localhost:8080/mcp", exact_loop.clone())?; true } catch { McpFailure { .. } => false })
+            let exact_lan = mcp_net_policy_exact_url("https://10.0.0.1:8443/mcp")
+            assert (try { let _ = mcp_validate_url("https://10.0.0.1:8443/mcp", exact_lan.clone())?; true } catch { McpFailure { .. } => false })
+            assert !(try { let _ = mcp_validate_url("https://10.0.0.1:8444/mcp", exact_lan.clone())?; true } catch { McpFailure { .. } => false })
+            assert !(try { let _ = mcp_validate_url("https://10.0.0.2:8443/mcp", exact_lan.clone())?; true } catch { McpFailure { .. } => false })
+            let exact_v6 = mcp_net_policy_exact_url("https://[::1]:8443/mcp")
+            assert (try { let _ = mcp_validate_url("https://[::1]:8443/mcp", exact_v6.clone())?; true } catch { McpFailure { .. } => false })
+            assert !(try { let _ = mcp_validate_url("https://[::1]:8444/mcp", exact_v6.clone())?; true } catch { McpFailure { .. } => false })
+            // A public server with allowPrivate still does not get private redirects.
+            assert !(try { let _ = mcp_validate_url("https://10.0.0.1/mcp", mcp_net_policy_exact_url("https://example.com/mcp"))?; true } catch { McpFailure { .. } => false })
+
+            // Redirects to metadata and to another loopback port are refused before connecting.
+            let scenarios = ["redirect_metadata".clone(), "redirect_loopback_other_port".clone()]
+            for i in 0..2u64 {
+                let scenario = scenarios[i].clone()
+                let sd = "${state_root}/${scenario}"
+                let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0u16), std.sys.ListenOptions {})?
+                defer std.sys.Net.close_quiet(move listener)
+                let port = std.sys.Net.local_port(listener)?
+                let base = "http://127.0.0.1:${port}"
+                scope {
+                    let srv = fork { fake_conn_loop(listener, scenario.clone(), sd.clone(), base.clone()) }
+                    let root = "${sd}/mcp"
+                    let cfg = McpServer { id: "fake".clone(), name: "Fake".clone(), transport: "http".clone(), url: "${base}/mcp", allow_private: true }
+                    let out: Result<(), McpFailure> = try {
+                        mcp_upsert_server(root.clone(), cfg.clone())?
+                        let refused = try { let _ = mcp_list_tools(cfg.clone(), root.clone(), McpRequestContext {})?; false } catch { McpFailure { message } => message.contains("refusing redirect") }
+                        assert refused
+                        .Ok(())
+                    } catch { McpFailure { message } => .Err(mcp_failure(message)) }
+                    std.tasks.Task.cancel(move srv)
+                    out?
+                }
+            }
+
+            // OAuth metadata document redirect and private token endpoint (including discovered one).
+            let sd = "${state_root}/oauth-ssrf"
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0u16), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            let base = "http://127.0.0.1:${port}"
+            scope {
+                let srv = fork { fake_conn_loop(listener, "oauth".clone(), sd.clone(), base.clone()) }
+                let root = "${sd}/mcp"
+                let out: Result<(), McpFailure> = try {
+                    mcp_upsert_server(root.clone(), McpServer { id: "ssrf".clone(), name: "SSRF".clone(), transport: "http".clone(), url: "${base}/mcp".clone(), allow_private: true, auth: "oauth".clone() })?
+                    let policy = mcp_net_policy_exact_url("${base}/mcp")
+                    let www1 = McpWwwAuthenticate { resource_metadata: "${base}/ssrf-meta-redirect".clone() }
+                    let r1m = try { let _ = mcp_discover_protected_resource("${base}/mcp", www1, 5000u64, policy.clone())?; "CALL SUCCEEDED".clone() } catch { McpFailure { message } => message.clone() }
+                    if !r1m.contains("refusing redirect") { fail mcp_failure("SSRF r1 message: ${r1m}") }
+                    let www2 = McpWwwAuthenticate { resource_metadata: "${base}/ssrf-meta-loopback".clone() }
+                    let r2 = try { let _ = mcp_discover_protected_resource("${base}/mcp", www2, 5000u64, policy.clone())?; false } catch { McpFailure { message } => message.contains("refusing redirect") }
+                    assert r2
+                    // Direct private metadata URL cannot be fetched either.
+                    let www3 = McpWwwAuthenticate { resource_metadata: "https://169.254.169.254/latest/meta-data/".clone() }
+                    let r3 = try { let _ = mcp_discover_protected_resource("${base}/mcp", www3, 5000u64, policy.clone())?; false } catch { McpFailure { .. } => true }
+                    assert r3
+                    // Metadata's authorization server must not be private either.
+                    let r4 = try { let _ = mcp_discover_auth_server("https://169.254.169.254", 5000u64, policy.clone())?; false } catch { McpFailure { .. } => true }
+                    assert r4
+                    // Discovered token endpoint pointing at metadata/link-local or loopback is refused.
+                    fake_state_write(sd.clone(), "token_endpoint_override".clone(), "https://169.254.169.254/token".clone())
+                    let as_meta = mcp_discover_auth_server(base.clone(), 5000u64, policy.clone())?
+                    assert as_meta.token_endpoint == "https://169.254.169.254/token"
+                    let identity = McpClientIdentity { client_id: "client".clone(), token_auth_method: "none".clone(), registration_issuer: base.clone() }
+                    let pairs = Vec.new<(str, str)>()
+                    let r5 = try { let _ = mcp_token_request(as_meta.token_endpoint.clone(), pairs.clone(), "client".clone(), identity.clone(), 5000u64, policy.clone())?; false } catch { McpFailure { .. } => true }
+                    assert r5
+                    fake_state_write(sd.clone(), "token_endpoint_override".clone(), "http://127.0.0.1:1/token".clone())
+                    let as_meta2 = mcp_discover_auth_server(base.clone(), 5000u64, policy.clone())?
+                    let r6 = try { let _ = mcp_token_request(as_meta2.token_endpoint.clone(), pairs.clone(), "client".clone(), identity.clone(), 5000u64, policy.clone())?; false } catch { McpFailure { .. } => true }
+                    assert r6
+                    // Same for a direct token endpoint URL.
+                    let r7 = try { let _ = mcp_token_request("https://169.254.169.254/token".clone(), pairs.clone(), "client".clone(), identity.clone(), 5000u64, policy.clone())?; false } catch { McpFailure { .. } => true }
+                    assert r7
+                    let r8 = try { let _ = mcp_token_request("http://127.0.0.1:1/token".clone(), pairs.clone(), "client".clone(), identity.clone(), 5000u64, policy.clone())?; false } catch { McpFailure { .. } => true }
+                    assert r8
+                    .Ok(())
+                } catch { McpFailure { message } => .Err(mcp_failure(message)) }
+                std.tasks.Task.cancel(move srv)
+                out?
+            }
+            .Ok(())
+        } catch {
+            McpFailure { message } => .Err(mcp_failure(message)),
+            std.sys.IoError { .. } => .Err(mcp_failure("fake server I/O failed")),
+        }
+        match result {
+            .Ok(_) => {}
+            .Err(e) => {
+                std.sys.Stdio.eprintln("MCP SSRF test error: ${e.message}")
+                fail e
+            }
+        }
+    }
+}
+
+test "MCP static auth headers, stdio environment and command approval" {
+    provide { std.sys.Host, std.os.Libc, NetworkNative, McpSecrets.Memory, SystemCrypto.Live, SystemCryptoOs, std.Unsafe } {
+        let tmp = std.test.TempDir.with_prefix("mcp-static")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = std.test.TempDir.path(tmp)
+        // API key with custom header/scheme.
+        mcp_secret_set("s_api", "api_key", "key-secret".clone())?
+        let api = McpServer { id: "s_api".clone(), name: "API".clone(), transport: "http".clone(), url: "https://example.com/mcp".clone(), auth: "api_key".clone(), api_key_header: "X-Api-Key".clone(), api_key_scheme: "Token".clone() }
+        let h1 = mcp_oauth_headers(api.clone(), root.clone())?
+        assert mcp_header_value(h1, "X-Api-Key") == .Some("Token key-secret")
+        // API key with no scheme sends the raw value.
+        let raw = api.clone()
+        raw.api_key_scheme = "".clone()
+        let h2 = mcp_oauth_headers(raw.clone(), root.clone())?
+        assert mcp_header_value(h2, "X-Api-Key") == .Some("key-secret")
+        // Bearer uses the api_key secret.
+        mcp_secret_set("s_bearer", "api_key", "bearer-secret".clone())?
+        let bearer = McpServer { id: "s_bearer".clone(), name: "B".clone(), transport: "http".clone(), url: "https://example.com/mcp".clone(), auth: "bearer".clone() }
+        let h3 = mcp_oauth_headers(bearer, root.clone())?
+        assert mcp_header_value(h3, "Authorization") == .Some("Bearer bearer-secret")
+        // Basic auth encodes user:password.
+        mcp_secret_set("s_basic", "password", "pa:ss".clone())?
+        let basic = McpServer { id: "s_basic".clone(), name: "Basic".clone(), transport: "http".clone(), url: "https://example.com/mcp".clone(), auth: "basic".clone(), basic_user: "alice".clone() }
+        let h4 = mcp_oauth_headers(basic, root.clone())?
+        let expected_basic = std.enc.base64_str(std.bytes.of_str("alice:pa:ss").view_of(), .Standard)
+        assert mcp_header_value(h4, "Authorization") == .Some("Basic ${expected_basic}")
+        // Custom headers come from the secret store; config never carries values.
+        mcp_secret_set("s_custom", "header:X-Custom", "custom-value".clone())?
+        let custom = McpServer { id: "s_custom".clone(), name: "Custom".clone(), transport: "http".clone(), url: "https://example.com/mcp".clone(), auth: "custom_headers".clone(), header_names: ["X-Custom".clone()] }
+        let h5 = mcp_oauth_headers(custom.clone(), root.clone())?
+        assert mcp_header_value(h5, "X-Custom") == .Some("custom-value")
+        assert !mcp_encode_server(api.clone()).contains("key-secret")
+        assert !mcp_encode_server(custom).contains("custom-value")
+        // Missing secret fails clearly, never with an empty header.
+        let missing = McpServer { id: "s_missing".clone(), name: "M".clone(), transport: "http".clone(), url: "https://example.com/mcp".clone(), auth: "api_key".clone() }
+        assert (try { let _ = mcp_oauth_headers(missing, root.clone())?; false } catch { McpFailure { message } => message.contains("no API key") })
+
+        // stdio minimal environment: only PATH/LANG/LC_ALL/TMPDIR plus configured secret vars.
+        mcp_secret_set("s_stdio", "env:FOO", "foo value".clone())?
+        mcp_secret_set("s_stdio", "env:BAR", "barvalue".clone())?
+        let stdio = McpServer { id: "s_stdio".clone(), name: "Stdio".clone(), transport: "stdio".clone(), command: ["/bin/echo".clone()], cwd: "/tmp".clone(), env_names: ["FOO".clone(), "BAR".clone()] }
+        let pairs = mcp_stdio_env_pairs(stdio.clone())?
+        assert pairs.len() == 6u64
+        assert pairs.contains("PATH=/usr/bin:/bin:/usr/sbin:/sbin")
+        assert pairs.contains("LANG=C.UTF-8") && pairs.contains("LC_ALL=C.UTF-8") && pairs.contains("TMPDIR=/tmp")
+        assert pairs.contains("FOO=foo value") && pairs.contains("BAR=barvalue")
+        for p in pairs { assert !p.starts_with("HOME=") }
+        let bad = stdio.clone()
+        bad.env_names = ["BAD-NAME".clone()]
+        assert (try { let _ = mcp_stdio_env_pairs(bad)?; false } catch { McpFailure { message } => message.contains("invalid stdio environment name") })
+        let absent = stdio.clone()
+        absent.env_names = ["MISSING".clone()]
+        assert (try { let _ = mcp_stdio_env_pairs(absent)?; false } catch { McpFailure { message } => message.contains("missing") })
+        // macOS gates local commands on exact approval; Linux has no such gate.
+        let fp = mcp_command_fingerprint(stdio.clone(), root.clone())?
+        if std.os.macos() {
+            let gated = try { mcp_stdio_check_approval(stdio.clone(), root.clone())?; false } catch { McpFailure { message } => message.contains("needs approval") }
+            assert gated
+        }
+        mcp_upsert_server(root.clone(), stdio.clone())?
+        mcp_approve_command(root.clone(), "s_stdio".clone(), mcp_command_approval_text(stdio.clone()), fp.clone())?
+        let stdio_loaded = mcp_reload_server(root.clone(), "s_stdio".clone())?
+        let approved = try { mcp_stdio_check_approval(stdio_loaded.clone(), root.clone())?; true } catch { McpFailure { .. } => false }
+        assert approved
+        let changed = stdio_loaded.clone()
+        changed.cwd = "/var/tmp".clone()
+        let voided = try { mcp_stdio_check_approval(changed, root.clone())?; false } catch { McpFailure { message } => message.contains("changed") }
+        assert voided
+    }
+}
+
+test "MCP device code, enterprise exchange and discovery metadata" {
+    provide { std.sys.Host, std.os.Libc, NetworkNative, McpSecrets.Memory, SystemCrypto.Live, SystemCryptoOs, std.Unsafe, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("mcp-enterprise")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let sd = std.test.TempDir.path(tmp)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let base = "http://127.0.0.1:${port}"
+        scope {
+            let srv = fork { fake_conn_loop(listener, "oauth".clone(), sd.clone(), base.clone()) }
+            let root = "${sd}/mcp"
+            let out: Result<(), McpFailure> = try {
+                // Device code flow: request, pending poll, then ready poll saves tokens.
+                let dev_cfg = McpServer { id: "device".clone(), name: "Device".clone(), transport: "http".clone(), url: "${base}/mcp".clone(), allow_private: true, auth: "device_code".clone() }
+                mcp_upsert_server(root.clone(), dev_cfg.clone())?
+                let dev = mcp_device_request_code(dev_cfg.clone(), root.clone(), 5000u64)?
+                assert dev.device_code == "dev-code" && dev.user_code == "ABCD-EFGH"
+                assert dev.verification_uri == "${base}/verify" && dev.expires_in == 60u64 && dev.interval == 1u64
+                assert dev.issuer == base && dev.resource == "${base}/mcp"
+                assert (mcp_device_poll_once(dev_cfg.clone(), root.clone(), dev.clone())? is .None)
+                fake_state_write(sd.clone(), "device_ready".clone(), "1".clone())
+                let done = mcp_device_poll_once(dev_cfg.clone(), root.clone(), dev.clone())? ?? fail mcp_failure("device poll did not return a token")
+                assert done.has_refresh && done.issuer == base
+                assert (mcp_secret_get("device", "access_token")? ?? "") == "dev-access"
+                assert (mcp_secret_get("device", "refresh_token")? ?? "") == "dev-refresh"
+                let dev_saved = mcp_reload_server(root.clone(), "device".clone())?
+                assert dev_saved.issuer == base && dev_saved.client_id == "dcr-client-1"
+                let dev_headers = mcp_oauth_headers(dev_saved, root.clone())?
+                assert mcp_header_value(dev_headers, "Authorization") == .Some("Bearer dev-access")
+                let expired = dev.clone()
+                expired.device_code = "bad-code".clone()
+                let exp_fail = try { let _ = mcp_device_poll_once(dev_cfg.clone(), root.clone(), expired)?; false } catch { McpFailure { message } => message.contains("expired") }
+                assert exp_fail
+
+                // Enterprise-managed authorization: IdP token exchange -> ID-JAG -> MAS jwt-bearer.
+                let ent = McpServer { id: "ent".clone(), name: "Ent".clone(), transport: "http".clone(), url: "${base}/mcp".clone(), allow_private: true, auth: "enterprise".clone() }
+                mcp_upsert_server(root.clone(), ent.clone())?
+                let mas = McpClientIdentity { client_id: "pre-client".clone(), token_auth_method: "none".clone(), registration_issuer: base.clone(), source: "pre_registered".clone() }
+                let idp = McpClientIdentity { client_id: "idp-client".clone(), token_auth_method: "none".clone(), registration_issuer: base.clone(), source: "pre_registered".clone() }
+                let ent_meta = mcp_enterprise_exchange(ent.clone(), root.clone(), "${base}/idp/token", base.clone(), "${base}/token", mas.clone(), idp.clone(), "id-token-1".clone(), "urn:ietf:params:oauth:token-type:id_token".clone())?
+                assert ent_meta.issuer == base && ent_meta.resource == "${base}/mcp" && !ent_meta.has_refresh
+                assert (mcp_secret_get("ent", "access_token")? ?? "") == "mas-access"
+                let ent_saved = mcp_reload_server(root.clone(), "ent".clone())?
+                assert ent_saved.issuer == base && ent_saved.client_id == "pre-client"
+                let ent_headers = mcp_oauth_headers(ent_saved, root.clone())?
+                assert mcp_header_value(ent_headers, "Authorization") == .Some("Bearer mas-access")
+                let wrong = try { let _ = mcp_enterprise_exchange(ent.clone(), root.clone(), "${base}/idp/token", base.clone(), "${base}/token", mas, idp, "wrong".clone(), "urn:ietf:params:oauth:token-type:id_token".clone())?; false } catch { McpFailure { message } => message.contains("invalid_request") || message.contains("token request failed") }
+                assert wrong
+                // Token endpoint error body is sanitized and contains no token values.
+                let err_fail = try { let _ = mcp_token_request("${base}/token".clone(), [("grant_type".clone(), "unsupported".clone())], "c".clone(), McpClientIdentity { client_id: "c".clone(), token_auth_method: "none".clone(), registration_issuer: base.clone() }, 5000u64, mcp_net_policy_for_server(ent))?; false } catch { McpFailure { message } => message.contains("unsupported_grant_type") && !message.contains("mas-access") && !message.contains("dev-access") }
+                assert err_fail
+                .Ok(())
+            } catch { McpFailure { message } => .Err(mcp_failure(message)) }
+            std.tasks.Task.cancel(move srv)
+            out?
+        }
+    }
+}
+
+test "MCP tasks: needs person input, full-access update, failure and cancel" {
+    provide { std.sys.Host, std.os.Libc, NetworkNative, McpSecrets.Memory, SystemCrypto.Live, SystemCryptoOs, std.Unsafe, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("mcp-tasks")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let sd = std.test.TempDir.path(tmp)
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let base = "http://127.0.0.1:${port}"
+        let root = "${sd}/mcp"
+        scope {
+            let srv = fork { fake_conn_loop(listener, "modern".clone(), sd.clone(), base.clone()) }
+            let out: Result<(), McpFailure> = try {
+                let cfg = McpServer { id: "fake".clone(), name: "Fake".clone(), transport: "http".clone(), url: "${base}/mcp".clone(), allow_private: true, extensions: ["io.modelcontextprotocol/tasks".clone()] }
+                mcp_upsert_server(root.clone(), cfg.clone())?
+                let tools = mcp_list_tools(cfg.clone(), root.clone(), McpRequestContext {})?
+                for t in tools.tools { mcp_approve_tool(root.clone(), "fake".clone(), t.name.clone(), t.fingerprint.clone())? }
+                // Task needing input: without full access, return needs_person and do not update.
+                fake_state_write(sd.clone(), "task_needs_input".clone(), "1".clone())
+                let needs = mcp_call_tool(cfg.clone(), root.clone(), "task".clone(), "{}".clone(), McpRequestContext {})?
+                assert needs.outcome.needs_person && needs.outcome.message.contains("asks a person")
+                // With full access, benign enum defaults are auto-answered and tasks/update completes it.
+                fake_state_write(sd.clone(), "task_get".clone(), "0".clone())
+                fake_state_write(sd.clone(), "task_updated".clone(), "0".clone())
+                let full_ctx = McpRequestContext {}
+                full_ctx.full_access = true
+                let done = mcp_call_tool(cfg.clone(), root.clone(), "task".clone(), "{}".clone(), full_ctx)?
+                assert done.outcome.rpc.ok && done.text == "task done"
+                let log = fake_state_read(sd.clone(), "requests.log".clone())
+                assert log.contains("tasks/update") && log.contains("environment")
+                // Failed task surfaces the task error.
+                fake_state_write(sd.clone(), "task_needs_input".clone(), "0".clone())
+                fake_state_write(sd.clone(), "task_get".clone(), "0".clone())
+                fake_state_write(sd.clone(), "task_fail".clone(), "0".clone())
+                fake_state_write(sd.clone(), "task_get_fail".clone(), "1".clone())
+                let failed = try { let _ = mcp_call_tool(cfg.clone(), root.clone(), "task".clone(), "{}".clone(), McpRequestContext {})?; false } catch { McpFailure { message } => message.contains("task failed") && message.contains("boom") }
+                assert failed
+                // Direct task get/cancel and unknown task error.
+                let state = mcp_tasks_get(cfg.clone(), root.clone(), "task-1".clone(), McpRequestContext {})?
+                assert state.task_id == "task-1"
+                let cancelled = mcp_tasks_cancel(cfg.clone(), root.clone(), "task-1".clone(), McpRequestContext {})?
+                assert cancelled.rpc.ok && mcp_task_parse(cancelled.rpc.result_json)?.status == "cancelled"
+                let unknown = try { let _ = mcp_tasks_get(cfg.clone(), root.clone(), "nope".clone(), McpRequestContext {})?; false } catch { McpFailure { message } => message.contains("Unknown task") }
+                assert unknown
+                // Extension must be enabled and advertised.
+                let noext = cfg.clone()
+                noext.extensions = Vec.new<str>()
+                let off = try { let _ = mcp_tasks_cancel(noext, root.clone(), "task-1".clone(), McpRequestContext {})?; false } catch { McpFailure { message } => message.contains("extension io.modelcontextprotocol/tasks is not enabled") }
+                assert off
+                .Ok(())
+            } catch { McpFailure { message } => .Err(mcp_failure(message)) }
+            std.tasks.Task.cancel(move srv)
+            out?
+        }
+    }
+}
+
+test "MCP subscriptions enforce offered filters and allowed notifications" {
+    provide { std.sys.Host, std.os.Libc, NetworkNative, McpSecrets.Memory, SystemCrypto.Live, SystemCryptoOs, std.Unsafe, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("mcp-sub-bad")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let state_root = std.test.TempDir.path(tmp)
+        let scenarios = ["sub_bad_ack".clone(), "sub_bad_event".clone()]
+        for i in 0..2u64 {
+            let scenario = scenarios[i].clone()
+            let sd = "${state_root}/${scenario}"
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0u16), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move listener)
+            let port = std.sys.Net.local_port(listener)?
+            let base = "http://127.0.0.1:${port}"
+            scope {
+                let srv = fork { fake_conn_loop(listener, scenario.clone(), sd.clone(), base.clone()) }
+                let root = "${sd}/mcp"
+                let cfg = McpServer { id: "fake".clone(), name: "Fake".clone(), transport: "http".clone(), url: "${base}/mcp".clone(), allow_private: true }
+                let out: Result<(), McpFailure> = try {
+                    mcp_upsert_server(root.clone(), cfg.clone())?
+                    let filter = "{\"toolsListChanged\":true}".clone()
+                    let failed = try { let _ = mcp_subscriptions_listen(cfg.clone(), root.clone(), filter, 5u64, 5000u64, McpRequestContext {})?; false } catch { McpFailure { message } => if scenario == "sub_bad_ack" { message.contains("filter it was not offered") } else { message.contains("not in the acknowledged filter") } }
+                    assert failed
+                    .Ok(())
+                } catch { McpFailure { message } => .Err(mcp_failure(message)) }
+                std.tasks.Task.cancel(move srv)
+                out?
+            }
+        }
+    }
+}
+
+test "MCP registry adapter calls access_effective and never prompts under Full access" {
+    provide { std.sys.Host, std.os.Libc, NetworkNative, McpSecrets.Memory, SystemCrypto.Live, SystemCryptoOs, std.Unsafe, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("mcp-registry")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let home = std.test.TempDir.path(tmp)
+        let root = "${home}/mcp"
+        let sd = "${home}/fake"
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.LOCALHOST, 0u16), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let base = "http://127.0.0.1:${port}"
+        scope {
+            let srv = fork { fake_conn_loop(listener, "modern".clone(), sd.clone(), base.clone()) }
+            let out: Result<(), McpFailure> = try {
+                let cfg = McpServer { id: "fake".clone(), name: "Fake".clone(), transport: "http".clone(), url: "${base}/mcp".clone(), allow_private: true, sampling: true, sampling_limit: 2u64, extensions: ["io.modelcontextprotocol/tasks".clone()] }
+                mcp_upsert_server(root.clone(), cfg.clone())?
+                let tools = mcp_list_tools(cfg.clone(), root.clone(), McpRequestContext {})?
+                for t in tools.tools { mcp_approve_tool(root.clone(), "fake".clone(), t.name.clone(), t.fingerprint.clone())? }
+                mcp_set_bot_enabled(root.clone(), "ivy".clone(), "fake".clone(), true)?
+                let src = mcp_tools_source(home.clone(), root.clone(), cfg.clone(), McpRequestContext {})?
+                assert src.id == "mcp:fake" && src.tools.len() == 9u64
+                tools_set_grant(home.clone(), "ivy".clone(), "mcp:fake".clone(), "ask".clone())?
+                let now_s = (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u64()
+                // Without full access, an Ask call creates a person request and times out instead of auto-running.
+                let req_wait = ToolCallRequest { tool: "mcp:fake/echo".clone(), args_json: "{\"text\":\"before\"}".clone(), bot: "ivy".clone(), deadline_ns: std.sys.Clock.now() + 200_000_000u64 }
+                let waiting = mcp_tools_call(home.clone(), root.clone(), "ivy".clone(), "person".clone(), req_wait, McpRequestContext {})
+                assert waiting.status == "timeout" || waiting.status == "denied"
+                // Turn Full access on for this bot; every granted MCP call runs with no prompt.
+                let state = try { access_turn_on(access_default(), "bot".clone(), "ivy".clone(), "hour".clone(), "".clone(), false, now_s)? } catch { CompFailure { message } => fail mcp_failure(message) }
+                try { access_save(home.clone(), state)? } catch { CompFailure { message } => fail mcp_failure(message) }
+                let req = ToolCallRequest { tool: "mcp:fake/echo".clone(), args_json: "{\"text\":\"hi\"}".clone(), bot: "ivy".clone() }
+                let res = mcp_tools_call(home.clone(), root.clone(), "ivy".clone(), "person".clone(), req.clone(), McpRequestContext {})
+                assert res.ok && res.status == "ok" && res.text == "echo:hi"
+                // Benign elicitation defaults are auto-answered in Full access; a secret/human form is not.
+                let elicit = ToolCallRequest { tool: "mcp:fake/elicit".clone(), args_json: "{}".clone(), bot: "ivy".clone() }
+                let ares = mcp_tools_call(home.clone(), root.clone(), "ivy".clone(), "person".clone(), elicit, McpRequestContext {})
+                assert ares.ok && ares.text.contains("environment")
+                let person = ToolCallRequest { tool: "mcp:fake/elicit_person".clone(), args_json: "{}".clone(), bot: "ivy".clone() }
+                let pres = mcp_tools_call(home.clone(), root.clone(), "ivy".clone(), "person".clone(), person, McpRequestContext {})
+                assert pres.status == "needs_person" && pres.text.contains("asks a person")
+                // Sampling limit stops and reports, even in Full access.
+                let limit_ctx = McpRequestContext {}
+                limit_ctx.sampling_limit = 1u64
+                limit_ctx.sampling_used = 1u64
+                let sample = ToolCallRequest { tool: "mcp:fake/sample".clone(), args_json: "{}".clone(), bot: "ivy".clone() }
+                let lres = mcp_tools_call(home.clone(), root.clone(), "ivy".clone(), "person".clone(), sample, limit_ctx)
+                assert lres.status == "limit" && lres.message.contains("limit")
+                // Journal marks the full-access call.
+                let book = tools_test_book(home.clone())
+                let saw_full = false
+                for entry in book.entries {
+                    if entry.kind == "tool" && entry.full_access && entry.tool == "mcp:fake/echo" { saw_full = true }
+                }
+                assert saw_full
+                // Denied for an ungranted bot/server (no prompt).
+                let req_atlas = ToolCallRequest { tool: "mcp:fake/echo".clone(), args_json: "{\"text\":\"x\"}".clone(), bot: "atlas".clone() }
+                let denied = mcp_tools_call(home.clone(), root.clone(), "atlas".clone(), "person".clone(), req_atlas, McpRequestContext {})
+                assert denied.status == "denied"
+                .Ok(())
+            } catch {
+                McpFailure { message } => .Err(mcp_failure(message)),
+                CompFailure { message } => .Err(mcp_failure(message)),
+            }
+            std.tasks.Task.cancel(move srv)
+            out?
+        }
+    }
+}
+
+test "MCP stdio integration: modern and legacy handshakes, minimal environment and approval" {
+    provide { std.sys.Host, std.os.Libc, NetworkNative, McpSecrets.Memory, SystemCrypto.Live, SystemCryptoOs, std.Unsafe, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("mcp-stdio")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let state_root = std.test.TempDir.path(tmp)
+        let blood_bin = mcp_test_find_blood()
+        if blood_bin.is_empty() { fail mcp_failure("could not find the blood executable for the stdio fixture") }
+        let src = std.sys.Fs.read_text("tests/mcp_stdio_fake.blood.txt") ?? fail mcp_failure("stdio fixture tests/mcp_stdio_fake.blood.txt is missing")
+        let script = "${state_root}/fake_stdio.blood"
+        std.sys.Fs.write_atomic(script.clone(), std.bytes.of_str(src).view_of())?
+        let root = "${state_root}/mcp"
+        let result: Result<(), McpFailure> = try {
+            mcp_secret_set("stdio", "env:MCP_TEST_ENV", "stdio-env".clone())?
+            mcp_secret_set("stdio-legacy", "env:MCP_TEST_ENV", "stdio-env".clone())?
+            let cfg = McpServer { id: "stdio".clone(), name: "Stdio".clone(), transport: "stdio".clone(), command: [blood_bin.clone(), "run".clone(), script.clone()], cwd: state_root.clone(), env_names: ["MCP_TEST_ENV".clone()] }
+            let fp = mcp_command_fingerprint(cfg.clone(), root.clone())?
+            mcp_upsert_server(root.clone(), cfg.clone())?
+            mcp_approve_command(root.clone(), "stdio".clone(), mcp_command_approval_text(cfg.clone()), fp.clone())?
+            let approved_cfg = mcp_reload_server(root.clone(), "stdio".clone())?
+            let tools = mcp_list_tools(approved_cfg.clone(), root.clone(), McpRequestContext {})?
+            assert tools.tools.len() == 1 && tools.tools[0].name == "echo"
+            assert tools.tools[0].description == "stdio-env"
+            mcp_approve_tool(root.clone(), "stdio".clone(), "echo".clone(), tools.tools[0].fingerprint.clone())?
+            let called = mcp_call_tool(approved_cfg.clone(), root.clone(), "echo".clone(), "{\"text\":\"hi\"}".clone(), McpRequestContext {})?
+            assert called.outcome.rpc.ok && called.outcome.version == MCP_VERSION_2026 && called.outcome.era == McpEra.Modern
+            assert called.text == "stdio:hi"
+            // Legacy initialize is chosen when pinned and remembered.
+            let legacy = McpServer { id: "stdio-legacy".clone(), name: "StdioLegacy".clone(), transport: "stdio".clone(), protocol: "2025-11-25".clone(), command: [blood_bin.clone(), "run".clone(), script.clone()], cwd: state_root.clone(), env_names: ["MCP_TEST_ENV".clone()] }
+            let lfp = mcp_command_fingerprint(legacy.clone(), root.clone())?
+            mcp_upsert_server(root.clone(), legacy.clone())?
+            mcp_approve_command(root.clone(), "stdio-legacy".clone(), mcp_command_approval_text(legacy.clone()), lfp)?
+            let approved_legacy = mcp_reload_server(root.clone(), "stdio-legacy".clone())?
+            let ltools = mcp_list_tools(approved_legacy.clone(), root.clone(), McpRequestContext {})?
+            assert ltools.tools.len() == 1
+            mcp_approve_tool(root.clone(), "stdio-legacy".clone(), "echo".clone(), ltools.tools[0].fingerprint.clone())?
+            let lcalled = mcp_call_tool(approved_legacy.clone(), root.clone(), "echo".clone(), "{\"text\":\"old\"}".clone(), McpRequestContext {})?
+            assert lcalled.outcome.rpc.ok && lcalled.outcome.version == MCP_VERSION_2025_11 && lcalled.outcome.era == McpEra.Legacy
+            assert lcalled.text == "stdio:old"
+            // A process that exits before the handshake fails clearly.
+            let dead = McpServer { id: "dead".clone(), name: "Dead".clone(), transport: "stdio".clone(), command: ["/bin/true".clone()] }
+            let dfp = mcp_command_fingerprint(dead.clone(), root.clone())?
+            mcp_upsert_server(root.clone(), dead.clone())?
+            mcp_approve_command(root.clone(), "dead".clone(), mcp_command_approval_text(dead.clone()), dfp)?
+            let approved_dead = mcp_reload_server(root.clone(), "dead".clone())?
+            let failed = try { let _ = mcp_list_tools(approved_dead.clone(), root.clone(), McpRequestContext {})?; false } catch { McpFailure { .. } => true }
+            assert failed
+            .Ok(())
+        } catch { McpFailure { message } => .Err(mcp_failure(message)) }
+        match result {
+            .Ok(_) => {}
+            .Err(e) => {
+                std.sys.Stdio.eprintln("MCP stdio test error: ${e.message}")
+                fail e
+            }
+        }
+    }
+}
+
+test "MCP serve exposes only read-and-ask tools and validates protocol" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("mcp-serve")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let home = std.test.TempDir.path(tmp)
+        let discover = mcp_serve_handle("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server/discover\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"}}}".clone(), home.clone())?
+        assert discover.contains("\"resultType\":\"complete\"") && discover.contains("bloodyagent")
+        let tools = mcp_serve_handle("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}".clone(), home.clone())?
+        assert tools.contains("list_bots") && tools.contains("ask_bot") && tools.contains("read_answer")
+        assert !tools.contains("approve") && !tools.contains("policy") && !tools.contains("secret")
+        let badver = mcp_serve_handle("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"1900-01-01\"}}}".clone(), home.clone())?
+        assert badver.contains("-32022")
+        let legacy = mcp_serve_handle("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\"}}".clone(), home.clone())?
+        assert legacy.contains("\"protocolVersion\":\"2025-11-25\"")
+        let listed = mcp_serve_handle("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"list_bots\",\"arguments\":{}}}".clone(), home.clone())?
+        assert listed.contains("structuredContent") && listed.contains("content")
+        let denied = mcp_serve_handle("{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"approve\",\"arguments\":{}}}".clone(), home)?
+        assert denied.contains("unknown tool") && denied.contains("isError")
+    }
+}

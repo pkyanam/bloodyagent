@@ -1,0 +1,1357 @@
+namespace bloodyagent
+
+// The node daemon: transport gate, pairing, session open/resume, numbered
+// requests, exec streaming, confined files, screen frames, fenced input,
+// approval waits and the local human-takeover watcher. Single-threaded: one
+// connection is served at a time and the node never buffers more than the
+// per-session outbox or one output chunk, so a slow reader applies
+// backpressure to the child or capture source instead of growing memory.
+
+struct OutRecord {
+    sseq: u64 = 0u64
+    msg_type: u8 = 0u8
+    body: Vec<u8> = Vec.new<u8>()
+}
+
+struct ExecRun {
+    req_id: [u8; 16] = [0u8; 16]
+    children: Vec<std.sys.IoChild> = []
+    pid: u32 = 0u32
+    output: std.bytes.Bytes = std.bytes.Bytes.new()
+    emitted: u64 = 0u64
+    finished: bool = false
+    cancelled: bool = false
+    truncated: bool = false
+    timed_out: bool = false
+    exit_code: i32 = 0i32
+    started_ns: u64 = 0u64
+    timeout_ns: u64 = 0u64
+    max_output: u64 = 0u64
+    kill_sent: bool = false
+    stdin_pending: Vec<u8> = Vec.new<u8>()
+    stdin_off: u64 = 0u64
+    stdin_closed: bool = false
+}
+
+struct SessionState {
+    device_id: str = ""
+    token: str = ""
+    last_req: u64 = 0u64
+    next_sseq: u64 = 1u64
+    outbox: Vec<OutRecord> = []
+    outbox_bytes: u64 = 0u64
+    outbox_dropped: bool = false
+    runs: Vec<ExecRun> = []
+    connected: bool = false
+    last_seen_ms: u64 = 0u64
+    requested_caps: u32 = 0u32
+    workspace_policy: [u8; 4] = [0u8; 4]
+    effective: [u8; 4] = [0u8; 4]
+}
+
+struct NodeRuntime {
+    home: str = ""
+    user_home: str = ""
+    node_host_pub: str = ""
+    node_id: str = ""
+    user: str = ""
+    name: str = "node"
+    mode: str = "loopback"
+    public_port: u16 = 0u16
+    bind_addr: str = "127.0.0.1"
+    offered: u32 = 0u32
+    helper: str = ""
+    screen_helper: str = ""
+    screen_test_dir: str = ""
+    frames_tmp: str = ""
+    input: InputSink = InputSink {}
+    owner: TailscaleSelf = TailscaleSelf {}
+    peer_identity: PeerIdentity = PeerIdentity {}
+    ts_bin: str = ""
+    sessions: Vec<SessionState> = []
+    lease: Lease = Lease {}
+    watcher: LocalWatcher = LocalWatcher {}
+    live_idx: Option<u64> = .None
+    last_notified_lease_state: u8 = LEASE_NONE
+    stop_now: bool = false
+    watch_events_file: str = ""
+    started_ms: u64 = 0u64
+    port: u16 = 0u16
+    status_state: u8 = 255u8
+    status_fencing: u64 = 0u64
+    status_bot: str = ""
+    status_device: str = ""
+    // True when this node's OpenSSH offers ssh-mldsa44-ed25519 device keys.
+    pq_signatures: bool = false
+    // The node's Ed25519 host public key when OpenSSH also has ML-DSA host
+    // keys; reported to an older (Ed25519) device during pairing so it pins
+    // the host key SSH actually verified for it.
+    legacy_host_pub: str = ""
+}
+
+fn rt_log(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bloody node: ${s}")
+}
+
+// ---------- session helpers ----------
+
+fn session_index_by_token(rt: NodeRuntime, token: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < rt.sessions.len() {
+        if rt.sessions[i].token == token && !token.is_empty() { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+fn session_index_by_device(rt: NodeRuntime, device_id: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < rt.sessions.len() {
+        if rt.sessions[i].device_id == device_id { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+fn kill_run(move run: ExecRun) needs { std.sys.Process, NodeOs } {
+    let pid = run.pid
+    if pid != 0u32 && !run.finished {
+        let _ = kill_process_group(pid)
+        let _ = try { std.sys.Process.kill(pid.to_u64(), std.sys.SIGKILL)?; true } catch { std.os.Errno { .. } => false }
+    }
+    let kids = run.children
+    for c in move kids {
+        std.sys.IoChild.abort(move c)
+    }
+}
+
+fn release_session(move s: SessionState) needs { std.sys.Process, NodeOs } {
+    let runs = s.runs
+    for r in move runs {
+        kill_run(r)
+    }
+}
+
+fn runtime_close(move rt: NodeRuntime) needs { std.sys.Process, NodeOs } {
+    watcher_close(rt.watcher)
+    let sessions = rt.sessions
+    for s in move sessions {
+        release_session(s)
+    }
+}
+
+// Removes a session from the runtime, killing any live command.
+fn drop_session(mut rt: NodeRuntime, idx: u64) needs { std.sys.Process, NodeOs } {
+    if idx >= rt.sessions.len() { return }
+    let gone = try { rt.sessions.swap_remove(idx)? } catch { std.NotFound { .. } => return }
+    release_session(gone)
+    if rt.live_idx is .Some(li) {
+        if li == idx { rt.live_idx = .None }
+        else if li > idx { rt.live_idx = .Some(li - 1u64) }
+    }
+}
+
+fn push_out(mut rt: NodeRuntime, idx: u64, msg_type: u8, body: [u8]) -> u64 {
+    let sseq = rt.sessions[idx].next_sseq
+    rt.sessions[idx].next_sseq = sseq + 1u64
+    let size = body.len() + 16u64
+    if !rt.sessions[idx].outbox_dropped {
+        if rt.sessions[idx].outbox_bytes + size > NODE_OUTBOX_MAX {
+            rt.sessions[idx].outbox_dropped = true
+        } else {
+            rt.sessions[idx].outbox.push(OutRecord { sseq, msg_type, body: body.to_vec() })
+            rt.sessions[idx].outbox_bytes += size
+        }
+    }
+    sseq
+}
+
+// Numbered, replayable server record: append to the outbox, then send.
+fn rt_send(fd: std.os.Fd, mut ch: Channel, mut rt: NodeRuntime, idx: u64, msg_type: u8, body: [u8]) -> bool needs { std.sys.Net } {
+    let sseq = push_out(mut rt, idx, msg_type, body)
+    ch.send(fd, msg_type, sseq, body)
+}
+
+fn rt_error(fd: std.os.Fd, mut ch: Channel, mut rt: NodeRuntime, idx: u64, req: u64, code: u8, text: str) -> bool needs { std.sys.Net } {
+    rt_send(fd, mut ch, mut rt, idx, MSG_ERROR, encode_error(req, code, text).view_of())
+}
+
+// ---------- periodic checks ----------
+
+fn record_watch_event(rt: NodeRuntime, what: str) needs { std.sys.Fs } {
+    if rt.watch_events_file.is_empty() { return }
+    let fd = try { std.sys.Fs.open(rt.watch_events_file, std.sys.OpenHow.Append)? } catch { std.sys.IoError { .. } => return }
+    let _ = try { std.sys.Fs.write_all(fd, std.bytes.of_str("${what}\n"))?; true } catch { std.sys.IoError { .. } => false }
+    std.sys.Fs.close_quiet(move fd)
+}
+
+// Polls the local watcher and stop requests. A "pause" line (real mouse or
+// keyboard activity, own posted events excluded by bagdesktop) takes over a
+// live lease; "stop" or "toggle" stops the node immediately.
+fn status_refresh(mut rt: NodeRuntime) needs { std.sys.Fs, std.sys.Random, std.sys.Process } {
+    if rt.port == 0u16 { return }
+    let dev = if rt.live_idx is .Some(i) { if i < rt.sessions.len() { rt.sessions[i].device_id.clone() } else { "".clone() } } else { "".clone() }
+    if rt.status_state == rt.lease.state && rt.status_fencing == rt.lease.high_water && rt.status_bot == rt.lease.bot && rt.status_device == dev { return }
+    rt.status_state = rt.lease.state
+    rt.status_fencing = rt.lease.high_water
+    rt.status_bot = rt.lease.bot.clone()
+    rt.status_device = dev.clone()
+    let addr_text = if rt.bind_addr.contains(":") { "[${rt.bind_addr}]:${rt.port}" } else { "${rt.bind_addr}:${rt.port}" }
+    let _ = status_save(rt.home, NodeStatusFile {
+        pid: std.sys.Process.pid(), port: rt.port, mode: rt.mode.clone(), addr: addr_text, started_ms: rt.started_ms,
+        watching: false, controlling: rt.lease.state == LEASE_ACTIVE, lease_bot: rt.lease.bot.clone(),
+        lease_fencing: rt.lease.high_water, device: dev, workspace: "",
+    })
+}
+
+fn periodic_local(mut rt: NodeRuntime, now_ms: u64) needs { std.sys.Fs, std.sys.Process, NodeOs, std.sys.Stdio, std.sys.Random } {
+    if stop_check(rt.home) { rt.stop_now = true }
+    // Expired or consumed pairing codes close the SSH pairing window.
+    if pairing_load(rt.home) is .Some(pf) {
+        if now_ms > pf.expires_ms { pairing_clear(rt.home) }
+    } else {
+        if exists_opt(pairing_open_path(rt.home)) { remove_quiet(pairing_open_path(rt.home)) }
+    }
+    let lines = rt.watcher.poll()
+    for line in lines {
+        if line == "pause" {
+            if rt.lease.local_takeover(now_ms) {
+                record_watch_event(rt, "takeover")
+                rt_log("local activity took over from ${rt.lease.bot} (fencing ${rt.lease.high_water})")
+            }
+        } else if line == "stop" || line == "toggle" {
+            record_watch_event(rt, "stop")
+            rt.stop_now = true
+        }
+    }
+    let expired = rt.lease.expire_if_due(now_ms)
+    let _ = expired
+    status_refresh(mut rt)
+}
+
+// Sends an unsolicited LeaseState to the connected session, if any.
+fn notify_lease(mut rt: NodeRuntime, fd: std.os.Fd, mut ch: Channel) needs { std.sys.Net } {
+    if rt.live_idx is .Some(idx) {
+        if idx < rt.sessions.len() {
+            if rt.sessions[idx].connected {
+                let msg = rt.lease.state_msg(0u64)
+                let _ = rt_send(fd, mut ch, mut rt, idx, MSG_LEASE_STATE, encode_lease_state(msg).view_of())
+            }
+        }
+    }
+}
+
+// ---------- approval wait ----------
+
+fn approval_summary(argv: [str], cwd: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("exec:")
+    if !cwd.is_empty() { out.push_str(" ${cwd}") }
+    for a in argv { out.push_str(" ${a}") }
+    out.to_str() ?? "exec"
+}
+
+// Waits for the local operator to decide an approval request. Returns 0 when
+// approved, NODE_E_APPROVAL_DENIED, NODE_E_APPROVAL_TIMEOUT, NODE_E_CANCELLED
+// (connection lost or node stopping) or NODE_E_INTERNAL.
+fn await_approval(fd: std.os.Fd, mut ch: Channel, mut rt: NodeRuntime, idx: u64, req: u64, kind: u8, summary: str, now_ms: u64) -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Poll, std.sys.Clock, NodeOs, std.sys.Stdio, std.sys.Random } {
+    let .Some(a) = approval_create(rt.home, "approval", summary.clone(), rt.sessions[idx].device_id.clone(), req, now_ms) else {
+        return NODE_E_INTERNAL
+    }
+    let msg = ApprovalRequestMsg { approval_id: hex_to_16(a.id) ?? [0u8; 16], req, kind, summary: summary.clone(), expires_ms: a.expires_ms }
+    let _ = rt_send(fd, mut ch, mut rt, idx, MSG_APPROVAL_REQUEST, encode_approval_request(msg).view_of())
+    let result: u8 = NODE_E_APPROVAL_TIMEOUT
+    let decided = false
+    while true {
+        let now = now_ms_fn()
+        let dec = approval_decision(rt.home, a.id)
+        if dec == 1i32 { result = 0u8; decided = true; break }
+        if dec == 0i32 { result = NODE_E_APPROVAL_DENIED; decided = true; break }
+        if now >= a.expires_ms { result = NODE_E_APPROVAL_TIMEOUT; decided = true; break }
+        periodic_local(mut rt, now)
+        if rt.stop_now { result = NODE_E_CANCELLED; decided = true; break }
+        if device_is_revoked(rt.home, rt.sessions[idx].device_id) { result = NODE_E_CANCELLED; decided = true; break }
+        let r = ch.recv(fd, 50i64)
+        if r.status == .Timeout { continue }
+        if r.status != .Record { result = NODE_E_CANCELLED; decided = true; break }
+        let .Some(m) = r.msg else { result = NODE_E_CANCELLED; decided = true; break }
+        if m.msg_type == MSG_PING && m.app_seq == 0u64 {
+            if !ch.send(fd, MSG_PONG, 0u64, m.body.view_of()) { result = NODE_E_CANCELLED; decided = true; break }
+            continue
+        }
+        // A request that arrived while this one waits for approval is answered
+        // busy and consumes its number so nothing is ever reordered.
+        if m.app_seq == rt.sessions[idx].last_req + 1u64 && m.app_seq >= 1u64 {
+            rt.sessions[idx].last_req = m.app_seq
+            let _ = rt_error(fd, mut ch, mut rt, idx, m.app_seq, NODE_E_BUSY, "waiting for local approval")
+        } else {
+            result = NODE_E_CANCELLED
+            decided = true
+            break
+        }
+    }
+    let _ = decided
+    approval_clear(rt.home, a.id)
+    result
+}
+
+fn now_ms_fn() -> u64 needs { std.sys.Clock } {
+    now_ms()
+}
+
+// ---------- input and lease requests ----------
+
+fn handle_input(fd: std.os.Fd, mut ch: Channel, mut rt: NodeRuntime, idx: u64, req: u64, body: [u8]) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Poll, std.sys.Clock, NodeOs, std.sys.Stdio, std.sys.Random } {
+    let .Some(m) = decode_input_event(body) else {
+        return rt_error(fd, mut ch, mut rt, idx, req, NODE_E_BAD_REQUEST, "malformed input event")
+    }
+    if m.req != req { return rt_error(fd, mut ch, mut rt, idx, req, NODE_E_BAD_REQUEST, "input request number mismatch") }
+    if validate_input_event(m) is .Some(err) {
+        return rt_error(fd, mut ch, mut rt, idx, req, err.code, err.text)
+    }
+    let now = now_ms_fn()
+    let rc = rt.lease.check_input(m.lease_id, m.fencing, now)
+    if rc != 0u8 {
+        let code = if rc == NODE_E_STALE_FENCING { 7u8 } else if rc == NODE_E_LEASE_EXPIRED { 9u8 } else { 8u8 }
+        let res = InputResultMsg { req, accepted: false, code, fencing: rt.lease.high_water, text: node_error_name(code).clone() }
+        return rt_send(fd, mut ch, mut rt, idx, MSG_INPUT_RESULT, encode_input_result(res).view_of())
+    }
+    let levels = rt.sessions[idx].effective
+    let d = decide_input(levels)
+    if d == Decision.Deny {
+        let res = InputResultMsg { req, accepted: false, code: NODE_E_DENIED_POLICY, fencing: rt.lease.high_water, text: "input denied by policy".clone() }
+        return rt_send(fd, mut ch, mut rt, idx, MSG_INPUT_RESULT, encode_input_result(res).view_of())
+    }
+    if d == Decision.Ask {
+        let summary = "input kind=${m.kind} fencing=${m.fencing} ${m.text}"
+        let verdict = await_approval(fd, mut ch, mut rt, idx, req, 4u8, summary.clone(), now)
+        if verdict != 0u8 {
+            if verdict == NODE_E_CANCELLED { return false }
+            let res = InputResultMsg { req, accepted: false, code: verdict, fencing: rt.lease.high_water, text: "input not approved".clone() }
+            return rt_send(fd, mut ch, mut rt, idx, MSG_INPUT_RESULT, encode_input_result(res).view_of())
+        }
+    }
+    // The person may have taken over or the device may have been revoked while
+    // the approval was pending; the fence is checked again before posting.
+    let rc2 = rt.lease.check_input(m.lease_id, m.fencing, now_ms_fn())
+    if rc2 != 0u8 {
+        let code = if rc2 == NODE_E_STALE_FENCING { 7u8 } else if rc2 == NODE_E_LEASE_EXPIRED { 9u8 } else { 8u8 }
+        let res = InputResultMsg { req, accepted: false, code, fencing: rt.lease.high_water, text: node_error_name(code).clone() }
+        return rt_send(fd, mut ch, mut rt, idx, MSG_INPUT_RESULT, encode_input_result(res).view_of())
+    }
+    let applied = rt.input.apply(m)
+    let res = if applied {
+        InputResultMsg { req, accepted: true, code: 0u8, fencing: rt.lease.high_water, text: "ok".clone() }
+    } else {
+        InputResultMsg { req, accepted: false, code: NODE_E_UNSUPPORTED, fencing: rt.lease.high_water, text: "input helper failed".clone() }
+    }
+    rt_send(fd, mut ch, mut rt, idx, MSG_INPUT_RESULT, encode_input_result(res).view_of())
+}
+
+fn handle_lease_grant(fd: std.os.Fd, mut ch: Channel, mut rt: NodeRuntime, idx: u64, req: u64, body: [u8]) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let .Some(m) = decode_lease_grant(body) else {
+        return rt_error(fd, mut ch, mut rt, idx, req, NODE_E_BAD_REQUEST, "malformed lease grant")
+    }
+    let rc = rt.lease.grant(m.lease_id, m.bot.clone(), m.screen.clone(), m.reason.clone(), m.fencing, m.expires_ms, now_ms_fn())
+    if rc != 0u8 {
+        return rt_error(fd, mut ch, mut rt, idx, req, rc, "lease grant refused: ${node_error_name(rc)}")
+    }
+    rt.last_notified_lease_state = rt.lease.state
+    let st = rt.lease.state_msg(req)
+    rt_send(fd, mut ch, mut rt, idx, MSG_LEASE_STATE, encode_lease_state(st).view_of())
+}
+
+fn handle_lease_release(fd: std.os.Fd, mut ch: Channel, mut rt: NodeRuntime, idx: u64, req: u64, body: [u8]) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let .Some(m) = decode_lease_release(body) else {
+        return rt_error(fd, mut ch, mut rt, idx, req, NODE_E_BAD_REQUEST, "malformed lease release")
+    }
+    let rc = rt.lease.release(m.lease_id, m.fencing, now_ms_fn(), "released")
+    if rc == NODE_E_STALE_FENCING { return rt_error(fd, mut ch, mut rt, idx, req, rc, "stale fencing number") }
+    rt.last_notified_lease_state = rt.lease.state
+    let st = rt.lease.state_msg(req)
+    rt_send(fd, mut ch, mut rt, idx, MSG_LEASE_STATE, encode_lease_state(st).view_of())
+}
+
+fn handle_lease_revoke(fd: std.os.Fd, mut ch: Channel, mut rt: NodeRuntime, idx: u64, req: u64, body: [u8]) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let .Some(m) = decode_lease_revoke(body) else {
+        return rt_error(fd, mut ch, mut rt, idx, req, NODE_E_BAD_REQUEST, "malformed lease revoke")
+    }
+    let rc = rt.lease.revoke(m.lease_id, m.new_fencing, now_ms_fn(), m.reason.clone())
+    if rc != 0u8 { return rt_error(fd, mut ch, mut rt, idx, req, rc, "revoke needs a fencing number above ${rt.lease.high_water}") }
+    rt.last_notified_lease_state = rt.lease.state
+    let st = rt.lease.state_msg(req)
+    rt_send(fd, mut ch, mut rt, idx, MSG_LEASE_STATE, encode_lease_state(st).view_of())
+}
+
+// ---------- exec ----------
+
+fn exit_code_of(exit: std.sys.Exit) -> i32 {
+    match exit {
+        std.sys.Exit.Code { code } => code.to_i32(),
+        std.sys.Exit.Signal { number } => 128i32 + number.to_i32(),
+        std.sys.Exit.Unknown => -1i32,
+    }
+}
+
+fn exec_env_name_of(entry: str) -> str {
+    let eq = entry.find("=") ?? entry.len()
+    entry[0..eq].clone()
+}
+
+// The daemon's inherited environment with the request's entries replacing
+// same-named variables. Secret values only ever live in the child's
+// environment, never in argv or a shell command string.
+fn exec_env_pairs(extra: Vec<str>) -> Vec<str> needs { std.sys.Env } {
+    let drop_names: Vec<str> = []
+    for e in extra { drop_names.push(exec_env_name_of(e.clone())) }
+    let out: Vec<str> = []
+    for raw in std.os.environ_bytes() {
+        let s = std.text.from_utf8_slice(raw.view_of()) ?? ""
+        if s.is_empty() { continue }
+        if !drop_names.contains(exec_env_name_of(s.clone())) { out.push(s) }
+    }
+    for e in extra { out.push(e.clone()) }
+    out
+}
+
+fn spawn_exec(argv: Vec<str>, cwd: str, env: Vec<str>, has_stdin: bool) -> Option<std.sys.IoChild> needs { std.sys.Process, std.sys.Env } {
+    if argv.is_empty() { return .None }
+    let cmd = std.sys.command(argv[0].clone())
+    let i: u64 = 1u64
+    while i < argv.len() {
+        std.sys.arg(mut cmd, argv[i].clone())
+        i += 1u64
+    }
+    if !cwd.is_empty() { std.sys.in_dir(mut cmd, cwd.clone()) }
+    // An empty extra env keeps the inherited environment (no cmd.env set).
+    if !env.is_empty() { cmd.env = .Some(exec_env_pairs(env)) }
+    let stdin_mode = if has_stdin { std.sys.StdinMode.Pipe } else { std.sys.StdinMode.Null }
+    let opts = std.sys.SpawnOptions { stdin: stdin_mode, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: true }
+    let child = try { std.sys.spawn_io(cmd, opts)? } catch { std.sys.IoError { .. } => return .None }
+    .Some(child)
+}
+
+// Pumps one running command: reads child output with a short timeout, emits
+// ExecOutput records in <= 16 KiB chunks, enforces timeout/output bounds and
+// emits ExecExit when the child ends. Returns false only when the connection
+// failed; the run stays in the session either way.
+fn pump_run(fd: std.os.Fd, mut ch: Channel, mut rt: NodeRuntime, idx: u64, ri: u64, read_timeout_ns: u64) -> bool needs { std.sys.Net, std.sys.Process, NodeOs, std.sys.Clock } {
+    if ri >= rt.sessions[idx].runs.len() { return true }
+    if rt.sessions[idx].runs[ri].finished { return true }
+    let req_id = rt.sessions[idx].runs[ri].req_id
+    if rt.sessions[idx].runs[ri].children.is_empty() {
+        // No child handle but not finished: finalize with unknown status.
+        rt.sessions[idx].runs[ri].finished = true
+        let ex = ExecExit { req_id, code: -1i32, cancelled: rt.sessions[idx].runs[ri].cancelled, truncated: rt.sessions[idx].runs[ri].truncated }
+        return rt_send(fd, mut ch, mut rt, idx, MSG_EXEC_EXIT, encode_exec_exit(ex).view_of())
+    }
+    let c = try { rt.sessions[idx].runs[ri].children.pop()? } catch { std.NotFound { .. } => return true }
+    // Feed pending standard input through the pipe without ever blocking the
+    // daemon: write_some on the child's non-blocking pipe returns WouldBlock
+    // when the pipe is full, and the next pump call retries. The value is
+    // never logged or placed in argv.
+    if !rt.sessions[idx].runs[ri].stdin_closed {
+        let off = rt.sessions[idx].runs[ri].stdin_off
+        let total = rt.sessions[idx].runs[ri].stdin_pending.len()
+        if off >= total {
+            c.close_stdin()
+            rt.sessions[idx].runs[ri].stdin_closed = true
+        } else {
+            let room = total - off
+            let n_try = if room > 16_384u64 { 16_384u64 } else { room }
+            let chunk = rt.sessions[idx].runs[ri].stdin_pending.view_of()[off..off + n_try].to_vec()
+            let fatal = false
+            let wrote: u64 = try { c.write_some(chunk.view_of())? } catch {
+                std.sys.IoError { kind, .. } => {
+                    if kind != .WouldBlock { fatal = true }
+                    0u64
+                }
+            }
+            if fatal {
+                c.close_stdin()
+                rt.sessions[idx].runs[ri].stdin_closed = true
+            } else if wrote > 0u64 {
+                rt.sessions[idx].runs[ri].stdin_off = off + wrote
+                if rt.sessions[idx].runs[ri].stdin_off >= total {
+                    c.close_stdin()
+                    rt.sessions[idx].runs[ri].stdin_closed = true
+                }
+            }
+        }
+    }
+    // Timeout?
+    let now_ns = std.sys.Clock.now()
+    if !rt.sessions[idx].runs[ri].kill_sent && now_ns - rt.sessions[idx].runs[ri].started_ns >= rt.sessions[idx].runs[ri].timeout_ns {
+        rt.sessions[idx].runs[ri].timed_out = true
+        rt.sessions[idx].runs[ri].kill_sent = true
+        let pid = rt.sessions[idx].runs[ri].pid
+        let _ = kill_process_group(pid)
+        let _ = try { std.sys.Process.kill(pid.to_u64(), std.sys.SIGKILL)?; true } catch { std.os.Errno { .. } => false }
+    }
+    let buf = std.bytes.Bytes.with_capacity(NODE_EXEC_CHUNK)
+    let eof = false
+    let exit_now: Option<std.sys.Exit> = .None
+    let reading = true
+    let first = true
+    while reading {
+        buf.clear()
+        let wait_ns = if first { read_timeout_ns } else { 0u64 }
+        first = false
+        let n = try { c.read_stdout_within(mut buf, wait_ns)? } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind != .TimedOut { eof = true }
+                0u64
+            }
+        }
+        if n > 0u64 {
+            let have = rt.sessions[idx].runs[ri].output.len()
+            let limit = rt.sessions[idx].runs[ri].max_output
+            let room = if have >= limit { 0u64 } else { limit - have }
+            let take = std.num.min(room, n)
+            if take > 0u64 {
+                let fresh = buf.view_of()[0u64..take].to_vec()
+                rt.sessions[idx].runs[ri].output.push_bytes(fresh.view_of())
+            }
+            if take < n {
+                rt.sessions[idx].runs[ri].truncated = true
+                if !rt.sessions[idx].runs[ri].kill_sent {
+                    rt.sessions[idx].runs[ri].kill_sent = true
+                    let pid = rt.sessions[idx].runs[ri].pid
+                    let _ = kill_process_group(pid)
+                    let _ = try { std.sys.Process.kill(pid.to_u64(), std.sys.SIGKILL)?; true } catch { std.os.Errno { .. } => false }
+                }
+            }
+        }
+        // Check for exit before deciding whether more buffered pipe data exists.
+        let exit_was_known = exit_now is .Some
+        if exit_now is .None {
+            exit_now = try { c.wait_within(0u64)? } catch { std.sys.IoError { .. } => .None }
+        }
+        if n == 0u64 {
+            if exit_now is .None && (eof || rt.sessions[idx].runs[ri].kill_sent) {
+                exit_now = try { c.wait_within(50_000_000u64)? } catch { std.sys.IoError { .. } => .None }
+            }
+            // It may have printed between that empty read and its exit, so an
+            // exit seen only now needs one more look before the pipe is closed.
+            if !eof && exit_now is .Some && !exit_was_known { continue }
+            reading = false
+        } else if exit_now is .Some {
+            // Child exited: drain whatever is still buffered in the pipe.
+            continue
+        } else {
+            // Still running: one read per pump call keeps cancel and socket responsive.
+            reading = false
+        }
+    }
+    let ended = exit_now is .Some || eof
+    // Emit any un-emitted output as ExecOutput records; each record is added
+    // to the outbox before sending, so a lost connection replays it.
+    let sent_ok = true
+    loop {
+        let emitted = rt.sessions[idx].runs[ri].emitted
+        let total = rt.sessions[idx].runs[ri].output.len()
+        if emitted >= total { break }
+        let take = std.num.min(NODE_EXEC_CHUNK, total - emitted)
+        let chunk = rt.sessions[idx].runs[ri].output.view_of()[emitted..emitted + take].to_vec()
+        rt.sessions[idx].runs[ri].emitted = emitted + take
+        let out = ExecOutput { req_id, stream: 1u8, offset: emitted, data: chunk }
+        if !rt_send(fd, mut ch, mut rt, idx, MSG_EXEC_OUTPUT, encode_exec_output(out).view_of()) {
+            sent_ok = false
+            break
+        }
+    }
+    if ended {
+        let code0 = exit_code_of(exit_now ?? std.sys.Exit.Unknown)
+        std.sys.IoChild.abort(move c)
+        rt.sessions[idx].runs[ri].finished = true
+        let cancelled = rt.sessions[idx].runs[ri].cancelled
+        let truncated = rt.sessions[idx].runs[ri].truncated
+        let timed_out = rt.sessions[idx].runs[ri].timed_out
+        let code = if timed_out && !cancelled { 124i32 } else { code0 }
+        rt.sessions[idx].runs[ri].exit_code = code
+        let exit = ExecExit { req_id, code, cancelled, truncated }
+        let body = encode_exec_exit(exit)
+        if sent_ok {
+            return rt_send(fd, mut ch, mut rt, idx, MSG_EXEC_EXIT, body.view_of())
+        }
+        let _ = push_out(mut rt, idx, MSG_EXEC_EXIT, body.view_of())
+        return false
+    }
+    rt.sessions[idx].runs[ri].children.push(move c)
+    sent_ok
+}
+
+fn run_index_by_reqid(rt: NodeRuntime, idx: u64, req_id: [u8; 16]) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < rt.sessions[idx].runs.len() {
+        if rt.sessions[idx].runs[i].req_id == req_id { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+// Pumps every unfinished run once. Returns false when the connection failed.
+fn pump_all_runs(fd: std.os.Fd, mut ch: Channel, mut rt: NodeRuntime, idx: u64, read_timeout_ns: u64) -> bool needs { std.sys.Net, std.sys.Process, NodeOs, std.sys.Clock } {
+    let i: u64 = 0u64
+    let count = rt.sessions[idx].runs.len()
+    while i < count {
+        if !rt.sessions[idx].runs[i].finished {
+            if !pump_run(fd, mut ch, mut rt, idx, i, read_timeout_ns) { return false }
+        }
+        i += 1u64
+    }
+    true
+}
+
+fn any_run_active(rt: NodeRuntime, idx: u64) -> bool {
+    let i: u64 = 0u64
+    while i < rt.sessions[idx].runs.len() {
+        if !rt.sessions[idx].runs[i].finished { return true }
+        i += 1u64
+    }
+    false
+}
+
+fn handle_exec_start(fd: std.os.Fd, mut ch: Channel, mut rt: NodeRuntime, idx: u64, req: u64, body: [u8]) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Poll, std.sys.Clock, NodeOs, std.sys.Stdio, std.sys.Random } {
+    let .Some(m) = decode_exec_start(body) else {
+        return rt_error(fd, mut ch, mut rt, idx, req, NODE_E_BAD_REQUEST, "malformed exec request")
+    }
+    if m.req != req { return rt_error(fd, mut ch, mut rt, idx, req, NODE_E_BAD_REQUEST, "exec request number mismatch") }
+    // Duplicate req_id: reattach to the existing run, never spawn twice.
+    if run_index_by_reqid(rt, idx, m.req_id) is .Some(_) {
+        return rt_send(fd, mut ch, mut rt, idx, MSG_EXEC_STARTED, encode_exec_started(req, m.req_id).view_of())
+    }
+    let policy = node_policy_load(rt.home, rt.user_home)
+    let levels = rt.sessions[idx].effective
+    let d = decide_exec(levels, policy, m.argv.view_of())
+    if d == Decision.Deny {
+        return rt_error(fd, mut ch, mut rt, idx, req, NODE_E_DENIED_POLICY, "exec is not allowed by the effective policy")
+    }
+    // Working directory must be an existing directory inside a root.
+    let cwd_raw = if m.cwd.is_empty() { policy.roots[0].clone() } else { m.cwd.clone() }
+    let resolved = safe_resolve(policy.roots, cwd_raw)
+    if !resolved.ok { return rt_error(fd, mut ch, mut rt, idx, req, resolved.code, resolved.detail) }
+    let .Some(cst) = sys_lstat(resolved.path) else {
+        return rt_error(fd, mut ch, mut rt, idx, req, NODE_E_NOT_FOUND, "working directory does not exist")
+    }
+    if cst.kind != std.sys.FileKind.Dir {
+        return rt_error(fd, mut ch, mut rt, idx, req, NODE_E_BAD_REQUEST, "working directory is not a directory")
+    }
+    if d == Decision.Ask {
+        let summary = approval_summary(m.argv.view_of(), resolved.path.clone())
+        let verdict = await_approval(fd, mut ch, mut rt, idx, req, 1u8, summary, now_ms_fn())
+        if verdict != 0u8 {
+            if verdict == NODE_E_CANCELLED { return false }
+            return rt_error(fd, mut ch, mut rt, idx, req, verdict, "command was not approved locally")
+        }
+    }
+    let timeout_ms = if m.timeout_ms == 0u32 { NODE_DEFAULT_EXEC_TIMEOUT_MS } else { std.num.min(m.timeout_ms, NODE_MAX_EXEC_TIMEOUT_MS) }
+    let max_output = if m.max_output == 0u32 { NODE_DEFAULT_OUTPUT_LIMIT } else { std.num.min(m.max_output, NODE_MAX_OUTPUT_LIMIT) }
+    let .Some(child) = spawn_exec(m.argv.clone(), resolved.path.clone(), m.env.clone(), m.has_stdin) else {
+        return rt_error(fd, mut ch, mut rt, idx, req, NODE_E_IO, "could not start command")
+    }
+    let pid = child.pid()
+    let stdin_pending: Vec<u8> = if m.has_stdin { std.bytes.of_str(m.stdin.clone()) } else { Vec.new<u8>() }
+    let run = ExecRun {
+        req_id: m.req_id, children: [child], pid, output: std.bytes.Bytes.new(), emitted: 0u64,
+        finished: false, cancelled: false, truncated: false, timed_out: false, exit_code: 0i32,
+        started_ns: std.sys.Clock.now(), timeout_ns: timeout_ms.to_u64() * 1_000_000u64,
+        max_output: max_output.to_u64(), kill_sent: false,
+        stdin_pending, stdin_off: 0u64, stdin_closed: !m.has_stdin,
+    }
+    rt.sessions[idx].runs.push(run)
+    let ri = rt.sessions[idx].runs.len() - 1u64
+    if !rt_send(fd, mut ch, mut rt, idx, MSG_EXEC_STARTED, encode_exec_started(req, m.req_id).view_of()) { return false }
+    let _ = ri
+    true
+}
+
+fn handle_exec_cancel(fd: std.os.Fd, mut ch: Channel, mut rt: NodeRuntime, idx: u64, req: u64, body: [u8]) -> bool needs { std.sys.Net, std.sys.Process, NodeOs } {
+    let .Some((rq, req_id)) = decode_exec_cancel(body) else {
+        return rt_error(fd, mut ch, mut rt, idx, req, NODE_E_BAD_REQUEST, "malformed cancel")
+    }
+    if rq != req { return rt_error(fd, mut ch, mut rt, idx, req, NODE_E_BAD_REQUEST, "cancel request number mismatch") }
+    let found = run_index_by_reqid(rt, idx, req_id) is .Some
+    if found {
+        let ri = run_index_by_reqid(rt, idx, req_id) ?? 0u64
+        if !rt.sessions[idx].runs[ri].finished && !rt.sessions[idx].runs[ri].kill_sent {
+            rt.sessions[idx].runs[ri].cancelled = true
+            rt.sessions[idx].runs[ri].kill_sent = true
+            let pid = rt.sessions[idx].runs[ri].pid
+            let _ = kill_process_group(pid)
+            let _ = try { std.sys.Process.kill(pid.to_u64(), std.sys.SIGKILL)?; true } catch { std.os.Errno { .. } => false }
+        }
+    }
+    rt_send(fd, mut ch, mut rt, idx, MSG_EXEC_CANCEL_ACK, encode_exec_cancel_ack(req, req_id, found).view_of())
+}
+
+// ---------- files ----------
+
+fn handle_file_request(fd: std.os.Fd, mut ch: Channel, mut rt: NodeRuntime, idx: u64, req: u64, msg_type: u8, body: [u8]) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Poll, std.sys.Clock, NodeOs, std.sys.Stdio, std.sys.Random, std.Unsafe, bloodyagent.NodeCryptoDyn } {
+    let policy = node_policy_load(rt.home, rt.user_home)
+    let levels = rt.sessions[idx].effective
+    if msg_type == MSG_FILE_LIST || msg_type == MSG_FILE_READ {
+        if levels[1] == LEVEL_OFF {
+            return rt_error(fd, mut ch, mut rt, idx, req, NODE_E_DENIED_POLICY, "files are off by policy")
+        }
+        if msg_type == MSG_FILE_LIST {
+            let .Some((rq, path)) = decode_file_path_req(body) else { return rt_error(fd, mut ch, mut rt, idx, req, NODE_E_BAD_REQUEST, "malformed list request") }
+            if rq != req { return rt_error(fd, mut ch, mut rt, idx, req, NODE_E_BAD_REQUEST, "request number mismatch") }
+            match op_file_list(policy.roots, path) {
+                .Ok(entries) => return rt_send(fd, mut ch, mut rt, idx, MSG_FILE_LIST_RESULT, encode_file_list_result(req, entries).view_of()),
+                .Err(e) => return rt_error(fd, mut ch, mut rt, idx, req, e.code, e.text),
+            }
+        }
+        let .Some(m) = decode_file_read(body) else { return rt_error(fd, mut ch, mut rt, idx, req, NODE_E_BAD_REQUEST, "malformed read request") }
+        if m.req != req { return rt_error(fd, mut ch, mut rt, idx, req, NODE_E_BAD_REQUEST, "request number mismatch") }
+        match op_file_read(policy.roots, m.path.clone(), m.offset, m.max) {
+            .Ok(chunk0) => {
+                let chunk = FileChunk { req, offset: chunk0.offset, total: chunk0.total, eof: chunk0.eof, data: chunk0.data }
+                return rt_send(fd, mut ch, mut rt, idx, MSG_FILE_CHUNK, encode_file_chunk(chunk).view_of())
+            }
+            .Err(e) => return rt_error(fd, mut ch, mut rt, idx, req, e.code, e.text),
+        }
+    }
+    if msg_type == MSG_FILE_DELETE {
+        let .Some((rq, path)) = decode_file_path_req(body) else { return rt_error(fd, mut ch, mut rt, idx, req, NODE_E_BAD_REQUEST, "malformed delete request") }
+        if rq != req { return rt_error(fd, mut ch, mut rt, idx, req, NODE_E_BAD_REQUEST, "request number mismatch") }
+        let d = decide_file_delete(levels, policy, path.clone())
+        if d == Decision.Deny { return rt_error(fd, mut ch, mut rt, idx, req, NODE_E_DENIED_POLICY, "deleting files is not allowed by the effective policy") }
+        if d == Decision.Ask {
+            let verdict = await_approval(fd, mut ch, mut rt, idx, req, 3u8, "delete: ${path}", now_ms_fn())
+            if verdict != 0u8 {
+                if verdict == NODE_E_CANCELLED { return false }
+                return rt_error(fd, mut ch, mut rt, idx, req, verdict, "delete was not approved locally")
+            }
+            let fresh = node_policy_load(rt.home, rt.user_home)
+            match op_file_delete(fresh.roots, path) {
+                .Ok(()) => return rt_send(fd, mut ch, mut rt, idx, MSG_FILE_DELETED, encode_req_only(req).view_of()),
+                .Err(e) => return rt_error(fd, mut ch, mut rt, idx, req, e.code, e.text),
+            }
+        }
+        match op_file_delete(policy.roots, path) {
+            .Ok(()) => return rt_send(fd, mut ch, mut rt, idx, MSG_FILE_DELETED, encode_req_only(req).view_of()),
+            .Err(e) => return rt_error(fd, mut ch, mut rt, idx, req, e.code, e.text),
+        }
+    }
+    // File write.
+    let .Some(m) = decode_file_write(body) else { return rt_error(fd, mut ch, mut rt, idx, req, NODE_E_BAD_REQUEST, "malformed write request") }
+    if m.req != req { return rt_error(fd, mut ch, mut rt, idx, req, NODE_E_BAD_REQUEST, "request number mismatch") }
+    let resolved = safe_resolve(policy.roots, m.path.clone())
+    if !resolved.ok { return rt_error(fd, mut ch, mut rt, idx, req, resolved.code, resolved.detail) }
+    let d = decide_file_write(levels, policy, resolved.path.clone(), m.sha256)
+    if d == Decision.Deny { return rt_error(fd, mut ch, mut rt, idx, req, NODE_E_DENIED_POLICY, "writing files is not allowed by the effective policy") }
+    if d == Decision.Ask {
+        let verb = if m.mode == 1u8 { "append" } else { "write" }
+        let summary = "${verb}: ${resolved.path} (${m.data.len()} bytes, sha256 ${hex32(m.sha256)})"
+        let verdict = await_approval(fd, mut ch, mut rt, idx, req, 2u8, summary, now_ms_fn())
+        if verdict != 0u8 {
+            if verdict == NODE_E_CANCELLED { return false }
+            return rt_error(fd, mut ch, mut rt, idx, req, verdict, "write was not approved locally")
+        }
+    }
+    let fresh = node_policy_load(rt.home, rt.user_home)
+    match op_file_write(fresh.roots, resolved.path.clone(), m.mode, m.data.view_of(), m.sha256) {
+        .Ok(size) => rt_send(fd, mut ch, mut rt, idx, MSG_FILE_WRITTEN, encode_file_written(req, resolved.path, size).view_of()),
+        .Err(e) => rt_error(fd, mut ch, mut rt, idx, req, e.code, e.text),
+    }
+}
+
+// ---------- screen ----------
+
+fn watch_interval_ms(fps: u8) -> u64 {
+    if fps == 0u8 { return 100u64 }
+    let f = std.num.min(fps, NODE_WATCH_MAX_FPS).to_u64()
+    let ms = 1000u64 / f
+    if ms == 0u64 { 1u64 } else { ms }
+}
+
+// Screenshot: captures exactly one frame from the active source. Test mode
+// reads the next changed recorded frame; macOS asks the native helper for one.
+fn frame_source_close(move s: FrameSource) needs { std.sys.Process } {
+    let kids = s.helpers
+    for c in move kids {
+        std.sys.IoChild.abort(move c)
+    }
+}
+
+fn capture_screenshot(mut rt: NodeRuntime, now_ms: u64, quality: u8, max_bytes: u32) -> Option<FrameData> needs { std.sys.Fs, std.sys.Process } {
+    if !rt.screen_test_dir.is_empty() {
+        let src = frame_test_source(rt.screen_test_dir)
+        let shot = src.next_test(now_ms)
+        frame_source_close(src)
+        let .Some(f) = shot else { return .None }
+        if f.data.len() > max_bytes.to_u64() || f.data.len() > NODE_FRAME_MAX { return .None }
+        return .Some(f)
+    }
+    if !rt.screen_helper.is_empty() && !rt.frames_tmp.is_empty() {
+        let src = FrameSource {}
+        if !src.start_mac(rt.screen_helper, rt.frames_tmp, 1000u64, quality) { frame_source_close(src); return .None }
+        let shot = src.next_mac(now_ms, 3000u64)
+        frame_source_close(src)
+        let .Some(f) = shot else { return .None }
+        if f.data.len() > max_bytes.to_u64() || f.data.len() > NODE_FRAME_MAX { return .None }
+        return .Some(f)
+    }
+    .None
+}
+
+fn handle_screenshot(fd: std.os.Fd, mut ch: Channel, mut rt: NodeRuntime, idx: u64, req: u64, body: [u8]) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some((rq, quality, max_bytes)) = decode_screenshot(body) else {
+        return rt_error(fd, mut ch, mut rt, idx, req, NODE_E_BAD_REQUEST, "malformed screenshot request")
+    }
+    if rq != req { return rt_error(fd, mut ch, mut rt, idx, req, NODE_E_BAD_REQUEST, "request number mismatch") }
+    let levels = rt.sessions[idx].effective
+    if levels[2] == LEVEL_OFF {
+        return rt_error(fd, mut ch, mut rt, idx, req, NODE_E_DENIED_POLICY, "screen is off by policy")
+    }
+    let q = if quality == 0u8 { 60u8 } else { std.num.min(quality, 90u8) }
+    let cap = if max_bytes == 0u32 { NODE_FRAME_MAX } else { std.num.min(max_bytes.to_u64(), NODE_FRAME_MAX) }
+    let .Some(f) = capture_screenshot(mut rt, now_ms_fn(), q, cap.to_u32()) else {
+        return rt_error(fd, mut ch, mut rt, idx, req, if rt.screen_test_dir.is_empty() && rt.screen_helper.is_empty() { NODE_E_UNSUPPORTED } else { NODE_E_IO }, "no frame available (screen capture unavailable, unchanged or over the size limit)")
+    }
+    let frame = FrameMsg { req, seq: f.seq, captured_ms: f.captured_ms, width: f.width, height: f.height, format: 1u8, data: f.data }
+    rt_send(fd, mut ch, mut rt, idx, MSG_FRAME, encode_frame(frame).view_of())
+}
+
+// Creates the frame source for a watch: recorded test frames or the native
+// macOS helper, never anything when screen is not really available.
+fn watch_begin(mut rt: NodeRuntime, fps: u8, quality: u8) -> FrameSource needs { std.sys.Fs, std.sys.Process } {
+    if !rt.screen_test_dir.is_empty() {
+        return frame_test_source(rt.screen_test_dir)
+    }
+    let src = FrameSource {}
+    if !rt.screen_helper.is_empty() && !rt.frames_tmp.is_empty() {
+        let q = if quality == 0u8 { 60u8 } else { std.num.min(quality, 90u8) }
+        let _ = src.start_mac(rt.screen_helper, rt.frames_tmp, watch_interval_ms(fps), q)
+    }
+    src
+}
+
+// ---------- request dispatch ----------
+
+fn dispatch_request(fd: std.os.Fd, mut ch: Channel, mut rt: NodeRuntime, idx: u64, msg: SealedMessage) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Poll, std.sys.Clock, NodeOs, std.sys.Stdio, std.sys.Random, std.Unsafe, bloodyagent.NodeCryptoDyn, std.sys.Env } {
+    let req = msg.app_seq
+    let msg_type = msg.msg_type
+    let body = msg.body
+    if msg_type == MSG_EXEC_START { return handle_exec_start(fd, mut ch, mut rt, idx, req, body.view_of()) }
+    if msg_type == MSG_EXEC_CANCEL { return handle_exec_cancel(fd, mut ch, mut rt, idx, req, body.view_of()) }
+    if msg_type == MSG_FILE_LIST || msg_type == MSG_FILE_READ || msg_type == MSG_FILE_WRITE || msg_type == MSG_FILE_DELETE {
+        return handle_file_request(fd, mut ch, mut rt, idx, req, msg_type, body.view_of())
+    }
+    if msg_type == MSG_SCREENSHOT { return handle_screenshot(fd, mut ch, mut rt, idx, req, body.view_of()) }
+    if msg_type == MSG_INPUT_EVENT { return handle_input(fd, mut ch, mut rt, idx, req, body.view_of()) }
+    if msg_type == MSG_LEASE_GRANT { return handle_lease_grant(fd, mut ch, mut rt, idx, req, body.view_of()) }
+    if msg_type == MSG_LEASE_RELEASE { return handle_lease_release(fd, mut ch, mut rt, idx, req, body.view_of()) }
+    if msg_type == MSG_LEASE_REVOKE { return handle_lease_revoke(fd, mut ch, mut rt, idx, req, body.view_of()) }
+    rt_error(fd, mut ch, mut rt, idx, req, NODE_E_BAD_REQUEST, "unsupported request type")
+}
+
+// Refreshes effective policy for a session from the local policy file and the
+// current device record. Returns false when the device is no longer approved.
+fn refresh_session(mut rt: NodeRuntime, idx: u64) -> bool needs { std.sys.Fs } {
+    let id = rt.sessions[idx].device_id
+    let .Some(dev) = device_by_id(rt.home, id) else { return false }
+    if dev.status != "approved" { return false }
+    let granted_offered = dev.granted & rt.offered
+    let policy = node_policy_load(rt.home, rt.user_home)
+    rt.sessions[idx].effective = effective_levels(policy, granted_offered, rt.sessions[idx].requested_caps, rt.sessions[idx].workspace_policy)
+    true
+}
+
+// Handles a numbered request already validated for ordering. Returns false
+// when the connection should close.
+fn handle_request(fd: std.os.Fd, mut ch: Channel, mut rt: NodeRuntime, idx: u64, m: SealedMessage) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Poll, std.sys.Clock, NodeOs, std.sys.Stdio, std.sys.Random, std.Unsafe, bloodyagent.NodeCryptoDyn, std.sys.Env } {
+    let req = m.app_seq
+    if req == 0u64 || req != rt.sessions[idx].last_req + 1u64 {
+        // Gap or out-of-order request: the transport is fine but ordering is
+        // not; close so the client resumes from its confirmed request number.
+        rt_log("request ordering error (got ${req}, expected ${rt.sessions[idx].last_req + 1u64})")
+        return false
+    }
+    rt.sessions[idx].last_req = req
+    if !refresh_session(mut rt, idx) {
+        let _ = rt_error(fd, mut ch, mut rt, idx, req, NODE_E_NOT_APPROVED, "device is not approved")
+        return false
+    }
+    let ok = dispatch_request(fd, mut ch, mut rt, idx, m)
+    status_refresh(mut rt)
+    ok
+}
+
+fn handle_ping(fd: std.os.Fd, mut ch: Channel, m: SealedMessage) -> bool needs { std.sys.Net } {
+    ch.send(fd, MSG_PONG, 0u64, m.body.view_of())
+}
+
+// ---------- session open ----------
+
+struct OpenOutcome {
+    ok: bool = false
+    idx: u64 = 0u64
+    state: u8 = SESSION_NEEDS_PAIR
+}
+
+fn send_session_ready(fd: std.os.Fd, mut ch: Channel, rt: NodeRuntime, idx: u64, state: u8, resumed: bool, token: str, granted: u32, offered: u32, needed: u32, effective: [u8; 4], last_req: u64) -> bool needs { std.sys.Net, std.sys.Fs } {
+    let policy_now = node_policy_load(rt.home.clone(), rt.user_home.clone())
+    let ready = SessionReady {
+        state, resumed, resume_token: token.clone(), node_name: rt.name.clone(),
+        granted_caps: granted, offered_caps: offered, approval_needed: needed, effective,
+        last_req, fencing: rt.lease.high_water, lease_active: rt.lease.state == LEASE_ACTIVE,
+        allow_full_access: policy_now.allow_full_access,
+        node_pq_signatures: rt.pq_signatures,
+    }
+    ch.send(fd, MSG_SESSION_READY, 0u64, encode_session_ready(ready).view_of())
+}
+
+// Opens (or resumes) a logical session for the SSH-authenticated device.
+fn open_session(fd: std.os.Fd, mut ch: Channel, mut rt: NodeRuntime, peer_id: str, open: SessionOpen) -> OpenOutcome needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Clock, NodeOs, std.sys.Random } {
+    let now = now_ms_fn()
+    let dev_opt = device_by_id(rt.home, peer_id)
+    if dev_opt is .None {
+        if rt.peer_identity.stable_id.is_empty() {
+            let _ = send_session_ready(fd, mut ch, rt, 0u64, SESSION_NEEDS_PAIR, false, "", 0u32, rt.offered, rt.offered, [0u8; 4], 0u64)
+        } else {
+            let _ = send_session_ready(fd, mut ch, rt, 0u64, SESSION_NEEDS_PAIR, false, "", 0u32, rt.offered, rt.offered, [0u8; 4], 0u64)
+        }
+        return OpenOutcome { ok: true, idx: 0u64, state: SESSION_NEEDS_PAIR }
+    }
+    let dev = dev_opt ?? DeviceJson {}
+    if dev.status == "revoked" {
+        let _ = send_session_ready(fd, mut ch, rt, 0u64, SESSION_REVOKED, false, "", 0u32, rt.offered, rt.offered, [0u8; 4], 0u64)
+        return OpenOutcome { ok: true, idx: 0u64, state: SESSION_REVOKED }
+    }
+    if dev.status != "approved" {
+        let _ = send_session_ready(fd, mut ch, rt, 0u64, SESSION_PENDING_DEVICE, false, "", 0u32, rt.offered, rt.offered, [0u8; 4], 0u64)
+        return OpenOutcome { ok: true, idx: 0u64, state: SESSION_PENDING_DEVICE }
+    }
+    let granted = dev.granted & rt.offered
+    let needed = rt.offered & ~dev.granted
+    if granted == 0u32 {
+        let _ = send_session_ready(fd, mut ch, rt, 0u64, SESSION_PENDING_CAPS, false, "", 0u32, rt.offered, needed, [0u8; 4], 0u64)
+        return OpenOutcome { ok: true, idx: 0u64, state: SESSION_PENDING_CAPS }
+    }
+    // Tailnet second factor: a device paired from the tailnet stays bound to
+    // that tailnet node and login.
+    if !dev.tailnet_node.is_empty() {
+        if rt.peer_identity.stable_id != dev.tailnet_node || rt.peer_identity.login != dev.tailnet_login {
+            let _ = send_session_ready(fd, mut ch, rt, 0u64, SESSION_REVOKED, false, "", 0u32, rt.offered, needed, [0u8; 4], 0u64)
+            return OpenOutcome { ok: true, idx: 0u64, state: SESSION_REVOKED }
+        }
+    }
+    let policy = node_policy_load(rt.home, rt.user_home)
+    let effective = effective_levels(policy, granted, open.requested_caps, open.workspace_policy)
+
+    // Try to resume the session named by the token.
+    let resumed = false
+    let idx: u64 = 0u64
+    if !open.resume_token.is_empty() {
+        if session_index_by_token(rt, open.resume_token.clone()) is .Some(found) {
+            if rt.sessions[found].device_id == peer_id {
+                let can_replay = (!rt.sessions[found].outbox_dropped) || (open.have_sseq + 1u64 >= rt.sessions[found].next_sseq)
+                let valid_point = open.have_sseq <= rt.sessions[found].next_sseq - 1u64
+                if can_replay && valid_point {
+                    resumed = true
+                    idx = found
+                } else {
+                    drop_session(mut rt, found)
+                }
+            }
+        }
+    }
+    if !resumed {
+        // Starting fresh for this device: end any older session it had.
+        while session_index_by_device(rt, peer_id.clone()) is .Some(old) {
+            if rt.sessions[old].connected {
+                // Keep index stability: ignore connected sessions (should not happen single-threaded).
+                break
+            }
+            drop_session(mut rt, old)
+        }
+        let token = std.enc.hex_str(rand16() ?? [9u8; 16])
+        let fresh = SessionState {
+            device_id: peer_id.clone(), token, last_req: 0u64, next_sseq: 1u64, outbox: [], outbox_bytes: 0u64,
+            outbox_dropped: false, runs: [], connected: true, last_seen_ms: now,
+            requested_caps: open.requested_caps, workspace_policy: open.workspace_policy, effective,
+        }
+        rt.sessions.push(fresh)
+        idx = rt.sessions.len() - 1u64
+    } else {
+        rt.sessions[idx].requested_caps = open.requested_caps
+        rt.sessions[idx].workspace_policy = open.workspace_policy
+        rt.sessions[idx].effective = effective
+        rt.sessions[idx].last_seen_ms = now
+    }
+    rt.sessions[idx].connected = true
+    rt.live_idx = .Some(idx)
+    let token = rt.sessions[idx].token.clone()
+    let last_req = rt.sessions[idx].last_req
+    if !send_session_ready(fd, mut ch, rt, idx, SESSION_READY, resumed, token, granted, rt.offered, needed, effective, last_req) {
+        return OpenOutcome { ok: false, idx, state: SESSION_READY }
+    }
+    if resumed {
+        // Replay outbox records the client has not confirmed, in sseq order.
+        let count = rt.sessions[idx].outbox.len()
+        let from = open.have_sseq
+        let i: u64 = 0u64
+        while i < count {
+            let sseq = rt.sessions[idx].outbox[i].sseq
+            if sseq > from {
+                let t = rt.sessions[idx].outbox[i].msg_type
+                let b = rt.sessions[idx].outbox[i].body.clone()
+                if !ch.send(fd, t, sseq, b.view_of()) {
+                    return OpenOutcome { ok: false, idx, state: SESSION_READY }
+                }
+            }
+            i += 1u64
+        }
+    }
+    OpenOutcome { ok: true, idx, state: SESSION_READY }
+}
+
+// Post-quantum device-key upgrade: an approved Ed25519 device asks, over its
+// authenticated Ed25519 session, to replace its key with an ML-DSA key. The
+// new key is recorded as pending; approving it once on the node removes the
+// old Ed25519 device and key. No pairing code is involved or needed.
+fn upgrade_refuse(fd: std.os.Fd, mut ch: Channel, peer_id: str, status: u8, detail: str) -> bool needs { std.sys.Net } {
+    let res = UpgradeResult { status, detail: detail.clone(), new_id: "".clone(), old_id: peer_id.clone() }
+    ch.send(fd, MSG_UPGRADE_RESULT, 0u64, encode_upgrade_result(res).view_of())
+}
+
+fn handle_upgrade_request(fd: std.os.Fd, mut ch: Channel, mut rt: NodeRuntime, peer_id: str, body: [u8]) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, NodeCryptoDyn, std.Unsafe, std.sys.Stdio } {
+    let old_opt = device_by_id(rt.home.clone(), peer_id.clone())
+    let .Some(old) = old_opt else {
+        return upgrade_refuse(fd, mut ch, peer_id, UPGRADE_REFUSED, "this device is not registered on the node".clone())
+    }
+    if old.status != "approved" {
+        return upgrade_refuse(fd, mut ch, peer_id, UPGRADE_REFUSED, "this device is not approved on the node".clone())
+    }
+    if ssh_pubkey_type(old.client_pub.clone()) != "ssh-ed25519" {
+        return upgrade_refuse(fd, mut ch, peer_id, UPGRADE_REFUSED, "this device does not use an Ed25519 key".clone())
+    }
+    if !rt.pq_signatures {
+        return upgrade_refuse(fd, mut ch, peer_id, UPGRADE_UNSUPPORTED, "this node's OpenSSH does not offer ssh-mldsa44-ed25519; upgrade OpenSSH on the node first".clone())
+    }
+    let .Some(m) = decode_upgrade_request(body) else {
+        return upgrade_refuse(fd, mut ch, peer_id, UPGRADE_REFUSED, "malformed upgrade request".clone())
+    }
+    let new_type = ssh_pubkey_type(m.new_pub.clone())
+    if new_type != SSH_PUB_MLDSA && new_type != SSH_PUB_MLDSA_KEY {
+        return upgrade_refuse(fd, mut ch, peer_id, UPGRADE_REFUSED, "the new key must be an ssh-mldsa44-ed25519 key".clone())
+    }
+    let .Some(new_id) = ssh_pubkey_id(m.new_pub.clone()) else {
+        return upgrade_refuse(fd, mut ch, peer_id, UPGRADE_REFUSED, "cannot fingerprint the new key".clone())
+    }
+    if new_id == peer_id {
+        return upgrade_refuse(fd, mut ch, peer_id, UPGRADE_REFUSED, "the new key is the same as the old key".clone())
+    }
+    let label = "${old.name} (ML-DSA key)".clone()
+    let .Some(pending) = device_register_upgrade(rt.home.clone(), peer_id.clone(), new_id.clone(), m.new_pub.clone(), label, m.requested_caps, now_ms_fn()) else {
+        return upgrade_refuse(fd, mut ch, peer_id, UPGRADE_REFUSED, "could not record the new key".clone())
+    }
+    let _ = ssh_sync_authorized_keys(rt.home.clone())
+    let res = UpgradeResult { status: UPGRADE_PENDING, detail: "new ML-DSA key recorded; approve it once on the node".clone(), new_id: new_id.clone(), old_id: peer_id.clone() }
+    rt_log("post-quantum key upgrade requested by ${old.name} (${device_id_short(peer_id.clone())})")
+    rt_log("  approve the new ML-DSA key once: bloody node approve ${device_id_short(new_id.clone())} --caps ${cap_names(pending.requested)}")
+    rt_log("  approving it removes the old Ed25519 key")
+    ch.send(fd, MSG_UPGRADE_RESULT, 0u64, encode_upgrade_result(res).view_of())
+}
+
+// Pairing: the workspace's SSH connection was allowed by the pairing window
+// in the node's AuthorizedKeysCommand. The code authenticates this first key
+// exchange; the node records the workspace's OpenSSH public key (the exact
+// key sshd authenticated for this session, `peer_id`) and answers with its
+// own host public key and a short phrase both screens show for comparison.
+fn handle_pair_request(fd: std.os.Fd, mut ch: Channel, mut rt: NodeRuntime, peer_id: str, body: [u8]) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Random, std.sys.Clock, NodeCryptoDyn, std.Unsafe, std.sys.Stdio } {
+    let now = now_ms_fn()
+    let .Some(m) = decode_pair_request(body) else {
+        let bad = PairResult { status: PAIR_BAD_CODE, detail: "malformed pairing request".clone(), node_host_pub: rt.node_host_pub.clone(), node_id: rt.node_id.clone(), phrase: "".clone() }
+        return ch.send(fd, MSG_PAIR_RESULT, 0u64, encode_pair_result(bad).view_of())
+    }
+    let kind = ssh_pubkey_type(m.client_pub.clone())
+    // The host key the workspace verified for this connection: an Ed25519
+    // device (an older OpenSSH, or `pair --older`) verified the node's Ed25519
+    // host key; an ML-DSA device verified the primary ML-DSA host key.
+    let host_pub = if kind == "ssh-ed25519" && !rt.legacy_host_pub.is_empty() { rt.legacy_host_pub.clone() } else { rt.node_host_pub.clone() }
+    let node_id = ssh_pubkey_id(host_pub.clone()) ?? rt.node_id.clone()
+    let id_opt = ssh_pubkey_id(m.client_pub.clone())
+    if !ssh_pubkey_type_allowed(kind) || id_opt is .None || (id_opt ?? "") != peer_id || peer_id.is_empty() {
+        // The public key in the request must be the exact key sshd authenticated.
+        let bad = PairResult { status: PAIR_BAD_CODE, detail: "pairing key does not match the SSH key of this connection".clone(), node_host_pub: host_pub.clone(), node_id: node_id.clone(), phrase: "".clone() }
+        return ch.send(fd, MSG_PAIR_RESULT, 0u64, encode_pair_result(bad).view_of())
+    }
+    // Mixed-Mac rules. Key exchange is always mlkem768x25519. An ML-DSA node
+    // accepts an Ed25519 device only while the owner explicitly opened the
+    // older-device window (`bloody node pair --older`); an older node can only
+    // take Ed25519. The refusal happens before the code is consumed.
+    let older_ok = pairing_older_allowed(rt.home.clone())
+    let verdict = pair_key_verdict(kind.clone(), rt.pq_signatures, older_ok)
+    if verdict == PAIR_KEY_UNSUPPORTED {
+        let detail = if rt.pq_signatures {
+            "this node's OpenSSH is post-quantum; this device key type (${kind}) cannot pair with it".clone()
+        } else {
+            "this node's OpenSSH does not offer ssh-mldsa44-ed25519; use an Ed25519 workspace key".clone()
+        }
+        let bad = PairResult { status: PAIR_UNSUPPORTED, detail, node_host_pub: host_pub.clone(), node_id: node_id.clone(), phrase: "".clone() }
+        return ch.send(fd, MSG_PAIR_RESULT, 0u64, encode_pair_result(bad).view_of())
+    }
+    if verdict == PAIR_KEY_NEEDS_OLDER {
+        let detail = "this node uses ML-DSA sign-in: an Ed25519 device key is not post-quantum and was refused. If this machine's OpenSSH cannot do ML-DSA yet, the node owner can open the older-device window with: bloody node pair --older (then pair again with the new code). That Ed25519 key will be replaced once this machine is updated".clone()
+        rt_log("pairing refused: an Ed25519 workspace tried to pair without the older-device window; run `bloody node pair --older` on the node to allow it")
+        let bad = PairResult { status: PAIR_OLDER_REQUIRED, detail, node_host_pub: host_pub.clone(), node_id: node_id.clone(), phrase: "".clone() }
+        return ch.send(fd, MSG_PAIR_RESULT, 0u64, encode_pair_result(bad).view_of())
+    }
+    let norm_opt = pairing_code_normalize(m.code.clone())
+    let used_older = kind == "ssh-ed25519" && rt.pq_signatures
+    let status = pairing_consume(rt.home, m.code.clone(), now)
+    if status == PAIR_PENDING_DEVICE && norm_opt is .Some {
+        let phrase = pairing_phrase(m.client_pub.clone(), host_pub.clone())
+        let ident = rt.peer_identity
+        let reg = device_register_pair(rt.home, peer_id.clone(), m.client_pub.clone(), phrase.clone(), m.device_name.clone(), m.requested_caps, ident.stable_id.clone(), ident.login.clone(), now)
+        if reg is .None {
+            let res = PairResult { status: PAIR_UNSUPPORTED, detail: "could not save the device request".clone(), node_host_pub: host_pub.clone(), node_id: node_id.clone(), phrase: "".clone() }
+            return ch.send(fd, MSG_PAIR_RESULT, 0u64, encode_pair_result(res).view_of())
+        }
+        let _ = ssh_sync_authorized_keys(rt.home.clone())
+        let detail = if used_older {
+            "device registered through the older-device window: this Ed25519 sign-in is NOT YET READY for post-quantum policy and will be replaced by an ML-DSA key once that machine is updated. Compare the phrase and approve it locally on the node".clone()
+        } else {
+            "device registered; compare the phrase, then approve it locally on the node".clone()
+        }
+        let res = PairResult { status: PAIR_PENDING_DEVICE, detail, node_host_pub: host_pub.clone(), node_id: node_id.clone(), phrase: phrase.clone() }
+        rt_log("pairing request from ${m.device_name} (${device_id_short(peer_id.clone())}) wanting ${cap_names(m.requested_caps)}")
+        rt_log("  compare this phrase on the workspace screen: ${phrase}")
+        if used_older { rt_log("  older-device window: this Ed25519 sign-in is NOT post-quantum and will be replaced once that machine gets ML-DSA") }
+        rt_log("  then approve: bloody node approve ${device_id_short(peer_id.clone())} --caps ${cap_names(m.requested_caps)}")
+        return ch.send(fd, MSG_PAIR_RESULT, 0u64, encode_pair_result(res).view_of())
+    }
+    let detail = if status == PAIR_EXPIRED { "pairing code expired" }
+        else if status == PAIR_TOO_MANY { "too many wrong attempts; create a new code" }
+        else if status == PAIR_PENDING_DEVICE { "that is not a valid pairing code" }
+        else { "pairing code is wrong or was already used" }
+    let out_status = if status == PAIR_PENDING_DEVICE { PAIR_BAD_CODE } else { status }
+    let res = PairResult { status: out_status, detail: detail.clone(), node_host_pub: host_pub.clone(), node_id: node_id.clone(), phrase: "".clone() }
+    ch.send(fd, MSG_PAIR_RESULT, 0u64, encode_pair_result(res).view_of())
+}
+
+// ---------- watch ----------
+
+// Live frames while watching: one frame per interval at most, only changed
+// frames, sent as out-of-band WatchFrame records (sseq 0, never replayed).
+// Control requests (ping, watch stop, input, leases, exec cancel) are handled
+// while waiting, so input and cancellation keep working during a watch.
+fn handle_watch(fd: std.os.Fd, mut ch: Channel, mut rt: NodeRuntime, idx: u64, req: u64, body: [u8]) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Poll, std.sys.Clock, NodeOs, std.sys.Stdio, std.sys.Random, std.Unsafe, bloodyagent.NodeCryptoDyn, std.sys.Env } {
+    let .Some((rq, fps_req, quality)) = decode_watch_start(body) else {
+        return rt_error(fd, mut ch, mut rt, idx, req, NODE_E_BAD_REQUEST, "malformed watch request")
+    }
+    if rq != req { return rt_error(fd, mut ch, mut rt, idx, req, NODE_E_BAD_REQUEST, "request number mismatch") }
+    if rt.sessions[idx].effective[2] == LEVEL_OFF {
+        return rt_error(fd, mut ch, mut rt, idx, req, NODE_E_DENIED_POLICY, "screen is off by policy")
+    }
+    if rt.screen_test_dir.is_empty() && (rt.screen_helper.is_empty() || rt.frames_tmp.is_empty()) {
+        return rt_error(fd, mut ch, mut rt, idx, req, NODE_E_UNSUPPORTED, "screen capture is not available on this node")
+    }
+    let fps = if fps_req == 0u8 { NODE_WATCH_DEFAULT_FPS } else { std.num.min(fps_req, NODE_WATCH_MAX_FPS) }
+    if fps < 1u8 { fps = 1u8 }
+    let q = if quality == 0u8 { 60u8 } else { std.num.min(quality, 90u8) }
+    let interval_ns = watch_interval_ms(fps) * 1_000_000u64
+    let src = watch_begin(mut rt, fps, q)
+    if !rt_send(fd, mut ch, mut rt, idx, MSG_WATCH_STARTED, encode_watch_started(req, fps).view_of()) { frame_source_close(src); return false }
+    let next_tick: u64 = 0u64
+    while true {
+        let now_ns = std.sys.Clock.now()
+        if next_tick <= now_ns {
+            // Capture one changed frame (test source) or wait briefly for the
+            // native helper (which already paces itself at the watch interval).
+            let frame: Option<FrameData> = if rt.screen_test_dir.len() > 0u64 {
+                src.next_test(now_ms_fn())
+            } else {
+                src.next_mac(now_ms_fn(), watch_interval_ms(fps))
+            }
+            if frame is .Some(f) {
+                if f.data.len() > 0u64 && f.data.len() <= NODE_FRAME_MAX {
+                    let wf = WatchFrameMsg { seq: f.seq, captured_ms: f.captured_ms, width: f.width, height: f.height, data: f.data }
+                    let payload = encode_watch_frame(wf)
+                    if !ch.send(fd, MSG_WATCH_FRAME, 0u64, payload.view_of()) { frame_source_close(src); return false }
+                }
+            }
+            let base = std.sys.Clock.now()
+            next_tick = base + interval_ns
+        }
+        // Wait for control messages until the next frame slot.
+        let now2 = std.sys.Clock.now()
+        let wait_ms: i64 = if next_tick > now2 {
+            let ms = (next_tick - now2) / 1_000_000u64
+            if ms > 250u64 { 250i64 } else { ms.to_i64() }
+        } else { 0i64 }
+        periodic_local(mut rt, now_ms_fn())
+        if rt.stop_now { frame_source_close(src); return false }
+        if device_is_revoked(rt.home, rt.sessions[idx].device_id) { frame_source_close(src); return false }
+        let r = ch.recv(fd, wait_ms)
+        if r.status == .Timeout { continue }
+        if r.status != .Record { frame_source_close(src); return false }
+        let .Some(m) = r.msg else { frame_source_close(src); return false }
+        if m.msg_type == MSG_PING && m.app_seq == 0u64 {
+            if !handle_ping(fd, mut ch, m) { frame_source_close(src); return false }
+            continue
+        }
+        if m.msg_type == MSG_WATCH_STOP {
+            if m.app_seq == rt.sessions[idx].last_req + 1u64 {
+                rt.sessions[idx].last_req = m.app_seq
+                let _ = rt_send(fd, mut ch, mut rt, idx, MSG_WATCH_STOP_ACK, encode_req_only(m.app_seq).view_of())
+            }
+            frame_source_close(src)
+            return true
+        }
+        // Any other numbered request is handled normally while watching.
+        if m.app_seq == 0u64 || m.app_seq != rt.sessions[idx].last_req + 1u64 {
+            frame_source_close(src)
+            return false
+        }
+        if m.msg_type == MSG_WATCH_START {
+            // Second watch on the same connection: refuse without consuming.
+            rt.sessions[idx].last_req = m.app_seq
+            let _ = rt_error(fd, mut ch, mut rt, idx, m.app_seq, NODE_E_BUSY, "a watch is already active")
+            continue
+        }
+        let ok = handle_request(fd, mut ch, mut rt, idx, m)
+        if !ok { frame_source_close(src); return false }
+    }
+    frame_source_close(src)
+    true
+}
+
+// ---------- connection loop ----------
+
+fn serve_connection(fd: std.os.Fd, mut rt: NodeRuntime, peer_id: str, incoming: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Process, std.sys.Poll, std.sys.Clock, NodeOs, std.sys.Stdio, std.sys.Random, std.Unsafe, bloodyagent.NodeCryptoDyn, std.sys.Env } {
+    let ch = channel_new()
+    ch.inbox = incoming.clone()
+    // Phase 1: wait for SessionOpen, PairRequest or Ping. The connection has
+    // already been authenticated by OpenSSH (or by the same-user bridge
+    // socket in tests); peer_id is the key sshd authenticated.
+    let outcome = OpenOutcome {}
+    let done = false
+    let deadline = std.sys.Clock.now() + 30_000_000_000u64
+    while std.sys.Clock.now() < deadline {
+        periodic_local(mut rt, now_ms_fn())
+        if rt.stop_now { return false }
+        let r = ch.recv(fd, 100i64)
+        if r.status == .Timeout { continue }
+        if r.status != .Record { return false }
+        let .Some(m) = r.msg else { return false }
+        if m.msg_type == MSG_PING && m.app_seq == 0u64 {
+            if !handle_ping(fd, mut ch, m) { return false }
+            continue
+        }
+        if m.msg_type == MSG_PAIR_REQUEST && m.app_seq == 0u64 {
+            let _ = handle_pair_request(fd, mut ch, mut rt, peer_id.clone(), m.body.view_of())
+            return true
+        }
+        if m.msg_type == MSG_UPGRADE_REQUEST && m.app_seq == 0u64 {
+            let _ = handle_upgrade_request(fd, mut ch, mut rt, peer_id.clone(), m.body.view_of())
+            return true
+        }
+        if m.msg_type == MSG_SESSION_OPEN && m.app_seq == 0u64 {
+            let .Some(open) = decode_session_open(m.body.view_of()) else { return false }
+            outcome = open_session(fd, mut ch, mut rt, peer_id.clone(), open)
+            if !outcome.ok { return false }
+            done = true
+            break
+        }
+        return false
+    }
+    if !done { return false }
+
+    // Non-ready states only accept Ping; the client reconnects after local
+    // approval, revocation is final for this connection.
+    if outcome.state != SESSION_READY {
+        let st2 = std.sys.Clock.now() + 5_000_000_000u64
+        while std.sys.Clock.now() < st2 {
+            let r = ch.recv(fd, 100i64)
+            if r.status == .Timeout {
+                periodic_local(mut rt, now_ms_fn())
+                if rt.stop_now { return false }
+                continue
+            }
+            if r.status != .Record { return false }
+            let .Some(m) = r.msg else { return false }
+            if m.msg_type == MSG_PING && m.app_seq == 0u64 {
+                if !handle_ping(fd, mut ch, m) { return false }
+            } else {
+                return false
+            }
+        }
+        return true
+    }
+
+    let idx = outcome.idx
+    // Phase 2: request loop.
+    let alive = true
+    while alive {
+        let now_ms = now_ms_fn()
+        periodic_local(mut rt, now_ms)
+        if rt.stop_now { alive = false; break }
+        if device_is_revoked(rt.home, rt.sessions[idx].device_id) {
+            // Revoked while connected: tell the client on its next request and close.
+            alive = false
+            break
+        }
+        rt.sessions[idx].last_seen_ms = now_ms
+        // Pump running commands; short child-read timeout keeps latency low.
+        if any_run_active(rt, idx) {
+            if !pump_all_runs(fd, mut ch, mut rt, idx, 2_000_000u64) { alive = false; break }
+        }
+        let r = ch.recv(fd, if any_run_active(rt, idx) { 3i64 } else { 60i64 })
+        if r.status == .Timeout {
+            notify_lease_events(fd, mut ch, mut rt)
+            continue
+        }
+        if r.status != .Record { alive = false; break }
+        let .Some(m) = r.msg else { alive = false; break }
+        if m.msg_type == MSG_PING && m.app_seq == 0u64 {
+            if !handle_ping(fd, mut ch, m) { alive = false; break }
+            continue
+        }
+        if m.msg_type == MSG_SESSION_OPEN {
+            // A second SessionOpen on the same connection is a protocol error.
+            alive = false
+            break
+        }
+        if m.app_seq == 0u64 || m.msg_type == MSG_PAIR_REQUEST {
+            alive = false
+            break
+        }
+        // Duplicate of an already processed request (for example after a
+        // resume race): never run it twice, answer nothing new.
+        if m.app_seq <= rt.sessions[idx].last_req { continue }
+        if m.msg_type == MSG_WATCH_START {
+            if m.app_seq != rt.sessions[idx].last_req + 1u64 { alive = false; break }
+            rt.sessions[idx].last_req = m.app_seq
+            if !refresh_session(mut rt, idx) { alive = false; break }
+            alive = handle_watch(fd, mut ch, mut rt, idx, m.app_seq, m.body.view_of())
+            continue
+        }
+        alive = handle_request(fd, mut ch, mut rt, idx, m)
+    }
+    // Connection ended; the logical session and its running commands stay
+    // resumable until the grace period expires.
+    if idx < rt.sessions.len() {
+        rt.sessions[idx].connected = false
+        rt.sessions[idx].last_seen_ms = now_ms_fn()
+    }
+    if rt.live_idx is .Some(li) && li == idx { rt.live_idx = .None }
+    alive
+}
+
+// Sends lease-state changes that happened locally (takeover, expiry) that the
+// client has not been told about. Tracked through the lease state message.
+fn notify_lease_events(fd: std.os.Fd, mut ch: Channel, mut rt: NodeRuntime) needs { std.sys.Net } {
+    let idx = rt.live_idx ?? return
+    if idx >= rt.sessions.len() { return }
+    if !rt.sessions[idx].connected { return }
+    let cur = rt.lease.state
+    if rt.last_notified_lease_state != cur {
+        rt.last_notified_lease_state = cur
+        let msg = rt.lease.state_msg(0u64)
+        let _ = rt_send(fd, mut ch, mut rt, idx, MSG_LEASE_STATE, encode_lease_state(msg).view_of())
+    }
+}

@@ -80,7 +80,7 @@ fn probe(cfg: Setup, path: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clo
     log("Processed ${sent} frames offline. No desktop input.")
 }
 
-fn cli() needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Dns, std.sys.Net, McpSecrets, SystemCrypto, std.sys.Tty, std.sys.Random, std.sys.Unix, std.os.Libc, std.Unsafe, SystemCryptoOs } fails { std.sys.IoError } {
+fn cli() needs { std.sys.Poll, NetworkNative, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Dns, std.sys.Net, McpSecrets, SystemCrypto, std.sys.Tty, std.sys.Random, std.sys.Signals, std.sys.Unix, std.os.Libc, std.Unsafe, SystemCryptoOs, NodeOs, NodeCryptoDyn, CoreSealKeys, CoreApprover } fails { std.sys.IoError } {
     let args = std.os.args()
     // Expiry safety net: every bloody command sweeps expired secrets first.
     let _ = secrets_startup_sweep()
@@ -91,9 +91,34 @@ fn cli() needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std
     }
     let mode = args.get_cloned(0).unwrap_or("--help")
     if mode=="--help" || mode=="help" || mode=="-h" { std.sys.Stdio.write_out(TEAM_HELP)?; return }
+    if mode=="core" { core_cli(args)?; return }
+    if mode=="core" { core_cli(args)?; return }
     if mode=="mcp" { mcp_cli(args)?; return }
     if mode=="boat" { boat_cli(args)?; return }
-    if mode=="computer" { computer_cli(args)?; return }
+    if mode=="security" {
+        let code = security_command(args)?
+        std.sys.Process.exit(code)
+        return
+    }
+    if mode=="verify" {
+        let code = verify_command(args)?
+        std.sys.Process.exit(code)
+        return
+    }
+    if mode=="node" {
+        let code = node_cli(args)
+        if code != 0u8 { std.sys.Process.exit(code) }
+        return
+    }
+    if mode=="computer" {
+        try { computer_cli(args)? } catch {
+            std.sys.IoError { kind, path } => {
+                log("bloody computer failed · ${path} · ${std.text.show(kind)}")
+                std.sys.Process.exit(1)
+            }
+        }
+        return
+    }
     if mode=="access" { access_cli(args)?; return }
     if mode=="secret" || mode=="secrets" { secret_cli(args)?; return }
     if mode=="skill" { skill_cli(args)?; return }
@@ -130,12 +155,22 @@ fn cli() needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std
         replay(std.sys.Fs.read_text(args[1]) ?? ""); return
     }
     if mode!="live" && mode!="practice" && mode!="doctor" && mode!="panel-live" && mode!="panel-video" && mode!="panel-practice" && mode!="probe" {
-        try { team_cli(args)? } catch {
-            std.sys.IoError {path,..} => {
-                emit_row(Row {id:0,kind:"error",agent:"",text:path.clone()})?
-                std.sys.Process.exit(1)
-            }
+        // Every journal command now goes through the one core for this
+        // workspace. The core starts on demand, owns the journal and returns
+        // the same rows and exit code the standalone command used to print.
+        let home = team_home()?
+        if args.len()==1 && args[0]=="daemon" {
+            core_daemon_client(home)?; return
         }
+        let caller = core_env_caller()
+        let timeout_ms: i32 = if mode=="chat" || mode=="ask" || mode=="post" || mode=="ui-action" || (mode=="daemon" && args.contains("--once")) { -1i32 } else { 30_000i32 }
+        let res = core_cli_call(home, args.clone(), "", caller, timeout_ms)
+        if !res.error.is_empty() {
+            emit_row(Row {id:0,kind:"error",agent:"",text:res.error.clone()})?
+            std.sys.Process.exit(1)
+        }
+        std.sys.Stdio.write_out(res.stdout)?
+        if res.exit != 0u64 { std.sys.Process.exit(res.exit.to_u8()) }
         return
     }
     let cfg = setup()?
@@ -159,7 +194,7 @@ fn cli() needs { std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std
 }
 
 pub fn main() {
-    provide { std.sys.Host, std.os.Libc, std.Unsafe, SystemCryptoOs, SystemCrypto.Live, SystemSecrets.Live, McpSecrets.Live } {
+    provide { std.sys.Host, std.os.Libc, std.Unsafe, SystemCryptoOs, SystemCrypto.Live, SystemSecrets.Live, McpSecrets.Live, NetworkNative, NodeOs, NodeCryptoDyn, CoreSealKeys.Live, CoreApprover.Live, CoreSys, CorePrompt, CoreObjc } {
         try { cli()? } catch {
             std.sys.IoError { kind, path } => {
                 log("bloodyagent could not continue · ${path} · ${std.text.show(kind)}")
